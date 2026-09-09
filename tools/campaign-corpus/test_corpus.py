@@ -880,6 +880,15 @@ class PartialWrite(unittest.TestCase):
                 backing_archive.close()
                 backing_entries.close()
 
+    def test_run_writer_rejects_identical_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            freeze = _fixture_freeze(root)
+            same = root / "same.bin"
+            with self.assertRaises(ContractError):
+                corpus._run_writer(freeze, FIX_CORPUS, same, same, [(None, _GENESIS)])
+            self.assertFalse(same.exists())
+
 
 # ---------------------------------------------------------------------------
 # Verifier schema: exact fields, types, duplicates, digests, linkage.
