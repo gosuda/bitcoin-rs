@@ -144,28 +144,25 @@ impl BlockSync {
                     // (`TimestampTooFarAhead`, `DuplicateHeader`) get no
                     // re-request — the announcer would only replay the same
                     // batch into the same rejection, which paces no one.
-                    // Only a wire response answers the pending request. Its
-                    // deadline moves to that answer, so expiry cannot blame a
-                    // peer for silence it did not cause.
-                    if wire_response {
-                        self.rearm_header_request(source, now);
-                    }
                     if matches!(
                         error,
                         ChainError::MissingParent { .. } | ChainError::NoCommonAncestor { .. }
                     ) {
-                        // A header carried by a delivered body is not a
-                        // response to the pending request, and the delivery
-                        // itself is the new evidence that this connection
-                        // holds the missing ancestry. The pending gate is
-                        // left alone either way: `send_getheaders` suppresses
-                        // an identical ask while one is unexpired, so an
-                        // unanswering peer's original deadline keeps ticking
-                        // and `header_request_live` still frees the slot when
-                        // it elapses. Clearing a live gate here would let
-                        // every delivered body install a fresh `requested_at`
-                        // and pin header sync to a peer that never answers.
+                        if wire_response {
+                            // The peer answered with an unconnecting page.
+                            // Re-arm the gate for paced recovery and record
+                            // that its deadline is not unanswered silence.
+                            self.rearm_header_request(source, now);
+                        } else {
+                            // A header carried by a delivered body is not a
+                            // response to the pending request. Keep its
+                            // original deadline; it neither clears nor
+                            // re-arms the gate.
+                        }
                         self.request_headers_from(source, now);
+                    } else if wire_response {
+                        // Only a wire response answers the pending request.
+                        self.rearm_header_request(source, now);
                     }
                     tracing::warn!(
                         received = batch_len,
@@ -386,8 +383,9 @@ impl BlockSync {
     /// with a batch this node could not use.
     ///
     /// PRE: `source` is the connection that delivered the batch, if any.
-    /// POST: the request stays registered, so the gate keeps pacing duplicate
-    ///   `getheaders`, and its deadline no longer predates this answer.
+    /// POST: the request stays registered and is marked answered, so the gate
+    ///   keeps pacing duplicate `getheaders`, its deadline no longer predates
+    ///   this answer, and expiry retires it without blame.
     /// INVARIANT: only the exact owner's request is re-armed. A connection that
     ///   answered — even unusably — is never later blamed by expiry for a
     ///   silence it did not cause, so a wrong local clock or a paused admission
@@ -400,6 +398,7 @@ impl BlockSync {
         if let Some(request) = &mut scheduler.header_request {
             if request.source == source {
                 request.requested_at = now;
+                request.answered = true;
             }
         }
     }
@@ -962,6 +961,15 @@ impl BlockSync {
                     && usable.iter().any(|peer| peer.source == request.source)
             })?;
             scheduler.header_request = None;
+            if request.answered {
+                // The connection answered with a batch this node could not
+                // use; age alone ends the pacing, it proves no silence.
+                tracing::debug!(
+                    peer_addr = %request.source.addr,
+                    "block sync: answered header request aged out; gate cleared without blame",
+                );
+                return None;
+            }
             *scheduler
                 .header_penalties
                 .entry(request.source)
@@ -1049,6 +1057,7 @@ impl BlockSync {
                         locator_tip_hash,
                         target_height,
                         requested_at: now,
+                        answered: false,
                     });
                 }
             })
