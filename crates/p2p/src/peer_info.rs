@@ -193,6 +193,16 @@ mod tests {
         }
     }
 
+    /// A `version` message advertising `services` as the remote peer's set.
+    ///
+    /// The advertised set is the remote's, never this node's: local
+    /// advertisement is resolved once by `handshake::version_message`.
+    fn version_with_services(services: ServiceFlags) -> VersionMessage {
+        let mut version = fake_version();
+        version.services = services;
+        version
+    }
+
     fn peer_info_with_services(services: u64) -> PeerInfo {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
         PeerInfo {
@@ -273,8 +283,7 @@ mod tests {
 
     #[test]
     fn services_names_decodes_inbound_peer_with_network_witness() {
-        let mut version = fake_version();
-        version.services = ServiceFlags::NETWORK | ServiceFlags::WITNESS;
+        let version = version_with_services(ServiceFlags::NETWORK | ServiceFlags::WITNESS);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
         let info = PeerInfo::inbound_from_version(addr, addr, &version, 0, 0, counters());
         assert_eq!(info.services_names(), vec!["NETWORK", "WITNESS"]);
@@ -282,8 +291,7 @@ mod tests {
 
     #[test]
     fn services_names_empty_for_no_flags() {
-        let mut version = fake_version();
-        version.services = ServiceFlags::NONE;
+        let version = version_with_services(ServiceFlags::NONE);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
         let info = PeerInfo::inbound_from_version(addr, addr, &version, 0, 0, counters());
         assert!(info.services_names().is_empty());
