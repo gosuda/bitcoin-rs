@@ -84,10 +84,35 @@ pub(super) fn sync_peer_candidate(
     })
 }
 
-/// Whether `candidate` outranks `current`: strictly greater demonstrated
-/// height; first-wins on ties.
-pub(super) fn outranks(current: SyncPeer, candidate: SyncPeer) -> bool {
-    candidate.best_known_height > current.best_known_height
+/// Effective header-request rank of `peer`: its advertised height minus the
+/// number of header requests this exact connection has failed to answer.
+///
+/// PRE: none.
+/// POST: returns a signed rank that cannot underflow, so a heavily penalised
+///   peer still compares against an unpenalised one.
+/// INVARIANT: the penalty is keyed by connection identity and `peer`'s own
+///   advertised height is never rewritten by it.
+pub(super) fn header_rank(peer: &SyncPeer, penalties: &hashbrown::HashMap<PeerSource, u32>) -> i64 {
+    let timeouts = penalties.get(&peer.source).copied().unwrap_or(0);
+    i64::from(peer.best_known_height) - i64::from(timeouts)
+}
+
+/// Whether `candidate` outranks `current`: strictly greater effective rank, so
+/// a connection that timed out on its last request loses to one at the same
+/// advertised height that has not. First-wins on equal effective rank.
+///
+/// PRE: none.
+/// POST: returns the comparison only; no state is read or written beyond
+///   `penalties`.
+/// INVARIANT: this is the single ordering rule for request-bearing peer
+///   choice, so header and body selection can never disagree about who is
+///   better.
+pub(super) fn outranks(
+    current: &SyncPeer,
+    candidate: &SyncPeer,
+    penalties: &hashbrown::HashMap<PeerSource, u32>,
+) -> bool {
+    header_rank(candidate, penalties) > header_rank(current, penalties)
 }
 
 /// Fallback, single deep peer: the highest peer that may serve block bodies
@@ -100,6 +125,7 @@ pub(super) fn outranks(current: SyncPeer, candidate: SyncPeer) -> bool {
 fn fallback_request_peer(
     candidates: &[FanoutCandidate],
     request_peer_limit: usize,
+    penalties: &hashbrown::HashMap<PeerSource, u32>,
 ) -> Vec<SyncPeer> {
     let mut preferred: Option<SyncPeer> = None;
     let servers: Vec<&FanoutCandidate> = candidates
@@ -112,7 +138,9 @@ fn fallback_request_peer(
         .filter(|candidate| allow_soft || !candidate.soft_blocked)
     {
         // First-wins on equal heights, matching the header-peer fold.
-        if preferred.is_none_or(|current| outranks(current, candidate.peer)) {
+        if preferred.is_none_or(|current| {
+            outranks(&current, &candidate.peer, penalties)
+        }) {
             preferred = Some(candidate.peer);
         }
     }
@@ -538,6 +566,7 @@ impl BlockSync {
         let mut candidates = self.fanout_candidates(frontier);
         let (request_peer_limit, fanout_active, cold_preferred) =
             self.window_selection_limits(frontier, &mut candidates, now);
+        let penalties = self.header_penalties();
         let probe_peers = candidates
             .iter()
             .filter(|candidate| candidate.fanout_eligible && !candidate.soft_blocked)
@@ -558,7 +587,7 @@ impl BlockSync {
                 .map(|candidate| candidate.peer)
                 .collect()
         } else {
-            fallback_request_peer(&candidates, request_peer_limit)
+            fallback_request_peer(&candidates, request_peer_limit, &penalties)
         };
         if request_peers.len() > 1 {
             request_peers.sort_by_key(|peer| std::cmp::Reverse(peer.best_known_height));
@@ -798,6 +827,7 @@ mod tests {
                 timestamp: 1,
                 minimum: 601,
             },
+
             ChainError::TimestampTooEarly {
                 hash,
                 timestamp: 1,
