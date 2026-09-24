@@ -371,7 +371,7 @@ fn an_unsent_chain_sync_probe_arms_no_response_window() {
         "premise: the fixture owes a body, so the frontier can be owned"
     );
     assert!(
-        !sync.probe_chain_sync(subject.source, &frontier),
+        !sync.probe_chain_sync(subject.source, &frontier, t0),
         "a probe that never reached the wire is not a probe"
     );
     assert!(
@@ -414,7 +414,7 @@ fn chain_sync_probe_locator_anchors_at_the_header_tips_parent() {
 
     let addr = test_addr(9_900, 0).expect("test address builds");
     let rx = connect_peer(&peers, synthetic_peer(addr, i32::MAX));
-    let outcome = sync.send_chain_sync_probe(&frontier, current_source(&peers, addr));
+    let outcome = sync.send_chain_sync_probe(&frontier, current_source(&peers, addr), t0);
     assert_eq!(outcome, GetheadersOutcome::Sent);
 
     let Ok(Message::GetHeaders(getheaders)) = rx.try_recv() else {
