@@ -367,7 +367,7 @@ fn a_frontier_owned_suppression_does_not_arm_the_response_window() {
         "premise: the fixture owes a body, so the frontier can be owned"
     );
     assert!(
-        !sync.probe_chain_sync(subject.source, &frontier),
+        !sync.probe_chain_sync(subject.source, &frontier, t0),
         "a suppression that sent nothing is not a probe"
     );
     assert!(

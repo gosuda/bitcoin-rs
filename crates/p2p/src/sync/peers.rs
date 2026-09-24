@@ -661,7 +661,7 @@ impl BlockSync {
         for (source, prior, action) in outcomes {
             match action {
                 Some(ChainSyncAction::Probe) => {
-                    if !self.probe_chain_sync(source, frontier) {
+                    if !self.probe_chain_sync(source, frontier, now) {
                         self.scheduler.lock().restore_chain_sync(source, prior);
                     }
                 }
@@ -700,8 +700,13 @@ impl BlockSync {
     ///   frontier-owned outcome sent nothing at all, so it neither counts a
     ///   probe nor arms a response window, and no connection is retired for
     ///   ignoring a request it never received.
-    pub(super) fn probe_chain_sync(&self, source: PeerSource, frontier: &SyncFrontier) -> bool {
-        match self.probe_frontier_peer(frontier, source) {
+    pub(super) fn probe_chain_sync(
+        &self,
+        source: PeerSource,
+        frontier: &SyncFrontier,
+        now: Instant,
+    ) -> bool {
+        match self.probe_frontier_peer(frontier, source, now) {
             GetheadersOutcome::Sent | GetheadersOutcome::Suppressed => {
                 metrics::counter!("node.sync.chain_sync_probes").increment(1);
                 true
