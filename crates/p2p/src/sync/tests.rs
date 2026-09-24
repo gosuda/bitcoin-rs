@@ -569,6 +569,174 @@ fn body_forwarded_batch_does_not_consume_the_pending_header_gate()
     Ok(())
 }
 
+/// A batch forwarded out of a delivered body (`wire_response = false`) is
+/// not an answer to the pending `getheaders`, whatever admission does with
+/// it: neither a rejected batch (`TimestampTooFarAhead`) nor a refused one
+/// (paused admission) may re-arm the gate. An unconditional re-arm would
+/// stamp the gate answered and move its deadline forward at every body
+/// delivery, so a connection that silently ignored its wire request would
+/// age out of expiry without blame forever.
+///
+/// PRE: `a` owns the header request registered at `t0` and `b` is a second
+///   usable peer, so expiry has a fallback; the batch from `a` is carried by
+///   a body delivery, not by the wire answer.
+/// POST: at `t0 + HEADER_REQUEST_TIMEOUT` the gate expires with blame: `a`
+///   is disconnected, penalised, and marked unresponsive, and `b` is asked
+///   in that same tick.
+/// INVARIANT: only a wire answer may move a header request's deadline or
+///   mark it answered.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn body_forwarded_batch_does_not_rearm_the_pending_header_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Phase 1: admission rejects the body-forwarded header before it can
+    // attach (`TimestampTooFarAhead`, a non-fault, non-MissingParent
+    // rejection).
+    {
+        let HeaderSyncFixture {
+            genesis,
+            sync,
+            inbound_headers_tx,
+            peers,
+        } = header_sync_with_genesis()?;
+        let a = test_addr(9771, 0)?;
+        let b = test_addr(9771, 1)?;
+        let a_rx = connect_peer(&peers, synthetic_peer(a, 8));
+        let b_rx = connect_peer(&peers, synthetic_peer(b, 8));
+        let a_source = current_source(&peers, a);
+        let t0 = Instant::now();
+
+        sync.tick_at(t0);
+        assert!(
+            a_rx.try_iter()
+                .any(|message| matches!(message, Message::GetHeaders(_))),
+            "the first tick must ask `a`",
+        );
+
+        inbound_headers_tx.send(InboundHeaders {
+            headers: vec![far_future_header(genesis.compute_hash(), 1)?],
+            source: Some(a_source),
+            wire_response: false,
+            body_fetch_owned: false,
+        })?;
+        sync.tick_at(t0 + Duration::from_millis(1));
+
+        {
+            let scheduler = sync.scheduler.lock();
+            let request = scheduler
+                .header_request
+                .as_ref()
+                .ok_or("the gate must stay registered after the rejection")?;
+            assert!(!request.answered, "a body-forwarded batch is not an answer");
+            assert_eq!(
+                request.requested_at, t0,
+                "a body-forwarded batch must not move the deadline",
+            );
+        }
+
+        let expiry = t0 + super::HEADER_REQUEST_TIMEOUT;
+        sync.tick_at(expiry);
+
+        assert!(
+            !peers.is_connected(a),
+            "a connection that silently ignored its getheaders must be rotated away",
+        );
+        assert!(
+            sync.scheduler
+                .lock()
+                .header_penalties
+                .contains_key(&a_source),
+            "the silent connection must carry the timeout penalty",
+        );
+        assert!(
+            b_rx.try_iter()
+                .any(|message| matches!(message, Message::GetHeaders(_))),
+            "the fallback peer must be asked in the very tick that rotates",
+        );
+        assert!(
+            sync.scheduler
+                .lock()
+                .header_request
+                .is_some_and(|request| request.source == current_source(&peers, b)),
+            "the gate must move to the fallback connection",
+        );
+    }
+
+    // Phase 2: admission refuses the body-forwarded header before
+    // validation (paused admission), and the paced ancestry re-request it
+    // paces must not move the pending deadline either.
+    {
+        let HeaderSyncFixture {
+            genesis,
+            sync,
+            inbound_headers_tx,
+            peers,
+        } = header_sync_with_refusing_chain()?;
+        let a = test_addr(9773, 0)?;
+        let b = test_addr(9773, 1)?;
+        let a_rx = connect_peer(&peers, synthetic_peer(a, 8));
+        let b_rx = connect_peer(&peers, synthetic_peer(b, 8));
+        let a_source = current_source(&peers, a);
+        let t0 = Instant::now();
+
+        sync.tick_at(t0);
+        assert!(
+            a_rx.try_iter()
+                .any(|message| matches!(message, Message::GetHeaders(_))),
+            "the first tick must ask `a`",
+        );
+
+        inbound_headers_tx.send(InboundHeaders {
+            headers: vec![far_future_header(genesis.compute_hash(), 1)?],
+            source: Some(a_source),
+            wire_response: false,
+            body_fetch_owned: false,
+        })?;
+        sync.tick_at(t0 + Duration::from_millis(1));
+
+        {
+            let scheduler = sync.scheduler.lock();
+            let request = scheduler
+                .header_request
+                .as_ref()
+                .ok_or("the gate must stay registered after the refusal")?;
+            assert!(!request.answered, "a body-forwarded batch is not an answer");
+            assert_eq!(
+                request.requested_at, t0,
+                "a body-forwarded batch must not move the deadline",
+            );
+        }
+
+        let expiry = t0 + super::HEADER_REQUEST_TIMEOUT;
+        sync.tick_at(expiry);
+
+        assert!(
+            !peers.is_connected(a),
+            "a connection that silently ignored its getheaders must be rotated away",
+        );
+        assert!(
+            sync.scheduler
+                .lock()
+                .header_penalties
+                .contains_key(&a_source),
+            "the silent connection must carry the timeout penalty",
+        );
+        assert!(
+            b_rx.try_iter()
+                .any(|message| matches!(message, Message::GetHeaders(_))),
+            "the fallback peer must be asked in the very tick that rotates",
+        );
+        assert!(
+            sync.scheduler
+                .lock()
+                .header_request
+                .is_some_and(|request| request.source == current_source(&peers, b)),
+            "the gate must move to the fallback connection",
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn tick_allows_demoted_peer_when_it_is_the_only_eligible_peer()
 -> Result<(), Box<dyn std::error::Error>> {

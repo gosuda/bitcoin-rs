@@ -161,7 +161,14 @@ impl BlockSync {
                         }
                         self.request_headers_from(source, now);
                     } else if wire_response {
-                        // Only a wire response answers the pending request.
+                        // The connection answered, so its deadline moves to
+                        // this answer: the gate stays and paces the retry,
+                        // and expiry cannot later blame a peer that did
+                        // respond. A batch forwarded out of a delivered body
+                        // is not an answer: it re-arms nothing, so the gate
+                        // keeps its original deadline and expiry still
+                        // retires a connection that silently ignored its
+                        // `getheaders`.
                         self.rearm_header_request(source, now);
                     }
                     tracing::warn!(
@@ -174,9 +181,13 @@ impl BlockSync {
                     // Admission is paused (checkpoint publish or shutdown).
                     // The source still has the headers; a paced re-request
                     // relearns the tip once admission reopens rather than
-                    // silently losing the announcement. A wire response
-                    // proves the peer answered even when admission is paused;
-                    // a body-carried header does not.
+                    // silently losing the announcement. Our own paused
+                    // admission is not the peer's silence, so a wire answer's
+                    // deadline moves to this answer. A batch forwarded out of
+                    // a delivered body is not an answer: it re-arms nothing,
+                    // so the gate keeps its original deadline and expiry
+                    // still retires a connection that silently ignored its
+                    // `getheaders`.
                     if wire_response {
                         self.rearm_header_request(source, now);
                     }
