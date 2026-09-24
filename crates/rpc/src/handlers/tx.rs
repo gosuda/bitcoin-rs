@@ -91,7 +91,7 @@ pub(crate) fn getrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Va
             let record = derived_index
                 .transaction_height(&txid)
                 .map_err(RpcError::from)?
-                .and_then(|height| ctx.block_by_height(height));
+                .and_then(|height| ctx.chain.block_by_height(height));
             return render_raw_transaction(ctx, &tx, verbose, record.as_ref());
         }
     }
@@ -144,7 +144,7 @@ fn render_raw_transaction(
     let chain = record.map(|record| VerboseTxChain {
         block_hash: record.hash.to_string(),
         confirmations: u64::from(
-            ctx.applied_height()
+            ctx.chain.applied_height()
                 .saturating_sub(record.height)
                 .saturating_add(1),
         ),
@@ -197,7 +197,7 @@ fn txout_typed(
     coinbase: bool,
 ) -> Result<Value, RpcError> {
     typed_to_sonic(&v31::GetTxOut {
-        best_block: ctx.best_hash().to_string(),
+        best_block: ctx.chain.best_hash().to_string(),
         confirmations,
         value: sat_to_btc(output.value.to_sat()),
         script_pubkey: convert::script_pub_key_typed(
@@ -229,7 +229,7 @@ pub(crate) fn gettxoutproof(ctx: &Arc<Context>, params: &Value) -> Result<Value,
     if let Some(hash_str) = array.get(1).and_then(JsonValueTrait::as_str) {
         let hash = Hash256::from_str(hash_str)
             .map_err(|_| RpcError::InvalidParams("blockhash must be 64 hex characters"))?;
-        let Some(record) = ctx.block_by_hash(hash) else {
+        let Some(record) = ctx.chain.block_by_hash(hash) else {
             return Err(RpcError::NotFound("block not found"));
         };
         return proof_from_single_record(ctx, &record, &wanted);
@@ -283,7 +283,7 @@ fn proof_via_index(ctx: &Arc<Context>, wanted: &hashbrown::HashSet<Txid>) -> Opt
                 return None;
             }
         };
-        let Some(record) = ctx.block_by_height(height) else {
+        let Some(record) = ctx.chain.block_by_height(height) else {
             continue;
         };
         if let Some(proof) = proof_from_record(ctx, &record, wanted) {
@@ -304,7 +304,7 @@ fn proof_from_single_record(
     record: &bitcoin_rs_index::block_log::BlockRecord,
     wanted: &hashbrown::HashSet<Txid>,
 ) -> Result<Value, RpcError> {
-    let Some(bytes) = ctx.block_body_bytes(record) else {
+    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
         return Err(RpcError::NotFound("block data pruned"));
     };
     proof_from_body(&bytes, wanted)
@@ -334,7 +334,7 @@ fn proof_from_block_log(
         let Some(record) = ctx.chain.blocks.read().get(index).cloned() else {
             break;
         };
-        let Some(bytes) = ctx.block_body_bytes(&record) else {
+        let Some(bytes) = ctx.chain.block_body_bytes(&record) else {
             saw_pruned_block = true;
             continue;
         };
@@ -357,7 +357,7 @@ fn proof_from_record(
     record: &bitcoin_rs_index::block_log::BlockRecord,
     wanted: &hashbrown::HashSet<Txid>,
 ) -> Option<Value> {
-    let bytes = ctx.block_body_bytes(record)?;
+    let bytes = ctx.chain.block_body_bytes(record)?;
     proof_from_body(&bytes, wanted)
 }
 
@@ -455,7 +455,7 @@ pub(crate) fn admit_transaction(
         AdmissionOrigin::Rpc,
         max_feerate_sat_per_kvb,
         unix_time_secs(),
-        &ctx.admission_chain(),
+        &ctx.chain.admission_chain(),
     ) {
         Ok(SubmitOutcome::Committed(result)) => Ok(result),
         Ok(SubmitOutcome::AlreadyKnown) => Ok(MutationResult::empty()),
@@ -541,7 +541,7 @@ pub(crate) fn testmempoolaccept(ctx: &Arc<Context>, params: &Value) -> Result<Va
     let facts = ctx
         .mempool
         .gateway
-        .preview_transactions(&txs, max_feerate, &ctx.admission_chain())
+        .preview_transactions(&txs, max_feerate, &ctx.chain.admission_chain())
         .map_err(|error| match error {
             SubmitError::Policy(reason) => reject_reason_to_rpc_error(reason),
             SubmitError::Consensus => {
@@ -1145,7 +1145,7 @@ mod tests {
             .write()
             .insert_node(None, genesis.header, NodeStatus::Active)
             .expect("insert genesis header");
-        ctx.add_block(BlockRecord::from_block(0, &genesis));
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
         let ctx = Arc::new(ctx);
         let handler = Handler::new(Arc::clone(&ctx));
         let result = handler
@@ -1217,7 +1217,7 @@ mod tests {
             .write()
             .insert_node(None, genesis.header, NodeStatus::Active)
             .expect("insert genesis header");
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
 
         let result = getrawtransaction(
             &ctx,
@@ -1310,8 +1310,8 @@ mod tests {
                 Some(consensus_bytes(&genesis)),
             ])),
         }));
-        ctx.add_block(BlockRecord::from_block(0, &genesis));
-        ctx.add_block(BlockRecord::from_block(0, &genesis));
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
         let ctx = Arc::new(ctx);
         let handler = Handler::new(Arc::clone(&ctx));
 
@@ -1344,8 +1344,8 @@ mod tests {
             .write()
             .insert_node(None, genesis.header, NodeStatus::Active)
             .expect("insert genesis header");
-        ctx.add_block(BlockRecord::synthetic(0, unrelated_hash));
-        ctx.add_block(record);
+        ctx.chain.add_block(BlockRecord::synthetic(0, unrelated_hash));
+        ctx.chain.add_block(record);
         let ctx = Arc::new(ctx);
         let handler = Handler::new(Arc::clone(&ctx));
 
@@ -1375,7 +1375,7 @@ mod tests {
             .insert_node(None, genesis.header, NodeStatus::Active)
             .expect("insert genesis header");
         let block_hash = record.hash;
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
         let handler = Handler::new(Arc::clone(&ctx));
 
         let result = handler.dispatch(
@@ -1551,7 +1551,7 @@ mod tests {
         }
         ctx.chain.block_body_source = Some(Arc::new(SeededBodySource { bodies }));
         for record in records {
-            ctx.add_block(record);
+            ctx.chain.add_block(record);
         }
     }
 
@@ -1590,15 +1590,15 @@ mod tests {
             hash: indexed.hash,
             body: consensus_bytes(&block),
         }));
-        ctx.add_block(BlockRecord::synthetic(
+        ctx.chain.add_block(BlockRecord::synthetic(
             0,
             BlockHash::from(Hash256::from_le_bytes(&[7_u8; 32])),
         ));
-        ctx.add_block(BlockRecord::synthetic(
+        ctx.chain.add_block(BlockRecord::synthetic(
             1,
             BlockHash::from(Hash256::from_le_bytes(&[8_u8; 32])),
         ));
-        ctx.add_block(indexed);
+        ctx.chain.add_block(indexed);
         let ctx = Arc::new(ctx);
 
         let result = proof_for(&ctx, &[wanted]);
@@ -1693,11 +1693,11 @@ mod tests {
             hash: indexed.hash,
             body: consensus_bytes(&block),
         }));
-        ctx.add_block(BlockRecord::synthetic(
+        ctx.chain.add_block(BlockRecord::synthetic(
             0,
             BlockHash::from(Hash256::from_le_bytes(&[5_u8; 32])),
         ));
-        ctx.add_block(indexed);
+        ctx.chain.add_block(indexed);
         let ctx = Arc::new(ctx);
 
         let result = proof_for(&ctx, &wanted);
@@ -1728,11 +1728,11 @@ mod tests {
             hash: indexed.hash,
             body: consensus_bytes(&block),
         }));
-        ctx.add_block(BlockRecord::synthetic(
+        ctx.chain.add_block(BlockRecord::synthetic(
             0,
             BlockHash::from(Hash256::from_le_bytes(&[6_u8; 32])),
         ));
-        ctx.add_block(indexed);
+        ctx.chain.add_block(indexed);
         let ctx = Arc::new(ctx);
 
         let result = proof_for(&ctx, &wanted);
@@ -1810,7 +1810,7 @@ mod tests {
             .write()
             .insert_node(None, block.header, NodeStatus::Active)
             .expect("insert block header");
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
         let ctx = Arc::new(ctx);
 
         let result =
@@ -1948,7 +1948,7 @@ mod tests {
         for (height, block) in blocks.iter().enumerate() {
             let height = u32::try_from(height).unwrap_or_else(|err| panic!("height: {err}"));
             let hash = block.block_hash();
-            ctx.add_block(BlockRecord::synthetic(height, hash));
+            ctx.chain.add_block(BlockRecord::synthetic(height, hash));
         }
 
         let result = proof_for(&ctx, &[wanted]);
@@ -2151,7 +2151,7 @@ mod gettxout_via_utxo_tests {
                 script_pubkey: Script::from_bytes(vec![0x51]),
             }],
         };
-        let txid = ctx.add_transaction(tx);
+        let txid = ctx.chain.add_transaction(tx);
         let params = json!([txid.to_string(), 0_u64]);
         let value = gettxout(&ctx, &params).unwrap_or_else(|err| panic!("gettxout failed: {err}"));
         assert!(
@@ -2661,9 +2661,9 @@ mod acceptance_tests {
         };
 
         (
-            ctx.median_time_past_for_hash(applied_hash)
+            ctx.chain.median_time_past_for_hash(applied_hash)
                 .expect("applied MTP exists"),
-            ctx.median_time_past_for_hash(best_hash)
+            ctx.chain.median_time_past_for_hash(best_hash)
                 .expect("best MTP exists"),
         )
     }

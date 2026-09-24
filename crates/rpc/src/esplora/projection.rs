@@ -222,7 +222,7 @@ impl<'a> Projection<'a> {
     }
 
     pub(super) fn confirmation_at_height(&self, height: u32) -> Option<Confirmation> {
-        let record = self.ctx.block_by_height(height)?;
+        let record = self.ctx.chain.block_by_height(height)?;
         Some(Confirmation {
             height,
             hash: record.hash,
@@ -358,6 +358,7 @@ impl<'a> Projection<'a> {
             .ok_or_else(|| unavailable("block header unavailable"))?;
         let bytes = self
             .ctx
+            .chain
             .block_body_bytes(record)
             .ok_or_else(|| unavailable("block body unavailable"))?;
         let block =
@@ -375,11 +376,12 @@ impl<'a> Projection<'a> {
                 .then(|| header.prev_blockhash.to_string()),
             mediantime: self
                 .ctx
+                .chain
                 .median_time_past_for_hash(Hash256::from(record.hash))
                 .unwrap_or(header.time),
             nonce: header.nonce,
             bits: header.bits.to_consensus(),
-            difficulty: self.ctx.difficulty_for_bits(header.bits),
+            difficulty: self.ctx.chain.difficulty_for_bits(header.bits),
         })
     }
 
@@ -390,6 +392,7 @@ impl<'a> Projection<'a> {
         let record = self.required_block_record(text_hash)?;
         let bytes = self
             .ctx
+            .chain
             .block_body_bytes(&record)
             .ok_or_else(|| unavailable("block body unavailable"))?;
         let block = deserialize(&bytes).map_err(|_| internal("stored block body is corrupt"))?;
@@ -402,7 +405,7 @@ impl<'a> Projection<'a> {
     ) -> Result<bitcoin_rs_index::block_log::BlockRecord, Response> {
         let hash = bitcoin_rs_primitives::Hash256::from_str(text_hash)
             .map_err(|_| bad("block hash must be 64 hex characters"))?;
-        self.ctx.block_by_hash(hash).ok_or_else(not_found)
+        self.ctx.chain.block_by_hash(hash).ok_or_else(not_found)
     }
 
     pub(super) fn script_activity(

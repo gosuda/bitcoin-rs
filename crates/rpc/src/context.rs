@@ -533,6 +533,415 @@ impl Default for Context {
     }
 }
 
+impl ChainHandles {
+    /// Builds the chain group from the node's published authorities.
+    ///
+    /// The transition barrier is private runtime state: no caller can name
+    /// it, so the group is the only place that mints one.
+    #[must_use]
+    pub fn new(
+        chain_tip: TipReader,
+        applied_tip: TipReader,
+        blocks: Arc<RwLock<BlockLog>>,
+        transactions: Arc<RwLock<HashMap<Txid, Tx>>>,
+        utxo: Arc<bitcoin_rs_utxo::UtxoSet>,
+        coin_stats: Arc<bitcoin_rs_utxo::stats::CoinStatsListener>,
+        block_tree: BlockTreeReader,
+        chain_network: Network,
+        ibd: Arc<bitcoin_rs_chain::InitialBlockDownload>,
+    ) -> Self {
+        Self {
+            chain_tip,
+            applied_tip,
+            ibd,
+            blocks,
+            transactions,
+            utxo,
+            coin_stats,
+            block_tree,
+            chain_network,
+            chain_transition: Arc::new(Mutex::new(())),
+            block_body_source: None,
+            prune_service: None,
+            chain_control: None,
+            rollback_warnings: None,
+        }
+    }
+
+    /// Publishes a new best-chain tip.
+    pub fn set_chain_tip(&self, tip: TipSnapshot) {
+        self.chain_tip.store(Some(Arc::new(tip)));
+    }
+
+    /// Publishes a new best-applied-block tip.
+    pub fn set_applied_tip(&self, tip: TipSnapshot) {
+        self.applied_tip.store(Some(Arc::new(tip)));
+    }
+
+    /// Runs a read while authoritative UTXO and applied-tip transitions are excluded.
+    pub fn with_stable_chainstate<R>(&self, read: impl FnOnce() -> R) -> R {
+        let _transition = self.chain_transition.lock();
+        read()
+    }
+
+    fn applied_progress_snapshot(&self) -> (Option<Arc<TipSnapshot>>, Option<u64>) {
+        self.with_stable_chainstate(|| (self.applied_tip.load_full(), self.chain_tx_count()))
+    }
+
+    /// Returns the pruning state reported by `getblockchaininfo`.
+    #[must_use]
+    pub fn prune_status(&self) -> PruneStatus {
+        self.chain
+            .prune_service
+            .as_ref()
+            .map_or_else(PruneStatus::default, |service| service.status())
+    }
+
+    /// Typed synchronization progress: the `getblockchaininfo` facts without
+    /// RPC JSON. Chainwork is the applied tip's when one exists.
+    #[must_use]
+    pub fn sync_progress(&self) -> SyncProgress {
+        let (applied_tip, chain_tx_count) = self.applied_progress_snapshot();
+        let applied = applied_tip.as_ref().map_or(0, |tip| tip.height);
+        let headers = self.height();
+        let (difficulty, time, median_time) =
+            applied_tip.as_ref().map_or((0.0, 0_u64, 0_u64), |tip| {
+                let tree = self.block_tree.read();
+                tree.node(tip.tip_id).map_or((0.0, 0, 0), |node| {
+                    (
+                        self.difficulty_for_bits(node.header.bits),
+                        u64::from(node.header.time),
+                        u64::from(tree.median_time_past_at(tip.tip_id, 11).unwrap_or(0)),
+                    )
+                })
+            });
+        let now = crate::handlers::chain::unix_now();
+        // Core's estimate when the verified-transaction count is known, the
+        // height ratio when it is not; `None` is a pre-tracking datadir and
+        // means unknown, never zero.
+        let verification_progress = chain_tx_count.map_or_else(
+            || {
+                if headers > 0 {
+                    (f64::from(applied) / f64::from(headers)).min(1.0)
+                } else {
+                    0.0
+                }
+            },
+            |chain_tx_count| {
+                crate::handlers::chain::verification_progress(
+                    self.chain_network,
+                    chain_tx_count,
+                    applied,
+                    headers,
+                    time,
+                    now,
+                )
+            },
+        );
+        let prune_status = self.prune_status();
+        SyncProgress {
+            network: self.chain_network,
+            blocks: applied,
+            headers,
+            best_block_hash: applied_tip.as_ref().map_or_else(
+                || self.chain_network.genesis_block_hash(),
+                |tip| tip.hash,
+            ),
+            difficulty,
+            time,
+            median_time,
+            verification_progress,
+            initial_block_download: self.ibd.is_active(now, self.chain_network),
+            chain_work: applied_tip
+                .as_deref()
+                .map_or_else(|| self.chainwork_hex(), Self::tip_chainwork_hex),
+            size_on_disk: self
+                .block_storage_disk_usage()
+                .unwrap_or_else(|| self.blocks.read().size_on_disk()),
+            pruned: prune_status.pruned,
+            prune_height: prune_status.pruneheight,
+        }
+    }
+
+    /// Big-endian hex of one tip snapshot's chainwork.
+    fn tip_chainwork_hex(tip: &TipSnapshot) -> String {
+        let bytes: [u8; 32] = tip.chainwork.to_be_bytes();
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use core::fmt::Write as _;
+
+            let _: fmt::Result = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// Returns the f64 difficulty for `bits` using Bitcoin Core's calculation.
+    ///
+    /// Keep the operation order here in sync with Core's `GetDifficulty`;
+    /// changing the repeated 256 scaling into an equivalent exponentiation can
+    /// change the final floating-point bit.
+    #[must_use]
+    pub fn difficulty_for_bits(&self, bits: CompactTarget) -> f64 {
+        bitcoin_rs_mining::difficulty_for_bits(bits)
+    }
+
+    /// Stores a block record for block and header RPCs.
+    pub fn add_block(&self, record: BlockRecord) {
+        self.blocks.write().push(record);
+    }
+
+    /// Stores a decoded transaction for transaction lookup RPCs.
+    pub fn add_transaction(&self, tx: Tx) -> Txid {
+        let txid = tx.txid();
+        self.transactions.write().insert(txid, tx);
+        txid
+    }
+
+    /// Borrows the provisional chain capability shared with P2P admission.
+    #[must_use]
+    pub(crate) fn admission_chain(&self) -> ChainAdmissionView<'_> {
+        ChainAdmissionView::new(
+            &self.utxo,
+            &self.applied_tip,
+            &self.block_tree,
+            self.chain_network,
+        )
+    }
+
+    /// Returns the current tip height, or zero before initial sync publishes one.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.chain_tip.load_full().map_or(0, |tip| tip.height)
+    }
+
+    /// Returns the current best-applied-block height (lags `height()` when
+    /// headers are ahead of downloaded blocks).
+    #[must_use]
+    pub fn applied_height(&self) -> u32 {
+        self.chain
+            .applied_tip
+            .load_full()
+            .map_or(0, |tip| tip.height)
+    }
+
+    /// Returns the cumulative transaction count of the applied chain, or `None`
+    /// when this node cannot know it.
+    ///
+    /// This is Bitcoin Core's `CBlockIndex::m_chain_tx_count`, and `None` is its
+    /// `HaveNumChainTxs() == false`: a chain whose history was applied before
+    /// the node tracked the count cannot recover it without re-reading every
+    /// block body. Callers must treat `None` as *unknown*, never as zero — the
+    /// two differ by an entire chain.
+    #[must_use]
+    pub fn chain_tx_count(&self) -> Option<u64> {
+        self.chain
+            .applied_tip
+            .load_full()
+            .and_then(|tip| tip.chain_tx_count.get())
+    }
+
+    /// Returns the current best-applied-block hash.
+    ///
+    /// Before the first applied tip is published the canonical chain is the
+    /// genesis-only chain, exactly as `applied_height` already reports `0` and
+    /// `block_hash_at_height(0)` answers the genesis hash — callers must never
+    /// see an all-zero tip for a chain that always has a height-0 block.
+    #[must_use]
+    pub fn applied_hash(&self) -> Hash256 {
+        self.applied_tip.load_full().map_or_else(
+            || self.chain_network.genesis_block_hash(),
+            |tip| tip.hash,
+        )
+    }
+
+    /// Returns the current best block hash, or the genesis hash before the
+    /// header tree publishes its first tip — genesis is always that base.
+    #[must_use]
+    pub(crate) fn best_hash(&self) -> Hash256 {
+        self.chain_tip.load_full().map_or_else(
+            || self.chain_network.genesis_block_hash(),
+            |tip| tip.hash,
+        )
+    }
+
+    /// Returns the current best-chain chainwork as a 64-character lowercase
+    /// big-endian hex string. Returns "00" when no tip is published yet (a
+    /// 2-char placeholder matching `bitcoind`'s pre-genesis behavior).
+    #[must_use]
+    pub fn chainwork_hex(&self) -> String {
+        let Some(tip) = self.chain_tip.load_full() else {
+            return "00".to_owned();
+        };
+        let bytes: [u8; 32] = tip.chainwork.to_be_bytes();
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use core::fmt::Write as _;
+
+            let _: fmt::Result = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn hash_at_height_from_tip(&self, tip: &TipSnapshot, height: u32) -> Option<Hash256> {
+        if height > tip.height {
+            return None;
+        }
+        if height == tip.height {
+            return Some(tip.hash);
+        }
+        let tree = self.block_tree.read();
+        let node_id = tree.node_at_height_from(tip.tip_id, height)?;
+        Some(tree.node(node_id).ok()?.hash)
+    }
+
+    /// Returns the applied-chain hash at `height`, from the restored header index.
+    #[must_use]
+    pub(crate) fn active_hash_at_height(&self, height: u32) -> Option<Hash256> {
+        let tip = self.applied_tip.load_full()?;
+        self.hash_at_height_from_tip(&tip, height)
+    }
+
+    fn header_record(&self, hash: Hash256) -> Option<BlockRecord> {
+        let tree = self.block_tree.read();
+        let node = tree.node_by_hash(hash)?;
+        Some(BlockRecord {
+            hash: BlockHash::from(hash),
+            height: node.height,
+            body_size: 0,
+            // The one place a header is produced. Every constructor leaves the
+            // field empty, so the tree node reached here is the single source of
+            // truth for what a block's header is.
+            header: consensus_bytes(&node.header).try_into().ok().map(Box::new),
+            tx_count: 0,
+            time: node.header.time,
+        })
+    }
+
+    /// Resolves a block record for `hash`.
+    ///
+    /// The restored header tree is the only identity authority. A hash it does
+    /// not know resolves to `None`, even when the block log carries a record for
+    /// it. For a tree-resolved `(height, hash)` pair, the log may contribute
+    /// matching durable body metadata.
+    #[must_use]
+    pub(crate) fn record_for_hash(&self, hash: Hash256) -> Option<BlockRecord> {
+        // Tree authority resolves identity first; the exact `(height, hash)`
+        // record may then enrich its payload fields.
+        if let Some(mut record) = self.header_record(hash) {
+            // The tree already gave us the height, so this is a binary search
+            // over a height-ordered log rather than a walk of every record on
+            // the chain. `getblock` and `getblockheader` both land here.
+            if let Some(cached) =
+                record_at_height_hash(&self.blocks.read(), record.height, hash)
+            {
+                // The cached record supplies the payload facts — size and
+                // transaction count — and the tree supplies the header, because
+                // the log does not store one. Returning the cached record as it
+                // stands would answer with no header at all.
+                //
+                // Costs no extra lock: `header_record` has already taken and
+                // released the tree guard, and the header it produced outlives
+                // it.
+                let mut cached = cached.clone();
+                cached.header = record.header.take();
+                return Some(cached);
+            }
+            if let Some(metadata) =
+                self.block_body_source.as_ref().and_then(|source| {
+                    source.block_body_metadata(record.height, BlockHash::from(hash))
+                })
+            {
+                record.body_size = metadata.body_size;
+                record.tx_count = metadata.tx_count;
+            }
+            return Some(record);
+        }
+        None
+    }
+
+    /// Returns the block hash for an applied height.
+    ///
+    /// Once an applied tip exists, its ancestry is authoritative and heights
+    /// above it are absent even when header sync has found a better fork.
+    /// Before the first applied-tip publication, genesis and cache-only test
+    /// records remain available.
+    #[must_use]
+    pub(crate) fn block_hash_at_height(&self, height: u32) -> Option<Hash256> {
+        if let Some(tip) = self.applied_tip.load_full() {
+            return self.hash_at_height_from_tip(&tip, height);
+        }
+        if height == 0 {
+            return Some(self.chain_network.genesis_block_hash());
+        }
+        record_at_height(&self.blocks.read(), height)
+            .map(|candidate| Hash256::from(candidate.hash))
+    }
+
+    /// Returns a known block by hash.
+    #[must_use]
+    pub fn block_by_hash(&self, hash: Hash256) -> Option<BlockRecord> {
+        self.record_for_hash(hash)
+    }
+
+    /// Returns the applied block at a height.
+    ///
+    /// Once an applied tip exists, its ancestry is authoritative. The session
+    /// vector is a cache-only fallback before the first applied-tip publication.
+    #[must_use]
+    pub(crate) fn block_by_height(&self, height: u32) -> Option<BlockRecord> {
+        if let Some(tip) = self.applied_tip.load_full() {
+            let hash = self.hash_at_height_from_tip(&tip, height)?;
+            return self.record_for_hash(hash);
+        }
+        record_at_height(&self.blocks.read(), height).cloned()
+    }
+
+    /// Returns serialized block bytes from durable body storage.
+    #[must_use]
+    pub fn block_body_bytes(&self, record: &BlockRecord) -> Option<Vec<u8>> {
+        self.chain
+            .block_body_source
+            .as_ref()?
+            .block_body(record.height, record.hash)
+    }
+
+    /// Bytes the node's block storage occupies on disk, when it can say.
+    ///
+    /// `None` when there is no durable body source, or it does not track usage.
+    #[must_use]
+    pub fn block_storage_disk_usage(&self) -> Option<u64> {
+        self.block_body_source.as_ref()?.disk_usage()
+    }
+
+    /// Returns lowercase serialized block hex from durable body storage.
+    #[must_use]
+    pub(crate) fn block_body_hex(&self, record: &BlockRecord) -> Option<String> {
+        Some(hex_encode(&self.block_body_bytes(record)?))
+    }
+
+    /// Returns the median-time-past at the block with `hash`, or `None` if the
+    /// block is not in the tree.
+    #[must_use]
+    pub(crate) fn median_time_past_for_hash(
+
+    /// Returns the block height for `hash` via the in-memory `BlockTree`, or
+    /// `None` if no node with that hash is known to the tree.
+    ///
+    /// Composes `BlockTree::height_of_hash` (chain crate commit `ef9ff41`).
+    #[must_use]
+    pub(crate) fn height_for_hash(&self, hash: bitcoin_rs_primitives::Hash256) -> Option<u32> {
+        self.block_tree.read().height_of_hash(hash)
+    }
+
+    /// Returns the 64-char lowercase hex chainwork at the block with `hash`.
+    #[must_use]
+    pub(crate) fn chain_work_hex_for_hash(
+
+    /// Returns the hash of the block at `height + 1` on the active chain.
+    #[must_use]
+    pub(crate) fn next_block_hash_for_height(
+}
+
 impl Context {
     /// Builds an empty context over the default synthetic handles. Test
     /// convenience; production composes a complete [`ContextHandles`]
@@ -607,16 +1016,6 @@ impl Context {
         *self.server_bound_at.lock().get_or_insert_with(Instant::now)
     }
 
-    /// Runs a read while authoritative UTXO and applied-tip transitions are excluded.
-    pub fn with_stable_chainstate<R>(&self, read: impl FnOnce() -> R) -> R {
-        let _transition = self.chain.chain_transition.lock();
-        read()
-    }
-
-    fn applied_progress_snapshot(&self) -> (Option<Arc<TipSnapshot>>, Option<u64>) {
-        self.with_stable_chainstate(|| (self.chain.applied_tip.load_full(), self.chain_tx_count()))
-    }
-
     /// Acquires a bounded full-block REST render slot, if one is available.
     pub(crate) fn try_acquire_rest_render(&self) -> Option<RestRenderPermit> {
         self.rest_render_budget.try_acquire()
@@ -627,126 +1026,6 @@ impl Context {
     #[must_use]
     pub(crate) fn zmq_notifications(&self) -> Vec<crate::zmq::ZmqNotifier> {
         self.zmq_publisher.active_notifiers()
-    }
-
-    /// Returns the pruning state reported by `getblockchaininfo`.
-    #[must_use]
-    pub fn prune_status(&self) -> PruneStatus {
-        self.chain
-            .prune_service
-            .as_ref()
-            .map_or_else(PruneStatus::default, |service| service.status())
-    }
-
-    /// Typed synchronization progress: the `getblockchaininfo` facts without
-    /// RPC JSON. Chainwork is the applied tip's when one exists.
-    #[must_use]
-    pub fn sync_progress(&self) -> SyncProgress {
-        let (applied_tip, chain_tx_count) = self.applied_progress_snapshot();
-        let applied = applied_tip.as_ref().map_or(0, |tip| tip.height);
-        let headers = self.height();
-        let (difficulty, time, median_time) =
-            applied_tip.as_ref().map_or((0.0, 0_u64, 0_u64), |tip| {
-                let tree = self.chain.block_tree.read();
-                tree.node(tip.tip_id).map_or((0.0, 0, 0), |node| {
-                    (
-                        self.difficulty_for_bits(node.header.bits),
-                        u64::from(node.header.time),
-                        u64::from(tree.median_time_past_at(tip.tip_id, 11).unwrap_or(0)),
-                    )
-                })
-            });
-        let now = crate::handlers::chain::unix_now();
-        // Core's estimate when the verified-transaction count is known, the
-        // height ratio when it is not; `None` is a pre-tracking datadir and
-        // means unknown, never zero.
-        let verification_progress = chain_tx_count.map_or_else(
-            || {
-                if headers > 0 {
-                    (f64::from(applied) / f64::from(headers)).min(1.0)
-                } else {
-                    0.0
-                }
-            },
-            |chain_tx_count| {
-                crate::handlers::chain::verification_progress(
-                    self.chain.chain_network,
-                    chain_tx_count,
-                    applied,
-                    headers,
-                    time,
-                    now,
-                )
-            },
-        );
-        let prune_status = self.prune_status();
-        SyncProgress {
-            network: self.chain.chain_network,
-            blocks: applied,
-            headers,
-            best_block_hash: applied_tip.as_ref().map_or_else(
-                || self.chain.chain_network.genesis_block_hash(),
-                |tip| tip.hash,
-            ),
-            difficulty,
-            time,
-            median_time,
-            verification_progress,
-            initial_block_download: self.chain.ibd.is_active(now, self.chain.chain_network),
-            chain_work: applied_tip
-                .as_deref()
-                .map_or_else(|| self.chainwork_hex(), Self::tip_chainwork_hex),
-            size_on_disk: self
-                .block_storage_disk_usage()
-                .unwrap_or_else(|| self.chain.blocks.read().size_on_disk()),
-            pruned: prune_status.pruned,
-            prune_height: prune_status.pruneheight,
-        }
-    }
-
-    /// Big-endian hex of one tip snapshot's chainwork.
-    fn tip_chainwork_hex(tip: &TipSnapshot) -> String {
-        let bytes: [u8; 32] = tip.chainwork.to_be_bytes();
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            use core::fmt::Write as _;
-
-            let _: fmt::Result = write!(&mut out, "{byte:02x}");
-        }
-        out
-    }
-
-    /// Returns the f64 difficulty for `bits` using Bitcoin Core's calculation.
-    ///
-    /// Keep the operation order here in sync with Core's `GetDifficulty`;
-    /// changing the repeated 256 scaling into an equivalent exponentiation can
-    /// change the final floating-point bit.
-    #[must_use]
-    pub fn difficulty_for_bits(&self, bits: CompactTarget) -> f64 {
-        bitcoin_rs_mining::difficulty_for_bits(bits)
-    }
-
-    /// Stores a block record for block and header RPCs.
-    pub fn add_block(&self, record: BlockRecord) {
-        self.chain.blocks.write().push(record);
-    }
-
-    /// Stores a decoded transaction for transaction lookup RPCs.
-    pub fn add_transaction(&self, tx: Tx) -> Txid {
-        let txid = tx.txid();
-        self.chain.transactions.write().insert(txid, tx);
-        txid
-    }
-
-    /// Borrows the provisional chain capability shared with P2P admission.
-    #[must_use]
-    pub(crate) fn admission_chain(&self) -> ChainAdmissionView<'_> {
-        ChainAdmissionView::new(
-            &self.chain.utxo,
-            &self.chain.applied_tip,
-            &self.chain.block_tree,
-            self.chain.chain_network,
-        )
     }
 
     /// Admits one transaction through the full policy stack, then mutates
@@ -782,222 +1061,6 @@ impl Context {
         crate::handlers::tx::admit_transaction(self, &tx, max_feerate_sat_per_kvb)
             .map_err(crate::handlers::tx::AdmissionFailure::into_string)
     }
-
-    /// Returns the current tip height, or zero before initial sync publishes one.
-    #[must_use]
-    pub fn height(&self) -> u32 {
-        self.chain.chain_tip.load_full().map_or(0, |tip| tip.height)
-    }
-
-    /// Returns the current best-applied-block height (lags `height()` when
-    /// headers are ahead of downloaded blocks).
-    #[must_use]
-    pub fn applied_height(&self) -> u32 {
-        self.chain
-            .applied_tip
-            .load_full()
-            .map_or(0, |tip| tip.height)
-    }
-
-    /// Returns the cumulative transaction count of the applied chain, or `None`
-    /// when this node cannot know it.
-    ///
-    /// This is Bitcoin Core's `CBlockIndex::m_chain_tx_count`, and `None` is its
-    /// `HaveNumChainTxs() == false`: a chain whose history was applied before
-    /// the node tracked the count cannot recover it without re-reading every
-    /// block body. Callers must treat `None` as *unknown*, never as zero — the
-    /// two differ by an entire chain.
-    #[must_use]
-    pub fn chain_tx_count(&self) -> Option<u64> {
-        self.chain
-            .applied_tip
-            .load_full()
-            .and_then(|tip| tip.chain_tx_count.get())
-    }
-
-    /// Returns the current best-applied-block hash.
-    ///
-    /// Before the first applied tip is published the canonical chain is the
-    /// genesis-only chain, exactly as `applied_height` already reports `0` and
-    /// `block_hash_at_height(0)` answers the genesis hash — callers must never
-    /// see an all-zero tip for a chain that always has a height-0 block.
-    #[must_use]
-    pub fn applied_hash(&self) -> Hash256 {
-        self.chain.applied_tip.load_full().map_or_else(
-            || self.chain.chain_network.genesis_block_hash(),
-            |tip| tip.hash,
-        )
-    }
-
-    /// Returns the current best block hash, or the genesis hash before the
-    /// header tree publishes its first tip — genesis is always that base.
-    #[must_use]
-    pub(crate) fn best_hash(&self) -> Hash256 {
-        self.chain.chain_tip.load_full().map_or_else(
-            || self.chain.chain_network.genesis_block_hash(),
-            |tip| tip.hash,
-        )
-    }
-
-    /// Returns the current best-chain chainwork as a 64-character lowercase
-    /// big-endian hex string. Returns "00" when no tip is published yet (a
-    /// 2-char placeholder matching `bitcoind`'s pre-genesis behavior).
-    #[must_use]
-    pub fn chainwork_hex(&self) -> String {
-        let Some(tip) = self.chain.chain_tip.load_full() else {
-            return "00".to_owned();
-        };
-        let bytes: [u8; 32] = tip.chainwork.to_be_bytes();
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            use core::fmt::Write as _;
-
-            let _: fmt::Result = write!(&mut out, "{byte:02x}");
-        }
-        out
-    }
-
-    fn hash_at_height_from_tip(&self, tip: &TipSnapshot, height: u32) -> Option<Hash256> {
-        if height > tip.height {
-            return None;
-        }
-        if height == tip.height {
-            return Some(tip.hash);
-        }
-        let tree = self.chain.block_tree.read();
-        let node_id = tree.node_at_height_from(tip.tip_id, height)?;
-        Some(tree.node(node_id).ok()?.hash)
-    }
-
-    /// Returns the applied-chain hash at `height`, from the restored header index.
-    #[must_use]
-    pub(crate) fn active_hash_at_height(&self, height: u32) -> Option<Hash256> {
-        let tip = self.chain.applied_tip.load_full()?;
-        self.hash_at_height_from_tip(&tip, height)
-    }
-
-    fn header_record(&self, hash: Hash256) -> Option<BlockRecord> {
-        let tree = self.chain.block_tree.read();
-        let node = tree.node_by_hash(hash)?;
-        Some(BlockRecord {
-            hash: BlockHash::from(hash),
-            height: node.height,
-            body_size: 0,
-            // The one place a header is produced. Every constructor leaves the
-            // field empty, so the tree node reached here is the single source of
-            // truth for what a block's header is.
-            header: consensus_bytes(&node.header).try_into().ok().map(Box::new),
-            tx_count: 0,
-            time: node.header.time,
-        })
-    }
-
-    /// Resolves a block record for `hash`.
-    ///
-    /// The restored header tree is the only identity authority. A hash it does
-    /// not know resolves to `None`, even when the block log carries a record for
-    /// it. For a tree-resolved `(height, hash)` pair, the log may contribute
-    /// matching durable body metadata.
-    #[must_use]
-    pub(crate) fn record_for_hash(&self, hash: Hash256) -> Option<BlockRecord> {
-        // Tree authority resolves identity first; the exact `(height, hash)`
-        // record may then enrich its payload fields.
-        if let Some(mut record) = self.header_record(hash) {
-            // The tree already gave us the height, so this is a binary search
-            // over a height-ordered log rather than a walk of every record on
-            // the chain. `getblock` and `getblockheader` both land here.
-            if let Some(cached) =
-                record_at_height_hash(&self.chain.blocks.read(), record.height, hash)
-            {
-                // The cached record supplies the payload facts — size and
-                // transaction count — and the tree supplies the header, because
-                // the log does not store one. Returning the cached record as it
-                // stands would answer with no header at all.
-                //
-                // Costs no extra lock: `header_record` has already taken and
-                // released the tree guard, and the header it produced outlives
-                // it.
-                let mut cached = cached.clone();
-                cached.header = record.header.take();
-                return Some(cached);
-            }
-            if let Some(metadata) =
-                self.chain.block_body_source.as_ref().and_then(|source| {
-                    source.block_body_metadata(record.height, BlockHash::from(hash))
-                })
-            {
-                record.body_size = metadata.body_size;
-                record.tx_count = metadata.tx_count;
-            }
-            return Some(record);
-        }
-        None
-    }
-
-    /// Returns the block hash for an applied height.
-    ///
-    /// Once an applied tip exists, its ancestry is authoritative and heights
-    /// above it are absent even when header sync has found a better fork.
-    /// Before the first applied-tip publication, genesis and cache-only test
-    /// records remain available.
-    #[must_use]
-    pub(crate) fn block_hash_at_height(&self, height: u32) -> Option<Hash256> {
-        if let Some(tip) = self.chain.applied_tip.load_full() {
-            return self.hash_at_height_from_tip(&tip, height);
-        }
-        if height == 0 {
-            return Some(self.chain.chain_network.genesis_block_hash());
-        }
-        record_at_height(&self.chain.blocks.read(), height)
-            .map(|candidate| Hash256::from(candidate.hash))
-    }
-
-    /// Returns a known block by hash.
-    #[must_use]
-    pub fn block_by_hash(&self, hash: Hash256) -> Option<BlockRecord> {
-        self.record_for_hash(hash)
-    }
-
-    /// Returns the applied block at a height.
-    ///
-    /// Once an applied tip exists, its ancestry is authoritative. The session
-    /// vector is a cache-only fallback before the first applied-tip publication.
-    #[must_use]
-    pub(crate) fn block_by_height(&self, height: u32) -> Option<BlockRecord> {
-        if let Some(tip) = self.chain.applied_tip.load_full() {
-            let hash = self.hash_at_height_from_tip(&tip, height)?;
-            return self.record_for_hash(hash);
-        }
-        record_at_height(&self.chain.blocks.read(), height).cloned()
-    }
-
-    /// Returns serialized block bytes from durable body storage.
-    #[must_use]
-    pub fn block_body_bytes(&self, record: &BlockRecord) -> Option<Vec<u8>> {
-        self.chain
-            .block_body_source
-            .as_ref()?
-            .block_body(record.height, record.hash)
-    }
-
-    /// Bytes the node's block storage occupies on disk, when it can say.
-    ///
-    /// `None` when there is no durable body source, or it does not track usage.
-    #[must_use]
-    pub fn block_storage_disk_usage(&self) -> Option<u64> {
-        self.chain.block_body_source.as_ref()?.disk_usage()
-    }
-
-    /// Returns lowercase serialized block hex from durable body storage.
-    #[must_use]
-    pub(crate) fn block_body_hex(&self, record: &BlockRecord) -> Option<String> {
-        Some(hex_encode(&self.block_body_bytes(record)?))
-    }
-
-    /// Returns the median-time-past at the block with `hash`, or `None` if the
-    /// block is not in the tree.
-    #[must_use]
-    pub(crate) fn median_time_past_for_hash(
         &self,
         hash: bitcoin_rs_primitives::Hash256,
     ) -> Option<u32> {
@@ -1005,19 +1068,6 @@ impl Context {
         let node_id = tree.lookup(hash)?;
         tree.median_time_past_at(node_id, 11)
     }
-
-    /// Returns the block height for `hash` via the in-memory `BlockTree`, or
-    /// `None` if no node with that hash is known to the tree.
-    ///
-    /// Composes `BlockTree::height_of_hash` (chain crate commit `ef9ff41`).
-    #[must_use]
-    pub(crate) fn height_for_hash(&self, hash: bitcoin_rs_primitives::Hash256) -> Option<u32> {
-        self.chain.block_tree.read().height_of_hash(hash)
-    }
-
-    /// Returns the 64-char lowercase hex chainwork at the block with `hash`.
-    #[must_use]
-    pub(crate) fn chain_work_hex_for_hash(
         &self,
         hash: bitcoin_rs_primitives::Hash256,
     ) -> Option<String> {
@@ -1026,10 +1076,6 @@ impl Context {
         let bytes: [u8; 32] = node.chainwork.to_be_bytes();
         Some(hex_encode(&bytes))
     }
-
-    /// Returns the hash of the block at `height + 1` on the active chain.
-    #[must_use]
-    pub(crate) fn next_block_hash_for_height(
         &self,
         height: u32,
     ) -> Option<bitcoin_rs_primitives::Hash256> {
@@ -1111,7 +1157,7 @@ mod tests {
     fn block_by_height_without_an_applied_tip_reads_the_log() {
         let ctx = Context::new();
         for record in shaped_records() {
-            ctx.add_block(record);
+            ctx.chain.add_block(record);
         }
 
         for height in 0_u32..12 {
@@ -1120,7 +1166,7 @@ mod tests {
                 .find(|candidate| candidate.height == height)
                 .map(|record| record.hash);
             assert_eq!(
-                ctx.block_by_height(height).map(|record| record.hash),
+                ctx.chain.block_by_height(height).map(|record| record.hash),
                 expected,
                 "block_by_height disagrees with the log at height {height}"
             );
@@ -1344,16 +1390,16 @@ mod tests {
             },
             ..ContextHandles::default()
         });
-        ctx.add_block(record.clone());
+        ctx.chain.add_block(record.clone());
 
         assert_eq!(record.body_size, consensus_bytes(&block).len());
         assert_eq!(
-            ctx.block_body_bytes(&record).as_deref(),
+            ctx.chain.block_body_bytes(&record).as_deref(),
             Some(body.as_slice())
         );
         let expected_hex = hex_encode(&body);
         assert_eq!(
-            ctx.block_body_hex(&record).as_deref(),
+            ctx.chain.block_body_hex(&record).as_deref(),
             Some(expected_hex.as_str())
         );
     }
@@ -1374,7 +1420,7 @@ mod tests {
             let _ = tree.insert_node(None, block.header, bitcoin_rs_chain::NodeStatus::Active);
         }
         let hash = Hash256::from(block.block_hash());
-        let Some(record) = ctx.record_for_hash(hash) else {
+        let Some(record) = ctx.chain.record_for_hash(hash) else {
             panic!("the tree knows this hash");
         };
 
@@ -1405,9 +1451,9 @@ mod tests {
         let expected_body_size = cached.body_size;
         let expected_tx_count = cached.tx_count;
         assert!(cached.header_bytes().is_none(), "the log stores no header");
-        ctx.add_block(cached);
+        ctx.chain.add_block(cached);
 
-        let Some(record) = ctx.record_for_hash(hash) else {
+        let Some(record) = ctx.chain.record_for_hash(hash) else {
             panic!("the tree knows this hash");
         };
         assert_eq!(
@@ -1433,10 +1479,10 @@ mod tests {
     fn block_by_hash_ignores_log_records_the_tree_does_not_know() {
         let ctx = Context::new();
         let hash = Hash256::from_le_bytes(&[3_u8; 32]);
-        ctx.add_block(BlockRecord::synthetic(3, BlockHash::from(hash)));
+        ctx.chain.add_block(BlockRecord::synthetic(3, BlockHash::from(hash)));
 
-        assert!(ctx.record_for_hash(hash).is_none());
-        assert!(ctx.block_by_hash(hash).is_none());
+        assert!(ctx.chain.record_for_hash(hash).is_none());
+        assert!(ctx.chain.block_by_hash(hash).is_none());
     }
 
     /// A record with no header must render as the empty string, the way an empty
@@ -1481,7 +1527,7 @@ mod tests {
 
         // Nothing was pushed into `blocks`, so the record can only come from the
         // tree.
-        let record = ctx.record_for_hash(hash).expect("tree resolves the hash");
+        let record = ctx.chain.record_for_hash(hash).expect("tree resolves the hash");
 
         assert_eq!(
             record.header_bytes().map(|bytes| &bytes[..]),
@@ -1496,7 +1542,7 @@ mod tests {
         let ctx = Context::new();
         let unknown = bitcoin_rs_primitives::Hash256::from_le_bytes(&[0xff_u8; 32]);
 
-        assert!(ctx.height_for_hash(unknown).is_none());
+        assert!(ctx.chain.height_for_hash(unknown).is_none());
     }
     #[test]
     fn block_by_height_prefers_tree_identity_over_stale_cache()
@@ -1534,7 +1580,7 @@ mod tests {
             // Stale cache entry at the SAME height as the tree child but with a
             // different hash. The active-tree identity must win over this cache.
             let stale_hash = Hash256::from_le_bytes(&[0xa5_u8; 32]);
-            ctx.add_block(BlockRecord::synthetic(1, BlockHash::from(stale_hash)));
+            ctx.chain.add_block(BlockRecord::synthetic(1, BlockHash::from(stale_hash)));
             (child_hash, stale_hash)
         };
 
@@ -1611,21 +1657,21 @@ mod tests {
 
         ctx.chain.applied_tip.store(Some(Arc::clone(&applied_tip)));
         ctx.chain.chain_tip.store(Some(Arc::clone(&header_tip)));
-        ctx.add_block(BlockRecord::synthetic(2, BlockHash::from(header_tip.hash)));
+        ctx.chain.add_block(BlockRecord::synthetic(2, BlockHash::from(header_tip.hash)));
 
         assert_eq!(
-            ctx.active_hash_at_height(1),
+            ctx.chain.active_hash_at_height(1),
             Some(applied_tip.hash),
             "height lookup must stay on the applied branch"
         );
-        assert_eq!(ctx.block_hash_at_height(1), Some(applied_tip.hash));
+        assert_eq!(ctx.chain.block_hash_at_height(1), Some(applied_tip.hash));
         assert_eq!(
-            ctx.block_by_height(1)
+            ctx.chain.block_by_height(1)
                 .map(|record| Hash256::from(record.hash)),
             Some(applied_tip.hash)
         );
-        assert!(ctx.block_hash_at_height(2).is_none());
-        assert!(ctx.block_by_height(2).is_none());
+        assert!(ctx.chain.block_hash_at_height(2).is_none());
+        assert!(ctx.chain.block_by_height(2).is_none());
         Ok(())
     }
 }
@@ -1743,9 +1789,9 @@ mod admission_chain_tests {
             0,
         ));
         ctx.chain.utxo.commit_block(&changes, &Hash256::default())?;
-        ctx.add_transaction(tx.clone());
+        ctx.chain.add_transaction(tx.clone());
         assert!(
-            !ctx.admission_chain()
+            !ctx.chain.admission_chain()
                 .snapshot(&tx)
                 .context("snapshot")?
                 .confirmed
@@ -1758,7 +1804,7 @@ mod admission_chain_tests {
             }),
             None,
             0,
-            &ctx.admission_chain(),
+            &ctx.chain.admission_chain(),
         )?;
         assert!(matches!(result, SubmitOutcome::Committed(_)));
         assert!(ctx.mempool.gateway.read().contains_txid(&txid));
@@ -1778,7 +1824,7 @@ mod admission_chain_tests {
         ctx.chain.utxo.commit_block(&changes, &Hash256::default())?;
         assert!(ctx.chain.transactions.read().is_empty());
         assert!(
-            ctx.admission_chain()
+            ctx.chain.admission_chain()
                 .snapshot(&tx)
                 .context("snapshot")?
                 .confirmed
@@ -1792,7 +1838,7 @@ mod admission_chain_tests {
         let outpoint = OutPoint::new(Txid::from(Hash256::from_le_bytes(&[7; 32])), 0);
         let tx = spending(outpoint);
         assert!(
-            ctx.admission_chain()
+            ctx.chain.admission_chain()
                 .snapshot(&tx)
                 .context("empty snapshot")?
                 .prevouts
@@ -1820,7 +1866,7 @@ mod admission_chain_tests {
         publish_tip(&ctx, 200)?;
         ctx.chain.transactions.write().insert(tx.txid(), tx.clone());
 
-        let snapshot = ctx.admission_chain().snapshot(&tx).context("snapshot")?;
+        let snapshot = ctx.chain.admission_chain().snapshot(&tx).context("snapshot")?;
         assert_eq!(snapshot.height, 1);
         assert_eq!(snapshot.locktime_cutoff, 200);
         assert_eq!(snapshot.prevouts.len(), 1);

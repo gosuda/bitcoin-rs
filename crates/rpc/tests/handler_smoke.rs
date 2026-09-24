@@ -701,7 +701,7 @@ fn fee_stats_context(values: Option<HashMap<OutPoint, u64>>) -> (Arc<Context>, T
         hash: record.hash,
         body: consensus_bytes(&block),
     }));
-    ctx.add_block(record);
+    ctx.chain.add_block(record);
     (Arc::new(ctx), low_tx, high_tx)
 }
 
@@ -865,7 +865,7 @@ impl Fixture {
             hash: block_hash,
             body: consensus_bytes(&block),
         }));
-        ctx.add_block(BlockRecord::from_block(7, &block));
+        ctx.chain.add_block(BlockRecord::from_block(7, &block));
         let mut values = HashMap::new();
         values.insert(outpoint(1), 6_000);
         ctx.indexes.derived_index = Some(Arc::new(FakeTxIndex {
@@ -877,7 +877,7 @@ impl Fixture {
             },
         }));
         let block_hex = hex_encode(&consensus_bytes(&block));
-        let txid = ctx.add_transaction(tx.clone());
+        let txid = ctx.chain.add_transaction(tx.clone());
         let entry = MempoolEntry::new(Arc::new(tx.clone()), 100, 1_000, 1, 7);
         ctx.mempool.gateway.pool().write().insert_entry(entry)?;
         Ok(Self {

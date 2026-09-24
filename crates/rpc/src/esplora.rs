@@ -265,7 +265,7 @@ mod tests {
                 script_pubkey: spendable.clone().into(),
             },
         );
-        let txid = ctx.add_transaction(funding);
+        let txid = ctx.chain.add_transaction(funding);
         let mut changes = BlockChanges::default();
         changes.add(UtxoAdd::new(
             OutPoint::new(txid, 0),
@@ -545,7 +545,7 @@ mod tests {
             hash: record.hash,
             body: consensus_bytes(&block),
         }));
-        context.add_block(record);
+        context.chain.add_block(record);
         let tip = {
             let mut tree = context.chain.block_tree.write();
             tree.insert_node(None, block.header, NodeStatus::Active)?;
@@ -1002,7 +1002,7 @@ mod tests {
     fn composed_response_retries_when_the_applied_tip_identity_changes() {
         let block = fixture_genesis();
         let mut context = Context::new();
-        context.add_block(bitcoin_rs_index::block_log::BlockRecord::from_block(
+        context.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::from_block(
             0, &block,
         ));
         let tip = {
@@ -1129,7 +1129,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut ctx = Context::new();
         for record in &records {
-            ctx.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
+            ctx.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
                 record.height,
                 BlockHash::default(),
             ));
@@ -1187,7 +1187,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut ctx = Context::new();
         for record in &history {
-            ctx.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
+            ctx.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
                 record.height,
                 BlockHash::default(),
             ));
@@ -1386,7 +1386,7 @@ mod tests {
             hash: stale_record.hash,
             body: consensus_bytes(&stale_block),
         }));
-        ctx.add_block(stale_record.clone());
+        ctx.chain.add_block(stale_record.clone());
         {
             let mut tree = ctx.chain.block_tree.write();
             let genesis_id = tree.insert_node(None, genesis, NodeStatus::Active)?;

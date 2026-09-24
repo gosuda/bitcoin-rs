@@ -27,7 +27,7 @@ use bitcoin_rs_index::block_log::{BlockRecord, cumulative_tx_count_through};
 
 pub(crate) fn getblockchaininfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     ensure_no_params(params)?;
-    let progress = ctx.sync_progress();
+    let progress = ctx.chain.sync_progress();
     // `sync_progress` owns the shared facts; only the wire-only bits/target
     // pair, the chain string, and warnings are added on top here.
     let tip_bits = ctx.chain.applied_tip.load_full().as_deref().map_or(
@@ -165,7 +165,7 @@ pub(crate) fn getdifficulty(ctx: &Arc<Context>, params: &Value) -> Result<Value,
             .applied_tip
             .load_full()
             .and_then(|tip| tree.node(tip.tip_id).ok().map(|node| node.header.bits))
-            .map_or(0.0, |bits| ctx.difficulty_for_bits(bits))
+            .map_or(0.0, |bits| ctx.chain.difficulty_for_bits(bits))
     };
     typed_to_sonic(&v31::GetDifficulty(difficulty))
 }
@@ -286,23 +286,23 @@ pub(crate) fn getchaintips(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 }
 
 pub(crate) fn getchaintxstats(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    ctx.with_stable_chainstate(|| {
+    ctx.chain.with_stable_chainstate(|| {
         // Bitcoin Core's default: one month of ten-minute blocks.
         const DEFAULT_WINDOW: u64 = 30 * 24 * 6; // ~1 month of 10-min blocks
 
         let array = params_array(params)?;
         let tip_hash = match array.get(1).filter(|value| !value.is_null()) {
-            None => ctx.applied_hash(),
+            None => ctx.chain.applied_hash(),
             Some(value) => {
                 let hash = parse_hash(
                     value
                         .as_str()
                         .ok_or(RpcError::InvalidType("blockhash must be a string"))?,
                 )?;
-                let Some(height) = ctx.height_for_hash(hash) else {
+                let Some(height) = ctx.chain.height_for_hash(hash) else {
                     return Err(RpcError::NotFound("block not found"));
                 };
-                if ctx.block_hash_at_height(height) != Some(hash) {
+                if ctx.chain.block_hash_at_height(height) != Some(hash) {
                     return Err(RpcError::InvalidParameter(
                         "Block is not in main chain".to_owned(),
                     ));
@@ -312,7 +312,7 @@ pub(crate) fn getchaintxstats(ctx: &Arc<Context>, params: &Value) -> Result<Valu
         };
         let tip_height = ctx
             .height_for_hash(tip_hash)
-            .unwrap_or_else(|| ctx.applied_height());
+            .unwrap_or_else(|| ctx.chain.applied_height());
         let default_window = DEFAULT_WINDOW.min(u64::from(tip_height.saturating_sub(1)));
         let window_block_count = match array.first().filter(|value| !value.is_null()) {
             None => default_window,
@@ -401,7 +401,7 @@ fn count_through(
     if let Some(count) = node.chain_tx_count.get() {
         return Some(count);
     }
-    if is_applied_tip && let Some(count) = ctx.chain_tx_count() {
+    if is_applied_tip && let Some(count) = ctx.chain.chain_tx_count() {
         return Some(count);
     }
     let log = ctx.chain.blocks.read();
@@ -468,7 +468,7 @@ fn window_stats(
     let selected = tree
         .node(selected_id)
         .map_err(|error| RpcError::Internal(error.to_string()))?;
-    let is_applied_tip = ctx.applied_hash() == tip_hash;
+    let is_applied_tip = ctx.chain.applied_hash() == tip_hash;
     let total_tx_count = count_through(ctx, tree, selected_id, is_applied_tip);
     let tip_time = selected.header.time;
     if window_block_count == 0 {
@@ -505,14 +505,14 @@ fn window_stats(
 
 pub(crate) fn getblockcount(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     ensure_no_params(params)?;
-    typed_to_sonic(&v31::GetBlockCount(u64::from(ctx.applied_height())))
+    typed_to_sonic(&v31::GetBlockCount(u64::from(ctx.chain.applied_height())))
 }
 
 pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let height = required_i64(params, 0, "height is required")?;
     let height = u32::try_from(height)
         .map_err(|_| RpcError::InvalidParameter("Block height out of range".to_owned()))?;
-    ctx.block_hash_at_height(height)
+    ctx.chain.block_hash_at_height(height)
         .map(|hash| typed_to_sonic(&v31::GetBlockHash(hash.to_string_be())))
         .transpose()?
         .ok_or_else(|| RpcError::InvalidParameter("Block height out of range".to_owned()))
@@ -520,7 +520,7 @@ pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 
 pub(crate) fn getbestblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     ensure_no_params(params)?;
-    typed_to_sonic(&v31::GetBestBlockHash(ctx.applied_hash().to_string_be()))
+    typed_to_sonic(&v31::GetBestBlockHash(ctx.chain.applied_hash().to_string_be()))
 }
 
 pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -530,7 +530,7 @@ pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
         .block_by_hash(hash)
         .ok_or(RpcError::NotFound("block not found"))?;
     if verbosity == 0 {
-        let Some(block_payload_hex) = ctx.block_body_hex(&record) else {
+        let Some(block_payload_hex) = ctx.chain.block_body_hex(&record) else {
             return Err(RpcError::NotFound("block data pruned"));
         };
         return typed_to_sonic(&v31::GetBlockVerboseZero(block_payload_hex));
@@ -558,12 +558,12 @@ fn blockstats_record(ctx: &Context, params: &Value) -> Result<BlockRecord, RpcEr
     let record = if let Some(height) = target.as_u64() {
         let height =
             u32::try_from(height).map_err(|_| RpcError::InvalidParams("height exceeds u32"))?;
-        ctx.block_by_height(height)
+        ctx.chain.block_by_height(height)
     } else if let Some(hash) = target.as_str() {
         let hash = parse_hash(hash)?;
-        let record = ctx.block_by_hash(hash);
+        let record = ctx.chain.block_by_hash(hash);
         if let Some(record) = &record
-            && ctx.block_hash_at_height(record.height) != Some(hash)
+            && ctx.chain.block_hash_at_height(record.height) != Some(hash)
         {
             return Err(RpcError::InvalidParams("Block is not in main chain"));
         }
@@ -876,7 +876,7 @@ pub(crate) fn pruneblockchain(ctx: &Arc<Context>, params: &Value) -> Result<Valu
     let Some(prune_service) = ctx.chain.prune_service.as_ref() else {
         return Err(RpcError::MethodDisabled("pruning is disabled"));
     };
-    let applied = ctx.applied_height();
+    let applied = ctx.chain.applied_height();
     if requested_height > applied {
         return Err(RpcError::InvalidParams(
             "prune height cannot exceed applied tip",
@@ -943,8 +943,8 @@ pub(crate) fn verifychain(ctx: &Arc<Context>, params: &Value) -> Result<Value, R
         // L2+: Merkle-root sanity when block body is available. Absent blocks
         // (header-only / pruned) skip the merkle check.
         if checklevel >= 2 {
-            if let Some(record) = ctx.block_by_hash(node.hash) {
-                if let Some(bytes) = ctx.block_body_bytes(&record) {
+            if let Some(record) = ctx.chain.block_by_hash(node.hash) {
+                if let Some(bytes) = ctx.chain.block_body_bytes(&record) {
                     if let Ok(block) = deserialize::<Block>(&bytes) {
                         let txids = block.txids();
                         if !bitcoin_rs_consensus::verify_block::block_merkle_root_matches_txids(
@@ -1000,7 +1000,7 @@ pub(crate) fn gettxoutsetinfo(ctx: &Arc<Context>, params: &Value) -> Result<Valu
     let want_muhash = hash_type == "muhash";
     let (stats, txouts, transactions, set_hash) = ctx.chain.utxo.with_stable_view(|view| {
         let stats =
-            bitcoin_rs_utxo::stats::scan_coin_stats(view, ctx.applied_height(), want_muhash)
+            bitcoin_rs_utxo::stats::scan_coin_stats(view, ctx.chain.applied_height(), want_muhash)
                 .map_err(|err| RpcError::Internal(err.to_string()))?;
         let set_hash = match hash_type {
             "hash_serialized_3" => Some((
@@ -1030,8 +1030,8 @@ pub(crate) fn gettxoutsetinfo(ctx: &Arc<Context>, params: &Value) -> Result<Valu
         }
     });
     typed_to_sonic_omitting_nulls(&v31::GetTxOutSetInfo {
-        height: i64::from(ctx.applied_height()),
-        best_block: ctx.applied_hash().to_string_be(),
+        height: i64::from(ctx.chain.applied_height()),
+        best_block: ctx.chain.applied_hash().to_string_be(),
         transactions: Some(i64_saturated_len(transactions)),
         tx_outs: i64_saturated(u64::try_from(txouts).unwrap_or(u64::MAX)),
         bogo_size: i64_saturated(stats.bogo_size),
@@ -1141,7 +1141,7 @@ fn scantxoutset_addr_scan(
         .iter()
         .map(|scan| scan.script_pubkey.clone())
         .collect::<Vec<_>>();
-    let (tip, scan) = ctx.with_stable_chainstate(|| {
+    let (tip, scan) = ctx.chain.with_stable_chainstate(|| {
         let tip = ctx.chain.applied_tip.load_full();
         let scan = ctx.chain.utxo.scan_script_pubkeys(&scripts);
         (tip, scan)
@@ -1404,7 +1404,7 @@ fn block_verbose_typed(
             nonce: i64::from(header.nonce),
             bits: format!("{:08x}", header.bits),
             target: compact_target_hex(header.bits),
-            difficulty: ctx.difficulty_for_bits(header.bits),
+            difficulty: ctx.chain.difficulty_for_bits(header.bits),
             chain_work: chainwork_hex,
             n_tx: u32::try_from(record.tx_count).unwrap_or(u32::MAX),
             previous_block_hash: Some(header.prev_blockhash.to_string()),
@@ -1437,7 +1437,7 @@ fn block_verbose_typed(
             nonce: i64::from(header.nonce),
             bits,
             target: compact_target_hex(header.bits),
-            difficulty: ctx.difficulty_for_bits(header.bits),
+            difficulty: ctx.chain.difficulty_for_bits(header.bits),
             chain_work: chainwork_hex,
             n_tx: i64_saturated_len(record.tx_count),
             previous_block_hash: Some(header.prev_blockhash.to_string()),
@@ -1470,7 +1470,7 @@ fn block_verbose_typed(
         nonce: i64::from(header.nonce),
         bits,
         target: compact_target_hex(header.bits),
-        difficulty: ctx.difficulty_for_bits(header.bits),
+        difficulty: ctx.chain.difficulty_for_bits(header.bits),
         chain_work: chainwork_hex,
         n_tx: i64_saturated_len(record.tx_count),
         previous_block_hash: Some(header.prev_blockhash.to_string()),
@@ -1536,7 +1536,7 @@ fn decode_header(record: &BlockRecord) -> Result<Header, RpcError> {
 }
 
 fn decode_block(ctx: &Context, record: &BlockRecord) -> Result<(Vec<u8>, Block), RpcError> {
-    let Some(bytes) = ctx.block_body_bytes(record) else {
+    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
         return Err(RpcError::NotFound("block data pruned"));
     };
     deserialize(bytes.as_slice())
@@ -1648,7 +1648,7 @@ mod tests {
             let mut tree = ctx.chain.block_tree.write();
             let _ = tree.insert_node(None, block.header, NodeStatus::Active);
         }
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
     }
 
     /// A minimal native genesis stand-in: one coinbase transaction whose txid
@@ -2212,7 +2212,7 @@ mod tests {
             fork: fork_hash,
             ..
         } = forked_ctx()?;
-        ctx.add_block(BlockRecord::synthetic(1, BlockHash::from(fork_hash)));
+        ctx.chain.add_block(BlockRecord::synthetic(1, BlockHash::from(fork_hash)));
 
         let result = getblockstats(&ctx, &json!([fork_hash.to_string_be()]));
         assert!(
@@ -2298,8 +2298,8 @@ mod tests {
                 ],
             }));
         }
-        ctx.add_block(applied_record);
-        ctx.add_block(fork_record);
+        ctx.chain.add_block(applied_record);
+        ctx.chain.add_block(fork_record);
 
         let handler = crate::Handler::new(Arc::clone(&ctx));
         let confirmations_of =
@@ -2616,9 +2616,9 @@ mod tests {
     #[test]
     fn difficulty_matches_core_for_mainnet_and_regtest_targets() {
         let ctx = Context::new();
-        let mainnet = ctx.difficulty_for_bits(CompactTarget::from_consensus(0x1d00_ffff));
+        let mainnet = ctx.chain.difficulty_for_bits(CompactTarget::from_consensus(0x1d00_ffff));
         assert_eq!(mainnet.to_bits(), 1.0_f64.to_bits());
-        let regtest = ctx.difficulty_for_bits(CompactTarget::from_consensus(0x207f_ffff));
+        let regtest = ctx.chain.difficulty_for_bits(CompactTarget::from_consensus(0x207f_ffff));
         let expected = 4.656_542_373_906_924_7e-10_f64;
         assert_eq!(regtest.to_bits(), expected.to_bits());
     }
@@ -2704,7 +2704,7 @@ mod tests {
         let body = consensus_bytes(&genesis);
         let record = BlockRecord::from_block(0, &genesis);
         let ctx = Arc::new(Context::new());
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
 
         let result = getblockchaininfo(&ctx, &json!([]))
             .unwrap_or_else(|err| panic!("getblockchaininfo failed: {err}"));
@@ -2742,7 +2742,7 @@ mod tests {
         let mut ctx = Context::new();
         ctx.chain.block_body_source = Some(Arc::new(SizedStore(store_bytes)));
         let ctx = Arc::new(ctx);
-        ctx.add_block(record);
+        ctx.chain.add_block(record);
 
         let result = getblockchaininfo(&ctx, &json!([]))
             .unwrap_or_else(|err| panic!("getblockchaininfo failed: {err}"));
@@ -4177,7 +4177,7 @@ mod chaintxstats_durability_tests {
         let Some(tip) = ctx.chain.applied_tip.load_full() else {
             panic!("fixture has no applied tip");
         };
-        ctx.add_block(BlockRecord {
+        ctx.chain.add_block(BlockRecord {
             hash: BlockHash::from(tip.hash),
             height: tip.height,
             body_size: 0,
@@ -4281,7 +4281,7 @@ mod chaintxstats_durability_tests {
         ctx.chain.applied_tip.store(Some(Arc::new(tip)));
         let ctx = Arc::new(ctx);
         assert!(ctx.chain.blocks.read().is_empty());
-        let hash = ctx.applied_hash().to_string_be();
+        let hash = ctx.chain.applied_hash().to_string_be();
         let value = getchaintxstats(&ctx, &json!([1, hash.as_str()]))
             .unwrap_or_else(|err| panic!("reopen stats failed: {err}"));
         assert_eq!(
@@ -4482,7 +4482,7 @@ mod chaintxstats_window_tests {
             };
             parent = Some(id);
             tip = Some((id, hash, height));
-            ctx.add_block(BlockRecord {
+            ctx.chain.add_block(BlockRecord {
                 hash,
                 height,
                 body_size: 0,
