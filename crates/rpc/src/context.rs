@@ -242,8 +242,6 @@ pub struct ChainHandles {
     pub chain_tip: TipReader,
     /// Best fully-applied block tip.
     pub applied_tip: TipReader,
-    /// Cumulative transaction count for the fully-applied chain.
-    pub chain_tx_count: Arc<core::sync::atomic::AtomicU64>,
     /// Process-wide initial-block-download latch over the applied chain,
     /// shared with P2P so both surfaces answer identically.
     pub ibd: Arc<bitcoin_rs_chain::InitialBlockDownload>,
@@ -472,7 +470,6 @@ impl Default for ChainHandles {
         Self {
             chain_tip: Arc::new(ArcSwapOption::empty()),
             applied_tip,
-            chain_tx_count: Arc::new(core::sync::atomic::AtomicU64::new(0)),
             ibd,
             blocks: Arc::new(RwLock::new(BlockLog::new())),
             transactions: Arc::new(RwLock::new(HashMap::new())),
@@ -813,14 +810,10 @@ impl Context {
     /// two differ by an entire chain.
     #[must_use]
     pub fn chain_tx_count(&self) -> Option<u64> {
-        match self
-            .chain
-            .chain_tx_count
-            .load(core::sync::atomic::Ordering::Relaxed)
-        {
-            0 => None,
-            count => Some(count),
-        }
+        self.chain
+            .applied_tip
+            .load_full()
+            .and_then(|tip| tip.chain_tx_count.get())
     }
 
     /// Returns the current best-applied-block hash.
@@ -1221,15 +1214,12 @@ mod tests {
 
     #[test]
     fn progress_snapshot_waits_for_a_complete_chain_transition() -> anyhow::Result<()> {
-        use core::sync::atomic::{AtomicU64, Ordering};
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let chain_tx_count = Arc::new(AtomicU64::new(1));
         let barrier = Arc::new(Mutex::new(()));
         let ctx = Arc::new(Context::from_handles(ContextHandles {
             chain: ChainHandles {
-                chain_tx_count: Arc::clone(&chain_tx_count),
                 chain_transition: Arc::clone(&barrier),
                 ..ChainHandles::default()
             },
@@ -1253,6 +1243,10 @@ mod tests {
             }
         };
 
+        let tip = TipSnapshot {
+            chain_tx_count: bitcoin_rs_chain::ChainTxCount::established(42),
+            ..tip
+        };
         let transition = barrier.lock();
         ctx.chain.applied_tip.store(Some(Arc::new(tip.clone())));
         let worker = Arc::clone(&ctx);
@@ -1264,7 +1258,6 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(20)).is_err(),
             "RPC progress must not observe a half-published transition"
         );
-        chain_tx_count.store(42, Ordering::Release);
         drop(transition);
 
         let (published_tip, published_count) = rx.recv_timeout(Duration::from_secs(1))?;
