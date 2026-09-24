@@ -1695,7 +1695,6 @@ fn invalidation_handler(state: &NodeState) -> Handler {
         chain: ChainHandles {
             chain_tip: chainstate.header_tip_reader(),
             applied_tip: chainstate.applied_tip_reader(),
-            chain_tx_count: chainstate.chain_tx_count_handle(),
             ibd,
             blocks: state.blocks(),
             transactions: state.transactions(),
