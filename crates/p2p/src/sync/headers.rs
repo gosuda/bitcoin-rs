@@ -1213,7 +1213,7 @@ impl BlockSync {
         let first = headers.first()?;
         let network = self.chain.network();
         let minimum_work = self.chain.minimum_chain_work();
-        let tree = self.chain.block_tree().read();
+        let tree = self.chain.block_tree();
         let fork_id = tree.lookup(Hash256::from(first.prev_blockhash))?;
         let fork = tree.node(fork_id).ok()?;
         if fork.chainwork >= minimum_work {
