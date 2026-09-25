@@ -518,7 +518,15 @@ fn mempool_recent(ctx: &Context) -> Response {
         // on the scanned-and-discarded path.
         select_mempool_recent(pool.iter_entries(), RECENT)
             .into_iter()
-            .map(|entry| (entry.time, entry.txid, entry.fee, entry.vsize, Arc::clone(&entry.tx)))
+            .map(|entry| {
+                (
+                    entry.time,
+                    entry.txid,
+                    entry.fee,
+                    entry.vsize,
+                    Arc::clone(&entry.tx),
+                )
+            })
             .collect::<Vec<_>>()
     };
     json_response(
