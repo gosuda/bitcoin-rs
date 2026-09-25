@@ -19,6 +19,15 @@ use crate::test_fixtures::MemoryBodies;
 use crate::{ApplyError, Chainstate};
 
 fn restored_chainstate() -> Result<(Chainstate, Block), Box<dyn std::error::Error>> {
+    let genesis_time = Network::Regtest.genesis_block().header.time;
+    restored_chainstate_with_child_at(genesis_time.saturating_add(1))
+}
+
+/// Builds a genesis-only chainstate and the height-1 child whose header
+/// carries `child_time`.
+fn restored_chainstate_with_child_at(
+    child_time: u32,
+) -> Result<(Chainstate, Block), Box<dyn std::error::Error>> {
     let network = Network::Regtest;
     let genesis = network.genesis_block();
     let handles = Chainstate::new(
@@ -66,7 +75,7 @@ fn restored_chainstate() -> Result<(Chainstate, Block), Box<dyn std::error::Erro
             version: 1,
             prev_blockhash: BlockHash(genesis_tip.hash),
             merkle_root: Hash256::from_le_bytes(&merkle),
-            time: genesis.header.time.saturating_add(1),
+            time: child_time,
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
@@ -164,6 +173,38 @@ fn replay_gap_skips_the_live_future_drift_recheck() -> Result<(), Box<dyn std::e
             .checked_add(1)
             .ok_or("test nonce exhausted")?;
     }
+    let bodies = Arc::new(MemoryBodies::default());
+    bodies.persist_block_body(
+        1,
+        Hash256::from(child.block_hash()),
+        &consensus_bytes(&child),
+    )?;
+    let head = install_head(&mut handles, &child, bodies)?;
+
+    super::reconcile_at_boot(&handles)?;
+
+    let landed = handles
+        .applied_tip
+        .load_full()
+        .ok_or("replay did not publish an applied tip")?;
+    assert_eq!((landed.height, landed.hash), (head.height, head.tip));
+    Ok(())
+}
+
+/// A committed-gap replay re-applies a block the stored head already
+/// certified, so the wall-clock future-drift bound must not re-run against
+/// the current clock: a host clock that fell behind the committed header
+/// would strand the gap. The header sits three hours ahead of the host
+/// clock — past the two-hour bound — and the replay still lands.
+#[test]
+fn committed_gap_replay_skips_the_wall_clock_future_drift_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    let child_time = bitcoin_rs_chain::current_unix_seconds().saturating_add(3 * 60 * 60);
+    assert!(
+        bitcoin_rs_chain::current_unix_seconds().saturating_add(2 * 60 * 60) < child_time,
+        "the host clock must reject this header, or the test proves nothing"
+    );
+    let (mut handles, child) = restored_chainstate_with_child_at(child_time)?;
     let bodies = Arc::new(MemoryBodies::default());
     bodies.persist_block_body(
         1,
