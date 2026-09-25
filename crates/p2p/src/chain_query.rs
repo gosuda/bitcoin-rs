@@ -6,12 +6,16 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use arc_swap::ArcSwapOption;
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::blockdata::block::Block as RegistryBlock;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
-use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader};
+use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader, TipReader};
+#[cfg(test)]
+use bitcoin_rs_chain::TipSnapshot;
 use bitcoin_rs_primitives::{Block, BlockHash, Hash256, Header};
 #[cfg(test)]
 use parking_lot::RwLock;
@@ -34,6 +38,11 @@ const MAX_BLOCKTXN_DEPTH: u32 = 10;
 #[derive(Clone)]
 pub struct ActiveChainQuery {
     block_tree: BlockTreeReader,
+    /// The validated chain's tip cell, published by the apply path. Header
+    /// admission advances `block_tree`'s tip ahead of it during initial
+    /// block download, so tip-age questions read this cell and never the
+    /// header tip.
+    applied_tip: Option<TipReader>,
     block_body_source: Option<Arc<dyn BlockBodySource>>,
 }
 
@@ -43,8 +52,22 @@ impl ActiveChainQuery {
     pub fn new(block_tree: BlockTreeReader) -> Self {
         Self {
             block_tree,
+            applied_tip: None,
             block_body_source: None,
         }
+    }
+
+    /// Returns `self` reading the validated chain's tip from the node's
+    /// applied-tip cell.
+    ///
+    /// PRE: the cell is the node's published applied-tip handle.
+    /// POST: [`ChainQuery::best_block_time`] reports the applied tip, as
+    ///   Core tracks `m_best_block_time` on the validated chain.
+    /// INVARIANT: the header tip is never a tip-age source, wired or not.
+    #[must_use]
+    pub fn with_applied_tip(mut self, applied_tip: TipReader) -> Self {
+        self.applied_tip = Some(applied_tip);
+        self
     }
 
     /// Returns `self` with a durable body source for metadata-only headers.
@@ -155,11 +178,10 @@ impl ChainQuery for ActiveChainQuery {
         headers
     }
 
-    /// The active tip's header time, read from the same tree the serving
-    /// paths use.
+    /// The applied tip's header time, `None` while nothing is applied.
     fn best_block_time(&self) -> Option<u32> {
+        let tip = self.applied_tip.as_ref()?.load_full()?;
         let tree = self.block_tree.read();
-        let tip = tree.tip()?;
         tree.node(tip.tip_id).ok().map(|node| node.header.time)
     }
 
@@ -493,6 +515,56 @@ mod tests {
                 .headers_after(&[], fork1.compute_hash(), 10)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn best_block_time_reads_the_applied_tip_not_the_header_tip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Five accepted headers (header times 0..=4) with only the first
+        // three connected: during initial block download the header tree's
+        // tip runs ahead of the applied chain, and Core tracks
+        // `m_best_block_time` on the validated chain
+        // (`net_processing.cpp:1445-1448`).
+        let headers = seed_headers(5);
+        let mut tree = BlockTree::new();
+        let first = tree.insert_node(None, headers[0], NodeStatus::Active)?;
+        let second = tree.insert_node(Some(first), headers[1], NodeStatus::Active)?;
+        let applied = tree.insert_node(Some(second), headers[2], NodeStatus::Active)?;
+        let third = tree.insert_node(Some(applied), headers[3], NodeStatus::Active)?;
+        tree.insert_node(Some(third), headers[4], NodeStatus::Active)?;
+        let node = tree.node(applied)?;
+        let applied_tip = Arc::new(ArcSwapOption::from(Some(Arc::new(TipSnapshot {
+            tip_id: applied,
+            height: node.height,
+            chainwork: node.chainwork,
+            hash: node.hash,
+        }))));
+        let query = ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree))))
+            .with_applied_tip(TipReader::new(applied_tip));
+
+        assert_eq!(query.best_block_time(), Some(headers[2].time));
+        Ok(())
+    }
+
+    #[test]
+    fn best_block_time_is_none_while_nothing_is_applied() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Accepted headers exist, yet nothing is connected: neither the
+        // unwired view nor an empty applied cell may leak the header tip
+        // into the answer — admission then reads the deepest local chain.
+        let headers = seed_headers(2);
+        let (genesis, child) = (headers[0], headers[1]);
+        let unwired = query_with(headers)?;
+        let mut tree = BlockTree::new();
+        let first = tree.insert_node(None, genesis, NodeStatus::Active)?;
+        tree.insert_node(Some(first), child, NodeStatus::Active)?;
+        let wired_empty =
+            ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree))))
+                .with_applied_tip(TipReader::new(Arc::new(ArcSwapOption::<TipSnapshot>::empty())));
+
+        assert_eq!(unwired.best_block_time(), None);
+        assert_eq!(wired_empty.best_block_time(), None);
         Ok(())
     }
 

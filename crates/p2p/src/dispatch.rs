@@ -77,15 +77,17 @@ pub trait ChainQuery: Send + Sync {
         headroom: &dyn Fn() -> bool,
     ) -> Result<Option<Message>, PeerError>;
 
-    /// Header time of the active tip, `None` when no active tip is known.
+    /// Header time of the applied (validated) chain's tip, `None` when
+    /// nothing is applied.
     ///
     /// PRE: none.
-    /// POST: returns UNIX seconds of the tip header Core would read as
+    /// POST: returns UNIX seconds of the applied tip's header — the
+    ///   validated chain's best block time Core tracks as
     ///   `m_best_block_time` (`net_processing.cpp:1445-1448`); `None` means
     ///   nothing is applied, which the outbound service policy reads as the
     ///   deepest possible local chain.
-    /// INVARIANT: the only local tip-age source for peer admission; no
-    ///   caller walks the block tree per handshake for it.
+    /// INVARIANT: the header tree's tip is never a source here: during
+    ///   initial block download it runs ahead of the validated chain.
     fn best_block_time(&self) -> Option<u32> {
         None
     }

@@ -520,6 +520,7 @@ pub(crate) fn start_node(
     let chainstate = state.chainstate();
     let p2p_chain_query: Arc<dyn bitcoin_rs_p2p::ChainQuery> = Arc::new(
         bitcoin_rs_p2p::ActiveChainQuery::new(chainstate.block_tree_reader())
+            .with_applied_tip(chainstate.applied_tip_reader())
             .with_block_body_source(Arc::clone(&block_body_source)),
     );
     let (sync_wake_tx, sync_wake_rx) = bounded(1);
