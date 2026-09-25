@@ -344,15 +344,14 @@ mod tests {
         pool.insert(Arc::clone(&child), source(1), 0);
         pool.parent_ready(parent);
         pool.parent_ready(parent);
-        assert_eq!(pool.ready.len(), 1);
         assert_eq!(pool.take_ready().len(), 1);
         assert_eq!(pool.len(), 1);
         pool.mark_ready(child.txid());
         pool.insert(tx(2, parent), source(2), 0);
-        assert!(pool.ready.is_empty());
-        assert!(pool.ready_ids.is_empty());
+        assert!(pool.get(&child.txid()).is_none());
+        assert!(pool.take_ready().is_empty());
         pool.mark_ready(child.txid());
-        assert!(pool.ready.is_empty());
+        assert!(pool.take_ready().is_empty());
     }
     // MPL-04: aggregate orphan weight is bounded independently of count.
     #[test]
@@ -448,14 +447,15 @@ mod tests {
             ..AdmissionLifecycle::default()
         };
         let first = tx(1, Txid::default());
+        let second = tx(2, Txid::default());
         state.reject(&first, RejectScope::Transaction);
-        state.reject(&tx(2, Txid::default()), RejectScope::Transaction);
+        state.reject(&second, RejectScope::Transaction);
         state.reject(&tx(3, Txid::default()), RejectScope::Transaction);
         assert_eq!(state.rejects_len(), 2);
         assert!(!state.is_rejected(Hash256::from(first.txid())));
         state.clear_rejects();
-        assert!(state.rejects.is_empty());
-        assert!(state.reject_order.is_empty());
+        assert_eq!(state.rejects_len(), 0);
+        assert!(!state.is_rejected(Hash256::from(second.txid())));
     }
     /// MPL-04 exact-body residency: rejecting a different witness body with
     /// the same txid must preserve the resident claim and its ready marker.
