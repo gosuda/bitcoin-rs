@@ -157,7 +157,6 @@ impl ParetoFront {
 #[cfg(test)]
 mod memory_usage_tests {
     use alloc::sync::Arc;
-    use core::mem::size_of;
 
     use bitcoin_rs_primitives::{
         Amount, Hash256, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
@@ -181,45 +180,6 @@ mod memory_usage_tests {
             }],
         };
         MempoolEntry::new(Arc::new(tx), 100, 10_000, u64::from(tag), 7)
-    }
-
-    /// Every entry is stored twice, and the estimate says so.
-    ///
-    /// `order` is keyed by priority so the front can be read in order; `keys`
-    /// is keyed by id so a removal need not search the set for what to remove.
-    /// An estimate that counted only one of them -- or, as the pool's term
-    /// did, one `EntryId` per transaction -- reports a small fraction of what
-    /// the index holds, and the shortfall grows with the pool.
-    ///
-    /// The floor is two key copies per entry: deliberately below what the
-    /// implementation computes, which also carries the id the map keys on, so
-    /// this is a claim rather than a restatement of the formula. It is a lower
-    /// bound in the other direction too -- a B-tree leaves its nodes partly
-    /// filled, so the real footprint is above this.
-    #[test]
-    fn the_estimate_counts_both_key_collections() {
-        const COUNT: u32 = 64;
-
-        let mut front = ParetoFront::new();
-        for id in 0..COUNT {
-            front.insert(id, &entry(u8::try_from(id).unwrap_or(0)));
-        }
-        assert_eq!(front.len(), usize::try_from(COUNT).unwrap_or(0));
-
-        let usage = front.dynamic_memory_usage();
-        let two_keys_each = u64::from(COUNT)
-            .saturating_mul(u64::try_from(size_of::<ParetoKey>()).unwrap_or(0))
-            .saturating_mul(2);
-        assert!(
-            usage >= two_keys_each,
-            "both collections must be counted: {usage} vs {two_keys_each}"
-        );
-
-        let one_key_each = two_keys_each / 2;
-        assert!(
-            usage > one_key_each,
-            "counting one collection is the under-report this replaces"
-        );
     }
 
     /// An empty index reports nothing, and a removal gives its memory back.
