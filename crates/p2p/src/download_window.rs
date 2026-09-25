@@ -1770,16 +1770,18 @@ impl DownloadWindow {
     ///      is its request time; `now` is the caller's injected clock.
     /// POST: the owner keeps no entry once it owns nothing; the entry moves
     ///      to `now` exactly when the removed entry was strictly older
-    ///      than every survivor (the true queue head left); when a
-    ///      survivor carries the removed entry's own stamp, the clock
-    ///      keeps that stamp; otherwise the entry is untouched.
+    ///      than every survivor (the true queue head left), and never to
+    ///      an earlier instant; every other removal leaves the entry
+    ///      untouched.
     /// INVARIANT: the local equivalent of Core's `m_downloading_since`
     ///      start-and-oldest-removal reset (`net_processing.cpp:1323-1332,
-    ///      1363-1368`); `requested_at` stays the ordering and diagnostic
-    ///      record, never the sole source of the queue age. One batched
-    ///      `mark_requested` stamps every entry with one `requested_at`,
-    ///      so only that batch's front advances the clock: a peer cannot
-    ///      postpone its timeout by dripping non-front deliveries.
+    ///      1363-1368`). The clock is monotone, moving forward only as
+    ///      Core's `max(since, now)` update does; `requested_at` stays the
+    ///      ordering and diagnostic record, never the sole source of the
+    ///      queue age. One batched `mark_requested` stamps every entry with
+    ///      one `requested_at`, so only that batch's front advances the
+    ///      clock: a peer cannot postpone its timeout by dripping non-front
+    ///      deliveries.
     fn reset_owner_queue_start(
         &mut self,
         owner: PeerSource,
@@ -1797,18 +1799,18 @@ impl DownloadWindow {
                 self.owner_downloading_since.remove(&owner);
             }
             // Strictly older than every survivor: the true head left, and
-            // the clock restarts at the removal instant.
+            // the clock restarts at the removal instant, never lower than
+            // a value an earlier head removal already set.
             Some(oldest) if removed_requested_at < oldest => {
-                self.owner_downloading_since.insert(owner, now);
+                let since = self.owner_downloading_since.entry(owner).or_insert(now);
+                *since = (*since).max(now);
             }
-            // The removed entry shares the surviving head's stamp (entries
-            // of one batched request share one `requested_at`): the head
-            // keeps that stamp, so the clock stays at the batch origin
-            // until the front itself is removed.
-            Some(oldest) if removed_requested_at == oldest => {
-                self.owner_downloading_since.insert(owner, oldest);
-            }
-            // A strictly older survivor is still the head: untouched.
+            // The removed entry ties with the surviving head (entries of
+            // one batched request share one `requested_at`) or a strictly
+            // older survivor is still the head: the clock is untouched. It
+            // already holds the surviving head's batch origin or a later
+            // head-removal instant, and rewriting it from `requested_at`
+            // could rewind past that and expire an actively draining owner.
             Some(_) => {}
         }
     }
@@ -3149,6 +3151,123 @@ mod tests {
             window.owner_downloading_since.get(&owner),
             Some(&front_removed_at)
         );
+    }
+
+    /// Two batches pin the monotone tie rule: removing the first batch's
+    /// front advances the clock to the removal instant, and a later
+    /// delivery that ties with the second batch's surviving head must
+    /// keep that instant instead of rewinding the clock to the second
+    /// batch's origin. The queue age an owner actually accrued is the
+    /// evidence every expiry and blame decision reads; a rewind would
+    /// inflate it and time out an honest, streaming peer early.
+    #[test]
+    fn tied_delivery_after_a_front_removal_never_rewinds_the_owner_clock() {
+        let mut window = DownloadWindow::new(test_budget());
+        let stager = test_stager(&window);
+        let now = Instant::now();
+        let owner = test_source(std::net::SocketAddr::from(([127, 0, 0, 1], 8333)));
+        let first = super::non_empty_request(
+            owner,
+            vec![
+                super::PeerRequestEntry {
+                    hash: hash(0xe9),
+                    height: 1,
+                },
+                super::PeerRequestEntry {
+                    hash: hash(0xea),
+                    height: 2,
+                },
+            ],
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        assert!(window.mark_requested(&stager, &first, owner, now));
+
+        let second_at = now + Duration::from_secs(9);
+        let second = super::non_empty_request(
+            owner,
+            vec![
+                super::PeerRequestEntry {
+                    hash: hash(0xeb),
+                    height: 3,
+                },
+                super::PeerRequestEntry {
+                    hash: hash(0xec),
+                    height: 4,
+                },
+            ],
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        assert!(window.mark_requested(&stager, &second, owner, second_at));
+        assert_eq!(window.owner_downloading_since.get(&owner), Some(&now));
+
+        // The first batch leaves entirely. Its entries tie each other, so
+        // the first removal is a tie (the clock keeps its value) and only
+        // the last one is strictly older than every survivor, restarting
+        // the clock at the removal instant.
+        let front_removed_at = second_at + Duration::from_millis(1);
+        window.mark_received_from(hash(0xe9), SMALL_BODY, Some(owner), front_removed_at);
+        assert_eq!(window.owner_downloading_since.get(&owner), Some(&now));
+        window.mark_received_from(hash(0xea), SMALL_BODY, Some(owner), front_removed_at);
+        assert_eq!(
+            window.owner_downloading_since.get(&owner),
+            Some(&front_removed_at)
+        );
+
+        // A tied entry of the second batch arrives: the removed entry
+        // shares the surviving head's stamp, so the clock keeps the
+        // front-removal instant instead of rewinding to `second_at`.
+        window.mark_received_from(
+            hash(0xeb),
+            SMALL_BODY,
+            Some(owner),
+            front_removed_at + Duration::from_millis(1),
+        );
+        assert_eq!(
+            window.owner_downloading_since.get(&owner),
+            Some(&front_removed_at)
+        );
+
+        // The last entry leaves: the owner owns nothing, so no phantom
+        // age survives it.
+        window.mark_received_from(
+            hash(0xec),
+            SMALL_BODY,
+            Some(owner),
+            front_removed_at + Duration::from_millis(2),
+        );
+        assert!(!window.owner_downloading_since.contains_key(&owner));
+    }
+
+    /// A head removal restarts the clock at the removal instant but never
+    /// lowers a stored later value: caller instants can interleave out of
+    /// order (a wall-clock purge racing a tick's injected clock), and the
+    /// queue age must still move forward only, like Core's
+    /// `max(since, now)` update.
+    #[test]
+    fn head_removal_never_lowers_a_later_stored_clock() {
+        let mut window = DownloadWindow::new(test_budget());
+        let now = Instant::now();
+        let owner = test_source(std::net::SocketAddr::from(([127, 0, 0, 1], 8333)));
+        let older_at = now
+            .checked_sub(Duration::from_secs(30))
+            .unwrap_or_else(|| panic!("test instant underflow"));
+        let newer_at = now
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("test instant underflow"));
+        insert_pending(&mut window, owner, hash(0xed), 1, older_at);
+        insert_pending(&mut window, owner, hash(0xee), 2, newer_at);
+
+        // The stored clock already holds a later instant than the removal
+        // the caller reports: an earlier head removal stamped it there.
+        let later = now + Duration::from_secs(5);
+        window.owner_downloading_since.insert(owner, later);
+
+        // Removing the strictly older entry is a head removal: the clock
+        // keeps `later` instead of dropping to the removal instant.
+        window.mark_received_from(hash(0xed), SMALL_BODY, Some(owner), now);
+        assert_eq!(window.owner_downloading_since.get(&owner), Some(&later));
     }
 
     /// The retarget path releases a pending without a delivery; a
