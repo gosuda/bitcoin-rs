@@ -610,6 +610,7 @@ impl ChainHandles {
     /// The transition barrier is private runtime state: no caller can name
     /// it, so the group is the only place that mints one.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_tip: TipReader,
         applied_tip: TipReader,
@@ -671,8 +672,7 @@ impl ChainHandles {
     /// Returns the pruning state reported by `getblockchaininfo`.
     #[must_use]
     pub fn prune_status(&self) -> PruneStatus {
-        self.chain
-            .prune_service
+        self.prune_service
             .as_ref()
             .map_or_else(PruneStatus::default, |service| service.status())
     }
@@ -729,9 +729,12 @@ impl ChainHandles {
             median_time,
             verification_progress,
             initial_block_download: self.ibd.is_active(now, self.chain_network),
-            chain_work: applied_tip
-                .tip()
-                .map_or_else(|| self.chainwork_hex(), Self::tip_chainwork_hex),
+            // The applied chain's work once one block is connected; before the
+            // first applied tip, the header chain's, which is all such a node has.
+            chain_work: match applied_tip.tip() {
+                Some(_) => applied_tip.chainwork_hex(),
+                None => self.chainwork_hex(),
+            },
             size_on_disk: self
                 .block_storage_disk_usage()
                 .unwrap_or_else(|| self.blocks.read().size_on_disk()),
@@ -826,10 +829,9 @@ impl ChainHandles {
     /// header tree publishes its first tip — genesis is always that base.
     #[must_use]
     pub(crate) fn best_hash(&self) -> Hash256 {
-        self.chain_tip.load_full().map_or_else(
-            || self.chain_network.genesis_block_hash(),
-            |tip| tip.hash,
-        )
+        self.chain_tip
+            .load_full()
+            .map_or_else(|| self.chain_network.genesis_block_hash(), |tip| tip.hash)
     }
 
     /// Returns the current best-chain chainwork as a 64-character lowercase
@@ -890,9 +892,7 @@ impl ChainHandles {
             // The tree already gave us the height, so this is a binary search
             // over a height-ordered log rather than a walk of every record on
             // the chain. `getblock` and `getblockheader` both land here.
-            if let Some(cached) =
-                record_at_height_hash(&self.blocks.read(), record.height, hash)
-            {
+            if let Some(cached) = record_at_height_hash(&self.blocks.read(), record.height, hash) {
                 // The cached record supplies the payload facts — size and
                 // transaction count — and the tree supplies the header, because
                 // the log does not store one. Returning the cached record as it
@@ -905,10 +905,10 @@ impl ChainHandles {
                 cached.header = record.header.take();
                 return Some(cached);
             }
-            if let Some(metadata) =
-                self.block_body_source.as_ref().and_then(|source| {
-                    source.block_body_metadata(record.height, BlockHash::from(hash))
-                })
+            if let Some(metadata) = self
+                .block_body_source
+                .as_ref()
+                .and_then(|source| source.block_body_metadata(record.height, BlockHash::from(hash)))
             {
                 record.body_size = metadata.body_size;
                 record.tx_count = metadata.tx_count;
@@ -932,8 +932,7 @@ impl ChainHandles {
         if height == 0 {
             return Some(self.chain_network.genesis_block_hash());
         }
-        record_at_height(&self.blocks.read(), height)
-            .map(|candidate| Hash256::from(candidate.hash))
+        record_at_height(&self.blocks.read(), height).map(|candidate| Hash256::from(candidate.hash))
     }
 
     /// Returns a known block by hash.
@@ -974,8 +973,7 @@ impl ChainHandles {
     /// Returns serialized block bytes from durable body storage.
     #[must_use]
     pub fn block_body_bytes(&self, record: &BlockRecord) -> Option<Vec<u8>> {
-        self.chain
-            .block_body_source
+        self.block_body_source
             .as_ref()?
             .block_body(record.height, record.hash)
     }
@@ -998,6 +996,13 @@ impl ChainHandles {
     /// block is not in the tree.
     #[must_use]
     pub(crate) fn median_time_past_for_hash(
+        &self,
+        hash: bitcoin_rs_primitives::Hash256,
+    ) -> Option<u32> {
+        let tree = self.block_tree.read();
+        let node_id = tree.lookup(hash)?;
+        tree.median_time_past_at(node_id, 11)
+    }
 
     /// Returns the block height for `hash` via the in-memory `BlockTree`, or
     /// `None` if no node with that hash is known to the tree.
@@ -1011,10 +1016,28 @@ impl ChainHandles {
     /// Returns the 64-char lowercase hex chainwork at the block with `hash`.
     #[must_use]
     pub(crate) fn chain_work_hex_for_hash(
+        &self,
+        hash: bitcoin_rs_primitives::Hash256,
+    ) -> Option<String> {
+        let tree = self.block_tree.read();
+        let node = tree.node_by_hash(hash)?;
+        let bytes: [u8; 32] = node.chainwork.to_be_bytes();
+        Some(hex_encode(&bytes))
+    }
 
     /// Returns the hash of the block at `height + 1` on the active chain.
     #[must_use]
     pub(crate) fn next_block_hash_for_height(
+        &self,
+        height: u32,
+    ) -> Option<bitcoin_rs_primitives::Hash256> {
+        let tree = self.block_tree.read();
+        let tip = tree.tip()?;
+        let next_height = height.checked_add(1)?;
+        let node_id = tree.node_at_height_from(tip.tip_id, next_height)?;
+        let node = tree.node(node_id).ok()?;
+        Some(node.hash)
+    }
 }
 
 impl Context {
@@ -1079,6 +1102,13 @@ impl Context {
         }
     }
 
+    /// Shares the node's authoritative connect/disconnect lock with RPC readers.
+    #[must_use]
+    pub fn with_chain_transition(mut self, chain_transition: Arc<Mutex<()>>) -> Self {
+        self.chain.chain_transition = chain_transition;
+        self
+    }
+
     /// Marks the instant this context's RPC listener bound. A rebind
     /// overwrites the epoch so `uptime` measures the live server.
     pub(crate) fn mark_server_bound(&self) {
@@ -1133,33 +1163,13 @@ impl Context {
         tx: Tx,
         max_feerate_sat_per_kvb: Option<u64>,
     ) -> Result<MutationResult, String> {
-        admit_transaction(&self.mempool.gateway, &self.chain, &tx, max_feerate_sat_per_kvb)
-            .map_err(AdmissionFailure::into_string)
-    }
-        &self,
-        hash: bitcoin_rs_primitives::Hash256,
-    ) -> Option<u32> {
-        let tree = self.chain.block_tree.read();
-        let node_id = tree.lookup(hash)?;
-        tree.median_time_past_at(node_id, 11)
-    }
-        &self,
-        hash: bitcoin_rs_primitives::Hash256,
-    ) -> Option<String> {
-        let tree = self.chain.block_tree.read();
-        let node = tree.node_by_hash(hash)?;
-        let bytes: [u8; 32] = node.chainwork.to_be_bytes();
-        Some(hex_encode(&bytes))
-    }
-        &self,
-        height: u32,
-    ) -> Option<bitcoin_rs_primitives::Hash256> {
-        let tree = self.chain.block_tree.read();
-        let tip = tree.tip()?;
-        let next_height = height.checked_add(1)?;
-        let node_id = tree.node_at_height_from(tip.tip_id, next_height)?;
-        let node = tree.node(node_id).ok()?;
-        Some(node.hash)
+        admit_transaction(
+            &self.mempool.gateway,
+            &self.chain,
+            &tx,
+            max_feerate_sat_per_kvb,
+        )
+        .map_err(AdmissionFailure::into_string)
     }
 }
 
@@ -1477,7 +1487,7 @@ mod tests {
         let worker = Arc::clone(&ctx);
         let (tx, rx) = mpsc::channel();
         let join = std::thread::spawn(move || {
-            let _ = tx.send(worker.applied_progress_snapshot());
+            let _ = tx.send(worker.chain.applied_progress_snapshot());
         });
         assert!(
             rx.recv_timeout(Duration::from_millis(20)).is_err(),
@@ -1755,7 +1765,8 @@ mod tests {
     fn block_by_hash_ignores_log_records_the_tree_does_not_know() {
         let ctx = Context::new();
         let hash = Hash256::from_le_bytes(&[3_u8; 32]);
-        ctx.chain.add_block(BlockRecord::synthetic(3, BlockHash::from(hash)));
+        ctx.chain
+            .add_block(BlockRecord::synthetic(3, BlockHash::from(hash)));
 
         assert!(ctx.chain.record_for_hash(hash).is_none());
         assert!(ctx.chain.block_by_hash(hash).is_none());
@@ -1803,7 +1814,10 @@ mod tests {
 
         // Nothing was pushed into `blocks`, so the record can only come from the
         // tree.
-        let record = ctx.chain.record_for_hash(hash).expect("tree resolves the hash");
+        let record = ctx
+            .chain
+            .record_for_hash(hash)
+            .expect("tree resolves the hash");
 
         assert_eq!(
             record.header_bytes().map(|bytes| &bytes[..]),
@@ -1856,12 +1870,14 @@ mod tests {
             // Stale cache entry at the SAME height as the tree child but with a
             // different hash. The active-tree identity must win over this cache.
             let stale_hash = Hash256::from_le_bytes(&[0xa5_u8; 32]);
-            ctx.chain.add_block(BlockRecord::synthetic(1, BlockHash::from(stale_hash)));
+            ctx.chain
+                .add_block(BlockRecord::synthetic(1, BlockHash::from(stale_hash)));
             (child_hash, stale_hash)
         };
 
         assert_ne!(child_hash, stale_hash, "test fixture hashes must differ");
         let found = ctx
+            .chain
             .block_by_height(1)
             .ok_or_else(|| std::io::Error::other("tree child missing at height 1"))?;
         assert_eq!(
@@ -1933,7 +1949,8 @@ mod tests {
 
         ctx.chain.applied_tip.store(Some(Arc::clone(&applied_tip)));
         ctx.chain.chain_tip.store(Some(Arc::clone(&header_tip)));
-        ctx.chain.add_block(BlockRecord::synthetic(2, BlockHash::from(header_tip.hash)));
+        ctx.chain
+            .add_block(BlockRecord::synthetic(2, BlockHash::from(header_tip.hash)));
 
         assert_eq!(
             ctx.chain.active_hash_at_height(1),
@@ -1942,7 +1959,8 @@ mod tests {
         );
         assert_eq!(ctx.chain.block_hash_at_height(1), Some(applied_tip.hash));
         assert_eq!(
-            ctx.chain.block_by_height(1)
+            ctx.chain
+                .block_by_height(1)
                 .map(|record| Hash256::from(record.hash)),
             Some(applied_tip.hash)
         );
@@ -2040,6 +2058,7 @@ mod admission_chain_tests {
         // such a reader is active, rather than spending its retry budget on
         // contention that says nothing about stale chain facts.
         let result = ctx
+            .chain
             .with_stable_chainstate(|| ctx.admit_transaction(tx, None))
             .map_err(anyhow::Error::msg)?;
         assert_eq!(result.changes.len(), 1);
@@ -2067,7 +2086,8 @@ mod admission_chain_tests {
         ctx.chain.utxo.commit_block(&changes, &Hash256::default())?;
         ctx.chain.add_transaction(tx.clone());
         assert!(
-            !ctx.chain.admission_chain()
+            !ctx.chain
+                .admission_chain()
                 .snapshot(&tx)
                 .context("snapshot")?
                 .confirmed
@@ -2124,7 +2144,13 @@ mod admission_chain_tests {
             .admit_transaction(spend.clone(), None)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(embedded.changes.len(), 1);
-        assert!(embedded_ctx.mempool.read().contains_txid(&spend.txid()));
+        assert!(
+            embedded_ctx
+                .mempool
+                .gateway
+                .read()
+                .contains_txid(&spend.txid())
+        );
         let rpc_ctx = Arc::new(Context::new());
         rpc_ctx
             .chain
@@ -2132,7 +2158,7 @@ mod admission_chain_tests {
             .commit_block(&changes, &Hash256::default())?;
         let accepted = tx::sendrawtransaction(&rpc_ctx, &json!([raw]))?;
         assert_eq!(accepted.as_str(), Some(spend.txid().to_string()).as_deref());
-        assert!(rpc_ctx.mempool.read().contains_txid(&spend.txid()));
+        assert!(rpc_ctx.mempool.gateway.read().contains_txid(&spend.txid()));
 
         // Refused: an unknown prevout is refused on both surfaces and
         // inserted on neither.
@@ -2152,8 +2178,14 @@ mod admission_chain_tests {
         let refused = tx::sendrawtransaction(&rpc_ctx, &json!([orphan_raw]))
             .expect_err("the RPC surface refuses the same transaction");
         assert_eq!(refused.code(), RpcError::CORE_VERIFY_ERROR);
-        assert!(!embedded_ctx.mempool.read().contains_txid(&orphan.txid()));
-        assert!(!rpc_ctx.mempool.read().contains_txid(&orphan.txid()));
+        assert!(
+            !embedded_ctx
+                .mempool
+                .gateway
+                .read()
+                .contains_txid(&orphan.txid())
+        );
+        assert!(!rpc_ctx.mempool.gateway.read().contains_txid(&orphan.txid()));
 
         // Preview: testmempoolaccept answers for the funded transaction
         // without inserting it.
@@ -2170,7 +2202,11 @@ mod admission_chain_tests {
             Some(true)
         );
         assert!(
-            !preview_ctx.mempool.read().contains_txid(&spend.txid()),
+            !preview_ctx
+                .mempool
+                .gateway
+                .read()
+                .contains_txid(&spend.txid()),
             "the accepted preview must not insert"
         );
         Ok(())
@@ -2189,7 +2225,8 @@ mod admission_chain_tests {
         ctx.chain.utxo.commit_block(&changes, &Hash256::default())?;
         assert!(ctx.chain.transactions.read().is_empty());
         assert!(
-            ctx.chain.admission_chain()
+            ctx.chain
+                .admission_chain()
                 .snapshot(&tx)
                 .context("snapshot")?
                 .confirmed
@@ -2203,7 +2240,8 @@ mod admission_chain_tests {
         let outpoint = OutPoint::new(Txid::from(Hash256::from_le_bytes(&[7; 32])), 0);
         let tx = spending(outpoint);
         assert!(
-            ctx.chain.admission_chain()
+            ctx.chain
+                .admission_chain()
                 .snapshot(&tx)
                 .context("empty snapshot")?
                 .prevouts
@@ -2231,7 +2269,11 @@ mod admission_chain_tests {
         publish_tip(&ctx, 200)?;
         ctx.chain.transactions.write().insert(tx.txid(), tx.clone());
 
-        let snapshot = ctx.chain.admission_chain().snapshot(&tx).context("snapshot")?;
+        let snapshot = ctx
+            .chain
+            .admission_chain()
+            .snapshot(&tx)
+            .context("snapshot")?;
         assert_eq!(snapshot.height, 1);
         assert_eq!(snapshot.locktime_cutoff, 200);
         assert_eq!(snapshot.prevouts.len(), 1);

@@ -67,6 +67,7 @@ pub(crate) fn getrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Va
 
     if let Some(hash) = blockhash {
         let record = ctx
+            .chain
             .block_by_hash(hash)
             .ok_or(RpcError::NotFound("block not found"))?;
         let block = load_block(ctx, &record)?;
@@ -125,6 +126,7 @@ fn raw_transaction_verbosity(params: &Value) -> Result<bool, RpcError> {
 
 fn load_block(ctx: &Context, record: &BlockRecord) -> Result<NativeBlock, RpcError> {
     let bytes = ctx
+        .chain
         .block_body_bytes(record)
         .ok_or(RpcError::NotFound("block data pruned"))?;
     native_deserialize(&bytes)
@@ -143,7 +145,8 @@ fn render_raw_transaction(
     let chain = record.map(|record| VerboseTxChain {
         block_hash: record.hash.to_string(),
         confirmations: u64::from(
-            ctx.chain.applied_height()
+            ctx.chain
+                .applied_height()
                 .saturating_sub(record.height)
                 .saturating_add(1),
         ),
@@ -1281,7 +1284,8 @@ mod tests {
             .write()
             .insert_node(None, genesis.header, NodeStatus::Active)
             .expect("insert genesis header");
-        ctx.chain.add_block(BlockRecord::synthetic(0, unrelated_hash));
+        ctx.chain
+            .add_block(BlockRecord::synthetic(0, unrelated_hash));
         ctx.chain.add_block(record);
         let ctx = Arc::new(ctx);
         let handler = Handler::new(Arc::clone(&ctx));
@@ -2598,9 +2602,11 @@ mod acceptance_tests {
         };
 
         (
-            ctx.chain.median_time_past_for_hash(applied_hash)
+            ctx.chain
+                .median_time_past_for_hash(applied_hash)
                 .expect("applied MTP exists"),
-            ctx.chain.median_time_past_for_hash(best_hash)
+            ctx.chain
+                .median_time_past_for_hash(best_hash)
                 .expect("best MTP exists"),
         )
     }

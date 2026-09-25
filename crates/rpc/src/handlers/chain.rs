@@ -311,6 +311,7 @@ pub(crate) fn getchaintxstats(ctx: &Arc<Context>, params: &Value) -> Result<Valu
             }
         };
         let tip_height = ctx
+            .chain
             .height_for_hash(tip_hash)
             .unwrap_or_else(|| ctx.chain.applied_height());
         let default_window = DEFAULT_WINDOW.min(u64::from(tip_height.saturating_sub(1)));
@@ -512,7 +513,8 @@ pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
     let height = required_i64(params, 0, "height is required")?;
     let height = u32::try_from(height)
         .map_err(|_| RpcError::InvalidParameter("Block height out of range".to_owned()))?;
-    ctx.chain.block_hash_at_height(height)
+    ctx.chain
+        .block_hash_at_height(height)
         .map(|hash| typed_to_sonic(&v31::GetBlockHash(hash.to_string_be())))
         .transpose()?
         .ok_or_else(|| RpcError::InvalidParameter("Block height out of range".to_owned()))
@@ -520,13 +522,16 @@ pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 
 pub(crate) fn getbestblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     ensure_no_params(params)?;
-    typed_to_sonic(&v31::GetBestBlockHash(ctx.chain.applied_hash().to_string_be()))
+    typed_to_sonic(&v31::GetBestBlockHash(
+        ctx.chain.applied_hash().to_string_be(),
+    ))
 }
 
 pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let verbosity = getblock_verbosity(params)?;
     let record = ctx
+        .chain
         .block_by_hash(hash)
         .ok_or(RpcError::NotFound("block not found"))?;
     if verbosity == 0 {
@@ -542,6 +547,7 @@ pub(crate) fn getblockheader(ctx: &Arc<Context>, params: &Value) -> Result<Value
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let verbose = optional_bool(params, 1, true)?;
     let record = ctx
+        .chain
         .block_by_hash(hash)
         .ok_or(RpcError::NotFound("block not found"))?;
     if !verbose {
@@ -587,6 +593,7 @@ pub(crate) fn getblockstats(ctx: &Arc<Context>, params: &Value) -> Result<Value,
         ctx.chain.chain_network.subsidy_halving_interval(),
     );
     let mediantime = ctx
+        .chain
         .median_time_past_for_hash(Hash256::from(block_hash))
         .unwrap_or(0);
     let fee_fields = compute_fee_fields(ctx, &block).map_err(crate::error::RpcError::from)?;
@@ -1297,6 +1304,7 @@ fn scan_unspents(
                 (outpoint.txid, outpoint.vout)
             };
             let block_hash = ctx
+                .chain
                 .block_hash_at_height(utxo.height)
                 .map_or_else(|| "0".repeat(64), |hash| hash.to_string());
             v31::ScanTxOutSetUnspent {
@@ -1392,9 +1400,11 @@ fn block_verbose_typed(
     let view = ctx.chain.applied_view();
     let block_confirmations = confirmations(ctx, &view, Hash256::from(record.hash), record.height);
     let mediantime = ctx
+        .chain
         .median_time_past_for_hash(Hash256::from(record.hash))
         .unwrap_or(0);
     let chainwork_hex = ctx
+        .chain
         .chain_work_hex_for_hash(Hash256::from(record.hash))
         .unwrap_or_else(|| "00".to_owned());
     let next_block_hash = next_applied_block_hash(ctx, &view, record.height);
@@ -2066,7 +2076,7 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (cell, swap_a, swap_b, flag) = (
-            Arc::clone(&ctx.chain.applied_tip),
+            ctx.chain.applied_tip.clone(),
             Arc::clone(&a),
             Arc::clone(&b),
             Arc::clone(&stop),
@@ -2080,8 +2090,13 @@ mod tests {
             }
         });
 
-        let mut seen_b = 0_usize;
-        for _ in 0..200 {
+        let mut seen_a = false;
+        let mut seen_b = false;
+        // Sampling runs until both publications have answered, not for a fixed
+        // count: the swapper's first store publishes the new tip, but thread
+        // startup is the scheduler's call, so a fixed budget can expire before
+        // the new publication is ever observed.
+        for iteration in 0..100_000 {
             let result = gettxoutsetinfo(&ctx, &json!(null))
                 .unwrap_or_else(|error| panic!("gettxoutsetinfo failed: {error}"));
             let height = result
@@ -2097,19 +2112,23 @@ mod tests {
                 "the scan must still run and report its hash"
             );
             if height == 7 {
-                seen_b += 1;
                 assert_eq!(best, b.hash.to_string_be(), "a foreign hash rode height 7");
+                seen_b = true;
             } else {
                 assert_eq!(height, 5, "the route reported an unpublished height");
                 assert_eq!(best, a.hash.to_string_be(), "a foreign hash rode height 5");
+                seen_a = true;
+            }
+            if iteration >= 199 && seen_a && seen_b {
+                break;
             }
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper thread panicked");
         assert!(
-            seen_b > 0,
-            "the swap was never observed, so coherence proved nothing"
+            seen_a && seen_b,
+            "a publication was never observed, so coherence proved nothing"
         );
     }
 
@@ -2290,7 +2309,7 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (cell, swap_a, swap_b, flag) = (
-            Arc::clone(&ctx.chain.applied_tip),
+            ctx.chain.applied_tip.clone(),
             a_tip,
             b_tip,
             Arc::clone(&stop),
@@ -2306,14 +2325,21 @@ mod tests {
 
         let ctx = Arc::new(ctx);
         let b2_text = b2_hash.to_string();
-        let mut seen_b = 0_usize;
-        for _ in 0..200 {
+        let mut seen_a = false;
+        let mut seen_b = false;
+        // Sampling runs until both publications have answered, not for a fixed
+        // count: the swapper's first store publishes the b2 tip, but thread
+        // startup is the scheduler's call, so a fixed budget can expire before
+        // the b2 branch is ever published.
+        for iteration in 0..100_000 {
             let value = block_verbose_typed(&ctx, &record, false, 1)?;
             let confirmations = value
                 .get("confirmations")
                 .and_then(Value::as_i64)
                 .expect("confirmations");
             let next = value.get("nextblockhash");
+            seen_a |= confirmations == 1;
+            seen_b |= confirmations == -1;
             match confirmations {
                 1 => assert!(
                     next.is_none_or(Value::is_null),
@@ -2326,16 +2352,16 @@ mod tests {
                 ),
                 other => panic!("confirmations {other} matches no published branch"),
             }
-            if confirmations == -1 {
-                seen_b += 1;
+            if iteration >= 199 && seen_a && seen_b {
+                break;
             }
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper thread panicked");
         assert!(
-            seen_b > 0,
-            "the b2 branch was never observed, so coherence proved nothing"
+            seen_a && seen_b,
+            "a publication was never observed, so coherence proved nothing"
         );
         Ok(())
     }
@@ -2422,7 +2448,8 @@ mod tests {
             fork: fork_hash,
             ..
         } = forked_ctx()?;
-        ctx.chain.add_block(BlockRecord::synthetic(1, BlockHash::from(fork_hash)));
+        ctx.chain
+            .add_block(BlockRecord::synthetic(1, BlockHash::from(fork_hash)));
 
         let result = getblockstats(&ctx, &json!([fork_hash.to_string_be()]));
         assert!(
@@ -2826,9 +2853,13 @@ mod tests {
     #[test]
     fn difficulty_matches_core_for_mainnet_and_regtest_targets() {
         let ctx = Context::new();
-        let mainnet = ctx.chain.difficulty_for_bits(CompactTarget::from_consensus(0x1d00_ffff));
+        let mainnet = ctx
+            .chain
+            .difficulty_for_bits(CompactTarget::from_consensus(0x1d00_ffff));
         assert_eq!(mainnet.to_bits(), 1.0_f64.to_bits());
-        let regtest = ctx.chain.difficulty_for_bits(CompactTarget::from_consensus(0x207f_ffff));
+        let regtest = ctx
+            .chain
+            .difficulty_for_bits(CompactTarget::from_consensus(0x207f_ffff));
         let expected = 4.656_542_373_906_924_7e-10_f64;
         assert_eq!(regtest.to_bits(), expected.to_bits());
     }

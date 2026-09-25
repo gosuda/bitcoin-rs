@@ -405,7 +405,7 @@ fn route_getutxos(ctx: &Arc<Context>, suffix: &str) -> Response {
     // transition between the reads could confirm a spend the transition
     // already reversed. The entry check refuses while a change is active.
     let entry_generation = if check_mempool {
-        match ctx.mempool.stable_generation() {
+        match ctx.mempool.gateway.stable_generation() {
             Some(generation) => Some(generation),
             None => return service_unavailable("chain generation is odd; retry"),
         }
@@ -440,7 +440,8 @@ fn route_getutxos(ctx: &Arc<Context>, suffix: &str) -> Response {
     // The end check compares for exact equality only; a generation that
     // moved while the reads ran discards the assembled results and asks the
     // client to retry.
-    if entry_generation.is_some_and(|entry| ctx.mempool.stable_generation() != Some(entry)) {
+    if entry_generation.is_some_and(|entry| ctx.mempool.gateway.stable_generation() != Some(entry))
+    {
         return service_unavailable("chain generation is odd; retry");
     }
     // Bitmap packs the least-significant hit bit first per byte, matching Core.
@@ -803,14 +804,17 @@ fn build_chain_context(
         height: record.height,
         confirmations: crate::render::confirmations(view.height(), record.height, on_active),
         mediantime: ctx
+            .chain
             .median_time_past_for_hash(Hash256::from(record.hash))
             .unwrap_or(0),
         difficulty: ctx.chain.difficulty_for_bits(header.bits),
         chainwork_hex: ctx
+            .chain
             .chain_work_hex_for_hash(Hash256::from(record.hash))
             .unwrap_or_else(|| "00".to_owned()),
         n_tx,
         next_block_hash: ctx
+            .chain
             .next_block_hash_for_height(record.height)
             .map(BlockHash::from),
     }
@@ -828,6 +832,7 @@ fn header_chain_context(
     record: &HeaderRecord,
 ) -> BlockChainContext {
     let real = ctx
+        .chain
         .record_for_hash(record.hash)
         .unwrap_or_else(|| BlockRecord {
             hash: BlockHash::from(record.hash),
@@ -1419,7 +1424,8 @@ mod tests {
             txs: Vec::new(),
         };
         ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
-        ctx.chain.add_block(BlockRecord::from_block(1, &broken_child));
+        ctx.chain
+            .add_block(BlockRecord::from_block(1, &broken_child));
         let genesis_id = {
             let mut tree = ctx.chain.block_tree.write();
             tree.insert_node(None, genesis.header, NodeStatus::Active)
@@ -1812,7 +1818,7 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (cell, swap_a, swap_b, flag) = (
-            Arc::clone(&ctx.chain.applied_tip),
+            ctx.chain.applied_tip.clone(),
             Arc::clone(&a),
             Arc::clone(&b),
             Arc::clone(&stop),
@@ -1826,8 +1832,13 @@ mod tests {
             }
         });
 
-        let mut seen_b = 0_usize;
-        for _ in 0..200 {
+        let mut seen_a = false;
+        let mut seen_b = false;
+        // Sampling runs until both publications have answered, not for a fixed
+        // count: the swapper's first store publishes the new tip, but thread
+        // startup is the scheduler's call, so a fixed budget can expire before
+        // the new publication is ever observed.
+        for iteration in 0..100_000 {
             let response = route(&ctx, GETUTXOS_JSON, "", true);
             assert_eq!(response.status, 200);
             let value: Value = sonic_rs::from_slice(&response.body).expect("getutxos JSON");
@@ -1843,19 +1854,23 @@ mod tests {
                 .and_then(Value::as_str)
                 .expect("chaintipHash");
             if height == 20 {
-                seen_b += 1;
                 assert_eq!(hash, b.hash.to_string_be(), "a foreign hash rode height 20");
+                seen_b = true;
             } else {
                 assert_eq!(height, 10, "the route reported an unpublished height");
                 assert_eq!(hash, a.hash.to_string_be(), "a foreign hash rode height 10");
+                seen_a = true;
+            }
+            if iteration >= 199 && seen_a && seen_b {
+                break;
             }
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper thread panicked");
         assert!(
-            seen_b > 0,
-            "the swap was never observed, so coherence proved nothing"
+            seen_a && seen_b,
+            "a publication was never observed, so coherence proved nothing"
         );
     }
 
@@ -1946,7 +1961,7 @@ mod tests {
     #[test]
     fn getutxos_checkmempool_returns_503_on_unstable_generation() {
         let ctx = Arc::new(Context::new());
-        ctx.mempool.force_chain_generation(3);
+        ctx.mempool.gateway.force_chain_generation(3);
         let response = route(&ctx, CHECKMEMPOOL_JSON, "", true);
         assert_eq!(response.status, 503);
         assert_eq!(response.reason, "Service Unavailable");
@@ -1959,9 +1974,9 @@ mod tests {
     #[test]
     fn getutxos_checkmempool_rejects_moved_generation() {
         let ctx = Arc::new(Context::new());
-        ctx.mempool.force_chain_generation(4);
+        ctx.mempool.gateway.force_chain_generation(4);
         let mover = Arc::clone(&ctx);
-        arm_capture_hook(move || mover.mempool.force_chain_generation(6));
+        arm_capture_hook(move || mover.mempool.gateway.force_chain_generation(6));
         let response = route(&ctx, CHECKMEMPOOL_JSON, "", true);
         assert_eq!(response.status, 503);
         assert_eq!(response.body, b"chain generation is odd; retry".to_vec());
@@ -1972,7 +1987,7 @@ mod tests {
     #[test]
     fn plain_tip_routes_ignore_mempool_generation() {
         let ctx = Arc::new(Context::new());
-        ctx.mempool.force_chain_generation(3);
+        ctx.mempool.gateway.force_chain_generation(3);
         assert_eq!(route(&ctx, GETUTXOS_JSON, "", true).status, 200);
         assert_eq!(
             route(&ctx, "/rest/deploymentinfo.json", "", true).status,

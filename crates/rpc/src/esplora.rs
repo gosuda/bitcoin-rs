@@ -1002,9 +1002,11 @@ mod tests {
     fn composed_response_retries_when_the_applied_tip_identity_changes() {
         let block = fixture_genesis();
         let mut context = Context::new();
-        context.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::from_block(
-            0, &block,
-        ));
+        context
+            .chain
+            .add_block(bitcoin_rs_index::block_log::BlockRecord::from_block(
+                0, &block,
+            ));
         let tip = {
             let mut tree = context.chain.block_tree.write();
             tree.insert_node(None, block.header, NodeStatus::Active)
@@ -1126,7 +1128,7 @@ mod tests {
         let handler = Handler::new(Arc::clone(&ctx));
         let stop = Arc::new(AtomicBool::new(false));
         let (cell, swap_a, swap_b, flag) = (
-            Arc::clone(&ctx.chain.applied_tip),
+            ctx.chain.applied_tip.clone(),
             a_tip,
             b_tip,
             Arc::clone(&stop),
@@ -1143,14 +1145,19 @@ mod tests {
         let status_path = format!("/block/{a1_hash}/status");
         let (a1_text, b1_text) = (a1_hash.to_string(), b1_hash.to_string());
         let (b2_text, genesis_text) = (b2_hash.to_string(), genesis_hash.to_string());
-        let mut seen_b = 0_usize;
+        let mut seen_a = false;
+        let mut seen_b = false;
         let mut accepted = 0_usize;
         let mut attempts = 0_usize;
-        while accepted < 200 {
+        // Sampling runs until both branches have answered, not for a fixed
+        // count: the swapper's first store publishes the b2 tip, but thread
+        // startup is the scheduler's call, so a fixed budget can expire before
+        // the b2 branch is ever published.
+        while !(accepted >= 200 && seen_a && seen_b) {
             attempts += 1;
             assert!(
-                attempts < 20_000,
-                "the retry guard never let a response through"
+                attempts < 100_000,
+                "a publication was never observed, so coherence proved nothing"
             );
             let status_response = route(&handler, &status_path, "");
             // A tip change inside the projection's own validation window is
@@ -1166,11 +1173,14 @@ mod tests {
             );
             let status: Value = serde_json::from_slice(&status_response.body)?;
             match status.get("in_best_chain").and_then(Value::as_bool) {
-                Some(true) => assert!(
-                    status.get("next_best").is_none_or(|value| value.is_null()),
-                    "a1 is the tip of its branch; a next best straddles branches"
-                ),
-                Some(false) => seen_b += 1,
+                Some(true) => {
+                    assert!(
+                        status.get("next_best").is_none_or(|value| value.is_null()),
+                        "a1 is the tip of its branch; a next best straddles branches"
+                    );
+                    seen_a = true;
+                }
+                Some(false) => seen_b = true,
                 other => panic!("in_best_chain is {other:?}, which no branch explains"),
             }
 
@@ -1208,8 +1218,8 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper thread panicked");
         assert!(
-            seen_b > 0,
-            "the b2 branch was never observed, so coherence proved nothing"
+            seen_a && seen_b,
+            "a publication was never observed, so coherence proved nothing"
         );
         Ok(())
     }
@@ -1318,10 +1328,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut ctx = Context::new();
         for record in &records {
-            ctx.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
-                record.height,
-                BlockHash::default(),
-            ));
+            ctx.chain
+                .add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
+                    record.height,
+                    BlockHash::default(),
+                ));
         }
         ctx.indexes.script_index = Some(Arc::new(StaticScriptIndex {
             history: records,
@@ -1376,10 +1387,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut ctx = Context::new();
         for record in &history {
-            ctx.chain.add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
-                record.height,
-                BlockHash::default(),
-            ));
+            ctx.chain
+                .add_block(bitcoin_rs_index::block_log::BlockRecord::synthetic(
+                    record.height,
+                    BlockHash::default(),
+                ));
         }
         ctx.indexes.script_index = Some(Arc::new(StaticScriptIndex {
             history,
