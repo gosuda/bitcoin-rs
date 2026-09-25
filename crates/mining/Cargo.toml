@@ -31,6 +31,10 @@ serde_json.workspace = true
 proptest.workspace = true
 bitcoin.workspace = true
 criterion.workspace = true
+# `overhaul_resource_bounds` calls the gateway's `enforce_size_limit` seam,
+# which is gated behind this feature; `bitcoin-rs-rpc` and `bitcoin-rs-node`
+# opt in the same way.
+bitcoin-rs-mempool = { workspace = true, features = ["test-seam"] }
 
 [[bench]]
 name = "candidate"

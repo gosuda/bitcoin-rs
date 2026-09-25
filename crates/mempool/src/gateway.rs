@@ -341,9 +341,7 @@ fn rejection_scope(tx: &Tx) -> RejectScope {
 /// cannot carry a gateway handle: reorg and run-time composition reach the
 /// run-composed instance through the pool `Arc` they already hold. The
 /// registry holds weak references only, so it never keeps a gateway or a
-/// pool alive. Handoff note for ING-R34: once `Chainstate` gains a
-/// `mempool_gateway` field, the reorg caller can read the handle instead
-/// and `shared` shrinks to run-time composition plus tests.
+/// pool alive.
 #[cfg(any(test, feature = "test-seam"))]
 use crate::entry::MempoolEntry;
 use crate::mutation::{AdmissionOrigin, MutationEnvelope, MutationResult};
@@ -1098,6 +1096,9 @@ impl MempoolGateway {
     }
 
     /// Commits `pool.evict_below_fee_rate` and publishes its result.
+    ///
+    /// Test seam: exercised by eviction tests only.
+    #[cfg(any(test, feature = "test-seam"))]
     pub fn evict_below_fee_rate(
         &self,
         origin: AdmissionOrigin,
@@ -1109,6 +1110,9 @@ impl MempoolGateway {
     }
 
     /// Commits `pool.enforce_size_limit` and publishes its result.
+    ///
+    /// Test seam: exercised by bounded-resource evidence only.
+    #[cfg(any(test, feature = "test-seam"))]
     pub fn enforce_size_limit(
         &self,
         origin: AdmissionOrigin,
