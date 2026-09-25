@@ -161,12 +161,6 @@ impl ChainEffects {
         self.derived_index.as_ref()
     }
 
-    /// Replaces the `TxIndex` wake handle in place for tests that attach a worker
-    /// after constructing the facade.
-    pub fn set_tx_index(&mut self, derived_index: Option<Arc<DerivedIndexRuntime>>) {
-        self.derived_index = derived_index;
-    }
-
     /// RPC log, ZMQ, and index wake for a committed connect.
     pub fn connected(&self, block: &Block, outcome: &ConnectOutcome) {
         self.record_connected(outcome.height, block);
