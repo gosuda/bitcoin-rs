@@ -131,7 +131,6 @@ impl NodeState {
             coin_stats: initial_coin_stats,
             tree: mut block_tree_value,
             applied_tip: restored_applied_tip,
-            chain_tx_count: _,
             resume_source,
             journal_bootstrap,
         } = prepare_initial_chainstate(
