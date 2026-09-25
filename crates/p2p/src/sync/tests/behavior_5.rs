@@ -501,7 +501,6 @@ fn accepted_full_header_batch_continues_from_last_header() -> Result<(), Box<dyn
     let held = sync
         .chain
         .block_tree()
-        .read()
         .tip()
         .map(|tip| *tip.hash.as_byte_array());
     assert!(
