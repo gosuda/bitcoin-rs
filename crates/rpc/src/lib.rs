@@ -12,8 +12,6 @@ extern crate alloc;
 
 /// HTTP Basic and cookie authentication.
 pub mod auth;
-/// Core-compatible projection of concrete service status.
-pub mod capabilities;
 /// Bitcoin Core wire-contract boundary: versioned response types and the
 /// sanctioned native<->bitcoin conversions backing them.
 mod compat;
@@ -43,7 +41,7 @@ mod tx_render;
 pub mod zmq;
 
 pub use auth::Auth;
-pub use compat_manifest::{MANIFEST_TOML, Status as CompatStatus};
+pub use compat_manifest::MANIFEST_TOML;
 
 pub use error::RpcError;
 pub use handlers::Handler;

@@ -451,7 +451,7 @@ impl NodeState {
     #[must_use]
     pub fn derived_index_status(
         &self,
-    ) -> Arc<dyn bitcoin_rs_rpc::capabilities::DerivedIndexCapabilitySource> {
+    ) -> Arc<dyn bitcoin_rs_index::DerivedIndexCapabilitySource> {
         self.derived_index_status.clone()
     }
 
