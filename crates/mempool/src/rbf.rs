@@ -9,6 +9,19 @@ use crate::mutation::RemovalReason;
 use crate::pool::tx_fee_rate;
 use crate::{EntryId, Mempool, MempoolEntry, MempoolError};
 
+/// Policy limit enforcement strategy for admission.
+///
+/// [`LimitEnforcement::Full`] applies every policy gate; [`LimitEnforcement::Deferred`]
+/// bypasses cluster limits and per-accept trim during individual admit attempts,
+/// deferring the total-size trim to one post-settlement pass (reorg re-admission).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitEnforcement {
+    /// Apply all policy limits immediately.
+    Full,
+    /// Defer cluster and trim limits to post-settlement.
+    Deferred,
+}
+
 /// Candidate transaction and feerate policy used for replacement validation.
 #[derive(Clone, Debug)]
 pub struct ReplacementCandidate {
@@ -32,6 +45,8 @@ pub struct ReplacementCandidate {
     /// time in the pool before the disconnect, matching Core's
     /// `validForFeeEstimation=false` on reorg re-acceptance.
     pub fee_estimate: bool,
+    /// Policy limit enforcement strategy.
+    pub limit_enforcement: LimitEnforcement,
 }
 
 impl ReplacementCandidate {
@@ -45,6 +60,7 @@ impl ReplacementCandidate {
             min_relay_fee_rate,
             sigop_cost: 0,
             fee_estimate: true,
+            limit_enforcement: LimitEnforcement::Full,
         }
     }
 
@@ -59,6 +75,17 @@ impl ReplacementCandidate {
     #[must_use]
     pub const fn with_fee_estimate(mut self, fee_estimate: bool) -> Self {
         self.fee_estimate = fee_estimate;
+        self
+    }
+
+    /// Sets the policy limit enforcement strategy.
+    ///
+    /// Reorg re-admissions pass [`LimitEnforcement::Deferred`] so the pool-level
+    /// cluster and trim gates Core's `disconnectpool` never re-runs stay open for
+    /// the batch; the size trim happens once at settlement.
+    #[must_use]
+    pub const fn with_limit_enforcement(mut self, enforcement: LimitEnforcement) -> Self {
+        self.limit_enforcement = enforcement;
         self
     }
 
@@ -178,6 +205,7 @@ pub(crate) struct ReplacementInputs {
     max_vsize: u64,
     limits: crate::MempoolLimits,
     fee_estimate: bool,
+    enforcement: LimitEnforcement,
 }
 
 pub(crate) struct PreparedPoolChange {
@@ -191,6 +219,12 @@ pub(crate) struct PreparedPoolChange {
 impl ReplacementInputs {
     /// The potentially expensive graph solver runs over owned facts, with
     /// no pool guard held. The returned plan can only commit at its stamp.
+    ///
+    /// INVARIANT: under [`LimitEnforcement::Deferred`] the projected cluster
+    /// limits are not re-checked. Core's `bypassLimits` re-acceptance runs the
+    /// same skip: a disconnected transaction's cluster membership is the one
+    /// it already held, so re-measuring it against a pool the reorg just
+    /// changed would reject relay for a reason the transaction did not cause.
     pub(crate) fn verify(self) -> Result<PreparedPoolChange, RbfError> {
         let Some((before_graph, after_graph)) = self.graphs else {
             return Ok(PreparedPoolChange {
@@ -201,7 +235,9 @@ impl ReplacementInputs {
                 fee_estimate: self.fee_estimate,
             });
         };
-        after_graph.check_limits(self.limits)?;
+        if self.enforcement == LimitEnforcement::Full {
+            after_graph.check_limits(self.limits)?;
+        }
         let needs_trim = self.max_vsize > 0 && self.projected_vsize > self.max_vsize;
         let after_chunks = if self.direct.is_empty() && !needs_trim {
             Vec::new()
@@ -280,17 +316,38 @@ impl Mempool {
         &self,
         entry: MempoolEntry,
     ) -> Result<ReplacementInputs, RbfError> {
-        self.capture_pool_change(entry, Vec::new(), 0, false, true)
+        self.capture_pool_change(
+            entry,
+            Vec::new(),
+            0,
+            false,
+            true,
+            LimitEnforcement::Full,
+        )
     }
 
+    /// Captures one replacement, resolving its conflict set.
+    ///
+    /// PRE: `candidate` describes a transaction whose fee and vsize are
+    /// already resolved against the current chain and pool.
+    /// POST: the returned inputs describe the removals and the prepared entry
+    /// the commit would apply, with no pool state changed.
+    /// INVARIANT: under [`LimitEnforcement::Deferred`] the TRUC topology rules
+    /// are skipped and only direct conflicts are collected, matching Core's
+    /// `bypassLimits` re-acceptance, which never re-runs policy the
+    /// transaction already satisfied before the disconnect.
     pub(crate) fn capture_replacement(
         &self,
         candidate: &ReplacementCandidate,
         time: u64,
         height: u32,
     ) -> Result<ReplacementInputs, RbfError> {
-        let (conflicts, sibling_eviction) =
-            self.truc_conflicts(&candidate.tx, candidate.vsize, true)?;
+        let (conflicts, sibling_eviction) = match candidate.limit_enforcement {
+            LimitEnforcement::Full => {
+                self.truc_conflicts(&candidate.tx, candidate.vsize, true)?
+            }
+            LimitEnforcement::Deferred => (self.conflicts_for(&candidate.tx), false),
+        };
         let entry = MempoolEntry::new(
             Arc::clone(&candidate.tx),
             candidate.vsize,
@@ -305,6 +362,7 @@ impl Mempool {
             candidate.min_relay_fee_rate,
             sibling_eviction,
             candidate.fee_estimate,
+            candidate.limit_enforcement,
         )
     }
 
@@ -315,6 +373,7 @@ impl Mempool {
         incremental_fee_rate: u64,
         sibling_eviction: bool,
         fee_estimate: bool,
+        enforcement: LimitEnforcement,
     ) -> Result<ReplacementInputs, RbfError> {
         if !u32::try_from(self.conflicting_cluster_count(&conflicts)?)
             .is_ok_and(|count| count <= self.limits.max_replacement_clusters)
@@ -376,7 +435,7 @@ impl Mempool {
             Some(self.projected_graphs(core::slice::from_ref(&entry), &evicted, include_all)?)
         };
         let excluded: HashSet<_> = evicted.iter().copied().collect();
-        let entry = self.validate_insert(entry, &excluded)?;
+        let entry = self.validate_insert(entry, &excluded, enforcement)?;
         Ok(ReplacementInputs {
             stamp: self.policy_stamp(),
             direct: conflicts.into_iter().collect(),
@@ -387,6 +446,7 @@ impl Mempool {
             max_vsize: self.limits.max_total_bytes,
             limits: self.limits,
             fee_estimate,
+            enforcement,
         })
     }
 
