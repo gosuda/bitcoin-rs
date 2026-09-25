@@ -92,9 +92,10 @@ pub(super) fn plan_disconnect(
         .map_err(ApplyError::CoinStatsRewind)?;
     // The count through the parent is the applied tip's count minus exactly
     // what the disconnected block added. The parent's own tree node cannot
-    // answer: a checkpoint restore counts only its tip and leaves ancestors
-    // unknown, and an unknown there would strand a count the next replay
-    // recomputes. An unknown applied count stays unknown either way.
+    // answer here: a checkpoint restore counts only its tip and leaves
+    // ancestors unknown. Publication below restores the certified count into
+    // the parent node, so a later connect derives from it. An unknown
+    // applied count stays unknown either way.
     let parent_tip = TipSnapshot {
         chain_tx_count: applied.chain_tx_count.rewind(tx_count_delta),
         ..parent_tip
@@ -190,6 +191,18 @@ pub(super) fn disconnect_block_admitted(
     )
     .map_err(fatal)?;
     let parent_tip = receipt.certify(parent_tip);
+    // The certified count returns to the parent's tree node: the node stays
+    // the one owner the next connect derives from, and a checkpoint restore
+    // that left the parent unknown must not strand an unknown count into
+    // every later connect, publication, and checkpoint. An unknown count
+    // certifies nothing, so it restores nothing.
+    if parent_tip.chain_tx_count.get().is_some() {
+        handles
+            .block_tree
+            .write()
+            .restore_chain_tx_count(parent_tip.tip_id, parent_tip.chain_tx_count)
+            .map_err(|error| fatal(ApplyError::Chain(error)))?;
+    }
     publish_applied(handles, &parent_tip, crate::events::HintKind::Disconnected);
     if journal_rewound {
         handles.undo_store.disarm_disconnect().map_err(|error| {
