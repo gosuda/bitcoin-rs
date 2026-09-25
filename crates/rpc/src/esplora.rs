@@ -126,7 +126,7 @@ mod tests {
     use super::projection::Projection;
     use super::public::{
         CHAIN_PAGE, address_transaction_summary, block_txs, fee_rate_sat_per_vbyte, history,
-        outspend, summary,
+        outspend, select_mempool_recent, summary,
     };
     use crate::context::{Context, ScriptHistoryRecord, ScriptIndexRecord, TxQueryError};
     use crate::handlers::Handler;
@@ -1603,6 +1603,66 @@ mod tests {
                 "fee_histogram": [[20.0, 100_u64], [10.0, 300_u64]],
             })
         );
+    }
+
+    /// The `/mempool/recent` selection must borrow the entries it scans: the
+    /// pre-fix loop evaluated an `Arc` clone for every scanned entry and only
+    /// then discarded rejected candidates, so each one paid a refcount
+    /// bump-and-drop while the pool read guard was held. Selection therefore
+    /// leaves every strong count at one; only the caller's survivor capture
+    /// clones.
+    #[test]
+    fn recent_selection_borrows_scanned_entries_and_clones_only_survivors() {
+        // Twelve entries in five time tiers (two per tier): more than the
+        // ten-slot cap, with tier ties resolved by descending txid.
+        let entries: Vec<_> = (0_u8..12)
+            .map(|index| {
+                MempoolEntry::new(
+                    Arc::new(paying_transaction(
+                        &[unconfirmed_outpoint(index + 20)],
+                        &[(1_000, vec![0x53_u8])],
+                    )),
+                    100,
+                    1_000,
+                    u64::from(index / 2),
+                    0,
+                )
+            })
+            .collect();
+        let selected = select_mempool_recent(
+            entries.iter().inspect(|_| {
+                assert!(
+                    entries
+                        .iter()
+                        .all(|entry| Arc::strong_count(&entry.tx) == 1)
+                );
+            }),
+            10,
+        );
+        assert_eq!(selected.len(), 10);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| Arc::strong_count(&entry.tx) == 1)
+        );
+        // The oldest tier is what the cap drops; the oldest survivor is the
+        // younger entry of the next tier up.
+        assert!(!selected.iter().any(|entry| entry.txid == entries[0].txid));
+        assert!(!selected.iter().any(|entry| entry.txid == entries[1].txid));
+        assert_eq!(selected.last().map(|entry| entry.txid), Some(entries[2].txid));
+        let newest_first: Vec<Txid> = {
+            let mut order = entries.iter().collect::<Vec<_>>();
+            order.sort_by(|left, right| {
+                right
+                    .time
+                    .cmp(&left.time)
+                    .then_with(|| right.txid.cmp(&left.txid))
+            });
+            order.truncate(10);
+            order.iter().map(|entry| entry.txid).collect()
+        };
+        let listed: Vec<Txid> = selected.iter().map(|entry| entry.txid).collect();
+        assert_eq!(listed, newest_first);
     }
 
     /// One seeded pool shared by the projection parity tests: a funder with two

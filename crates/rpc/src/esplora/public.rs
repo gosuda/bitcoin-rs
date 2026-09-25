@@ -11,6 +11,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::hex::{DisplayHex as _, FromHex as _};
 use bitcoin::merkle_tree::MerkleBlock;
 use bitcoin_rs_index::ScriptHash;
+use bitcoin_rs_mempool::MempoolEntry;
 use bitcoin_rs_primitives::encode::double_sha256;
 use bitcoin_rs_primitives::{Block, Hash256, OutPoint, Tx, Txid, consensus_bytes, deserialize};
 use serde_json::json;
@@ -512,27 +513,13 @@ fn mempool_recent(ctx: &Context) -> Response {
     const RECENT: usize = 10;
     let latest = {
         let pool = ctx.mempool.gateway.read();
-        // Bounded top-ten selection: only a retained candidate pays for an
-        // `Arc` clone, never every scanned entry.
-        let mut latest: Vec<(u64, Txid, u64, u32, Arc<Tx>)> = Vec::with_capacity(RECENT);
-        for entry in pool.iter_entries() {
-            let candidate = (
-                entry.time,
-                entry.txid,
-                entry.fee,
-                entry.vsize,
-                Arc::clone(&entry.tx),
-            );
-            let rank = (candidate.0, candidate.1);
-            let position = match latest.iter().position(|kept| rank > (kept.0, kept.1)) {
-                Some(position) => position,
-                None if latest.len() < RECENT => latest.len(),
-                None => continue,
-            };
-            latest.insert(position, candidate);
-            latest.truncate(RECENT);
-        }
-        latest
+        // Bounded top-ten selection borrows every scanned entry: an entry
+        // pays for its `Arc` clone only once it is known to survive, never
+        // on the scanned-and-discarded path.
+        select_mempool_recent(pool.iter_entries(), RECENT)
+            .into_iter()
+            .map(|entry| (entry.time, entry.txid, entry.fee, entry.vsize, Arc::clone(&entry.tx)))
+            .collect::<Vec<_>>()
     };
     json_response(
         latest
@@ -548,6 +535,32 @@ fn mempool_recent(ctx: &Context) -> Response {
             .collect::<Vec<_>>(),
     )
 }
+
+/// PRE: `entries` yields borrowed pool entries in any order; `limit` is the
+/// kept-candidate bound.
+/// POST: Returns the newest `limit` entries, newest first, ordered by
+/// descending `(time, txid)`; scanned payloads are never cloned, so the
+/// caller clones `Arc` payloads only for the survivors.
+/// INVARIANT: Equal `(time, txid)` ranks keep scan order; scratch space is
+/// bounded by `limit`.
+pub(super) fn select_mempool_recent<'a>(
+    entries: impl Iterator<Item = &'a MempoolEntry>,
+    limit: usize,
+) -> Vec<&'a MempoolEntry> {
+    let mut latest: Vec<&'a MempoolEntry> = Vec::with_capacity(limit);
+    for entry in entries {
+        let rank = (entry.time, entry.txid);
+        let position = match latest.iter().position(|kept| rank > (kept.time, kept.txid)) {
+            Some(position) => position,
+            None if latest.len() < limit => latest.len(),
+            None => continue,
+        };
+        latest.insert(position, entry);
+        latest.truncate(limit);
+    }
+    latest
+}
+
 fn fee_estimates(handler: &Handler) -> Response {
     // CONTRACT: docs/contracts/external-api.md#API-26 — one horizon, honest
     // refusal. A target without enough admitted-and-confirmed history has no
