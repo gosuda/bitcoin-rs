@@ -391,6 +391,7 @@ impl Mempool {
     }
 
     /// Checks the complete replacement policy without changing pool state.
+    #[cfg(any(test, feature = "test-seam"))]
     pub fn check_replacement(
         &self,
         candidate: &ReplacementCandidate,
@@ -434,6 +435,7 @@ impl Mempool {
 
     /// Trusted direct-pool replacement. The gateway captures and verifies
     /// separately so graph work never runs while holding its write lock.
+    #[cfg(any(test, feature = "test-seam"))]
     pub fn replace_transaction(
         &mut self,
         mut candidate: ReplacementCandidate,
