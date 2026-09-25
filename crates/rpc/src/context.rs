@@ -514,7 +514,6 @@ impl Context {
         let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
             Arc::clone(&applied_tip),
             Arc::clone(&block_tree),
-            Network::Mainnet,
         ));
         Self {
             chain_tip: TipReader::new(chain_tip),
@@ -575,7 +574,6 @@ impl Context {
         let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
             Arc::clone(&applied_tip),
             Arc::clone(&block_tree),
-            Network::Mainnet,
         ));
         Self {
             chain_tip: TipReader::new(chain_tip),
@@ -845,7 +843,7 @@ impl Context {
             time,
             median_time,
             verification_progress,
-            initial_block_download: self.ibd.is_active(now),
+            initial_block_download: self.ibd.is_active(now, self.chain_network),
             chain_work: applied_tip
                 .as_deref()
                 .map_or_else(|| self.chainwork_hex(), Self::tip_chainwork_hex),
