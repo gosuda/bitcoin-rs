@@ -259,7 +259,10 @@ pub fn configure_request_mode(
 ///
 /// PRE: `network` is the chain the coordinator syncs.
 /// POST: the per-owner block-download budget derives from that network's
-///      proof-of-work target spacing; no timeout override is set.
+///      proof-of-work target spacing, uniform at 600 s today because
+///      `Network::target_spacing_seconds` returns 600 for every network
+///      (Signet's Core spacing is 120 s); the per-network constant belongs
+///      to the network primitives; no timeout override is set.
 /// INVARIANT: production never populates `pending_timeout_override`.
 #[must_use]
 pub fn default_sync_budget(network: Network) -> SyncBudget {
@@ -311,7 +314,10 @@ pub struct SyncBudget {
     /// the unit of the per-owner block-download budget,
     /// `block_spacing / 2 * (BASE + PER_PEER * other)`, where `other`
     /// counts the other owners with validated in-flight blocks, with the
-    /// two Core constants expressed in half-spacing units.
+    /// two Core constants expressed in half-spacing units. Uniform 600 s
+    /// for every network today: `Network::target_spacing_seconds` does not
+    /// vary per network yet, so the derived budget is uniform across
+    /// networks.
     pub block_spacing: Duration,
     /// When `Some`, every owner expires at this fixed age instead of the
     /// spacing-derived per-owner budget. The slot is compiled only into
