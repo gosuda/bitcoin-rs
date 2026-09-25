@@ -1750,3 +1750,7 @@ mod window_tx_count_tests;
 #[cfg(test)]
 #[path = "../tests/unit/checkpoint_debt_tests.rs"]
 mod checkpoint_debt_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/disconnect_publication_tests.rs"]
+mod disconnect_publication_tests;
