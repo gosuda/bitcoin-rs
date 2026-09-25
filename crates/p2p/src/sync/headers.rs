@@ -577,7 +577,7 @@ impl BlockSync {
         now: Instant,
     ) -> GetheadersOutcome {
         let (locator, our_height) = {
-            let tree = self.chain.block_tree().read();
+            let tree = self.chain.block_tree();
             let Some(anchor) = tree.lookup(batch_tip) else {
                 return GetheadersOutcome::Failed;
             };

@@ -573,7 +573,7 @@ impl Context {
     /// context carries that full set; the groups' `pub` fields still permit
     /// post-hoc attachment, which only test fixtures use.
     /// INVARIANT: production wiring supplies the chain owner's barrier
-    /// (e.g. `chainstate.transition_barrier()`); the synthetic
+    /// (e.g. `chainstate.read_fence()`); the synthetic
     /// [`ContextHandles::default`] path builds a private barrier for tests.
     #[must_use]
     pub fn from_handles(handles: ContextHandles) -> Self {
