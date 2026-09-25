@@ -1648,7 +1648,10 @@ mod tests {
         // younger entry of the next tier up.
         assert!(!selected.iter().any(|entry| entry.txid == entries[0].txid));
         assert!(!selected.iter().any(|entry| entry.txid == entries[1].txid));
-        assert_eq!(selected.last().map(|entry| entry.txid), Some(entries[2].txid));
+        assert_eq!(
+            selected.last().map(|entry| entry.txid),
+            Some(entries[2].txid)
+        );
         let newest_first: Vec<Txid> = {
             let mut order = entries.iter().collect::<Vec<_>>();
             order.sort_by(|left, right| {
@@ -1666,7 +1669,7 @@ mod tests {
 
     /// One seeded pool shared by the projection parity tests: a funder with two
     /// target outputs and one unrelated output, the spender of its first target
-    /// output, and eight fillers.
+    /// output, and ten fillers.
     struct ParityFixture {
         ctx: Arc<Context>,
         handler: Handler,
@@ -1710,7 +1713,7 @@ mod tests {
         // the route emits, so the oldest pair drops out. The first four fillers
         // join the funder and spender in the 10 sat/vB bin, so six entries merge
         // into one histogram bucket.
-        for index in 0..8_u8 {
+        for index in 0..10_u8 {
             let vsize = 100 + u32::from(index) * 10;
             seeds.push(Seed {
                 transaction: paying_transaction(
@@ -1828,6 +1831,23 @@ mod tests {
                 })
                 .collect::<Vec<Value>>()
         );
+        // With twelve seeds the ten-slot cap has to truncate: the two oldest
+        // entries (last in descending order) are dropped, and neither txid may
+        // appear in the route's list.
+        assert_eq!(recent.len(), 10);
+        let omitted: Vec<String> = descending_recent(&fixture.seeds)
+            .iter()
+            .skip(10)
+            .map(|index| fixture.seeds[*index].txid().to_string())
+            .collect();
+        assert_eq!(omitted.len(), 2);
+        for txid in &omitted {
+            assert!(
+                !recent
+                    .iter()
+                    .any(|entry| entry["txid"].as_str() == Some(txid.as_str()))
+            );
+        }
 
         let mut listed: Vec<String> =
             serde_json::from_slice(&routed_bytes(&fixture, "/mempool/txids"))?;
