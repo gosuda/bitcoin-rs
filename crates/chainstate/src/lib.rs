@@ -984,8 +984,9 @@ impl Chainstate {
     /// PRE: the caller holds no chain lock. The operation takes
     ///   [`Self::lock_transition`] itself — exactly as the node seam did —
     ///   and releases it before returning.
-    /// POST: on acceptance the batch is in the tree and the assume-valid
-    ///   anchor has been re-evaluated over that same tree write; the
+    /// POST: the validated prefix of the batch is in the tree and the
+    ///   assume-valid anchor has been re-evaluated over that same tree
+    ///   write, on acceptance and on mid-batch rejection alike; the
     ///   result names the announced tip and its height on the active
     ///   chain.
     /// INVARIANT: header admission and block connection are the only
@@ -1027,7 +1028,11 @@ impl Chainstate {
                 }
             }
             // Header validation rejected the batch after admission began.
+            // The accepted prefix is already in the tree and may have moved
+            // the active chain to a branch without the pinned anchor, so the
+            // gate is re-evaluated over the tree as it now stands.
             Err(error) => {
+                self.reevaluate_assume_valid_with(&tree);
                 drop(tree);
                 drop(transition);
                 HeaderAdmission::Rejected(error)
