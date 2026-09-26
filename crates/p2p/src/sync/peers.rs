@@ -552,6 +552,7 @@ impl BlockSync {
         let policy = BlockDownloadPolicy {
             ibd: Arc::clone(&self.ibd),
             requested_height: required_height,
+            network: self.chain.network(),
         };
         let mut candidates: Vec<FanoutCandidate> = Vec::new();
         for peer in &frontier.usable_peers {
