@@ -271,6 +271,10 @@ pub struct ChainHandles {
     pub chain_control: Option<Arc<dyn ChainControl>>,
     /// Rollback-evidence warning source for `getblockchaininfo`.
     pub rollback_warnings: Option<Arc<dyn RollbackWarningSource>>,
+    /// Chain-mutation admission closed: the same flag
+    /// `Chainstate::is_closed_for_recovery` reads. Kept separate from
+    /// [`Self::ibd`] by that fact's invariant.
+    pub closed_for_recovery: Arc<core::sync::atomic::AtomicBool>,
 }
 
 /// Borrowed provisional chain facts used by both RPC and P2P admission.
@@ -444,6 +448,8 @@ pub struct Context {
     server_bound_at: Mutex<Option<Instant>>,
     /// Limits concurrent full-block REST response materializations.
     rest_render_budget: Arc<RestRenderBudget>,
+    /// Chain-mutation admission closed; see [`ChainHandles::closed_for_recovery`].
+    pub closed_for_recovery: Arc<core::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for Context {
@@ -484,6 +490,7 @@ impl Default for ChainHandles {
             prune_service: None,
             chain_control: None,
             rollback_warnings: None,
+            closed_for_recovery: Arc::new(core::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -585,6 +592,8 @@ impl Context {
             zmq_publisher,
             debug_log_path,
         } = handles;
+        let closed_for_recovery = Arc::clone(&chain.closed_for_recovery);
+
         Self {
             chain,
             mempool,
@@ -595,6 +604,7 @@ impl Context {
             debug_log_path,
             server_bound_at: Mutex::new(None),
             rest_render_budget: Arc::new(RestRenderBudget::new()),
+            closed_for_recovery,
         }
     }
 

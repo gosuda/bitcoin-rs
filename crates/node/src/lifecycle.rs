@@ -67,6 +67,7 @@ fn bind_rpc(
 ) -> Result<(Arc<Context>, RpcServer)> {
     let rpc_auth = Arc::new(state.config().rpc.auth.to_rpc_auth()?);
     let chainstate = state.chainstate();
+    let closed_for_recovery = chainstate.closed_for_recovery_flag();
     let context = Context::from_handles(ContextHandles {
         chain: ChainHandles {
             chain_tip: chainstate.header_tip_reader(),
@@ -88,6 +89,7 @@ fn bind_rpc(
                 sync: state.sync(),
             })),
             rollback_warnings: Some(state.recovery_reporter()),
+            closed_for_recovery,
         },
         mempool: MempoolHandles {
             gateway: state.mempool_gateway(),
