@@ -242,6 +242,8 @@ pub struct FanoutCandidate {
 pub struct BlockDownloadPolicy {
     /// The node's chain-owned initial-block-download latch.
     pub ibd: Arc<InitialBlockDownload>,
+    /// The network whose chain-work floor the latch checks.
+    pub network: Network,
     /// The height of the block body this selection fills.
     pub requested_height: u32,
 }
@@ -271,7 +273,10 @@ pub fn serves_requested_height(peer: &PeerInfo, policy: &BlockDownloadPolicy) ->
     if peer.services & network != 0 {
         return true;
     }
-    if policy.ibd.is_active(crate::counters::now_seconds()) {
+    if policy
+        .ibd
+        .is_active(crate::counters::now_seconds(), policy.network)
+    {
         return false;
     }
     u32::try_from(peer.best_known_height).is_ok_and(|demonstrated| {

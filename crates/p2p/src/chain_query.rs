@@ -13,9 +13,9 @@ use bitcoin::blockdata::block::Block as RegistryBlock;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
-use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader, TipReader};
 #[cfg(test)]
 use bitcoin_rs_chain::TipSnapshot;
+use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader, TipReader};
 use bitcoin_rs_primitives::{Block, BlockHash, Hash256, Header};
 #[cfg(test)]
 use parking_lot::RwLock;
@@ -559,9 +559,10 @@ mod tests {
         let mut tree = BlockTree::new();
         let first = tree.insert_node(None, genesis, NodeStatus::Active)?;
         tree.insert_node(Some(first), child, NodeStatus::Active)?;
-        let wired_empty =
-            ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree))))
-                .with_applied_tip(TipReader::new(Arc::new(ArcSwapOption::<TipSnapshot>::empty())));
+        let wired_empty = ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree))))
+            .with_applied_tip(TipReader::new(Arc::new(
+                ArcSwapOption::<TipSnapshot>::empty(),
+            )));
 
         assert_eq!(unwired.best_block_time(), None);
         assert_eq!(wired_empty.best_block_time(), None);

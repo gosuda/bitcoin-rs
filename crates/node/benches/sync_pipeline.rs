@@ -646,7 +646,6 @@ impl SyncFixture {
         let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
             Arc::clone(&applied_tip),
             Arc::clone(&block_tree),
-            Network::Regtest,
         ));
         let sync = bitcoin_rs_node::sync::block_sync(
             Arc::new(handles),

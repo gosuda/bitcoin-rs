@@ -29,16 +29,15 @@ fn make_sync(peer_table: Arc<PeerTable>) -> BlockSync {
     let handles = Chainstate::new(
         Network::Regtest,
         chain_tip,
-        applied_tip,
-        block_tree,
+        Arc::clone(&applied_tip),
+        Arc::clone(&block_tree),
         Arc::new(utxo),
         coin_stats,
         Arc::new(bitcoin_rs_chainstate::events::ChainEventPublisher::detached(0)),
     );
     let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
-        handles.applied_tip_handle(),
-        handles.block_tree_handle(),
-        Network::Regtest,
+        Arc::clone(&applied_tip),
+        Arc::clone(&block_tree),
     ));
     bitcoin_rs_node::sync::block_sync(
         Arc::new(handles),

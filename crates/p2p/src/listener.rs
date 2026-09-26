@@ -3009,7 +3009,7 @@ mod block_forward_tests {
         // Real sync wiring: peer A announces block 2 and the window asks A for
         // its body, so A's requested delivery must outlive A's exhausted
         // unsolicited credits.
-        let (tree, blocks) = mined_chain(1, 0)?;
+        let (mut tree, blocks) = mined_chain(1, 0)?;
         let chain_tip = tree.tip_handle();
         let block_tree = Arc::new(RwLock::new(tree));
         let peers = Arc::new(crate::PeerTable::new());

@@ -712,6 +712,5 @@ pub(crate) fn syncing_ibd_latch() -> Arc<bitcoin_rs_chain::InitialBlockDownload>
     Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
         Arc::new(arc_swap::ArcSwapOption::empty()),
         Arc::new(parking_lot::RwLock::new(BlockTree::new())),
-        bitcoin_rs_primitives::Network::Regtest,
     ))
 }

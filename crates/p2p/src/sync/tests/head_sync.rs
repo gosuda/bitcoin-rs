@@ -285,7 +285,7 @@ fn staged_body_whose_resolved_header_is_inadmissible_is_evicted()
     } = SyncHarness::new(tree);
     sync.chain.bootstrap_genesis();
     let peer = test_addr(9709, 0)?;
-    let _rx = connect_peer(&peers, eligible_peer(peer, 2));
+    let _rx = connect_peer(&peers, synthetic_peer(peer, 2));
     let source = current_source(&peers, peer);
     // Put requested bodies in flight next to the unsolicited one: the
     // getdata marks heights 1..=2 pending in the window.

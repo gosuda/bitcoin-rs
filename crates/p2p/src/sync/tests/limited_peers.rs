@@ -36,6 +36,7 @@ fn full_peer(addr: SocketAddr, height: i32) -> PeerInfo {
 fn policy(ibd: Arc<InitialBlockDownload>, requested_height: u32) -> BlockDownloadPolicy {
     BlockDownloadPolicy {
         ibd,
+        network: Network::Regtest,
         requested_height,
     }
 }
