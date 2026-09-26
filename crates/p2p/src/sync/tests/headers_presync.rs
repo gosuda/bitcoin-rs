@@ -131,7 +131,7 @@ fn connect(
 /// a count, not a feeling: header admission inserts `HeaderValid` nodes and
 /// never moves the applied tip.
 fn tree_node_count(sync: &BlockSync) -> usize {
-    sync.chain.block_tree().read().len()
+    sync.chain.block_tree().len()
 }
 
 /// The sync state a connection currently owns, if any.
@@ -275,7 +275,7 @@ fn sufficient_work_chain_syncs_presync_then_redownload() -> Result<(), Box<dyn s
     let chain_last = chain[PAGE - 1].compute_hash();
     deliver_headers(&inbound_headers_tx, chain, source)?;
     sync.tick();
-    let tree = sync.chain.block_tree().read();
+    let tree = sync.chain.block_tree();
     assert_eq!(
         tree.height_of_hash(Hash256::from(chain_last)),
         Some(u32::try_from(PAGE).unwrap_or(u32::MAX)),

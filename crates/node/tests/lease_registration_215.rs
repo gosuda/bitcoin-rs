@@ -26,6 +26,10 @@ fn make_sync(peer_table: Arc<PeerTable>) -> BlockSync {
     let coin_stats = Arc::new(CoinStatsListener::new(CoinStats::default()));
     let mut utxo = UtxoSet::new();
     utxo.set_listener(Box::new((*coin_stats).clone()));
+    let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
+        Arc::clone(&applied_tip),
+        Arc::clone(&block_tree),
+    ));
     let handles = Chainstate::new(
         Network::Regtest,
         chain_tip,
@@ -35,11 +39,6 @@ fn make_sync(peer_table: Arc<PeerTable>) -> BlockSync {
         coin_stats,
         Arc::new(bitcoin_rs_chainstate::events::ChainEventPublisher::detached(0)),
     );
-    let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
-        handles.applied_tip_handle(),
-        handles.block_tree_handle(),
-        Network::Regtest,
-    ));
     bitcoin_rs_node::sync::block_sync(
         Arc::new(handles),
         bitcoin_rs_node::ChainFollowers::noop(),

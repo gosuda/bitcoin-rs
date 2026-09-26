@@ -18,8 +18,7 @@ fn the_chain_transaction_count_survives_a_checkpoint_restart() -> anyhow::Result
         assert_eq!(
             state
                 .chainstate()
-                .applied_tip_handle()
-                .load_full()
+                .applied_tip_snapshot()
                 .map_or(bitcoin_rs_chain::ChainTxCount::UNKNOWN, |tip| tip
                     .chain_tx_count),
             bitcoin_rs_chain::ChainTxCount::UNKNOWN,
@@ -31,8 +30,7 @@ fn the_chain_transaction_count_survives_a_checkpoint_restart() -> anyhow::Result
         let _tip = state.apply_block(&genesis)?;
         let counted = state
             .chainstate()
-            .applied_tip_handle()
-            .load_full()
+            .applied_tip_snapshot()
             .map_or(bitcoin_rs_chain::ChainTxCount::UNKNOWN, |tip| {
                 tip.chain_tx_count
             });
@@ -59,8 +57,7 @@ fn the_chain_transaction_count_survives_a_checkpoint_restart() -> anyhow::Result
     assert_eq!(
         resumed
             .chainstate()
-            .applied_tip_handle()
-            .load_full()
+            .applied_tip_snapshot()
             .map_or(bitcoin_rs_chain::ChainTxCount::UNKNOWN, |tip| tip
                 .chain_tx_count),
         expected

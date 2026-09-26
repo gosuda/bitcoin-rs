@@ -1517,6 +1517,7 @@ mod tests {
     fn seed_mempool(ctx: Context, seeds: &[Seed]) -> Arc<Context> {
         for seed in seeds {
             ctx.mempool
+                .gateway
                 .pool()
                 .write()
                 .insert_entry(MempoolEntry::new(
@@ -1726,7 +1727,7 @@ mod tests {
             });
         }
         let mut ctx = Context::new();
-        ctx.script_index = Some(Arc::new(StaticScriptIndex {
+        ctx.indexes.script_index = Some(Arc::new(StaticScriptIndex {
             history: Vec::new(),
             funding: Vec::new(),
             unspent: Vec::new(),
