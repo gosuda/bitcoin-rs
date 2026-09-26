@@ -1687,10 +1687,7 @@ fn applied_tip_pair(state: &NodeState) -> Result<(Hash256, u32), Box<dyn Error>>
 
 fn invalidation_handler(state: &NodeState) -> Handler {
     let chainstate = state.chainstate();
-    let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
-        chainstate.applied_tip_handle(),
-        chainstate.block_tree_handle(),
-    ));
+    let ibd = state.ibd();
     Handler::new(Arc::new(Context::from_handles(ContextHandles {
         chain: ChainHandles {
             chain_tip: chainstate.header_tip_reader(),

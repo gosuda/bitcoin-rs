@@ -564,8 +564,7 @@ fn bip22_reject_reason(error: &ApplyError) -> Result<CompactString, MiningContro
             | ChainError::TimestampTooEarly { .. }
             | ChainError::TimestampTooFarAhead { .. }
             | ChainError::BadVersion { .. }
-            | ChainError::TimewarpAttack { .. }
-            | ChainError::InvalidParent { .. }),
+            | ChainError::TimewarpAttack { .. }),
         ) => bitcoin_rs_mining::chain_reject_reason(chain),
         ApplyError::Shutdown
         | ApplyError::JournalBackpressure(_)

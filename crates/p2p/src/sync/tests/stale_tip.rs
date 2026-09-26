@@ -34,7 +34,7 @@ const REPLACEMENT_HASH: Hash256 = Hash256::from_le_bytes(&[9u8; 32]);
 fn the_stale_tip_allowance_dials_past_the_slot_cap() {
     // A scheduler whose tip has stood still for three target spacings.
     let t0 = Instant::now();
-    let tree = BlockTree::new();
+    let mut tree = BlockTree::new();
     let chain_tip = tree.tip_handle();
     let (_headers_tx, headers_rx) = unbounded();
     let (_blocks_tx, blocks_rx) = unbounded();

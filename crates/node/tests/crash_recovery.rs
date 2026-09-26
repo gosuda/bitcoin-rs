@@ -62,7 +62,7 @@ fn pruned_frontier_survives_sigkill_and_refuses_deleted_history() -> Result<()> 
     );
     retention.acquire(FRONTIER)?.release();
 
-    let tree = resumed.chainstate().block_tree_handle();
+    let tree = resumed.chainstate().block_tree_reader();
     let hash_at = |height: u32| -> Result<Hash256> {
         let tree = tree.read();
         let tip = tree.tip().context("restarted node has no chain tip")?;

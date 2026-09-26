@@ -1310,7 +1310,10 @@ mod tests {
         assert_eq!(queued, 1);
         assert_eq!(
             outbound_rx.try_recv().ok(),
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, REPLACEMENT_PORT))),
+            Some(OutboundDial::auto(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                REPLACEMENT_PORT,
+            )))),
         );
 
     }

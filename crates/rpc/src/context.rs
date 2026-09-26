@@ -465,17 +465,16 @@ impl Default for ChainHandles {
         let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
             Arc::clone(&applied_tip),
             Arc::clone(&block_tree),
-            Network::Mainnet,
         ));
         Self {
-            chain_tip: Arc::new(ArcSwapOption::empty()),
-            applied_tip,
+            chain_tip: bitcoin_rs_chain::TipReader::new(Arc::new(ArcSwapOption::empty())),
+            applied_tip: bitcoin_rs_chain::TipReader::new(applied_tip),
             ibd,
             blocks: Arc::new(RwLock::new(BlockLog::new())),
             transactions: Arc::new(RwLock::new(HashMap::new())),
             utxo: Arc::new(utxo),
             coin_stats: Arc::new(coin_stats_listener),
-            block_tree,
+            block_tree: bitcoin_rs_chain::BlockTreeReader::new(block_tree),
             chain_network: Network::Mainnet,
             chain_transition: Arc::new(Mutex::new(())),
             block_body_source: None,

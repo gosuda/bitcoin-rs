@@ -372,16 +372,24 @@ impl SyncChain for RefusingChain {
         self.0.network()
     }
 
-    fn block_tree(&self) -> &RwLock<BlockTree> {
+    fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
         self.0.block_tree()
     }
 
-    fn chain_tip(&self) -> &ArcSwapOption<TipSnapshot> {
+    fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
         self.0.chain_tip()
     }
 
-    fn applied_tip(&self) -> &ArcSwapOption<TipSnapshot> {
+    fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
         self.0.applied_tip()
+    }
+
+    fn block_tree_mut(&self) -> parking_lot::RwLockWriteGuard<'_, BlockTree> {
+        self.0.block_tree_mut()
+    }
+
+    fn set_tips(&self, applied: TipSnapshot, header: TipSnapshot) {
+        self.0.set_tips(applied, header);
     }
 
     fn bootstrap_genesis(&self) {
@@ -1621,7 +1629,7 @@ fn permanent_rejection_keeps_the_request_cursor_off_the_invalidated_block()
     } = SyncHarness::new(tree);
     sync.chain.bootstrap_genesis();
     let peer = test_addr(9789, 0)?;
-    let _rx = connect_peer(&peers, eligible_peer(peer, 3));
+    let _rx = connect_peer(&peers, synthetic_peer(peer, 3));
     sync.tick();
     let failing_hash = Hash256::from(extra_coinbase.block_hash());
 
@@ -1735,6 +1743,7 @@ fn unrequested_body_gate_rejects_below_floor_and_below_applied_work()
             height: node.height,
             chainwork: node.chainwork,
             hash: node.hash,
+            chain_tx_count: node.chain_tx_count,
         })
     }
     let (tree, blocks) = mined_chain(8, 0)?;
@@ -1896,7 +1905,6 @@ pub(crate) fn synced_ibd_latch() -> Arc<InitialBlockDownload> {
     Arc::new(InitialBlockDownload::new(
         applied_tip,
         block_tree,
-        Network::Regtest,
     ))
 }
 
@@ -2694,7 +2702,7 @@ struct PunishmentFixture {
 }
 
 fn punishment_fixture() -> Result<PunishmentFixture, Box<dyn std::error::Error>> {
-    let (tree, blocks) = mined_chain(1, 0)?;
+    let (mut tree, blocks) = mined_chain(1, 0)?;
     let chain_tip = tree.tip_handle();
     let block_tree = Arc::new(RwLock::new(tree));
     let peers = Arc::new(PeerTable::new());
@@ -2805,7 +2813,7 @@ fn telemetry_ibd_bit_agrees_with_the_shared_latch() -> Result<(), Box<dyn std::e
 
     let syncing = SyncHarness::new(BlockTree::new());
     assert!(
-        syncing.sync.ibd.is_active(now),
+        syncing.sync.ibd.is_active(now, syncing.sync.chain.network()),
         "the fixture latch must be active for this snapshot"
     );
     assert!(
@@ -2816,7 +2824,7 @@ fn telemetry_ibd_bit_agrees_with_the_shared_latch() -> Result<(), Box<dyn std::e
     let (tree, _blocks) = mined_chain(0, 3)?;
     let synced = SyncHarness::with_ibd(tree, synced_ibd_latch());
     assert!(
-        !synced.sync.ibd.is_active(now),
+        !synced.sync.ibd.is_active(now, synced.sync.chain.network()),
         "the fixture latch must have left initial block download"
     );
     assert!(
