@@ -46,8 +46,7 @@ fn restart_replays_durable_journal_suffix_above_checkpoint() -> Result<()> {
     let expected_stats = initial.chainstate().coin_stats_handle().snapshot();
     let expected_tx_count = initial
         .chainstate()
-        .applied_tip_handle()
-        .load_full()
+        .applied_tip_snapshot()
         .map_or(bitcoin_rs_chain::ChainTxCount::UNKNOWN, |tip| {
             tip.chain_tx_count
         });
@@ -78,8 +77,7 @@ fn restart_replays_durable_journal_suffix_above_checkpoint() -> Result<()> {
     assert_eq!(
         resumed
             .chainstate()
-            .applied_tip_handle()
-            .load_full()
+            .applied_tip_snapshot()
             .map_or(bitcoin_rs_chain::ChainTxCount::UNKNOWN, |tip| tip
                 .chain_tx_count),
         expected_tx_count

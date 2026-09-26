@@ -654,8 +654,7 @@ fn deep_reorg_streams_bounded_prefixes_to_the_exact_reference() -> anyhow::Resul
     assert_eq!(landed.height, reference_tip.height);
     let restored = state
         .chainstate()
-        .applied_tip_handle()
-        .load_full()
+        .applied_tip_snapshot()
         .ok_or_else(|| anyhow::anyhow!("restored node must publish a tip"))?;
     assert_eq!(restored.chain_tx_count, reference_tip.chain_tx_count);
     assert_eq!(handles.retention_handle().active_leases(), 0);

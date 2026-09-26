@@ -1743,6 +1743,7 @@ fn unrequested_body_gate_rejects_below_floor_and_below_applied_work()
             height: node.height,
             chainwork: node.chainwork,
             hash: node.hash,
+            chain_tx_count: node.chain_tx_count,
         })
     }
     let (tree, blocks) = mined_chain(8, 0)?;
