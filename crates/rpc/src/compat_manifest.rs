@@ -19,7 +19,7 @@
 //!
 //! `Status::Disabled` is kept in the vocabulary for parameter-level refusals
 //! (e.g. `deriveaddresses` refuses ranged descriptors with a stable
-//! `MethodDisabled` error). No whole method is disabled: methods this node
+//! `InvalidParameter` error). No whole method is disabled: methods this node
 //! does not expose are absent from the manifest and answer `-32601`.
 //!
 //! Reference identity parsing and custody validation are owned by
@@ -240,9 +240,14 @@ mod tests {
             }
             let method = field(&entry, "method");
             let outcome = handler.dispatch(&method, &json!([]));
+            // A subsystem a bare context runs without — the mining gates,
+            // mirroring Bitcoin Core's wallet-disabled answer — reports
+            // `-32601` carrying the method's own name. Any other `-32601`
+            // name means the manifest lists a method the dispatcher routes
+            // elsewhere, which is the drift this test catches.
             assert!(
-                !matches!(outcome, Err(RpcError::MethodNotFound(_))),
-                "`{method}` is listed as {status:?} but does not dispatch"
+                !matches!(&outcome, Err(RpcError::MethodNotFound(name)) if *name != method),
+                "`{method}` is listed as {status:?} but does not dispatch: {outcome:?}"
             );
         }
     }

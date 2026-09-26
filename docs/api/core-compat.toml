@@ -464,7 +464,7 @@ status = "implemented_unverified"
 method = "deriveaddresses"
 group = "wallet"
 status = "disabled"
-note = "Only non-ranged addr() descriptors are supported; other descriptor forms and ranged descriptors return MethodDisabled. For addr() descriptors, the optional range argument is not honored and returns MethodDisabled rather than expanding addresses."
+note = "Only non-ranged addr() descriptors are supported; other descriptor forms and ranged descriptors return InvalidParameter (-8). For addr() descriptors, the optional range argument is not honored and returns InvalidParameter (-8) rather than expanding addresses."
 
 [[rpc]]
 method = "scantxoutset"
