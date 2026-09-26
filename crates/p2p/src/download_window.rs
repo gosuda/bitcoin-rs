@@ -218,11 +218,22 @@ pub struct FanoutCandidate {
 /// block-download peer criteria in `net_processing.cpp` (Core requests blocks
 /// only from witness peers post-segwit, and inbound peers are
 /// attacker-chosen — counting them toward fan-out is the recorded under-fill
-/// regression). The height clause lives in the candidate filter and the
-/// soft-demotion clause in [`DownloadWindow::peer_has_expired_pending`].
+/// regression). Block service (`NODE_NETWORK`, or `NODE_NETWORK_LIMITED` for
+/// a peer without it) is required before the retained-height check, so
+/// cold-front recovery never sends `getdata` to a peer that does not
+/// advertise block-service capability. The height clause lives in the
+/// candidate filter and the soft-demotion clause in
+/// [`DownloadWindow::peer_has_expired_pending`].
 pub fn statically_fanout_eligible(peer: &PeerInfo) -> bool {
+    // `NODE_NETWORK_LIMITED` (bit 10) has no `ServiceFlags` variant in this
+    // `rust-bitcoin` version; the bit follows the protocol assignment also
+    // decoded in `PeerInfo::services_names`.
+    const NETWORK_LIMITED: u64 = 1_u64 << 10;
     let witness = ServiceFlags::WITNESS.to_u64();
-    !peer.inbound && peer.services & witness != 0
+    let network = ServiceFlags::NETWORK.to_u64();
+    !peer.inbound
+        && peer.services & witness != 0
+        && peer.services & (network | NETWORK_LIMITED) != 0
 }
 
 /// Set the fan-out/request mode on the window from the current candidate set.
@@ -6451,5 +6462,56 @@ mod tests {
         window.mark_owned_fetch(&mut test_stager(&window), owner, hash(0xb1), 3, now);
         assert!(!window.contains_pending(&hash(0xb1)));
         assert_eq!(window.next_request_height, 11);
+    }
+
+    #[test]
+    fn fanout_eligibility_requires_block_service_flags() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::{PeerCounters, PeerInfo};
+
+        fn peer(services: u64, inbound: bool) -> PeerInfo {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+            PeerInfo {
+                addr,
+                version: 70_016,
+                wtxid_relay: false,
+                compact_block_relay: false,
+                services,
+                user_agent: String::from("/test/"),
+                start_height: 0,
+                best_known_height: 0,
+                conn_time: 0,
+                inbound,
+                addr_bind: addr,
+                time_offset: 0,
+                counters: std::sync::Arc::new(PeerCounters::default()),
+            }
+        }
+
+        const WITNESS: u64 = 1_u64 << 3;
+        const NETWORK: u64 = 1_u64;
+        const LIMITED: u64 = 1_u64 << 10;
+        // A witness peer without block-service flags must never receive
+        // block `getdata`: cold-front recovery would ask it for a body it
+        // cannot serve.
+        assert!(!super::statically_fanout_eligible(&peer(WITNESS, false)));
+        // Full block-service peers stay eligible.
+        assert!(super::statically_fanout_eligible(&peer(
+            WITNESS | NETWORK,
+            false
+        )));
+        // Limited peers without `NETWORK` keep their recent-block eligibility;
+        // the retained-height check at each call site keeps them recent.
+        assert!(super::statically_fanout_eligible(&peer(
+            WITNESS | LIMITED,
+            false
+        )));
+        // Inbound and non-witness peers stay ineligible.
+        assert!(!super::statically_fanout_eligible(&peer(
+            WITNESS | NETWORK,
+            true
+        )));
+        assert!(!super::statically_fanout_eligible(&peer(NETWORK, false)));
     }
 }
