@@ -249,6 +249,7 @@ impl BlockSync {
         let policy = BlockDownloadPolicy {
             ibd: Arc::clone(&self.ibd),
             requested_height: active_front_height,
+            network: self.chain.network(),
         };
         let mut eligible = SmallVec::<[PeerSource; 8]>::new();
         for session in sessions {

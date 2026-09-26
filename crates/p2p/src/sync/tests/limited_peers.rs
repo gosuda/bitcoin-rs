@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use bitcoin::p2p::ServiceFlags;
 
+use bitcoin_rs_primitives::Network;
+
 use super::*;
 use crate::download_window::{
     BlockDownloadPolicy, MIN_PEERS_FOR_FANOUT, PENDING_BUDGET, statically_fanout_eligible,
@@ -37,6 +39,7 @@ fn policy(ibd: Arc<InitialBlockDownload>, requested_height: u32) -> BlockDownloa
     BlockDownloadPolicy {
         ibd,
         requested_height,
+        network: Network::Regtest,
     }
 }
 
