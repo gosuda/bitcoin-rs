@@ -1132,9 +1132,16 @@ fn announced_near_tip_is_direct_fetched_before_tick() -> Result<(), Box<dyn std:
         body_fetch_owned: false,
     })?;
     sync.drain_inbound_headers(Instant::now());
+    let block3_hash =
+        bitcoin::BlockHash::from_byte_array(*block3.block_hash().as_bytes());
+    let compact_request = next_getdata(&rx)?;
     assert!(
-        matches!(next_getdata(&rx)?.first(), Some(Inventory::CompactBlock(_))),
-        "a compact-relay peer's single near-tip fetch rides the compact flavor"
+        matches!(
+            compact_request.first(),
+            Some(Inventory::CompactBlock(hash)) if *hash == block3_hash
+        ),
+        "expected a compact fetch for {}, got {compact_request:?}",
+        block3_hash
     );
     Ok(())
 }
