@@ -1171,7 +1171,7 @@ where
         }
         for addr in addresses {
             if !seen.insert(addr)
-                || peer_table.is_connected(addr)
+                || peer_table.lease(addr).is_some()
                 || recently_queued.contains_key(&addr)
             {
                 continue;
@@ -1269,9 +1269,8 @@ mod tests {
 
     #[test]
     fn live_outbound_count_skips_cancelled_lease_so_dns_deficit_refills() {
-        // Replacement address differs from the registered one below so the
-        // drain cannot skip it as already connected.
-        const REPLACEMENT_PORT: u16 = 9;
+        // Resolve to the same address as the cancelled lease below.
+        const REPLACEMENT_PORT: u16 = 8333;
 
         struct OneAddrResolver;
 
@@ -1297,8 +1296,8 @@ mod tests {
         assert_eq!(table.sessions().len(), 1, "cancel keeps the entry");
         assert_eq!(live_outbound_count(&table), 0);
 
-        // With no live outbound peer the DNS drain queues a replacement, so
-        // maintenance sees the full deficit instead of a satisfied target.
+        // The retained cancelled address itself is now eligible for a new
+        // automatic dial.
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let active = AtomicBool::new(true);
         let mut recently_queued = HashMap::new();
@@ -1315,10 +1314,7 @@ mod tests {
         assert_eq!(queued, 1);
         assert_eq!(
             outbound_rx.try_recv().ok(),
-            Some(OutboundDial::auto(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                REPLACEMENT_PORT,
-            )))),
+            Some(OutboundDial::auto(addr)),
         );
     }
 
