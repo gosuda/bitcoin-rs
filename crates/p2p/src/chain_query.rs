@@ -11,7 +11,7 @@ use bitcoin::blockdata::block::Block as RegistryBlock;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
-use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader};
+use bitcoin_rs_chain::{BlockBodySource, BlockTree, BlockTreeReader, TipReader};
 use bitcoin_rs_primitives::layout::{ParsedBlock, ParsedTransaction};
 use bitcoin_rs_primitives::{BlockHash, Hash256, Header};
 #[cfg(test)]
@@ -35,15 +35,23 @@ const MAX_BLOCKTXN_DEPTH: u32 = 10;
 #[derive(Clone)]
 pub struct ActiveChainQuery {
     block_tree: BlockTreeReader,
+    applied_tip: TipReader,
     block_body_source: Option<Arc<dyn BlockBodySource>>,
 }
 
 impl ActiveChainQuery {
-    /// Builds a P2P chain query view over shared active-chain state.
+    /// Builds a P2P chain query over the header tree and applied tip.
+    ///
+    /// PRE: `applied_tip` belongs to the same chainstate as `block_tree`.
+    /// POST: block serving uses the header tree; local tip age uses the applied
+    ///   tip.
+    /// INVARIANT: un-applied headers cannot make limited-peer admission appear
+    ///   caught up.
     #[must_use]
-    pub fn new(block_tree: BlockTreeReader) -> Self {
+    pub fn new(block_tree: BlockTreeReader, applied_tip: TipReader) -> Self {
         Self {
             block_tree,
+            applied_tip,
             block_body_source: None,
         }
     }
@@ -187,12 +195,14 @@ impl ChainQuery for ActiveChainQuery {
         headers
     }
 
-    /// The active tip's header time, read from the same tree the serving
-    /// paths use.
+    /// The applied tip's header time. Un-applied headers never advance
+    /// limited-peer admission.
     fn best_block_time(&self) -> Option<u32> {
+        let applied_tip = self.applied_tip.load_full()?;
         let tree = self.block_tree.read();
-        let tip = tree.tip()?;
-        tree.node(tip.tip_id).ok().map(|node| node.header.time)
+        tree.node(applied_tip.tip_id)
+            .ok()
+            .map(|node| node.header.time)
     }
 
     fn serve_inventory_blocks(
@@ -407,8 +417,9 @@ fn header_for_active_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_swap::ArcSwapOption;
     use bitcoin::{BlockHash as WireBlockHash, Txid as WireTxid};
-    use bitcoin_rs_chain::NodeStatus;
+    use bitcoin_rs_chain::{NodeStatus, TipSnapshot};
     use bitcoin_rs_primitives::consensus_bytes;
     use bitcoin_rs_primitives::{Block, CompactTarget, Tx};
     use std::cell::RefCell;
@@ -538,7 +549,10 @@ mod tests {
         let active1_id = tree.insert_node(Some(genesis_id), active1, NodeStatus::Active)?;
         tree.insert_node(Some(active1_id), active2, NodeStatus::Active)?;
         tree.insert_node(Some(genesis_id), fork1, NodeStatus::Stale)?;
-        let query = ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree))));
+        let query = ActiveChainQuery::new(
+            BlockTreeReader::new(Arc::new(RwLock::new(tree))),
+            TipReader::new(Arc::new(ArcSwapOption::empty())),
+        );
 
         let response = query.headers_after(&[fork1.compute_hash()], BlockHash::default(), 10);
 
@@ -551,6 +565,33 @@ mod tests {
                 .headers_after(&[], fork1.compute_hash(), 10)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn best_block_time_uses_the_applied_tip() -> Result<(), Box<dyn std::error::Error>> {
+        let genesis = test_header(BlockHash::default(), 0);
+        let applied = test_header(genesis.compute_hash(), 1);
+        let header_tip = test_header(applied.compute_hash(), 2);
+        let mut tree = BlockTree::new();
+        let genesis_id = tree.insert_node(None, genesis, NodeStatus::Active)?;
+        let applied_id = tree.insert_node(Some(genesis_id), applied, NodeStatus::Active)?;
+        tree.insert_node(Some(applied_id), header_tip, NodeStatus::Active)?;
+        let node = tree.node(applied_id)?;
+        let applied_tip = TipSnapshot {
+            tip_id: applied_id,
+            height: node.height,
+            chainwork: node.chainwork,
+            hash: node.hash,
+        };
+        let applied_cell = Arc::new(ArcSwapOption::empty());
+        applied_cell.store(Some(Arc::new(applied_tip)));
+        let query = ActiveChainQuery::new(
+            BlockTreeReader::new(Arc::new(RwLock::new(tree))),
+            TipReader::new(applied_cell),
+        );
+
+        assert_eq!(query.best_block_time(), Some(applied.time));
         Ok(())
     }
 
@@ -769,11 +810,14 @@ mod tests {
             let mut tree = BlockTree::new();
             tree.insert_node(None, header, NodeStatus::Active)?;
             let tree = Arc::new(RwLock::new(tree));
-            let query = ActiveChainQuery::new(BlockTreeReader::new(tree.clone()))
-                .with_block_body_source(Arc::new(SwitchingSource {
-                    tree,
-                    body: consensus_bytes(&block),
-                }));
+            let query = ActiveChainQuery::new(
+                BlockTreeReader::new(tree.clone()),
+                TipReader::new(Arc::new(ArcSwapOption::empty())),
+            )
+            .with_block_body_source(Arc::new(SwitchingSource {
+                tree,
+                body: consensus_bytes(&block),
+            }));
             let outcome = query.serve_inventory_blocks(&[item], None, &|| true, &mut |_| {
                 panic!("stale body cannot serve")
             })?;
@@ -1467,7 +1511,10 @@ mod tests {
         for header in headers {
             parent = Some(tree.insert_node(parent, header, NodeStatus::Active)?);
         }
-        Ok(ActiveChainQuery::new(BlockTreeReader::new(Arc::new(RwLock::new(tree)))))
+        Ok(ActiveChainQuery::new(
+            BlockTreeReader::new(Arc::new(RwLock::new(tree))),
+            TipReader::new(Arc::new(ArcSwapOption::empty())),
+        ))
     }
 
     fn seed_headers(count: u32) -> Vec<Header> {
