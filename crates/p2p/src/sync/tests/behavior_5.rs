@@ -415,8 +415,8 @@ pub(crate) fn deliver_headers(
     Ok(())
 }
 
-/// The locator anchors a `getheaders` carries, as raw consensus bytes, or
-/// `None` for another message.
+/// The locator hashes a `getheaders` message carries, as raw consensus
+/// bytes, or `None` for another message.
 pub(crate) fn locator_of(message: &Message) -> Option<Vec<[u8; 32]>> {
     match message {
         Message::GetHeaders(request) => Some(
