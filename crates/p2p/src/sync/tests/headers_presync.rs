@@ -368,6 +368,18 @@ fn a_substituted_redownload_header_disconnects_the_connection()
     }
     let mut substituted = chain;
     substituted[commitment_index - 1] = rogue;
+    // Re-anchor the tail onto the rogue and re-mine its proof of work, so
+    // neither continuity nor proof of work can produce the asserted
+    // outcome: only the salted-commitment divergence may fail the replay.
+    for index in commitment_index..substituted.len() {
+        substituted[index].prev_blockhash = substituted[index - 1].compute_hash();
+        while !pow_met(
+            substituted[index].bits.to_consensus(),
+            Hash256::from(substituted[index].compute_hash()),
+        ) {
+            substituted[index].nonce = substituted[index].nonce.wrapping_add(1);
+        }
+    }
 
     deliver_headers(&inbound_headers_tx, substituted, source)?;
     sync.tick();
