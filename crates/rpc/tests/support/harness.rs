@@ -119,6 +119,7 @@ impl ServerHarness {
                 block_tree: chainstate.block_tree_handle(),
                 chain_network: state.config().network,
                 chain_transition: chainstate.read_fence(),
+                closed_for_recovery: chainstate.closed_for_recovery_flag(),
                 ..ChainHandles::default()
             },
             mempool: MempoolHandles {

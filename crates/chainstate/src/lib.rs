@@ -785,14 +785,14 @@ impl Chainstate {
         self.admission.closed.load(Ordering::Acquire)
     }
 
-    /// Shares the admission-closed flag with the other read surfaces (RPC
-    /// and P2P), so all three answer from one owner.
+    /// Returns a read-only view of the admission flag shared by RPC and P2P.
     ///
     /// PRE: none.
-    /// POST: returns the same flag [`Self::is_closed_for_recovery`] reads.
+    /// POST: the handle reports the same value as [`Self::is_closed_for_recovery`].
+    /// INVARIANT: consumers cannot write the flag or reopen admission.
     #[must_use]
-    pub fn closed_for_recovery_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.admission.closed)
+    pub fn closed_for_recovery_flag(&self) -> bitcoin_rs_chain::RecoveryClosedFlag {
+        bitcoin_rs_chain::RecoveryClosedFlag::new(Arc::clone(&self.admission.closed))
     }
 
     /// Permanently closes mutation admission and waits for in-flight mutations.

@@ -271,10 +271,9 @@ pub struct ChainHandles {
     pub chain_control: Option<Arc<dyn ChainControl>>,
     /// Rollback-evidence warning source for `getblockchaininfo`.
     pub rollback_warnings: Option<Arc<dyn RollbackWarningSource>>,
-    /// Chain-mutation admission closed: the same flag
-    /// `Chainstate::is_closed_for_recovery` reads. Kept separate from
-    /// [`Self::ibd`] by that fact's invariant.
-    pub closed_for_recovery: Arc<core::sync::atomic::AtomicBool>,
+    /// Read-only view of chain-mutation admission; the chainstate owner keeps
+    /// the write handle. This fact is separate from [`Self::ibd`].
+    pub closed_for_recovery: bitcoin_rs_chain::RecoveryClosedFlag,
 }
 
 /// Borrowed provisional chain facts used by both RPC and P2P admission.
@@ -448,8 +447,9 @@ pub struct Context {
     server_bound_at: Mutex<Option<Instant>>,
     /// Limits concurrent full-block REST response materializations.
     rest_render_budget: Arc<RestRenderBudget>,
-    /// Chain-mutation admission closed; see [`ChainHandles::closed_for_recovery`].
-    pub closed_for_recovery: Arc<core::sync::atomic::AtomicBool>,
+    /// Read-only chain-mutation admission view; see
+    /// [`ChainHandles::closed_for_recovery`].
+    pub closed_for_recovery: bitcoin_rs_chain::RecoveryClosedFlag,
 }
 
 impl fmt::Debug for Context {
@@ -490,7 +490,7 @@ impl Default for ChainHandles {
             prune_service: None,
             chain_control: None,
             rollback_warnings: None,
-            closed_for_recovery: Arc::new(core::sync::atomic::AtomicBool::new(false)),
+            closed_for_recovery: bitcoin_rs_chain::RecoveryClosedFlag::open(),
         }
     }
 }
@@ -592,7 +592,7 @@ impl Context {
             zmq_publisher,
             debug_log_path,
         } = handles;
-        let closed_for_recovery = Arc::clone(&chain.closed_for_recovery);
+        let closed_for_recovery = chain.closed_for_recovery.clone();
 
         Self {
             chain,

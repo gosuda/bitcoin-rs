@@ -1690,6 +1690,7 @@ fn applied_tip_pair(state: &NodeState) -> Result<(Hash256, u32), Box<dyn Error>>
 
 fn invalidation_handler(state: &NodeState) -> Handler {
     let chainstate = state.chainstate();
+    let closed_for_recovery = chainstate.closed_for_recovery_flag();
     let ibd = Arc::new(bitcoin_rs_chain::InitialBlockDownload::new(
         chainstate.applied_tip_reader(),
         bitcoin_rs_chain::BlockTreeReader::new(chainstate.block_tree_handle()),
@@ -1711,6 +1712,7 @@ fn invalidation_handler(state: &NodeState) -> Handler {
                 handles: chainstate,
                 followers: state.chain_followers(),
             })),
+            closed_for_recovery,
             ..ChainHandles::default()
         },
         mempool: MempoolHandles {

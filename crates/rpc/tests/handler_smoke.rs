@@ -225,12 +225,15 @@ fn getblockhash_zero_returns_mainnet_genesis_on_fresh_context()
 #[test]
 fn getblockchaininfo_reports_the_closed_for_recovery_fact() -> Result<(), Box<dyn std::error::Error>>
 {
-    let ctx = Arc::new(Context::new());
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let mut context = Context::new();
+    context.closed_for_recovery =
+        bitcoin_rs_chain::RecoveryClosedFlag::new(Arc::clone(&closed_flag));
+    let ctx = Arc::new(context);
     let handler = Handler::new(Arc::clone(&ctx));
     let open = handler.dispatch("getblockchaininfo", &json!([]))?;
     assert_eq!(open["is_closed_for_recovery"], json!(false));
-    ctx.closed_for_recovery
-        .store(true, core::sync::atomic::Ordering::Release);
+    closed_flag.store(true, Ordering::Release);
     let closed = handler.dispatch("getblockchaininfo", &json!([]))?;
     assert_eq!(closed["is_closed_for_recovery"], json!(true));
     Ok(())
