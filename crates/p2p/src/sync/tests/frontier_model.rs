@@ -667,8 +667,23 @@ fn header_request_deadline_is_evaluated_on_the_injected_clock()
     );
     drop(scheduler);
 
-    // The deadline itself retires the request and charges its owner.
     let at_deadline = t0 + super::super::HEADER_REQUEST_TIMEOUT;
+    let one_nanosecond_short = at_deadline - std::time::Duration::from_nanos(1);
+    sync.tick_at(one_nanosecond_short);
+    let scheduler = sync.scheduler.lock();
+    assert!(
+        scheduler
+            .header_request
+            .is_some_and(|request| request.source == source),
+        "one nanosecond before expiry the request still owns the gate"
+    );
+    assert!(
+        scheduler.header_penalties.is_empty(),
+        "one nanosecond before expiry the owner is not penalised"
+    );
+    drop(scheduler);
+
+    // The deadline itself retires the request and charges its owner.
     sync.tick_at(at_deadline);
     let scheduler = sync.scheduler.lock();
     assert!(
