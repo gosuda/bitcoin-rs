@@ -204,6 +204,7 @@ impl ApplyAdmission {
     }
 }
 
+
 /// Admission plus the chain-transition lock.
 ///
 /// Field order releases the transition lock before the admission permit.
@@ -790,7 +791,6 @@ impl Chainstate {
     /// PRE: none.
     /// POST: the handle reports the same value as [`Self::is_closed_for_recovery`].
     /// INVARIANT: consumers cannot write the flag or reopen admission.
-    #[must_use]
     pub fn closed_for_recovery_flag(&self) -> bitcoin_rs_chain::RecoveryClosedFlag {
         bitcoin_rs_chain::RecoveryClosedFlag::new(Arc::clone(&self.admission.closed))
     }
