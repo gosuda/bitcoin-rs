@@ -1,9 +1,10 @@
 //! Bitcoin Core wire-contract compatibility tests.
 //!
-//! Every dispatched response covered by a `corepc_types` structured type must
-//! deserialize into that exact upstream type under the crate's strict
-//! `serde-deny-unknown-fields` feature. Hardcoded key-set equality is gone:
-//! the versioned type is the schema.
+//! Every dispatched response covered by a `corepc_types` structured type is
+//! decoded against that exact upstream type under the crate's strict
+//! `serde-deny-unknown-fields` feature. `getblockchaininfo` removes only the
+//! declared local `is_closed_for_recovery` extension before decoding; no
+//! allowlist removes arbitrary keys.
 //!
 //! Schema-proof surface named by `docs/policies/source-compatibility.md`
 //! §5.2 (RPC methods match current Bitcoin Core schemas; clean cutover, no
