@@ -226,6 +226,12 @@ impl OutboundDial {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActiveOutbound {
+    role: crate::peer_info::PeerRole,
+    manual: bool,
+}
+
 /// The sole runtime owner of P2P control state and workers.
 pub struct P2pService {
     config: P2pServiceConfig,
@@ -400,7 +406,7 @@ impl P2pService {
         thread::Builder::new()
             .name("bitcoin-rs-p2p-outbound-drain".to_owned())
             .spawn(move || {
-                let mut active: HashMap<SocketAddr, crate::peer_info::PeerRole> = HashMap::new();
+                let mut active: HashMap<SocketAddr, ActiveOutbound> = HashMap::new();
                 let mut handles = Vec::new();
                 let mut next_extra_peer_check = Instant::now() + EXTRA_PEER_CHECK_INTERVAL;
                 while !shutdown.load(Ordering::Acquire)
@@ -450,8 +456,8 @@ impl P2pService {
                         );
                         continue;
                     }
-                    let role = dial_outbound_role(
-                        &dial,
+                    let role = role_for_outbound_dial(
+                        dial,
                         &peer_table,
                         &active,
                         full_relay_slots,
@@ -467,7 +473,13 @@ impl P2pService {
                     } else {
                         crate::listener::spawn_outbound_connection(dial.addr, shared.clone(), role)
                     };
-                    active.insert(dial.addr, role);
+                    active.insert(
+                        dial.addr,
+                        ActiveOutbound {
+                            role,
+                            manual: dial.manual,
+                        },
+                    );
                     handles.push((dial.addr, handle));
                 }
                 for (_, handle) in handles {
@@ -768,7 +780,7 @@ pub fn apply_network_active(flag: &AtomicBool, table: &crate::PeerTable, active:
 }
 
 fn reap_finished_outbound_connections(
-    active: &mut HashMap<SocketAddr, crate::peer_info::PeerRole>,
+    active: &mut HashMap<SocketAddr, ActiveOutbound>,
     handles: &mut Vec<(SocketAddr, JoinHandle<Result<(), crate::PeerError>>)>,
 ) {
     let mut index = 0;
@@ -854,60 +866,27 @@ fn live_outbound_count(peer_table: &crate::PeerTable) -> usize {
         .count()
 }
 
-/// Chooses the role of one dial, pinned or automatic.
+/// Chooses the role for the next automatic outbound dial.
 ///
-/// PRE: `dial` is a dequeued outbound request; the remaining arguments are
-///   the automatic chooser's, over the same table and pending set.
-/// POST: a pinned dial is answered with full relay whatever the classes
-///   hold; an automatic one is answered by [`next_outbound_role`].
-/// INVARIANT: an operator pin (`--connect`/`addnode`) asks for full relay
-///   because Core's `ConnectionType::MANUAL` peers relay transactions.
-///   Feeding the pin through the slot chooser could hand it
-///   `BlockRelayOnly`, which advertises `relay = false` and ends the
-///   connection on the first transaction the operator's peer sends; the
-///   chooser only orders the dials the scheduler started itself.
-fn dial_outbound_role(
-    dial: &OutboundDial,
-    peer_table: &crate::PeerTable,
-    pending: &HashMap<SocketAddr, crate::peer_info::PeerRole>,
-    full_relay_slots: usize,
-    block_relay_slots: usize,
-    extra_full_relay: bool,
-) -> crate::peer_info::PeerRole {
-    if dial.manual {
-        return crate::peer_info::PeerRole::FullRelay;
-    }
-    next_outbound_role(
-        peer_table,
-        pending,
-        full_relay_slots,
-        block_relay_slots,
-        extra_full_relay,
-    )
-}
-
-/// Chooses the relay role of the next outbound connection.
-///
-/// PRE: `peer_table` holds the live connections of the current epoch,
-///   `pending` holds every dial the caller has started whose thread is still
-///   running — connected ones included — keyed by address with the role each
-///   was dialed as, and `extra_full_relay` reports the scheduler's allowance.
-/// POST: return `BlockRelayOnly` only while the block-relay population is
-///   below its slots, which happens once the full-relay slots are filled.
-/// INVARIANT: a connection counts once, in its own class: the table's
-///   registered leases plus the dials that have not registered yet, both read
-///   from one `sessions` snapshot so a dial that registers mid-census is
-///   counted exactly once. A dial therefore holds its class from the moment
-///   it starts, so a burst of queued addresses fills both classes rather than
-///   every slot of the first one. Full-relay slots fill first, then
-///   block-relay slots, as Core orders its dial priorities
-///   (`net.cpp:2780-2799`). A stale tip raises the full-relay target by one,
-///   which is Core's `GetTryNewOutboundPeer` (`net.cpp:2471-2480`). When both
-///   classes are satisfied the dial is served as full relay. A pinned dial is
-///   assigned full relay by the caller and never reaches this chooser.
+/// PRE: `peer_table` holds the live connections of the current epoch;
+///   `pending` holds dial threads still running, including connected ones,
+///   with each dial's role and manual flag; `extra_full_relay` reports the
+///   scheduler's allowance.
+/// POST: return `BlockRelayOnly` only while automatic block-relay slots have
+///   room, after the automatic full-relay slots fill.
+/// INVARIANT: each automatic connection counts once in its class: a registered
+///   lease from one `sessions` snapshot, or an unregistered automatic dial in
+///   `pending`. Manual dials, inbound connections, and cancelled leases hold
+///   no automatic slot. An automatic dial holds its class from the moment it
+///   starts, so queued addresses fill both classes rather than every slot of
+///   the first one. Full-relay slots fill first, then block-relay slots, as
+///   Core orders its dial priorities (`net.cpp:2780-2799`). A stale tip raises
+///   the full-relay target by one, as Core's `GetTryNewOutboundPeer`
+///   (`net.cpp:2471-2480`) does. Pinned dials take the full-relay path in
+///   `role_for_outbound_dial` without reaching this chooser.
 fn next_outbound_role(
     peer_table: &crate::PeerTable,
-    pending: &HashMap<SocketAddr, crate::peer_info::PeerRole>,
+    pending: &HashMap<SocketAddr, ActiveOutbound>,
     full_relay_slots: usize,
     block_relay_slots: usize,
     extra_full_relay: bool,
@@ -921,7 +900,11 @@ fn next_outbound_role(
     let sessions = peer_table.sessions();
     let census: Vec<&crate::PeerSession> = sessions
         .iter()
-        .filter(|session| !session.lease.is_inbound() && !session.lease.is_cancelled())
+        .filter(|session| {
+            !session.lease.is_inbound()
+                && !session.lease.is_cancelled()
+                && !session.lease.is_manual()
+        })
         .collect();
     let connected_full = census
         .iter()
@@ -936,8 +919,10 @@ fn next_outbound_role(
     let in_flight = |want: PeerRole| {
         pending
             .iter()
-            .filter(|(addr, role)| {
-                **role == want && !census.iter().any(|session| session.addr == **addr)
+            .filter(|(addr, dial)| {
+                !dial.manual
+                    && dial.role == want
+                    && !census.iter().any(|session| session.addr == **addr)
             })
             .count()
     };
@@ -949,6 +934,27 @@ fn next_outbound_role(
         PeerRole::BlockRelayOnly
     } else {
         PeerRole::FullRelay
+    }
+}
+
+fn role_for_outbound_dial(
+    dial: OutboundDial,
+    peer_table: &crate::PeerTable,
+    pending: &HashMap<SocketAddr, ActiveOutbound>,
+    full_relay_slots: usize,
+    block_relay_slots: usize,
+    extra_full_relay: bool,
+) -> crate::peer_info::PeerRole {
+    if dial.manual {
+        crate::peer_info::PeerRole::FullRelay
+    } else {
+        next_outbound_role(
+            peer_table,
+            pending,
+            full_relay_slots,
+            block_relay_slots,
+            extra_full_relay,
+        )
     }
 }
 
@@ -1320,8 +1326,35 @@ mod tests {
         );
     }
 
-    /// The dialer fills full-relay slots before block-relay slots, and serves
-    /// an explicit request as full relay once both classes are full.
+    /// The outbound population is the sum of two slot counts: there is no
+    /// separate active limit or peer target to keep in step.
+    #[test]
+    fn outbound_slots_split_and_derive_the_active_limit() {
+        let config = P2pServiceConfig::default();
+        assert_eq!(
+            config.outbound_full_relay_slots, 8,
+            "Core's MAX_OUTBOUND_FULL_RELAY_CONNECTIONS"
+        );
+        assert_eq!(
+            config.outbound_block_relay_slots, 2,
+            "Core's MAX_BLOCK_RELAY_ONLY_CONNECTIONS"
+        );
+        assert_eq!(config.total_outbound_active_limit(), 10);
+        assert_eq!(
+            config.outbound_queue_limit, config.outbound_full_relay_slots,
+            "the dial queue is sized to the full-relay count"
+        );
+
+        let narrowed = P2pServiceConfig {
+            outbound_full_relay_slots: 1,
+            outbound_block_relay_slots: 0,
+            ..P2pServiceConfig::default()
+        };
+        assert_eq!(narrowed.total_outbound_active_limit(), 1);
+    }
+
+    /// Automatic dials fill full-relay slots before block-relay slots; manual
+    /// dials remain full-relay regardless of automatic slot occupancy.
     #[test]
     fn next_outbound_role_fills_full_relay_slots_first() {
         use crate::connection::PeerLease;
@@ -1344,14 +1377,14 @@ mod tests {
                 next_outbound_role(&table, &HashMap::new(), 1, 1, false),
                 crate::peer_info::PeerRole::BlockRelayOnly
             ),
-            "the full-relay slot is held, so the next dial is block-relay"
+            "the full-relay slot is held, so the next automatic dial is block-relay"
         );
         assert!(
             matches!(
                 next_outbound_role(&table, &HashMap::new(), 1, 1, true),
                 crate::peer_info::PeerRole::FullRelay
             ),
-            "a stale tip raises the full-relay target by one"
+            "a stale tip raises the automatic full-relay target by one"
         );
 
         let (block_tx, _block_rx) = crossbeam_channel::unbounded();
@@ -1364,22 +1397,38 @@ mod tests {
                 next_outbound_role(&table, &HashMap::new(), 1, 1, false),
                 crate::peer_info::PeerRole::FullRelay
             ),
-            "with both classes full, a requested dial stays full relay"
+            "with both automatic classes full, another automatic dial stays full relay"
+        );
+        assert!(
+            matches!(
+                role_for_outbound_dial(
+                    OutboundDial::pinned(SocketAddr::from(([127, 0, 0, 1], 3))),
+                    &table,
+                    &HashMap::new(),
+                    1,
+                    1,
+                    false,
+                ),
+                crate::peer_info::PeerRole::FullRelay
+            ),
+            "a manual dial stays full relay when automatic full-relay slots are full"
         );
     }
 
-    /// A dial that has not registered yet still counts against its class, so a
-    /// burst of queued addresses fills the block-relay slots instead of
-    /// stacking every connection in the first class.
+    /// An unregistered automatic dial still holds its class; a manual dial
+    /// does not take an automatic slot while its thread is pending.
     #[test]
-    fn in_flight_dials_hold_their_class() {
+    fn in_flight_dials_hold_only_automatic_classes() {
         use crate::peer_info::PeerRole;
         let table = crate::PeerTable::new();
-        let mut pending: HashMap<SocketAddr, PeerRole> = HashMap::new();
+        let mut pending: HashMap<SocketAddr, ActiveOutbound> = HashMap::new();
         for port in 1..=8_u16 {
             pending.insert(
                 SocketAddr::from(([127, 0, 0, 1], port)),
-                PeerRole::FullRelay,
+                ActiveOutbound {
+                    role: PeerRole::FullRelay,
+                    manual: false,
+                },
             );
         }
         assert!(
@@ -1387,12 +1436,15 @@ mod tests {
                 next_outbound_role(&table, &pending, 8, 2, false),
                 PeerRole::BlockRelayOnly
             ),
-            "eight unregistered full-relay dials already fill the full-relay slots"
+            "eight automatic full-relay dials fill the full-relay slots"
         );
         for port in 9..=10_u16 {
             pending.insert(
                 SocketAddr::from(([127, 0, 0, 1], port)),
-                PeerRole::BlockRelayOnly,
+                ActiveOutbound {
+                    role: PeerRole::BlockRelayOnly,
+                    manual: false,
+                },
             );
         }
         assert!(
@@ -1400,24 +1452,45 @@ mod tests {
                 next_outbound_role(&table, &pending, 8, 2, false),
                 PeerRole::FullRelay
             ),
-            "with both classes dialled full, a requested dial stays full relay"
+            "with both automatic classes dialled full, a requested dial stays full relay"
+        );
+
+        pending.clear();
+        pending.insert(
+            SocketAddr::from(([127, 0, 0, 1], 11)),
+            ActiveOutbound {
+                role: PeerRole::FullRelay,
+                manual: true,
+            },
+        );
+        assert!(
+            matches!(
+                next_outbound_role(&table, &pending, 1, 1, false),
+                PeerRole::FullRelay
+            ),
+            "a pending manual dial does not occupy an automatic full-relay slot"
         );
     }
 
-    /// A live connection that is still on the caller's dial list counts once:
-    /// five connected full-relay peers hold five of eight slots, not ten, so
-    /// the next dial is still full relay rather than an early block-relay.
+    /// A live automatic connection that is still on the caller's dial list
+    /// counts once.
     #[test]
     fn a_registered_dial_counts_once() {
         use crate::connection::PeerLease;
         use crate::peer_info::PeerRole;
         let table = crate::PeerTable::new();
-        let mut pending: HashMap<SocketAddr, PeerRole> = HashMap::new();
+        let mut pending: HashMap<SocketAddr, ActiveOutbound> = HashMap::new();
         for port in 1..=5_u16 {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let (tx, _rx) = crossbeam_channel::unbounded();
             table.register(addr, PeerLease::new(tx));
-            pending.insert(addr, PeerRole::FullRelay);
+            pending.insert(
+                addr,
+                ActiveOutbound {
+                    role: PeerRole::FullRelay,
+                    manual: false,
+                },
+            );
         }
         assert!(
             matches!(
@@ -1523,8 +1596,8 @@ mod tests {
         );
         assert!(
             matches!(
-                dial_outbound_role(
-                    &OutboundDial::pinned(SocketAddr::from(([127, 0, 0, 1], 2))),
+                role_for_outbound_dial(
+                    OutboundDial::pinned(SocketAddr::from(([127, 0, 0, 1], 2))),
                     &table,
                     &HashMap::new(),
                     1,
