@@ -110,14 +110,12 @@ impl Default for P2pServiceConfig {
 }
 
 impl P2pServiceConfig {
-    /// Total outbound connection slots.
+    /// Automatic outbound connection slots.
     ///
     /// PRE: none.
-    /// POST: returns the sum of the full-relay and block-relay slot counts,
-    ///   which is both the live-outbound target and the ceiling on
-    ///   simultaneous outbound attempts.
-    /// INVARIANT: no separate active limit or peer target exists; the two
-    ///   slot counts are the only outbound population knobs.
+    /// POST: returns the sum of full-relay and block-relay slots, which bounds
+    ///   the live automatic-outbound target and simultaneous automatic attempts.
+    /// INVARIANT: manual peers do not consume these slots.
     #[must_use]
     pub fn total_outbound_active_limit(&self) -> usize {
         self.outbound_full_relay_slots
@@ -402,7 +400,7 @@ impl P2pService {
         let shutdown = Arc::clone(&self.worker_shutdown);
         let full_relay_slots = self.config.outbound_full_relay_slots;
         let block_relay_slots = self.config.outbound_block_relay_slots;
-        let active_limit = self.config.total_outbound_active_limit();
+        let automatic_active_limit = self.config.total_outbound_active_limit();
         thread::Builder::new()
             .name("bitcoin-rs-p2p-outbound-drain".to_owned())
             .spawn(move || {
@@ -431,11 +429,15 @@ impl P2pService {
                         .block_sync
                         .as_ref()
                         .is_some_and(|sync| sync.allow_extra_full_relay_dial());
-                    // A stale tip raises the total cap by one, so the extra
-                    // full-relay peer can form beside a full slot set: Core
+                    // A stale tip raises the automatic cap by one, so the extra
+                    // full-relay peer can form beside a full slot set. Core
                     // opens it on top of both populations
                     // (`net.cpp:2786-2806`).
-                    if active.len() >= active_limit + usize::from(extra_dial) {
+                    if !has_automatic_outbound_capacity(
+                        &active,
+                        automatic_active_limit,
+                        extra_dial,
+                    ) {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -801,6 +803,20 @@ fn reap_finished_outbound_connections(
     }
 }
 
+/// Returns whether another automatic outbound attempt fits the slot ceiling.
+///
+/// PRE: `active` contains every started outbound dial, including connected peers.
+/// POST: returns whether automatic dials occupy fewer than the slots plus any
+///   temporary extra slot.
+/// INVARIANT: manual dials do not consume automatic outbound capacity.
+fn has_automatic_outbound_capacity(
+    active: &HashMap<SocketAddr, ActiveOutbound>,
+    active_limit: usize,
+    extra_dial: bool,
+) -> bool {
+    active.values().filter(|dial| !dial.manual).count() < active_limit + usize::from(extra_dial)
+}
+
 fn wait_for_shutdown(shutdown: &AtomicBool, delay: Duration) -> bool {
     let deadline = Instant::now() + delay;
     while !shutdown.load(Ordering::Acquire) {
@@ -854,15 +870,20 @@ fn run_fixed_peer_bootstrap(
     }
 }
 
-/// Live outbound sessions exclude cancelled leases: disabling and
-/// re-enabling the network cancels leases without removing their entries,
-/// so an unfiltered count would hide the refill deficit from DNS
-/// maintenance.
+/// Counts live automatic outbound sessions for DNS maintenance.
+///
+/// PRE: `peer_table` holds the current connection leases.
+/// POST: returns the uncancelled, non-manual outbound session count.
+/// INVARIANT: manual and cancelled leases do not satisfy the automatic target.
 fn live_outbound_count(peer_table: &crate::PeerTable) -> usize {
     peer_table
         .sessions()
         .iter()
-        .filter(|session| !session.lease.is_inbound() && !session.lease.is_cancelled())
+        .filter(|session| {
+            !session.lease.is_inbound()
+                && !session.lease.is_cancelled()
+                && !session.lease.is_manual()
+        })
         .count()
 }
 
@@ -1268,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn live_outbound_count_skips_cancelled_lease_so_dns_deficit_refills() {
+    fn live_outbound_count_counts_only_automatic_sessions() {
         // Resolve to the same address as the cancelled lease below.
         const REPLACEMENT_PORT: u16 = 8333;
 
@@ -1288,12 +1309,22 @@ mod tests {
         let lease = crate::PeerLease::new(tx);
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333));
         table.register(addr, lease.clone());
-        assert_eq!(live_outbound_count(&table), 1);
+        let (manual_tx, _manual_rx) = crossbeam_channel::unbounded();
+        let manual_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8334));
+        table.register(
+            manual_addr,
+            crate::PeerLease::new_manual(manual_tx, crate::peer_info::PeerRole::FullRelay),
+        );
+        assert_eq!(
+            live_outbound_count(&table),
+            1,
+            "a live manual peer does not satisfy the automatic DNS target"
+        );
 
         // A disable cancels the lease and keeps its table entry; the
         // cancelled connection must stop counting as live.
         lease.cancel();
-        assert_eq!(table.sessions().len(), 1, "cancel keeps the entry");
+        assert_eq!(table.sessions().len(), 2, "cancel keeps both entries");
         assert_eq!(live_outbound_count(&table), 0);
 
         // The retained cancelled address itself is now eligible for a new
@@ -1407,10 +1438,9 @@ mod tests {
         );
     }
 
-    /// An unregistered automatic dial still holds its class; a manual dial
-    /// does not take an automatic slot while its thread is pending.
+    /// Automatic attempts hold slots; manual attempts do not.
     #[test]
-    fn in_flight_dials_hold_only_automatic_classes() {
+    fn manual_in_flight_dials_do_not_consume_automatic_slots() {
         use crate::peer_info::PeerRole;
         let table = crate::PeerTable::new();
         let mut pending: HashMap<SocketAddr, ActiveOutbound> = HashMap::new();
@@ -1461,6 +1491,21 @@ mod tests {
                 PeerRole::FullRelay
             ),
             "a pending manual dial does not occupy an automatic full-relay slot"
+        );
+        assert!(
+            has_automatic_outbound_capacity(&pending, 1, false),
+            "a pending manual attempt leaves the automatic connection slot open"
+        );
+        pending.insert(
+            SocketAddr::from(([127, 0, 0, 1], 12)),
+            ActiveOutbound {
+                role: PeerRole::FullRelay,
+                manual: false,
+            },
+        );
+        assert!(
+            !has_automatic_outbound_capacity(&pending, 1, false),
+            "one pending automatic attempt fills a one-slot limit"
         );
     }
 
