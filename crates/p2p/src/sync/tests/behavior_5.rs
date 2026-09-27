@@ -538,8 +538,8 @@ fn known_full_header_batch_continues_from_last_header() -> Result<(), Box<dyn st
     let batch = chained_headers(genesis.compute_hash(), 1, page)?;
     let last = batch[page - 1].compute_hash();
     let source = current_source(&peers, addr);
-    // Two deliveries admit every header of the page, so the third takes the
-    // known-batch branch, which skips the transition lock entirely.
+    // The first delivery admits every header. Later deliveries take the
+    // known-batch branch and must continue from the same page tip.
     for round in 0..3 {
         deliver_headers(&inbound_headers_tx, batch.clone(), source)?;
         sync.tick();
