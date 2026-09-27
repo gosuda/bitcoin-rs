@@ -1134,11 +1134,8 @@ mod tests {
     fn failed_blocktxn_completion_releases_retained_byte_budget() {
         let mut first_prefill = test_tx(1);
         first_prefill.outputs[0].script_pubkey = vec![1; 4_300_000].into();
-        let (first_block, first_cmpct) = sample_cmpct(
-            vec![first_prefill, test_tx(2)],
-            COMPACT_BLOCK_VERSION,
-            0x78,
-        );
+        let (first_block, first_cmpct) =
+            sample_cmpct(vec![first_prefill, test_tx(2)], COMPACT_BLOCK_VERSION, 0x78);
         let hints = SetHints { txs: vec![] };
         let mut reconstruction = Reconstruction::new();
 
