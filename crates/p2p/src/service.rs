@@ -110,12 +110,13 @@ impl Default for P2pServiceConfig {
 }
 
 impl P2pServiceConfig {
-    /// Automatic outbound connection slots.
+    /// Outbound slot limit and automatic DNS target.
     ///
     /// PRE: none.
-    /// POST: returns the sum of full-relay and block-relay slots, which bounds
-    ///   the live automatic-outbound target and simultaneous automatic attempts.
-    /// INVARIANT: manual peers do not consume these slots.
+    /// POST: returns the full-relay and block-relay slot total; DNS uses it as
+    ///   the automatic target, and the worker uses it as the base attempt cap.
+    /// INVARIANT: manual peers do not satisfy the automatic target but remain
+    ///   subject to the total attempt cap.
     #[must_use]
     pub fn total_outbound_active_limit(&self) -> usize {
         self.outbound_full_relay_slots
@@ -400,7 +401,7 @@ impl P2pService {
         let shutdown = Arc::clone(&self.worker_shutdown);
         let full_relay_slots = self.config.outbound_full_relay_slots;
         let block_relay_slots = self.config.outbound_block_relay_slots;
-        let automatic_active_limit = self.config.total_outbound_active_limit();
+        let active_limit = self.config.total_outbound_active_limit();
         thread::Builder::new()
             .name("bitcoin-rs-p2p-outbound-drain".to_owned())
             .spawn(move || {
@@ -429,12 +430,11 @@ impl P2pService {
                         .block_sync
                         .as_ref()
                         .is_some_and(|sync| sync.allow_extra_full_relay_dial());
-                    // A stale tip raises the automatic cap by one, so the extra
-                    // full-relay peer can form beside a full slot set. Core
-                    // opens it on top of both populations
+                    // A stale tip raises the total concurrent-attempt cap by
+                    // one, so the extra full-relay peer can form beside the
+                    // normal slots. Core opens it on top of both populations
                     // (`net.cpp:2786-2806`).
-                    if !has_automatic_outbound_capacity(&active, automatic_active_limit, extra_dial)
-                    {
+                    if active.len() >= active_limit + usize::from(extra_dial) {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -798,20 +798,6 @@ fn reap_finished_outbound_connections(
             Err(_) => tracing::warn!(addr = %addr, "p2p outbound connection panicked"),
         }
     }
-}
-
-/// Returns whether another automatic outbound attempt fits the slot ceiling.
-///
-/// PRE: `active` contains every started outbound dial, including connected peers.
-/// POST: returns whether automatic dials occupy fewer than the slots plus any
-///   temporary extra slot.
-/// INVARIANT: manual dials do not consume automatic outbound capacity.
-fn has_automatic_outbound_capacity(
-    active: &HashMap<SocketAddr, ActiveOutbound>,
-    active_limit: usize,
-    extra_dial: bool,
-) -> bool {
-    active.values().filter(|dial| !dial.manual).count() < active_limit + usize::from(extra_dial)
 }
 
 fn wait_for_shutdown(shutdown: &AtomicBool, delay: Duration) -> bool {
@@ -1346,8 +1332,8 @@ mod tests {
         assert_eq!(outbound_rx.try_recv().ok(), Some(OutboundDial::auto(addr)),);
     }
 
-    /// The outbound population is the sum of two slot counts: there is no
-    /// separate active limit or peer target to keep in step.
+    /// The slot total supplies the automatic target and base attempt cap.
+    /// No independent knob needs to stay in sync.
     #[test]
     fn outbound_slots_split_and_derive_the_active_limit() {
         let config = P2pServiceConfig::default();
@@ -1435,7 +1421,7 @@ mod tests {
         );
     }
 
-    /// Automatic attempts hold slots; manual attempts do not.
+    /// Manual dials stay full relay and do not occupy automatic role slots.
     #[test]
     fn manual_in_flight_dials_do_not_consume_automatic_slots() {
         use crate::peer_info::PeerRole;
@@ -1488,21 +1474,6 @@ mod tests {
                 PeerRole::FullRelay
             ),
             "a pending manual dial does not occupy an automatic full-relay slot"
-        );
-        assert!(
-            has_automatic_outbound_capacity(&pending, 1, false),
-            "a pending manual attempt leaves the automatic connection slot open"
-        );
-        pending.insert(
-            SocketAddr::from(([127, 0, 0, 1], 12)),
-            ActiveOutbound {
-                role: PeerRole::FullRelay,
-                manual: false,
-            },
-        );
-        assert!(
-            !has_automatic_outbound_capacity(&pending, 1, false),
-            "one pending automatic attempt fills a one-slot limit"
         );
     }
 
