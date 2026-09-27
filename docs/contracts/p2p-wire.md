@@ -421,3 +421,10 @@ tests `permanent_consensus_body_disconnects_delivering_source` and
   node answers `getheaders` with the empty response
   (`ActiveChainQuery::headers_after`, `net_processing.cpp:3010-3018`), so a
   syncing node does not spread its low-work branch.
+
+Proof: `crates/p2p/src/sync/tests/headers_presync.rs` covers the presync and
+redownload phases, continuity, proof-of-work and difficulty faults, the
+salted-commitment divergence, floor-crossing direct admission, refused
+anchors, terminal low-work demotion, body-carried single-header routing, and
+state removal between batches. `crates/p2p/benches/headers_presync.rs`
+benchmarks the presync and `getheaders` serving lanes.
