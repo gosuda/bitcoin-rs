@@ -798,7 +798,9 @@ impl BlockSync {
     ) -> bool {
         match self.send_chain_sync_probe(frontier, source, now) {
             GetheadersOutcome::Sent | GetheadersOutcome::Suppressed => true,
-            GetheadersOutcome::FrontierOwned | GetheadersOutcome::Failed => false,
+            GetheadersOutcome::HeaderRequestPending
+            | GetheadersOutcome::FrontierOwned
+            | GetheadersOutcome::Failed => false,
         }
     }
 }

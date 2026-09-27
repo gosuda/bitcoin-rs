@@ -325,11 +325,15 @@ pub(super) struct PendingHeaderRequest {
 /// Whether `send_getheaders` reached the wire this tick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GetheadersOutcome {
-    /// The request was sent and registered.
+    /// The request reached the connection. Tracked sends also register it in the
+    /// singleton `header_request` slot.
     Sent,
     /// An identical request is already pending on that connection; nothing
     /// was sent.
     Suppressed,
+    /// Nothing was sent because another live request owns the singleton
+    /// `header_request` slot.
+    HeaderRequestPending,
     /// Nothing was sent because the frontier body is already owned: the
     /// capability question the probe exists to answer is resolved, and no
     /// request is outstanding on this connection.
@@ -569,7 +573,7 @@ impl BlockSync {
                 GetheadersOutcome::Suppressed | GetheadersOutcome::FrontierOwned => {
                     self.request_headers_from_best_peer(&frontier, None, now);
                 }
-                GetheadersOutcome::Sent => {}
+                GetheadersOutcome::HeaderRequestPending | GetheadersOutcome::Sent => {}
             },
             HeaderAction::Extend => {
                 self.request_headers_from_best_peer(&frontier, None, now);

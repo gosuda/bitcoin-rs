@@ -854,14 +854,25 @@ impl BlockSync {
             return GetheadersOutcome::Failed;
         }
         // The plan's Probe decision was taken at observation time; a body
-        // request scheduled since may already own the frontier, in which
-        // case capability discovery has nothing left to resolve and nothing
-        // was sent to this connection.
-        let frontier_owned = frontier.chain.next_required.is_some_and(|required| {
+        // request scheduled since may already own the frontier, and a header
+        // request scheduled since may now own the singleton request slot.
+        let (pending_header_request, frontier_owned) = {
             let scheduler = self.scheduler.lock();
-            scheduler.window.contains_pending(&required.hash)
-                || scheduler.stager.contains(&required.hash)
+            (
+                scheduler.header_request,
+                frontier.chain.next_required.is_some_and(|required| {
+                    scheduler.window.contains_pending(&required.hash)
+                        || scheduler.stager.contains(&required.hash)
+                }),
+            )
+        };
+        let header_request_pending = pending_header_request.is_some_and(|request| {
+            now.saturating_duration_since(request.requested_at) < HEADER_REQUEST_TIMEOUT
+                && self.peer_table.is_current(request.source)
         });
+        if header_request_pending {
+            return GetheadersOutcome::HeaderRequestPending;
+        }
         if frontier_owned {
             return GetheadersOutcome::FrontierOwned;
         }
