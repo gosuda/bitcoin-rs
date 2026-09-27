@@ -1035,14 +1035,10 @@ fn newest_excess_full_relay(
                 && session.lease.role() == crate::peer_info::PeerRole::FullRelay
         })
         .collect();
-    let excess = sessions.len().saturating_sub(slots);
-    if excess == 0 {
+    if sessions.len() <= slots {
         return None;
     }
-    sessions
-        .iter()
-        .rev()
-        .take(excess)
+    sessions.iter().skip(slots).rev()
         .find(|session| {
             !session.lease.is_manual()
                 && now.saturating_duration_since(session.lease.connected_at())
@@ -1539,13 +1535,18 @@ mod tests {
             "two full-relay connections fill two slots, and neither a              block-relay nor an inbound connection counts as one"
         );
 
-        // The newest connection overall is too young to judge; the one retired
-        // is the newest that is old enough. A hand-pinned connection is newer
-        // still and aged, and Core's `EvictExtraOutboundPeers` never looks at
-        // it (`net_processing.cpp:5558-5604`).
+        // This young connection is the only excess candidate, so no in-slot
+        // connection may become its replacement victim.
         let (young_tx, _young_rx) = crossbeam_channel::unbounded();
         let young_lease = PeerLease::new(young_tx);
         table.register(addr(5), young_lease);
+        assert!(
+            newest_excess_full_relay(&table, 2, now, |_| false).is_none(),
+            "a young excess peer must not make an in-slot peer eligible"
+        );
+
+        // Once an aged excess peer is present, it is the newest eligible
+        // automatic connection.
         let (third_tx, _third_rx) = crossbeam_channel::unbounded();
         let mut third_lease = PeerLease::new(third_tx);
         third_lease.backdate_for_test(aged);
