@@ -24,8 +24,8 @@ pub struct MiningChainContext {
     /// Compact target the candidate's nBits must equal.
     pub bits: CompactTarget,
     /// Earliest timestamp the candidate may carry: previous-tip MTP + 1, or,
-    /// at a BIP94 adjustment boundary, the higher of that and the parent's
-    /// timestamp minus the timewarp allowance
+    /// at any difficulty-adjustment boundary, the higher of that and the
+    /// parent's timestamp minus the timewarp allowance
     /// ([`header_sync::minimum_candidate_time`]).
     pub min_time: u32,
     /// Median time past of the previous tip over the BIP113 window.
@@ -67,11 +67,10 @@ impl MiningChainContext {
                 id: previous_tip_id,
             })?;
         let mut min_time = prev_median_time_past.saturating_add(1);
-        // The chain owns the boundary predicate and its floor: the template
-        // reads the same [`header_sync::minimum_candidate_time`] that
-        // admission enforces (Core's `GetMinimumTime`,
-        // `src/node/miner.cpp:42-49`), so a locally built template cannot
-        // start under the floor that admission would reject.
+        // The chain owns the boundary predicate and its floor. Core's
+        // `GetMinimumTime` (`src/node/miner.cpp:42-49`) applies it at every
+        // adjustment boundary as mining policy, including where consensus
+        // does not enforce BIP94.
         if let Some(timewarp_floor) =
             header_sync::minimum_candidate_time(parent.header.time, height, network)
         {
@@ -190,8 +189,8 @@ mod tests {
     }
 
     #[test]
-    fn testnet4_bip94_min_time_uses_previous_time_floor() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn retarget_boundary_min_time_uses_parent_time_floor()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Heights 0..=2014 advance ten minutes each; height 2015 jumps far
         // ahead, so its time minus the timewarp allowance exceeds the
         // median time past of the last eleven blocks.
@@ -254,8 +253,8 @@ mod tests {
         assert!(floor > context.prev_median_time_past + 1);
         assert_eq!(context.min_time, floor);
 
-        // Off the boundary, and on a network that never enforces BIP94, the
-        // helper applies no floor and the context keeps the median one.
+        // Off the boundary, the helper applies no floor and the context keeps
+        // the median one.
         let inner = MiningChainContext::resolve(&tree, Network::Testnet4, before_tip, last.time)?;
         assert_eq!(
             header_sync::minimum_candidate_time(
