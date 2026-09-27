@@ -189,8 +189,8 @@ mod tests {
     }
 
     #[test]
-    fn retarget_boundary_min_time_uses_parent_time_floor()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn retarget_boundary_min_time_uses_parent_time_floor() -> Result<(), Box<dyn std::error::Error>>
+    {
         // Heights 0..=2014 advance ten minutes each; height 2015 jumps far
         // ahead, so its time minus the timewarp allowance exceeds the
         // median time past of the last eleven blocks.

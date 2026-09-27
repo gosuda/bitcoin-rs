@@ -138,9 +138,7 @@ fn fallback_request_peer(
         .filter(|candidate| allow_soft || !candidate.soft_blocked)
     {
         // First-wins on equal heights, matching the header-peer fold.
-        if preferred.is_none_or(|current| {
-            outranks(&current, &candidate.peer, penalties)
-        }) {
+        if preferred.is_none_or(|current| outranks(&current, &candidate.peer, penalties)) {
             preferred = Some(candidate.peer);
         }
     }
@@ -827,7 +825,6 @@ mod tests {
                 timestamp: 1,
                 minimum: 601,
             },
-
             ChainError::TimestampTooEarly {
                 hash,
                 timestamp: 1,

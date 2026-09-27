@@ -644,20 +644,10 @@ mod timestamp_tests {
             .lookup(tip.compute_hash().0)
             .ok_or_else(|| std::io::Error::other("test parent is missing"))?;
         let now = 1_000_000_u32;
-        let future = mine(
-            tip.compute_hash(),
-            11,
-            now + MAX_FUTURE_TIME_SECONDS + 1,
-        );
+        let future = mine(tip.compute_hash(), 11, now + MAX_FUTURE_TIME_SECONDS + 1);
 
         assert!(matches!(
-            validate_contextual_header(
-                &tree,
-                parent_id,
-                &future,
-                Network::Regtest,
-                Some(now),
-            ),
+            validate_contextual_header(&tree, parent_id, &future, Network::Regtest, Some(now),),
             Err(ChainError::TimestampTooFarAhead { .. })
         ));
         assert!(
@@ -904,10 +894,16 @@ mod contextual_header_tests {
             })
         );
         // Exactly `MAX_TIMEWARP` below the parent: still valid.
-        validate_contextual_header(&tree, parent_id, &candidate(tip_time - 600), network, Some(now))
-            .map_err(|error| {
-                format!("a timestamp exactly at the timewarp floor is legal: {error:?}")
-            })?;
+        validate_contextual_header(
+            &tree,
+            parent_id,
+            &candidate(tip_time - 600),
+            network,
+            Some(now),
+        )
+        .map_err(|error| {
+            format!("a timestamp exactly at the timewarp floor is legal: {error:?}")
+        })?;
 
         Ok(())
     }

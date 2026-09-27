@@ -175,7 +175,6 @@ pub(super) fn apply_block_admitted<'b>(
         _ => {}
     }
 
-
     let (prev_median_time_past, softfork_state) = if let Some(tip) = prior.as_deref() {
         let tree = handles.block_tree.read();
         let mtp = tree

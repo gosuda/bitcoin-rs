@@ -613,10 +613,7 @@ impl PeerTable {
     pub fn outbound_role_counts(&self) -> (usize, usize) {
         let mut counts = (0_usize, 0_usize);
         for entry in self.entries.read().values() {
-            if entry.lease.is_inbound()
-                || entry.lease.is_cancelled()
-                || entry.lease.is_manual()
-            {
+            if entry.lease.is_inbound() || entry.lease.is_cancelled() || entry.lease.is_manual() {
                 continue;
             }
             match entry.lease.role() {

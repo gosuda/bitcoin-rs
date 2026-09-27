@@ -433,11 +433,8 @@ impl P2pService {
                     // full-relay peer can form beside a full slot set. Core
                     // opens it on top of both populations
                     // (`net.cpp:2786-2806`).
-                    if !has_automatic_outbound_capacity(
-                        &active,
-                        automatic_active_limit,
-                        extra_dial,
-                    ) {
+                    if !has_automatic_outbound_capacity(&active, automatic_active_limit, extra_dial)
+                    {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -1059,7 +1056,10 @@ fn newest_excess_full_relay(
     if sessions.len() <= slots {
         return None;
     }
-    sessions.iter().skip(slots).rev()
+    sessions
+        .iter()
+        .skip(slots)
+        .rev()
         .find(|session| {
             !session.lease.is_manual()
                 && now.saturating_duration_since(session.lease.connected_at())
@@ -1343,10 +1343,7 @@ mod tests {
             DEFAULT_OUTBOUND_FULL_RELAY_SLOTS + DEFAULT_OUTBOUND_BLOCK_RELAY_SLOTS,
         );
         assert_eq!(queued, 1);
-        assert_eq!(
-            outbound_rx.try_recv().ok(),
-            Some(OutboundDial::auto(addr)),
-        );
+        assert_eq!(outbound_rx.try_recv().ok(), Some(OutboundDial::auto(addr)),);
     }
 
     /// The outbound population is the sum of two slot counts: there is no

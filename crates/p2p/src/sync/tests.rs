@@ -8,9 +8,7 @@ use std::time::Instant;
 use arc_swap::ArcSwapOption;
 // Wire seam: byte-array access on the retained bitcoin:: wire hash types.
 use bitcoin::hashes::Hash;
-use bitcoin_rs_chain::{
-    BlockTree, InitialBlockDownload, NodeId, NodeStatus, TipSnapshot,
-};
+use bitcoin_rs_chain::{BlockTree, InitialBlockDownload, NodeId, NodeStatus, TipSnapshot};
 use bitcoin_rs_primitives::encode::double_sha256;
 use bitcoin_rs_primitives::{
     Block, BlockHash, Hash256, Header, Network, OutPoint, Tx, TxIn, TxOut, Txid, consensus_bytes,
