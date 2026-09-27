@@ -94,7 +94,7 @@ pub fn accept_headers(
             // the invalid subtree.
             return Err(ChainError::InvalidParent { parent: parent_id });
         }
-        validate_contextual_header(tree, parent_id, header, network, now_secs)?;
+        validate_contextual_header(tree, parent_id, header, network, Some(now_secs))?;
         let id = tree.insert_header_with_hash(*header, hash, NodeStatus::HeaderValid)?;
         accepted.push(id);
     }
@@ -119,17 +119,18 @@ fn unix_seconds_at(now: std::time::SystemTime) -> u32 {
 /// Validates the contextual rules for a header extending `parent_id`.
 ///
 /// PRE: `parent_id` identifies the header named by `header.prev_blockhash`;
-/// `now_secs` is UNIX time supplied by the caller, which keeps the
-/// future-drift bound a pure function of the inputs and testable at its
-/// boundaries.
+/// `now_secs` is `Some(UNIX seconds)` for live admission or `None` when
+/// replaying a durable receipt.
 ///
-/// POST: returns `Ok(())` only when Core's contextual nBits,
-/// median-time-past, BIP94 timewarp, future-time, and version-floor rules
-/// pass, checked in Core's order (`src/validation.cpp:4092-4126`). The median
-/// is taken over the candidate's parent and up to ten of its ancestors; batch
-/// parents are already in the tree because `accept_headers` inserts each
-/// header before moving to the next, so a header whose parent arrived in the
-/// same batch is validated against it.
+/// POST: all static contextual rules always run. `Some(now_secs)` also checks
+/// future drift; `None` skips only that wall-clock check. The function returns
+/// `Ok(())` only when Core's contextual nBits, median-time-past, BIP94
+/// timewarp, and version-floor rules pass, checked in Core's order
+/// (`src/validation.cpp:4092-4126`). The median is taken over the candidate's
+/// parent and up to ten of its ancestors; batch parents are already in the
+/// tree because `accept_headers` inserts each header before moving to the
+/// next, so a header whose parent arrived in the same batch is validated
+/// against it.
 ///
 /// INVARIANT: header admission and direct block connection use this
 /// operation; no caller implements a second version, timewarp, or nBits
@@ -140,7 +141,7 @@ pub fn validate_contextual_header(
     parent_id: NodeId,
     header: &BlockHeader,
     network: Network,
-    now_secs: u32,
+    now_secs: Option<u32>,
 ) -> Result<(), ChainError> {
     let parent = tree.node(parent_id)?;
     let height = parent
@@ -180,14 +181,18 @@ pub fn validate_contextual_header(
         });
     }
 
-    // Future-drift ceiling.
-    let max_allowed = now_secs.saturating_add(MAX_FUTURE_TIME_SECONDS);
-    if header.time > max_allowed {
-        return Err(ChainError::TimestampTooFarAhead {
-            hash: hash_from_header(header),
-            timestamp: header.time,
-            max_allowed,
-        });
+    // Future-drift ceiling is wall-clock dependent. A durable replay keeps
+    // every static contextual rule but does not judge a certified header
+    // against a clock that may have changed since its commit.
+    if let Some(now_secs) = now_secs {
+        let max_allowed = now_secs.saturating_add(MAX_FUTURE_TIME_SECONDS);
+        if header.time > max_allowed {
+            return Err(ChainError::TimestampTooFarAhead {
+                hash: hash_from_header(header),
+                timestamp: header.time,
+                max_allowed,
+            });
+        }
     }
 
     // Version floors for the buried deployments, in Core's order
@@ -629,7 +634,43 @@ mod timestamp_tests {
             .ok_or(ChainError::MissingParent {
                 prev_hash: header.prev_blockhash.0,
             })?;
-        validate_contextual_header(tree, parent_id, header, Network::Regtest, now)
+        validate_contextual_header(tree, parent_id, header, Network::Regtest, Some(now))
+    }
+
+    #[test]
+    fn replay_skips_only_the_future_drift_check() -> Result<(), Box<dyn std::error::Error>> {
+        let (tree, tip) = chain_with_median_five();
+        let parent_id = tree
+            .lookup(tip.compute_hash().0)
+            .ok_or_else(|| std::io::Error::other("test parent is missing"))?;
+        let now = 1_000_000_u32;
+        let future = mine(
+            tip.compute_hash(),
+            11,
+            now + MAX_FUTURE_TIME_SECONDS + 1,
+        );
+
+        assert!(matches!(
+            validate_contextual_header(
+                &tree,
+                parent_id,
+                &future,
+                Network::Regtest,
+                Some(now),
+            ),
+            Err(ChainError::TimestampTooFarAhead { .. })
+        ));
+        assert!(
+            validate_contextual_header(&tree, parent_id, &future, Network::Regtest, None).is_ok(),
+            "replay skips only the wall-clock-dependent future-drift check"
+        );
+
+        let stale = mine(tip.compute_hash(), 11, 5);
+        assert!(matches!(
+            validate_contextual_header(&tree, parent_id, &stale, Network::Regtest, None),
+            Err(ChainError::TimestampTooEarly { median: 5, .. })
+        ));
+        Ok(())
     }
 
     #[test]
@@ -849,7 +890,13 @@ mod contextual_header_tests {
 
         // More than `MAX_TIMEWARP` below the parent: rejected.
         assert_eq!(
-            validate_contextual_header(&tree, parent_id, &candidate(tip_time - 601), network, now),
+            validate_contextual_header(
+                &tree,
+                parent_id,
+                &candidate(tip_time - 601),
+                network,
+                Some(now),
+            ),
             Err(ChainError::TimewarpAttack {
                 height: 2016,
                 timestamp: tip_time - 601,
@@ -857,10 +904,11 @@ mod contextual_header_tests {
             })
         );
         // Exactly `MAX_TIMEWARP` below the parent: still valid.
-        validate_contextual_header(&tree, parent_id, &candidate(tip_time - 600), network, now)
+        validate_contextual_header(&tree, parent_id, &candidate(tip_time - 600), network, Some(now))
             .map_err(|error| {
                 format!("a timestamp exactly at the timewarp floor is legal: {error:?}")
             })?;
+
         Ok(())
     }
 

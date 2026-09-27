@@ -114,29 +114,29 @@ pub(super) fn apply_block_admitted<'b>(
         }
     };
 
-    // Contextual header rules, shared with header admission: the difficulty
-    // continuity, median-time-past, BIP94 timewarp, future-drift, and version
-    // floors all come from the one gate, so a block whose header never passed
-    // header sync cannot be connected and a direct `submitblock` cannot skip a
-    // rule by relying on header-sync history. The gate runs before the first
-    // mutation and before journal maintenance, so a contextually invalid block
-    // reports its own rejection instead of the backpressure its maintenance
-    // hit; the cost is that a block only the later self-PoW check rejects
-    // still pays that maintenance first. A crash-recovery replay skips the
-    // gate: its block already committed a durable head receipt, which
-    // certifies the header passed every rule at first connect, and the
-    // future-drift bound reads the wall clock, so re-running it after an
-    // operator clock rollback would refuse a block the store already holds.
+    // Contextual header rules are shared with header admission. Difficulty
+    // continuity, median-time-past, BIP94 timewarp, and version floors always
+    // run before mutation and journal maintenance, so rejection is reported
+    // before later maintenance backpressure. Durable replay skips only the
+    // future-drift bound because its clock-dependent value may have changed.
+    let future_drift_time = match &publication {
+        PublishMode::Replay { .. } => None,
+        PublishMode::Now | PublishMode::Grouped(_) => {
+            Some(bitcoin_rs_chain::current_unix_seconds())
+        }
+    };
     let contextual_header_started = quanta::Instant::now();
-    let mut contextual_header_dur = std::time::Duration::ZERO;
-    if !matches!(publication, PublishMode::Replay { .. }) {
-        let contextual_header_result =
-            validate_contextual_block_header(handles, block, height, prior.as_deref());
-        contextual_header_dur = contextual_header_started.elapsed();
-        metrics::histogram!("node.apply_block.contextual_header_seconds")
-            .record(contextual_header_dur.as_secs_f64());
-        contextual_header_result?;
-    }
+    let contextual_header_result = validate_contextual_block_header(
+        handles,
+        block,
+        height,
+        prior.as_deref(),
+        future_drift_time,
+    );
+    let contextual_header_dur = contextual_header_started.elapsed();
+    metrics::histogram!("node.apply_block.contextual_header_seconds")
+        .record(contextual_header_dur.as_secs_f64());
+    contextual_header_result?;
     if intent == ApplyIntent::Commit
         && let Some(journal) = &handles.journal
     {
@@ -174,6 +174,7 @@ pub(super) fn apply_block_admitted<'b>(
         }
         _ => {}
     }
+
 
     let (prev_median_time_past, softfork_state) = if let Some(tip) = prior.as_deref() {
         let tree = handles.block_tree.read();
@@ -848,21 +849,23 @@ pub(super) fn check_bip30_and_bip34(
 /// Applies the shared contextual header gate to a block being connected.
 ///
 /// PRE: `prior` is the applied predecessor of `block`, if it has one, and
-/// `height` is that predecessor's child height.
+/// `height` is that predecessor's child height. `future_drift_time` is absent
+/// only when replaying a block certified by the durable-head receipt.
 ///
-/// POST: `Ok(())` only when
-/// [`bitcoin_rs_chain::validate_contextual_header`] accepts the block's
-/// header against its parent. Every failure is wrapped as
-/// [`ApplyError::Chain`]; `classify_apply_error` marks the deterministic
-/// contextual variants (including `NbitsMismatch`) as permanent.
+/// POST: `Ok(())` only when [`bitcoin_rs_chain::validate_contextual_header`]
+/// accepts the block's header against its parent. All static contextual checks
+/// run during replay; only the future-drift check is skipped when
+/// `future_drift_time` is `None`. Rejections are wrapped in [`ApplyError::Chain`];
+/// `classify_apply_error` marks deterministic contextual variants as permanent.
 ///
-/// INVARIANT: this operation adds no header rule of its own; header
-/// admission and block connection share the one contextual implementation.
+/// INVARIANT: this operation adds no header rule of its own; header admission
+/// and block connection share the one contextual implementation.
 fn validate_contextual_block_header(
     handles: &Chainstate,
     block: &Block,
     height: u32,
     prior: Option<&TipSnapshot>,
+    future_drift_time: Option<u32>,
 ) -> Result<(), ApplyError> {
     if height == 0 {
         // Genesis has no parent, so no contextual rule applies to it.
@@ -881,7 +884,7 @@ fn validate_contextual_block_header(
         prior.tip_id,
         &block.header,
         handles.network,
-        bitcoin_rs_chain::current_unix_seconds(),
+        future_drift_time,
     )
     .map_err(ApplyError::Chain)
 }
@@ -923,8 +926,9 @@ pub(super) fn applied_header_tip(
     // No header check here: the shared contextual gate
     // (`validate_contextual_block_header`) ran at the top of this function, in
     // the same pre-mutation phase, so a rejection there leaves nothing behind.
-    // A crash-recovery replay is exempt from the gate; its durable head
-    // receipt certifies the header instead.
+    // Replay keeps every static contextual check. Only the wall-clock
+    // future-drift bound is omitted because its value may have changed since
+    // the durable receipt.
     let node_id = match tree.lookup(block_hash) {
         Some(node_id) => node_id,
         None => tree.insert_header(block.header, bitcoin_rs_chain::node::NodeStatus::Active)?,
