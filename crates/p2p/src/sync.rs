@@ -478,23 +478,24 @@ impl BlockSync {
                 .any(|(owner, owned)| *owner == source && *owned == hash)
     }
 
-    /// Runs one orchestrator tick against the host clock.
+    /// Runs one orchestrator tick against the host monotonic clock.
     pub fn tick(&self) {
         self.tick_at(Instant::now());
     }
 
     /// Runs one orchestrator tick as a single canonical frontier
-    /// reconciliation at the injected instant `now`: observe, recover what is
-    /// unowned, then schedule or name why progress is impossible.
+    /// reconciliation at the injected monotonic instant `now`: observe,
+    /// recover what is unowned, then schedule or name why progress is impossible.
     ///
-    /// PRE: `now` is the instant this tick judges every timeout against.
+    /// PRE: `now` is the monotonic instant this tick judges scheduler timeouts
+    ///   against.
     /// POST: inbound headers and blocks are drained, dead connections are
     ///   released, the frontier is observed once, an unanswered header request
     ///   is rotated away, connections the rotation or the sweep retired are
     ///   dropped from the observed snapshot before it is read, and the work
-    ///   that frontier names is scheduled — all timed against `now`.
-    /// INVARIANT: no expiry, blame, or selection path inside the tick reads the
-    ///   wall clock; `now` is the tick's only time source.
+    ///   that frontier names is scheduled. Scheduler deadlines use `now`.
+    /// INVARIANT: expiry and blame use the supplied monotonic instant. Body
+    ///   service eligibility uses the shared IBD latch's current Unix seconds.
     pub fn tick_at(&self, now: Instant) {
         self.drain_inbound_headers(now);
         self.chain.bootstrap_genesis();
