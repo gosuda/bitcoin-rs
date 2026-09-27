@@ -37,6 +37,45 @@ impl TipReader {
     }
 }
 
+/// Cloneable, read-only access to chain-mutation admission.
+///
+/// PRE: the flag's owner controls all writes.
+/// POST: this handle can observe the flag but cannot mutate it.
+/// INVARIANT: no method on this type exposes the atomic.
+#[derive(Clone)]
+#[must_use]
+pub struct RecoveryClosedFlag(Arc<AtomicBool>);
+
+impl RecoveryClosedFlag {
+    /// Wraps a read-only view over an admission-closed flag.
+    ///
+    /// PRE: the caller retains write ownership of `flag`.
+    /// POST: the returned handle can observe the flag but cannot mutate it.
+    /// INVARIANT: no method on this type exposes the atomic.
+    pub fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// Builds a standalone, open flag for a context without a chainstate.
+    ///
+    /// PRE: none.
+    /// POST: the returned handle initially reports open.
+    /// INVARIANT: the flag has no writer outside the handle's construction.
+    pub fn open() -> Self {
+        Self::new(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Reports whether chain mutation admission is closed.
+    ///
+    /// PRE: none.
+    /// POST: reads the flag with acquire ordering.
+    /// INVARIANT: this view never changes admission state.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Cloneable, read-only access to the authoritative block tree.
 ///
 /// Only a read guard is obtainable from this capability, and every `&self`
@@ -64,46 +103,5 @@ impl BlockTreeReader {
     #[cfg(any(test, feature = "test-seam"))]
     pub fn write(&self) -> RwLockWriteGuard<'_, BlockTree> {
         self.inner.write()
-    }
-}
-
-/// Read-only view of chain-mutation admission closure.
-///
-/// PRE: the flag's owner controls all writes.
-/// POST: this handle can observe the flag but cannot mutate it.
-/// INVARIANT: no method on this type exposes the atomic.
-#[derive(Clone)]
-#[must_use]
-pub struct RecoveryClosedFlag(Arc<AtomicBool>);
-
-impl RecoveryClosedFlag {
-    /// Builds a read-only view over an admission-closed flag.
-    ///
-    /// PRE: the caller retains write ownership of `flag`.
-    /// POST: the returned handle can observe the flag but cannot mutate it.
-    /// INVARIANT: no method on this type exposes the atomic.
-    #[must_use]
-    pub fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
-    }
-
-    /// Builds a standalone, open flag for a context without a chainstate.
-    ///
-    /// PRE: none.
-    /// POST: the returned handle initially reports open.
-    /// INVARIANT: the flag has no writer outside the handle's construction.
-    #[must_use]
-    pub fn open() -> Self {
-        Self::new(Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Reports whether chain mutation admission is closed.
-    ///
-    /// PRE: none.
-    /// POST: reads the flag with acquire ordering.
-    /// INVARIANT: this view never changes admission state.
-    #[must_use]
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::Acquire)
     }
 }

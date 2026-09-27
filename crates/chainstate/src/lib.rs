@@ -7,7 +7,9 @@
 
 pub use crate::error::{ApplyError, DisconnectError};
 use arc_swap::ArcSwapOption;
-use bitcoin_rs_chain::{BlockTree, BlockTreeReader, ChainError, TipReader, TipSnapshot};
+use bitcoin_rs_chain::{
+    BlockTree, BlockTreeReader, ChainError, RecoveryClosedFlag, TipReader, TipSnapshot,
+};
 use bitcoin_rs_consensus::rust_path::UtxoView;
 use bitcoin_rs_primitives::Block;
 use bitcoin_rs_primitives::Network;
@@ -203,7 +205,6 @@ impl ApplyAdmission {
         self.closed.store(true, Ordering::Release);
     }
 }
-
 
 /// Admission plus the chain-transition lock.
 ///
@@ -791,8 +792,8 @@ impl Chainstate {
     /// PRE: none.
     /// POST: the handle reports the same value as [`Self::is_closed_for_recovery`].
     /// INVARIANT: consumers cannot write the flag or reopen admission.
-    pub fn closed_for_recovery_flag(&self) -> bitcoin_rs_chain::RecoveryClosedFlag {
-        bitcoin_rs_chain::RecoveryClosedFlag::new(Arc::clone(&self.admission.closed))
+    pub fn closed_for_recovery_flag(&self) -> RecoveryClosedFlag {
+        RecoveryClosedFlag::new(Arc::clone(&self.admission.closed))
     }
 
     /// Permanently closes mutation admission and waits for in-flight mutations.
