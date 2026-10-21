@@ -1,0 +1,580 @@
+# P2P Compatibility Policy
+
+This document declares bitcoin-rs's peer-wire compatibility contract with Bitcoin Core and the rules for keeping it pinned.
+
+## 1. Scope and Authority
+
+This policy applies to the P2P transport and peer-protocol surface of `bitcoin-rs-p2p` (`crates/p2p`), including `ActiveChainQuery` (`crates/p2p/src/chain_query.rs`), and the network flags of the node binary. It is the peer-visible counterpart to `docs/policies/source-compatibility.md` (toolchain) and the RPC compatibility manifest (`crates/rpc/src/manifest.rs`, rendered as `docs/rpc-reference.md`).
+
+The decoded command inventory is owned by `crates/p2p/src/compat.rs` (`COMMANDS`, `PINNED_CORE_VERSION`). This document owns the handshake fields, the reject-or-ignore matrix, the deviation ledger, and the verification process. Where this document and prose comments disagree, this document wins; where it and the code disagree, the code is the defect. The §5 table is a hand-maintained projection of `COMMANDS`, updated in the same change-set as the table it projects.
+
+## 2. Pinned Reference Version
+
+| Setting | Value |
+| :--- | :--- |
+| Reference implementation | Bitcoin Core |
+| Pinned version | **31.1** (`crates/p2p/src/compat.rs::PINNED_CORE_VERSION`) |
+| Protocol version advertised | `70016` (`crates/p2p/src/wire.rs::PROTOCOL_VERSION`) |
+| Transport | Legacy v1 by default; experimental BIP324 v2 is opt-in via `--v2transport` (§7) |
+
+### 2.1 Version-Bump Rules
+
+Re-pinning to a newer Core version requires all of:
+
+1. A passing run of `scripts/run-p2p-core-interop.sh` against the new version, with evidence stored under `docs/benchmarks/`.
+2. A diff of the peer-protocol message set (below) against the new version's `net_processing`, with every delta either implemented or added to the deviation ledger (§7).
+3. Updating this document's pin, `crates/p2p/src/compat.rs::COMMANDS`, and the deterministic fixtures in the same change-set — no intermediate states where the table and the code disagree (anti-shim rule, `docs/policies/source-compatibility.md` §5). The fuzz target `p2p_message` consumes `COMMANDS` directly.
+
+## 3. Transport and Envelope
+
+- Default Bitcoin P2P **v1 envelope** (`crates/p2p/src/wire.rs`): 4-byte network magic, 12-byte NUL-padded command, `u32` little-endian payload length, 4-byte checksum (first 4 bytes of double-SHA256 of the payload), then the payload.
+- Experimental BIP324 v2 is present behind `--v2transport` (off by default), with key exchange, packet framing (message payloads capped at `MAX_MESSAGE_PAYLOAD`, `crates/p2p/src/bip324/reader.rs`) and v1 fallback (`crates/p2p/src/transport.rs`, `bip324.rs`). Reference vectors and in-tree negotiation tests are implementation evidence, not recorded bidirectional Core interoperability (§7).
+- Message payload bound: `MAX_MESSAGE_PAYLOAD = 4,000,000` bytes (`crates/p2p/src/wire.rs`), Bitcoin Core's `MAX_PROTOCOL_MESSAGE_LENGTH`, on either transport. A v1 frame header declaring more is refused before its body is read, as Core does. No block serializes above this bound.
+- Network magic and default ports come from `bitcoin_rs_primitives::Network` and are asserted equal to Core's constants per network (mainnet 8333, testnet3 18333, testnet4 48333, signet 38333, regtest 18444).
+- Fork networks sharing a chain may override the message-start bytes with `--p2p-magic` (a bitcoin-rs extension; requires `--network mainnet` semantics and explicit `--connect` peers). Not a Core option; recorded as extension, not parity.
+
+## 4. Handshake Contract
+
+An outbound bitcoin-rs connection sends, in order: `version`, `wtxidrelay` (BIP339), `sendaddrv2` (BIP155), `sendheaders` (BIP130). An inbound connection receives `version` and answers with the same four messages, then `verack` completes readiness (`crates/p2p/src/handshake.rs`, `dispatch.rs`).
+
+
+The `version` message pins:
+
+| Field | Value | Core 31.1 comparison |
+| :--- | :--- | :--- |
+| `version` | `70016` | matches Core's latest protocol version |
+| `services` | `NETWORK \| WITNESS`, or `NETWORK_LIMITED \| WITNESS` when `storage.prune_target_mb > 0`; adds `COMPACT_FILTERS` only when the optional filter index is ready | Core derives the base set from the prune setting (`init.cpp:2022-2026`): a pruned node never advertises `NODE_NETWORK`. `--blockfilterindex` defaults off and requires unpruned history. `BLOOM` remains unsupported. |
+| `relay` | `true` on a full-relay connection, `false` on a block-relay-only dial | matches Core's per-connection preference (`PushNodeVersion`, `net_processing.cpp:1651-1689`) |
+| `user_agent` | `/bitcoin-rs:<version>/` | distinct subver string; Core records it in `getpeerinfo.subver` |
+| `timestamp` | `0` | deviation: we do not send a real clock; Core 31 does not misbehave-score time offsets (live interop evidence), but this remains a recorded deviation |
+| `start_height` | current applied tip height | matches Core semantics |
+
+Rules, each enforced by the FSM (`crates/p2p/src/fsm.rs`) and identical to Core's posture unless noted:
+
+- `verack` before `version` → disconnect. Duplicate `version` after completion → disconnect (Core: misbehavior; ours: disconnect without ban scoring, §6).
+- Any non-handshake message before readiness → disconnect. Core has the same rule except for a small handshake whitelist (`sendtxrcncl`); see §7 for the one practical divergence.
+- After `verack`, unknown commands are ignored and the connection stays up — identical to Core's handling of unrecognized commands.
+
+## 5. Message Surface
+
+The decoder types exactly the commands in `crates/p2p/src/compat.rs::COMMANDS` (**36**). That table is the authority for names; this section owns each command's status and is the Core-comparison commentary, kept in sync with `COMMANDS` by hand in the same change-set.
+
+| Command | Behavior and Core 31.1 comparison |
+| :--- | :--- | :--- |
+| `version` | negotiated | §4. |
+| `verack` | negotiated | §4. |
+| `wtxidrelay` | negotiated | BIP339. Sent in handshake; inbound marks the peer wtxid-relay capable. |
+| `sendaddrv2` | negotiated | BIP155. Sent in handshake; inbound tracked. |
+| `sendheaders` | negotiated | BIP130. Sent in handshake; inbound tracked. |
+| `ping` | Answered with `pong` echoing the nonce, ready peers only. No latency telemetry is kept. |
+| `pong` | ignored | No ping RTT accounting exists; the pong body is unused. |
+| `inv` | Missing transaction vectors enter the connection-bound transaction request owner; only the selected eligible source receives `getdata`. P2P's `TxInventory` implementation queries the shared mempool gateway (accepted transactions, resident orphan wtxids, and recent rejects); a resident orphan never suppresses a txid-typed request, because another witness of that txid can still be valid; `MSG_TX` announcements are requested as `MSG_WITNESS_TX` from `NODE_WITNESS` peers and as `MSG_TX` otherwise; `MSG_WTX` requests retain their wtxid and type. While the node is in initial block download, transaction-typed vectors are never requested (Core 31.1 `net_processing.cpp:4401-4404`). Block-typed vectors (`MSG_BLOCK`, `MSG_WITNESS_BLOCK`) are never answered with a body `getdata`: they are announced to header sync against the announcing connection, which credits its best-known block and receives `getheaders` (Core `net_processing.cpp:4370-4410`, `docs/contracts/p2p-wire.md` `P2P-07`). Outbound block announcement uses single-block `inv` (`MSG_BLOCK`) as a compatibility fallback when a peer did not negotiate BIP130 `sendheaders`, when an active-chain anchor cannot be established, or when the anchor's distance from the committed tip exceeds `MAX_BLOCKS_TO_ANNOUNCE` (8). Bound: 50 000 vectors (`MAX_INV_PER_MSG`, Core `MAX_INV_SZ`). |
+| `getdata` | `MSG_BLOCK` streams stripped stored blocks from the applied chain or an eligible stale branch; `MSG_WITNESS_BLOCK` preserves the stored witness serialization (BIP144). For full-relay peers, transaction inventory is served from the mempool, or from the orphan map only for a `MSG_WTX` item whose exact wtxid is resident. For block-relay-only peers, the listener removes transaction vectors before dispatch and drops transaction-only requests without a response. `MSG_TX` receives stripped serialization; `MSG_WITNESS_TX` and `MSG_WTX` receive witness serialization (BIP144/BIP339), without changing the retained body. A `MSG_CMPCT_BLOCK` item is answered with a `cmpctblock` only while the block is within 5 of the applied tip; a deeper one is served as the whole witness-bearing `block`, as Core does (`net_processing.cpp:2705-2721`). Misses among dispatched inventory resolve to one trailing `notfound`. Bound: 50 000 vectors. |
+| `notfound` | transaction fallback | A matching transaction request releases only its actual source and promptly considers retained alternatives; unrelated or unsolicited responses cannot release another connection's ownership. Block entries remain ignored. Decoded with the same inventory bound. |
+| `getheaders` | Answered with `headers` from the active chain: first locator hash on the active chain anchors the walk, total miss anchors after genesis, stop hash truncates inclusively, ≤ 2 000 headers per message (Core's per-message maximum). Locator bound: 101 hashes (Core `MAX_LOCATOR_SZ`). Empty locator + zero stop answers nothing (Core clients always send a locator; unreachable in practice). |
+| `getblocks` | ignored | Legacy locator request; Core answers with an `inv`, we stay silent. Documented deviation. Locator bound identical. |
+| `headers` | sink / outbound | Forwarded to the node's header-sync pipeline. Newly committed active tips are announced via BIP130 `headers` (up to 8 headers, Core `MAX_BLOCKS_TO_ANNOUNCE`) to peers that negotiated `sendheaders` and can anchor on active chain history. Bound: ≤ 2 000 headers per message. |
+| `block` | sink | Forwarded to the node's block pipeline with the original wire bytes preserved. The shared inbound channel is bounded once for the node, and each connection's unsolicited share of it is bounded separately; a body the download window asked that connection for is always admitted (`docs/contracts/p2p-wire.md` `P2P-07`). |
+| `tx` | sink | Forwarded from a Ready peer into the node's bounded ingress channel, except while the node is in initial block download: unsolicited transaction bodies are then dropped before ingress, without a misbehavior score or disconnect (Core 31.1 `net_processing.cpp:4713-4716`). Mempool prepares and retries admission through its one gateway; node connects committed peer accepts to P2P's relay queue, which announces the negotiated inventory type excluding the exact delivering connection. P2P requests missing parents from that live connection using txid-typed `getdata`; mempool owns orphan retention and retry. A full ingress channel drops the body so the peer read loop can still service ping, headers, and blocks. No protocol response, no disconnect. |
+| `mempool` | ignored | BIP35 mempool snapshot request; Core answers with an `inv` of relay-pool transactions. Deviation: silent. |
+| `getaddr` | served | At most 32 retained IP addresses, once per full-relay connection. Book-disabled test/embedding connections remain silent. |
+| `addr` / `addrv2` | consumed | Decoded with a 1,000-entry wire bound, then admitted to the shared address book behind a 32-entry connection allowance replenished one per 10 seconds. Source-group limits and routability apply before retention; unsupported non-IP transports are ignored. |
+| `feefilter` | applied | BIP133. Valid nonnegative thresholds through `MAX_MONEY` filter queued outbound transaction inventory for that connection; invalid values are ignored. The threshold never changes admission. Full-relay connections at protocol 70013+ receive rounded effective local floors on randomized refreshes. |
+| `sendcmpct` | negotiated | BIP152. Sent after `verack` in low-bandwidth mode (`send_compact=false`, version 2). Up to 3 peers are promoted to high-bandwidth mode (`sendcmpct(true, 2)`), demoting older peers (`sendcmpct(false, 2)`) when the cap is reached. Inbound `sendcmpct` establishes peer compact-relay version and high-bandwidth preference. Ready peers in high-bandwidth mode receive unsolicited `cmpctblock` announcements for new tips if the peer is known to hold the parent block (`prev_blockhash`); suppressed in `blocksonly` mode. Inbound announcements also publish compact-fetch eligibility. |
+| `cmpctblock` / `blocktxn` | sink | BIP152 receive path. Like Core, a `cmpctblock` enters reconstruction only when its header earns the mempool scan. The header needs valid proof of work for the network, the block must not be marked invalid, and its parent must be a known block not marked invalid. The header must also pass the contextual checks header admission applies against that parent, including the required nBits, so a header mined at an easier target never earns the scan; as in admission, a header already in the tree is not rechecked. Finally it must either carry more work than the applied chain or answer a body fetch the same connection owns. Any other `cmpctblock` routes only its header to admission. A hash already attempted on that connection within the reconstruction deadline is not scanned again. Admitted, `cmpctblock` starts bounded per-peer reconstruction: the prefilled coinbase/transactions plus short-ID matches against the mempool under the identity profile we advertised (`COMPACT_BLOCK_VERSION`) — BIP152 identity is directional: our advertised version fixes what a compliant peer sends us, and the peer's recorded version fixes what we serve; missing transactions are requested with `getblocktxn` on the same connection; two distinct mempool identities that collide on one short ID retire only that slot, which `getblocktxn` then carries; a duplicate declared short ID, a count mismatch, or a reconstruction that fails the bounds checks falls back to one full-block `getdata`; an entry whose deadline passes is dropped silently and the peer relies on the connection's separate stall/liveness handling — this module sends no deadline-driven `getdata`. `blocktxn` completes a pending reconstruction. Before delivery both completion paths re-verify the assembled body against the header's transaction-ID merkle root and reject a mutated transaction-ID tree (CVE-2012-2459 duplicate-final-transaction collision), so a short-ID misguess can never publish a wrong block; a failed check falls back the same way. A verified block enters the ordinary block pipeline like any `block` message — no validation bypass. |
+| `getblocktxn` | served | BIP152. A stored, non-invalid block within 10 of the applied tip is answered with `blocktxn`, including a block that became stale after its compact announcement. As in Core, this shallow path requires body availability but does not apply the inventory stale-age filter. A deeper request uses full witness-bearing `block` inventory policy, including the stale validation and age restrictions below; depth is checked before past-the-end indexes. Unknown or unavailable blocks stay unanswered. The mutually supported compact serving profile determines transaction witness encoding. On the `blocktxn` path an index past the body is a protocol disconnect; empty or non-increasing indexes are rejected at the inbound boundary regardless of depth. The headroom gate runs before any body load. |
+| `merkleblock` / `filterload` / `filteradd` / `filterclear` | ignored | BIP37. We do not advertise `NODE_BLOOM`, so a default Core peer never sends them; if one does, they are ignored. |
+| `getcfilters` / `getcfheaders` / `getcfcheckpt` | served when enabled and ready | BIP157 basic type 0 only; active-chain stop, at most 1,000 filters / 2,000 hashes; checkpoint headers at positive multiples of 1,000. Filter payloads stream under send headroom from one index snapshot. Unknown, unsupported, unavailable and oversized requests receive no answer. |
+| `cfilter` / `cfheaders` / `cfcheckpt` | ignored | The node serves external consumers; it does not synchronize its validated chain through compact filters. |
+| `reject` | Decoded, never sent. Core 31 no longer emits `reject` for transaction acceptance results. |
+| `alert` | Decoded as opaque bytes, ignored. The command is dead in Core. |
+
+Block serving resolves each body by its own `(height, hash)`, so stale and winning
+blocks at the same height cannot be confused. Header-chain membership or
+`NodeStatus::Active` alone is not proof of body validation. Off-applied-chain
+`getdata` and deep `getblocktxn` fallback require the chain owner's recorded
+application count and, relative to the best header, both timestamp age and
+proof-equivalent age strictly below 30 days. This follows
+[Core 31.1 `BlockRequestAllowed`](https://github.com/bitcoin/bitcoin/blob/9be056a8a72b624dae9623b2f7bded92c2a21c91/src/net_processing.cpp#L1953-L1959);
+[shallow `getblocktxn`](https://github.com/bitcoin/bitcoin/blob/9be056a8a72b624dae9623b2f7bded92c2a21c91/src/net_processing.cpp#L4333-L4391)
+uses its separate stored-data path. Bodies are parsed and hash-checked outside
+tree locks; eligibility and applied depth are rechecked after the read. Unknown,
+invalid, pruned, missing and malformed bodies are never forwarded. Unsolicited
+compact announcements retain their active-chain requirement. Already-stale
+branches whose application counts were not restored by a checkpoint remain
+ineligible for inventory replies until validation establishes that evidence;
+this change does not add a persistent Core-style validation-status index.
+
+Any command outside this table decodes as `Unknown` and follows §6 — which is also how the one Core 31 command absent above, `sendtxrcncl` (BIP330), is handled.
+
+Transaction announcements target only connections with published handshake
+metadata. A peer that negotiated `wtxidrelay` receives `MSG_WTX` with the
+accepted transaction's actual wtxid; other ready peers receive `MSG_TX` with
+its txid, following [BIP339](https://github.com/bitcoin/bips/blob/master/bip-0339.mediawiki).
+RPC/reorg mutation observers resolve the retained entry's wtxid and skip
+entries removed before observer delivery. Missing-parent requests use txids,
+which BIP339 permits for unannounced parents. Sources advertising `NODE_WITNESS`
+receive `MSG_WITNESS_TX` requests so the returned parent includes its witness;
+other sources receive `MSG_TX`, following
+[BIP144](https://github.com/bitcoin/bips/blob/master/bip-0144.mediawiki#relay). Relay queue
+saturation drops the newest announcement without blocking admission;
+per-peer outbound saturation cancels that connection's lease. Each queued
+announcement is checked against the shared mempool immediately before its
+relay send, matched on the admission epoch recorded when the request was
+queued: a transaction that left the pool before the check — or was
+re-admitted under a new admission — is consumed with no `inv`. The check
+narrows the stale-announcement window; it does not close it. A removal
+landing between the check and a peer's send cannot be retracted, so a peer
+can still receive inventory for a transaction that has just left the pool.
+
+The inventory view respects the reject cache's identity scope: witness-only
+refusals suppress the exact wtxid, not legacy txid inventory or another
+witness variant. The cache and retry lifecycle are governed by
+[MPL-04](../contracts/mempool-mutations.md#mpl-04-generation-validated-admission-and-chain-change-fencing).
+
+## 6. Message policy and automatic discouragement
+
+The P2P service owns both the existing in-memory manual subnet bans and a
+separate bounded, process-local set of discouraged **exact IP addresses**.
+There is no additive score or second persisted ban database. `listbanned` and
+`clearbanned` describe only manual bans. An ordinary automatic peer's current
+connection records a typed remote protocol violation before teardown; an old
+lease cannot punish its same-address replacement. Local queue saturation,
+network inactivity, startup cancellation, insufficient advertised services,
+transport I/O/timeouts, and local encoding failures never discourage an IP.
+
+| Condition | bitcoin-rs action for an ordinary automatic nonlocal peer | Core 31.1 reference |
+| :--- | :--- | :--- |
+| Unknown command after readiness | ignore | ignore |
+| Decoded compact-filter requests with a non-basic type, unknown/unapplied stop, inverted range or more than 1,000 filters / 2,000 hashes | ignore and keep the connection open, without discouragement | `PrepareBlockFilterRequest` disconnects without discouragement; this is a deliberate connection-policy deviation, tested by the compact-filter wire probe |
+| Invalid handshake ordering | disconnect and temporarily avoid the IP | Core ignores some cases, including redundant `version` and messages before `version`; bitcoin-rs retains its stricter FSM |
+| Invalid decoded payload or structural count | disconnect and temporarily avoid the IP | Core's payload exceptions and individual handlers have distinct rules; this is not blanket parsing-error parity |
+| Checksum failure | disconnect and temporarily avoid the IP | Core v1 rejects the message and resets its decoder; this remains a stricter bitcoin-rs policy |
+| Invalid command bytes, wrong magic, or length above 4,000,000 bytes | close the unread transport; temporarily avoid ordinary remote IPs | Core transport rejection, with the same 4,000,000-byte cap, is separate from `Misbehaving` |
+| `inv`/`getdata` above 50,000, `addr`/`addrv2` above 1,000, `headers` above 2,000 | disconnect and temporarily avoid the IP | the relevant Core handlers mark for discouragement |
+| Locator above 101 or `notfound` above 50,000 | disconnect and temporarily avoid the IP | Core directly disconnects oversized locators; oversized `notfound` is ignored by request handling, without generic punishment |
+| `getblocktxn` indexes beyond the body on the `blocktxn` serving path | disconnect and temporarily avoid the IP | Core marks these body-relative bounds violations for discouragement (`net_processing.cpp:2600-2608`), separately from differential decoding |
+| Empty `getblocktxn` list or non-increasing in-process absolute indexes | disconnect and temporarily avoid the IP | Empty rejection is stricter native policy; Core accepts an empty list. Both wire decoders guarantee increasing indexes before lookup (`blockencodings.h:23-54`, `net_processing.cpp:4333-4340`), so non-increasing lists are defensive in-process cases. Core decodes `uint16_t` indexes; the native codec retains `u64` indexes, with different range acceptance |
+| `tx` or transaction `inv` on a block-relay-only connection | disconnect without discouragement | connection-role rejection; not a new numeric penalty |
+| `addr` or `addrv2` on a block-relay-only connection | ignore | address relay is declined |
+| Idle connection | ping once a direction has been idle 2 minutes; disconnect once a direction is silent past 20 minutes; no discouragement | periodic ping and outstanding-ping timeout remain distinct from misconduct |
+| Valid traffic exceeds local queue/request budgets | bounded accounting, backpressure or connection-local cancellation | resource management, not a generic punishment score |
+
+Discouragement retains at most 4,096 canonical IPs for one monotonic hour.
+Repetition does not refresh the deadline or add another queue entry. At the
+capacity bound the oldest entry is evicted. Core instead uses a rolling Bloom
+filter with 50,000 elements and no explicit time expiry. The exact-set bound
+keeps this auxiliary policy finite and avoids probabilistic false positives;
+its smaller retention window is an explicit deviation, not a performance claim.
+Selection snapshots are captured before the address-book lock and applied to
+regular candidates, feelers and restart anchors. Inbound accepts and outbound
+socket admission recheck current policy, including after a queued dial connects.
+
+Manual connections and operator-protected peers discard a fully consumed bad
+message and continue. An unread/unsafe frame still closes the transport without
+address discouragement, as do unrelated I/O and resource failures. Other local
+peers disconnect without recording their address. Locality follows Core's
+`CNetAddr::IsLocal`: IPv4 0/8 and 127/8, and IPv6 `::1`; IPv4-mapped IPv6 is
+canonicalized before matching. Private LAN addresses are not implicitly local.
+
+The optional `--p2p-noban <IP/CIDR,...>` setting (TOML `p2p_noban`, environment
+`BITCOIN_RS_P2P_NOBAN`) defaults to an empty list. The existing `IpSubnet` owner
+parses and normalizes it. Permission is derived only from the actual socket IP,
+never from a peer's advertised addresses. `getpeerinfo.permissions` reports
+`noban` for these connections. This is an automatic-discouragement exemption,
+not Core's complete permission framework: explicit manual ban admission still
+wins, and transaction relay, fee filters, resource budgets and connection roles
+remain unchanged. No `Relay`, `ForceRelay`, `Addr` or generic permission flags
+are inferred.
+
+References: pinned Core v31.1 [Misbehaving and exemption handling](https://github.com/bitcoin/bitcoin/blob/v31.1/src/net_processing.cpp),
+[rolling discouraged set](https://github.com/bitcoin/bitcoin/blob/v31.1/src/banman.h),
+[v1 checksum rejection](https://github.com/bitcoin/bitcoin/blob/v31.1/src/net.cpp),
+and [canonical local-address classes](https://github.com/bitcoin/bitcoin/blob/v31.1/src/netaddress.cpp).
+The process comparison in `e2e/tests/peer_discouragement.rs` uses an oversized
+`headers` count, which actually reaches Core's `Misbehaving`, to test ordinary
+local disconnect/reconnect and operator `NoBan` survival via a ping/pong barrier.
+
+## 7. Deviation Ledger
+
+Known deltas from Core 31.1 (the `TXR-nn` labels index Core's tx-relay
+inventory in `net_processing.cpp`: TXR-01–07 are the per-peer request-tracker
+duties Core 31.1 owns in `node::TxDownloadManager` (`src/node/txdownloadman.h`),
+issued through `GetRequestsToSend` in `SendMessages` (`net_processing.cpp:6206`);
+TXR-09 is the trickled inventory schedule, `m_next_inv_send_time` at
+`net_processing.cpp:319` under the `INVENTORY_BROADCAST_*` delays at `:163-166`):
+
+1. **BIP324 v2 transport**: experimental, default-off implementation. V1 remains the default; Core 31 accepts v1 peers. Promotion requires a recorded live bidirectional Core 31.1 run proving v2 in both directions; the external-evidence inventory does not yet claim that qualification (issue #1503).
+2. **BIP330 `sendtxrcncl`**: not implemented; it is the one Core 31 command missing from our 36-command table. Decoded as `Unknown`: ignored from a ready peer (Core ignores unknown commands too), disconnected before readiness. Core whitelists it during handshake, so the only affected topology is a Core peer *dialing* bitcoin-rs with `-txreconciliation=1`. The supported topology — bitcoin-rs dials Core, Core sees an inbound peer — never receives it, because Core sends `sendtxrcncl` to outbound peers only.
+3. **Proactive block announcements**: implemented for newly committed active tips. Ready peers receive unsolicited BIP152 high-bandwidth compact blocks (up to 3 peers when parent is known and tx relay is active), BIP130 headers (up to 8 blocks when anchored to the active chain), or fallback to single-block `inv` (`MSG_BLOCK`). Stale tips across reorgs are discarded and intermediate tips are coalesced under queue backpressure.
+4. **Address management**: one P2P-owned `AddressBook` retains canonical
+   endpoints, their original source and health, and up to eight distinct New
+   bucket references. IPv4-mapped IPv6 aliases are canonicalized at every book
+   endpoint boundary, including attempt/success, refresh, connected exclusion,
+   and pending claim/release/counting. Other linked IPv6 forms retain their
+   distinct endpoint identity; only their netgroup classification links IPv4. Lookup tables are derived indexes, not another persisted
+   peer store. Placement follows Core 31.1 `GetNewBucket`, `GetTriedBucket` and
+   `GetBucketPosition`: SHA256d with the persisted 256-bit secret, Core vector
+   framing, endpoint wire bytes, and separate New/Tried position domains. There
+   are 1,024 New and 256 Tried buckets of 64 positions. One source group can
+   reach at most 64 New buckets; a destination group reaches at most eight
+   Tried buckets. The former 64-endpoint/source quota and public position hash
+   are removed. IP grouping includes linked IPv4 /16, ordinary IPv6 /32,
+   Hurricane Electric /36 and Core's local/unroutable group. New DNS sources use
+   the first ten SHA256 bytes of the seed name as Core Internal identities.
+
+   `AddSingle` ordering governs time/service updates, probabilistic additional
+   references (1/2^existing-reference-count), and occupied-slot replacement.
+   Gossip applies a two-hour time penalty, except a source's self-announcement;
+   DNS applies none. An IsTerrible incumbent or one redundant reference of a
+   healthy multiply referenced incumbent may yield a New slot to a fresh
+   endpoint. Clearing a slot removes one reference; only the final New
+   reference deletes the endpoint. Local pending ownership protects final
+   endpoint deletion, not every redundant slot. Success promotes to a vacant
+   Tried slot and removes all New references. A Tried collision retains the
+   successful newcomer in New and enters a runtime-only set of at most ten
+   distinct challengers, including multiple challengers for the same slot.
+   Runtime-only creation IDs preserve Core's collision ordering across record
+   swaps; no ID or collision set is added to the durable format.
+   Core `ResolveCollisions` protects an incumbent successful within four hours;
+   an attempt within four hours permits replacement only after more than 60
+   seconds. Otherwise a challenger waiting more than 40 minutes can replace an
+   untested incumbent. Exact boundaries use the existing health timestamps,
+   not worker errors or a separate completion tracker. Replacement calls the
+   same Good(false) health transition, clears all challenger New references,
+   and demotes the incumbent to one original-source New reference. Only the
+   collided destination New reference is cleared; identity disappears only
+   at zero references. Pending final-reference victims defer the entire
+   transition before health or table changes. Local active/manual/pending
+   endpoints remain protected. Resolver policy snapshots cover at most twenty
+   endpoints and run outside the state lock before current state is rechecked.
+   Collision choice samples the shared RNG; feeler scheduling uses Core's
+   Poisson interval with a two-minute mean, observed on the service tick. Selecting an already TCP-connected
+   incumbent records Good and falls back to the existing New-only sampler;
+   queued/inflight work alone never certifies Good. Feeler targets require stored
+   NETWORK or NETWORK_LIMITED service advertisement. DNS records retain unknown
+   service bits and use ordinary selection until a handshake supplies them.
+   Ordinary candidate selection, restart-anchor admission, automatic dispatch
+   and the final pre-TCP check share the existing desirable-service predicate:
+   NETWORK plus WITNESS, or LIMITED plus WITNESS while approximate local tip
+   depth is below 144. Selection rechecks current record metadata after its
+   unlocked policy callback. Manual dials and feelers bypass this metadata
+   prefilter; ordinary received VERSION validation remains in place.
+
+   Accepted VERSION metadata overwrites the one stored service field before
+   ordinary service rejection, without marking Good, changing health times or
+   promoting membership. This field is an optional u64: unknown DNS metadata
+   is `None`; an observed zero-bit claim is `Some(0)`. Gossip ORs service bits
+   into the same field; zero-bit gossip preserves an existing unknown value.
+   Direct VERSION zero and a fresh IP-sourced zero advertisement remain known
+   zero. DNS without an advertisement preserves every known value. No second
+   last-VERSION or fitness flag is introduced. Only genuine unknown DNS metadata can bootstrap
+   ordinary selection; an accepted NONE VERSION is excluded immediately even
+   without Good, through DNS refresh and restart. A successful NONE feeler
+   still remains Good/Tried and is excluded from ordinary dialing. Native DNS
+   does not claim Core's service-filtered x9 discovery.
+   Feelers finish on a valid VERSION through the existing native parser/FSM,
+   without readiness or sync work. This does not claim Core's inherited minimum
+   protocol floor or connman-wide inbound self-nonce validation; ordinary
+   handshake validation is unchanged. Collision state starts empty
+   after restart. The former immediate failed-worker eviction path is removed.
+
+   The shared IsTerrible predicate first protects attempts within 60 seconds,
+   then checks future timestamps beyond ten minutes, age over 30 days, three
+   never-success failures, or ten failures with success older than seven days.
+   There is no periodic age/failure purge. Replacement cleanup happens at an
+   actual New-slot admission; fresh getaddr samples filter IsTerrible. Failed,
+   stale or clock-shifted knowledge remains selectable without DNS input.
+   Attempt health is recorded only after an actual TCP attempt, on success or
+   failure. Local ban/activity/cancellation refusal and failed thread creation
+   do not age a peer. Failures count only once per global Good epoch and only
+   with Core's persistent-outbound-netgroup connectivity gate, derived from
+   `max_peer_connections`. Established manual and handshaking outbound sessions
+   count; inbound, transient feelers and cancelled sessions do not. Manual attempts never count a
+   failure or own an automatic claim. Good from any non-inbound handshake
+   updates the epoch; known peers reset failures and record success/recent try,
+   while unknown manual peers are not inserted. Good does not overwrite
+   advertised last-seen time. Native periodic refresh applies only to ready
+   automatic full-relay peers, excluding feelers, at intervals over 20 minutes; block-relay peers
+   never refresh an advertised timestamp but still count for DNS recovery.
+   This periodic lifecycle differs from Core's FinalizeNode Connected update.
+   Last-try/count-attempt/global-Good times are runtime-only.
+
+   Selection chooses New/Tried once with equal probability when both eligible
+   tables exist, then samples a bucket and circular start position. Conditioning
+   on nonempty eligible buckets removes empty retries without changing that
+   distribution. Acceptance uses Core GetChance: 0.01 for attempts within ten
+   minutes, multiplied by 0.66^min(failures,8), with a 1.2 factor after rejection.
+   The minimum weight guarantees acceptance within 45 occupied proposals;
+   there is no deterministic rank winner or hard failure delay. Empty or wholly
+   excluded books return immediately. Policy callbacks run outside the book
+   lock; current membership/health/pending constraints are evaluated after it
+   is reacquired. Exact endpoint exclusion includes inbound; whole-group
+   exclusion uses outbound/pending only. This conditions on local ban/connection
+   exclusions, rather than duplicating Core net.cpp's outer 100-candidate loop.
+
+   Explicit native boundaries remain: ingress rejects future (>10-minute) and
+   older-than-30-day reports, whereas Core's wire caller normalizes some bad
+   timestamps before Add. Existing native port/routability admission is retained
+   (`addrman.rs::routable`), including its narrower accepted IPv6 ranges and
+   reserved IPv4 exclusions; exact group/hash vectors do not claim that every
+   Core-routable address is admitted. Only existing IP transports are supported.
+   DNS remains
+   bounded bootstrap input (64 results per seed pass), not a second address
+   owner. Books with at least 64 records get 60 seconds to connect before a
+   remaining ready-outbound deficit permits DNS recovery; smaller books query
+   immediately. Each path makes at most one seed pass per 60 seconds.
+   Full-relay gossip allowance is 32 entries, replenished one per ten seconds.
+   Getaddr is answered once per inbound full-relay connection, never outbound.
+   Its shared at-most-32-entry sample stays byte-stable for 24 hours across
+   reconnects and discoveries, then rotates and applies IsTerrible filtering.
+   This differs from Core's randomized 21–27-hour cache and response sizing.
+   Non-IP addrv2 families are ignored; block-relay-only peers neither learn nor
+   serve addresses. These boundaries are not a claim of complete Core peer
+   lifecycle equivalence.
+
+   The fixed indexes occupy 327,680 bytes; endpoint count is bounded at 81,920,
+   with at most eight New bucket IDs each and at most 65,536 occupied New slots.
+   On the tested 64-bit target Candidate is 144 bytes and Source is 24 bytes,
+   excluding allocator/index/vector overhead. Fixed-width serialized fields
+   have a conservative 512-byte/record bound (315-byte max-width fixture), so
+   record separators plus bounded header/checksum remain below the 64 MiB file
+   ceiling. Reads bound both bytes and record/reference sequences. These are
+   representation/work bounds, not RSS or performance measurements.
+
+   `--asmap <file>` (TOML `asmap`, environment `BITCOIN_RS_ASMAP`) loads one
+   immutable classifier through the P2P netgroup owner. Its validated Core
+   bytecode is bounded at 4 MiB. Placement, incoming source corroboration,
+   outbound diversity and persistent-TCP failure counting use that same map.
+   Core ASN groups serialize as NET_IPV6 followed by little-endian ASN bytes,
+   grouping IPv4/IPv6 together. ASN0 uses the corrected prefix/HE fallback;
+   public linked-IPv4 forms use their embedded IPv4 without rewriting the dial
+   endpoint. Internal and legacy DNS sources retain their source namespaces.
+   Startup logs the raw-file SHA256 identity. Invalid or unavailable configured
+   maps permit memory-only prefix fallback but disable all book publication
+   and migration backup creation; restoring the map recovers the untouched
+   book. Intentionally omitting the map permits backed-up prefix migration.
+
+   Schema v8 persists the secret, original source, health, map identity,
+   New membership and at most two anchors in one checksummed snapshot. Services
+   is a required field: JSON null means unknown DNS metadata, while numeric zero
+   means a known zero-bit claim. Null is valid only for an Internal/legacy-DNS
+   original source with no prior Good. Missing or invalid fields fail closed.
+   Same-map restart restores every reference; same-classifier v5/v6/v7-to-v8
+   upgrades preserve all references and anchors exactly. Known v1–v7 formats,
+   including genuine v3 files carrying anchors, are strict migration sources.
+   Their service fields must be numeric u64; old null or missing fields remain
+   invalid. Historical DNS zero/no-Good records cannot reveal whether zero was
+   actually observed. Decoding infers only that ambiguous case as unknown in
+   memory, where it may retry; its next accepted VERSION records the observation
+   precisely. Exact-byte backup gates publication of the upgraded file, not
+   in-memory discovery. If backup fails, the original file remains untouched and
+   the in-memory book runs with persistence disabled. IP zero and every
+   prior-Good zero stay known. No source, success or failure value is rewritten
+   to manufacture evidence.
+   The v1 reader retains its original 4,096-record/64-source/slot checks;
+   historical ASMap layouts validate source/record shape before re-bucketing.
+   The actual source bytes are copied to an exclusive content-named
+   `.v<schema>-<sha256>.bak` and file/directory-synced before replacement.
+   Schema-only upgrades do not discard corroboration. Changed classifiers or
+   old custom placement use deterministic original-source re-bucketing,
+   prioritizing proven/recent successes and logging retained/demoted/dropped
+   counts. Historic DNS u64 hashes retain a labelled legacy namespace; no
+   recovered seed name or Core hash is invented. Operational attempt/Good
+   times reset; advertised time, success and failures remain intact. A backup
+   failure allows memory discovery but disables writes. Unknown versions or
+   fields remain read-only. Retained anchors keep their original confirmation
+   time and remain a unique successful-record subset; regrouping prunes anchors
+   only when their endpoint is actually removed.
+
+   Actual Core group/placement evidence includes 224 ASMap rows and official
+   Tried236/New795 anchors. Migration fixtures were emitted by the original
+   v1/v2/v3/v4/v5/v6/v7 writers; v5/v6/v7 fixtures pin all eight retained references. These
+   are specific algorithm/persistence checks, not full peer-lifecycle parity.
+
+   Filenames remain scoped to actual P2P magic: `peers.dat` becomes
+   `peers-<8 hexadecimal magic digits>.dat`, including custom/drynet magics.
+   A valid scoped book wins; same-magic legacy-base import retains the base,
+   and a valid foreign-magic base is left untouched. Corrupt/unknown/unreadable
+   files disable publication while in-memory discovery continues. Publication
+   retains exclusive random temporary creation with bounded collisions, file
+   sync, atomic installation and the storage owner's directory-sync policy.
+   First installation cannot overwrite a newly appeared destination. Saves
+   retain the captured revision only after durable success, outside the state
+   lock; concurrent later changes remain dirty. Periodic saves occur every
+   15 minutes and shutdown/explicit barriers remain immediate.
+
+   Restart anchors come only from automatic block-relay peers that supplied
+   accepted chain evidence, with the existing seven-day age limit. On the first
+   active-network maintenance tick they
+   are removed from the durable snapshot before any endpoint is exposed for
+   dialing. Failed/read-only publication exposes no anchors. Their original
+   confirmation metadata moves into the existing pending reservation; queued
+   reservations consume a normal outbound slot, while feelers do not. Accepted
+   worker dispatch consumes an anchor at most once, independently of actual TCP
+   health accounting. Never-dispatched reservations return before shutdown save
+   with the original confirmation time, without replacing newer demonstrated
+   anchors. Dispatched attempts never return merely because connection fails.
+   A stale queue item cannot dispatch after its reservation was returned.
+5. **Service bits**: the base set follows storage (`init.cpp:2022-2026`): `NETWORK | WITNESS` normally, `NETWORK_LIMITED | WITNESS` when `storage.prune_target_mb > 0`, so a pruned node never claims a full block history. `NODE_BLOOM` remains unsupported. `NODE_COMPACT_FILTERS` is advertised on new handshakes only while the explicitly enabled filter index is healthy and caught up. Pruning and filter indexing cannot be enabled together. Existing connections retain their negotiated flags, but each filter query checks current readiness. See [the indexing contract](../contracts/indexing.md) and [the pinned Core/Kyoto runner](../../tools/compact-filter-interop/README.md).
+6. **Timestamp**: `version.timestamp` is always 0 (§4).
+7. **Automatic discouragement** (§6) uses bounded exact-IP expiry rather than Core's rolling Bloom filter. The explicit strict-parser, transport and permission differences are listed in §6; there is no additive score.
+8. **Chain-sync timeout scope**: a full-relay outbound connection that stops bringing a better chain is timed out as Core does (`ConsiderEviction`, `net_processing.cpp:5498-5550`), with one `getheaders` probe at 20 minutes (`CHAIN_SYNC_TIMEOUT`, definition `net_processing.cpp:109`) and the first four outbound connections to reach the tip protected (`MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT`, definition `net_processing.cpp:107`). Protection and the timeout both key on a tip the peer actually handed us, never on the height its handshake claimed: Core reads `pindexBestKnownBlock` there, not `nStartingHeight` (use-site `net_processing.cpp:3203-3210`). An operator-pinned connection is exempt in both, as it is in Core: `IsOutboundOrBlockRelayConn()` excludes `ConnectionType::MANUAL` (`net_processing.cpp:5502`). Block-relay-only connections are exempt here; Core times out both outbound classes. A connection dialed for blocks alone is therefore never replaced by this timer.
+9. **Download budgets**: bitcoin-rs bounds one sync at `PENDING_BUDGET = 256` in-flight bodies and `RECEIVED_BLOCK_BUDGET = 256` staged bodies (`crates/p2p/src/download_window/policy.rs:54,58`), and stripes at `MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16` once `MIN_PEERS_FOR_FANOUT = 8` eligible peers exist (`:107,116`), where Core runs one `BLOCK_DOWNLOAD_WINDOW = 1024` ahead of the last common block with the same 16 per peer (`net_processing.cpp:151,133`). The 256 depth is measured, not assumed: a bounded 0–150,000 daemon single-peer IBD run at this window was 1.52× the 128-block control (`crates/p2p/src/download_window/policy.rs:50-51`). The shallower window is a bounded divergence kept by operator decision: it caps buffered bodies and re-request work per connection instead of matching Core's depth.
+10. **Extra-peer selection**: once a stale tip needs no extra full-relay connection, bitcoin-rs retires the newest automatic full-relay outbound connection that sits one beyond the slots and is older than `MINIMUM_CONNECT_TIME` (`retire_extra_full_relay_connection`, `crates/p2p/src/service.rs:976`). An operator-pinned connection is outside the count and the victim set both, as in Core: neither `IsFullOutboundConn()` nor `IsBlockOnlyConn()` includes `ConnectionType::MANUAL` (`net_processing.cpp:5558-5604`). Core's `EvictExtraOutboundPeers` (`net_processing.cpp:5604-5668`) instead retires the connection that announced a block longest ago, breaking a tie by dropping the most recently connected one. The retired count is the same; the retired connection is not. A pinned outbound peer therefore neither creates an excess nor stands as a victim, matching `IsFullOutboundConn`/`IsBlockOnlyConn` excluding `ConnectionType::MANUAL` (`net_processing.cpp:5558-5604`).
+11. **Unanswered ping**: Core sends one ping per `PING_INTERVAL` and remembers the nonce it asked for; when the pong has not arrived by `TIMEOUT_INTERVAL` after that ping, `MaybeSendPing` ends the connection regardless of any other traffic (`net_processing.cpp:5698-5712`). bitcoin-rs probes on the same cadence and ends a connection when either direction has been silent for `TIMEOUT_INTERVAL`, but it credits any inbound message as receive activity and keeps no outstanding-ping record, so a peer that never answers a probe while other traffic continues is not retired by that rule here.
+
+12. **Inbound eviction**: once the live inbound count reaches `max_peer_connections - outbound_full_relay_slots - outbound_block_relay_slots` (default `200 - 8 - 2 = 190`, Core `net.h:1118`), a newcomer at an address holding a live inbound connection replaces it without eviction. Any other newcomer evicts the connection chosen by a port of Core's `SelectNodeToEvict` (`node/eviction.cpp:178-240`), or is refused when every candidate is protected or its address holds a live outbound connection (`crates/p2p/src/eviction.rs`, `PeerTable::try_register_inbound`; Core `net.cpp:1819-1826`). The port differs from Core as follows, so its choice can differ from Core's:
+    - There is no minimum-ping protection. Core protects the eight connections with the lowest ping round trip, and bitcoin-rs measures none (item 11), so up to eight more connections are evictable.
+    - Recency is an order, not a clock. Core compares last-block, last-transaction and connection times in whole seconds, so a same-second tie falls to the next criterion. bitcoin-rs orders by delivery sequence and monotonic instant.
+    - A block counts once applied. Core credits a peer whose block is newly stored (`net_processing.cpp:3429-3432`), side-branch blocks included. bitcoin-rs credits a block when it is applied to the active chain.
+    - Wanted services are judged at eviction. Core fixes `fRelevantServices` when the peer's `version` arrives (`net_processing.cpp:3672`). bitcoin-rs evaluates `has_all_desirable_service_flags` against the tip depth at the newcomer's arrival, which differs only for a `NODE_NETWORK_LIMITED` peer whose standing crossed the 144-block threshold in between.
+    - A newcomer at an address holding a live outbound connection is refused instead of evicting. The table keys one connection per address, so admitting it would replace the outbound connection too. Core keeps both.
+    - Core reserves part of the uptime protection for onion, I2P, CJDNS and localhost peers; only localhost exists as a transport here.
+
+    Two Core steps never apply. BIP37 filters are ignored, so no peer has the bloom filter Core's transaction-time tie-break looks at. A discouraged address is refused at accept, where Core admits it while the inbound slots are not almost full and then evicts it first (`net.cpp:1811-1817`), so no candidate is discouraged.
+13. **Outbound service gate**: an outbound peer that does not advertise the desirable set is disconnected right after its `version`, before it is published as usable, exactly as Core's `HasAllDesirableServiceFlags` check does (`net_processing.cpp:1857-1872`, applied to an outbound connection at `:3864-3871`). The desirable set is `NETWORK | WITNESS`, or `NETWORK_LIMITED | WITNESS` while the local tip is younger than 144 blocks (`NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS`). Inbound peers are not service-checked, as in Core.
+14. **Limited peers and block download**: a connection without `NODE_NETWORK` is never asked for block bodies while the node is in initial block download, and after it only for the last 288 blocks of that peer's own chain (`net_processing.cpp:6521`, `NODE_NETWORK_LIMITED_MIN_BLOCKS` at `:159`, window applied at `:1637`). The rule reads the node's single `InitialBlockDownload` latch and applies to request, fan-out, probe, and hedge selection alike; header requests stay open to such a peer.
+15. **Transaction download scheduling bounds**: one P2P owner tracks
+   txid and wtxid announcements, with 5,000 retained announcements and 100
+   in-flight requests per connection, a 60-second request lifetime, and
+   two-second non-preferred, txid-while-wtxid-peers-exist, and overloaded
+   source delays (Core `node/txdownloadman_impl.cpp:198-221`). An outbound
+   eligible source wins over inbound candidates. Matching `notfound`,
+   disconnect and expiry release ownership and make remaining announcers
+   immediately eligible; unsolicited `notfound` cannot release another
+   source's request. Admission completion releases only the delivering source; alternate witnesses
+   remain eligible until mempool/orphan/reject state retires the matching
+   identity. Accepted bodies retire both identities. A paced 100-ms pass checks
+   at most 1,024 retained identities against known state and at most 1,024 ready
+   request identities before sending. The ordered request owner supplies the
+   resumable cursors for both sweeps and ready batches, so reannounced lower
+   keys cannot starve older tail requests. These traversals still use that map;
+   a separate derived set of candidate references serves only bounded admission.
+   Every selected identity is checked even if its periodic sweep turn has not arrived. Gateway
+   reads happen without policy/table locks; eligible candidates are rechecked
+   before reserving and enqueueing under one owner lock. Only transaction inv
+   wakes periodic policy work from the wire: ping, headers and unrelated traffic
+   perform no gateway census. Matching notfound, disconnect and admission results
+   use scoped immediate checks, preserving prompt fallback between periodic ticks.
+   TX/WTX announcements carrying identical 32-byte hashes share one download
+   ownership domain, including source preference and failure fallback (Core
+   `txrequest.cpp` `ByPeer`/`ByTxHash`). Known/reject checks retain their inventory
+   type. Different raw hashes remain independent until a body proves their
+   txid/wtxid relationship; no persistent alias map or second body cache is added. Additional
+   native resource policy: at most 100,000 total announcements and eight sources
+   per raw 32-byte hash shared by TX/WTX. At either limit a preferred arrival may
+   replace one non-preferred, non-owner candidate with the largest existing
+   numeric priority. A full hash must replace within that hash; that one removal
+   also frees a global slot when both caps are full. Current owners and preferred
+   candidates are protected. Ordinary arrivals or fully protected limits are
+   refused, as are duplicates and sources already at their 5,000-entry cap,
+   without eviction or punishment. Core does not have these global/hash caps;
+   this replacement rule is native resource policy, not Core contributor fairness.
+   One derived ordered set holds at most 100,000 fixed-size references
+   (priority, typed identity, connection ID), never announcement/owner copies.
+   Admission uses a constant number of lookups and scans of candidate groups,
+   each bounded by eight entries. Global victim selection uses the ordered index
+   with logarithmic updates; there is no per-announcement full-table scan or lazy
+   stale entry.
+   Orphan-parent requests share the owner and limits but preserve their
+   existing immediate source retry rather than Core's parent delay. A parent
+   already announced by that source is expedited without another announcement
+   or a second in-flight owner; ordinary duplicate inv cannot bypass its delay.
+   A newly retained parent reports success even when replacing a weak candidate
+   leaves the total announcement count unchanged.
+   These hard caps are resource-policy bounds, not measured throughput claims.
+16. **Inventory timing and bounds** (TXR-09): transaction identities are
+   queued under the same P2P owner as downloads. Inbound connections share an
+   exponential deadline by remote IP network class and actual local bind IP
+   and port, matching Core's key for supported IP transports; outbound
+   connections have independent deadlines. Remote addresses, source ports,
+   netgroups, and ASNs do not split a shared clock. The shared map lasts for
+   the policy owner's lifetime, keyed only by local endpoints and network
+   classes, so disconnecting and reconnecting cannot redraw a future deadline.
+   Deadlines use Core's 5-second inbound and 2-second outbound means, with an
+   additional 30-second maximum delay. During IBD, due ticks advance the
+   deadline without draining pending inventory. Outside IBD, each due tick
+   orders queued parents before children and prefers higher-fee eligible
+   entries, then sends at most
+   `min(1000, 70 + 5 * (pending / 1000))` inventory vectors, matching Core's
+   target and cap. Empty ticks also advance the deadline so a new admission
+   does not define the broadcast clock. Additional bounds are 5,000 pending
+   entries per peer and 100,000 globally; overflow drops new entries without
+   blocking admission or discouraging peers. Each connection remembers 5,000
+   exact recently known identities in a bounded FIFO set (Core uses a rolling
+   Bloom filter). Version `relay=false`, block-relay roles, source exclusion,
+   negotiated txid/wtxid encoding, the latest received fee filter, and the
+   queued admission epoch are rechecked at their owning boundaries.
+17. **Outgoing fee-filter timing**: the threshold comes from the gateway's
+   existing mempool-pressure/min-relay projection and is rounded through
+   Core v31.1's 1.1-spaced grid (50 sat/kvB initial boundary, 10,000,000 sat/kvB
+   maximum grid). The final value is at least the configured min-relay floor.
+   Unchanged values are not resent; randomized periodic refreshes average ten
+   minutes. A substantial change advances a distant refresh to within five
+   minutes. IBD uses the high filter and exit schedules an immediate floor
+   refresh. The extra inventory latency cap and exact known-inventory FIFO
+   are explicit bounded-resource choices; no throughput or bit-for-bit timing
+   parity is claimed.
+
+## 8. Verification
+
+- **Deterministic fixtures**: `crates/p2p/tests/core_compat.rs` pins the command inventory against rust-bitcoin's v1 envelope (`RawNetworkMessage`), the handshake fields and service bits, the per-role `relay` advertisement and the block-relay-only prohibition on transaction traffic, per-network magic/ports and framing, getheaders/headers semantics and bounds, inv/getdata relay round-trips with `notfound`, the reject-or-ignore matrix of §6, and the peer-visible behavior across a chain switch (reorg) and a restart at the `ChainQuery` seam: a rebuilt query serves byte-identical answers, a switched active branch serves the new branch from the fork point while recently validated stale bodies remain available by hash. Run with `cargo test -p bitcoin-rs-p2p --test core_compat`.
+- **Transaction consumers**: `crates/p2p/src/dispatch.rs` test
+  `gateway_inventory_filters_and_serves_txid_and_wtxid` exercises lookup,
+  requested serialization, and retained-body immutability over the gateway.
+  `announced_transactions_request_witness_without_changing_hashes` covers
+  ordinary inventory requests with and without the inventory filter.
+  Node's `tx_ingress_e2e` suite requires witness requests from its
+  `NODE_WITNESS` dialers before delivering transactions. `crates/p2p/src/inv.rs` tests
+  `missing_parents_use_txids_and_deduplicate_repeated_inputs`,
+  `missing_parents_request_witness_by_service_not_announcement_preference`,
+  `stale_missing_parent_source_cannot_send_to_or_cancel_replacement`,
+  `cancelled_missing_parent_source_does_not_enqueue_a_request`, and
+  `missing_parent_request_keeps_outbound_saturation_policy` cover txid parent
+  requests and live-connection identity. `crates/p2p/src/tx_relay.rs` tests
+  `peer_relay_reaches_replacement_and_cancels_only_saturated_peer` and
+  `disconnected_relay_worker_does_not_count_queue_saturation` cover relay
+  delivery and saturation ownership.
+  `relay_waits_for_handshake_and_selects_the_peers_inventory_type` and
+  `local_tx_relay_uses_committed_wtxid_and_ignores_peer_and_removed_entries`
+  cover negotiated announcements and actual retained witness identity.
+  Run with `cargo test -p bitcoin-rs-p2p --lib`.
+- **Compact receive admission**: two tests in
+  `crates/p2p/src/sync/tests/head_sync.rs` together cover each branch of
+  `BlockSync::compact_reconstruction_admissible`.
+  - `compact_reconstruction_admission_follows_cores_header_gate` covers a
+    target other than the required one and the case with nothing applied yet.
+  - `compact_reconstruction_admission_reads_admitted_tree_state` covers an
+    admitted header past the live clock ceiling, and a block or a parent
+    marked invalid.
+
+  `crates/p2p/src/listener.rs` test
+  `compact_reconstruction_requires_an_earning_header` covers the message path
+  through the listener. Run with `cargo test -p bitcoin-rs-p2p --lib`.
+  - A header without proof of work, one with an unknown parent, and a
+    replayed applied block are only announced, with no mempool scan.
+  - Ownership counts only for the exact connection.
+  - An extending or owned block reconstructs, and a repeat does not rescan.
+
+  `compact_blocks::tests::replay_dedup_spans_more_than_sixty_four_blocks_until_the_deadline`
+  holds deduplication across more than 64 hashes until the deadline.
+- **Compact serving**: `crates/p2p/src/chain_query.rs` test
+  `compact_exchange_keeps_the_mutually_supported_version` drives the
+  production dispatcher through negotiation in both orders and checks
+  serialized replies with rust-bitcoin and retained body immutability (BIP152).
+  `getblocktxn_versions_preserve_missing_body_and_invalid_index_outcomes`
+  covers unavailable blocks, empty index lists, and out-of-range indexes
+  for the same profiles.
+- **Stale-block serving**: `chain_query` tests cover same-height stale/winner
+  identity, I/O-time reorg/invalidation/age changes, the strict 30-day time and
+  proof-work bounds, applied-tip depth with headers ahead, and headroom before
+  I/O. `bin/bitcoin-rs/tests/compact_blocks_e2e.rs` test
+  `stale_compact_block_finishes_reconstruction_after_reorg` holds a compact
+  response across an actual regtest process reorg, fetches its missing
+  transaction, verifies reconstruction, and fetches both same-height bodies.
+- **Fuzz**: `fuzz/fuzz_targets/p2p_message.rs` drives every payload decoder named by `COMMANDS` (a missing inventory row is a decoder no fuzz input can reach).
+- **Live lane (cut)**: owned by [`CORE-01` / `CORE-02` / `CORE-03` / `CORE-05`](../contracts/core-differential.md). `CORE-05` compares outbound `inv`, `headers`, and high-bandwidth `cmpctblock` frames from equivalent peers on pinned Core and bitcoin-rs, including a live reorg. This policy does not restate the Core version, RPC set, or CI job.
+- Node-level reorg effects are coordinated in `crates/node/src/reorg.rs` (`switch_to_branch`, `invalidate_block`), which moves the applied tip off a losing branch; the node's P2P-chain adapter calls `switch_to_branch` when a higher-work header branch wins. The reorg fixture pins the peer-visible part of this at the `ChainQuery` seam — the exact surface `ActiveChainQuery` implements — via `reorg_switches_which_chain_a_peer_sees` (`crates/p2p/tests/core_compat.rs`).
+
+See also [docs/contracts/p2p-wire.md](../contracts/p2p-wire.md) for the contracts index and precedence rule.

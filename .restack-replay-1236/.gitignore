@@ -1,0 +1,40 @@
+/.worktrees/
+/target
+**/target
+Cargo.lock.bak
+*.swp
+*.tmp
+.idea/
+.vscode/
+*.profraw
+*.profdata
+fuzz/artifacts/
+fuzz/coverage/
+fuzz/.tmp*/
+perf.data
+perf.data.old
+flamegraph.svg
+heap-profile-*
+core.*
+/tmp/
+/.bitcoin-rs/
+/data/
+.env
+__pycache__/
+*.pyc
+
+# Agent task scratch is temporary; acceptance criteria belong in issues/PRs.
+.antigravitycli/
+.agent-tasks/
+
+# lean-ctx local tooling cache
+.lean-ctx/
+.cargo-tmp/
+
+# Local formal-checker output
+/_apalache-out/
+/graph.yaml
+
+# Seed corpora live in gosuda/bitcoin-rs-fuzz-corpus; local cargo-fuzz runs
+# write here and must stay untracked.
+fuzz/corpus/

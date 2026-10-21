@@ -1,0 +1,53 @@
+[package]
+name = "bitcoin-rs"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "bitcoin-rs node binary"
+
+[[bin]]
+name = "bitcoin-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+mimalloc.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+toml.workspace = true
+bitcoin-rs-node.workspace = true
+bitcoin-rs-chainstate.workspace = true
+bitcoin-rs-storage.workspace = true
+bitcoin-rs-consensus.workspace = true
+
+[dev-dependencies]
+thiserror.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+bitcoin.workspace = true
+bitcoin-rs-rpc = { workspace = true }
+bitcoin-rs-e2e.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys.workspace = true
+
+[features]
+usdt = ["bitcoin-rs-consensus/usdt"]
+
+default = ["fjall", "redb", "zmq"]
+rocksdb = ["bitcoin-rs-node/rocksdb"]
+fjall = ["bitcoin-rs-node/fjall"]
+redb = ["bitcoin-rs-node/redb"]
+kernel = ["bitcoin-rs-node/kernel"]
+zmq = ["bitcoin-rs-node/zmq"]
+silent-payments = ["bitcoin-rs-node/silent-payments"]
+
+[[test]]
+name = "g17_dependency_direction"
+path = "tests/gates/g17_dependency_direction.rs"

@@ -1,0 +1,127 @@
+use bytes::Bytes;
+
+use crate::ColumnFamily;
+
+/// One recorded mutation inside a [`BufferedWriteBatch`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BatchOp {
+    /// Inserts or replaces `key` with `value` in `cf`.
+    Put {
+        cf: ColumnFamily,
+        key: Vec<u8>,
+        value: Bytes,
+    },
+    /// Deletes `key` from `cf`.
+    Delete { cf: ColumnFamily, key: Vec<u8> },
+    /// Deletes every key in `[start, end)` from `cf`.
+    DeleteRange {
+        cf: ColumnFamily,
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
+}
+
+/// Ordered, backend-neutral operations awaiting an engine commit.
+///
+/// The batch is the only recorder: it appends [`BatchOp`] values through
+/// `put`, `put_value`, `delete`, and `delete_range`, and a backend applies
+/// the recorded sequence atomically through `KvStore::write` and its durable
+/// variants.
+///
+/// INVARIANT: the recorded sequence keeps its append order, and every backend
+/// applies the operations in that order inside one atomic commit.
+#[derive(Default)]
+pub struct BufferedWriteBatch {
+    pub(crate) ops: Vec<BatchOp>,
+    /// Supplied key, value, and range-bound bytes, not physical engine I/O.
+    pub(crate) encoded_bytes: usize,
+}
+
+impl BufferedWriteBatch {
+    /// Inserts or replaces `key` with `value` in `cf`.
+    ///
+    /// PRE: none. POST: the batch records one `BatchOp::Put` after its
+    /// recorded operations. INVARIANT: append order equals commit order.
+    pub fn put(&mut self, cf: ColumnFamily, key: &[u8], value: &[u8]) {
+        self.put_value(cf, key, Bytes::copy_from_slice(value));
+    }
+
+    /// Inserts or replaces `key` with an owned `value` in `cf`.
+    ///
+    /// PRE: none. POST: the batch records one `BatchOp::Put` after its
+    /// recorded operations. INVARIANT: append order equals commit order.
+    pub fn put_value(&mut self, cf: ColumnFamily, key: &[u8], value: Bytes) {
+        self.encoded_bytes = self.encoded_bytes.saturating_add(key.len() + value.len());
+        self.ops.push(BatchOp::Put {
+            cf,
+            key: key.to_vec(),
+            value,
+        });
+    }
+
+    /// Deletes `key` from `cf`.
+    ///
+    /// PRE: none. POST: the batch records one `BatchOp::Delete` after its
+    /// recorded operations. INVARIANT: append order equals commit order.
+    pub fn delete(&mut self, cf: ColumnFamily, key: &[u8]) {
+        self.encoded_bytes = self.encoded_bytes.saturating_add(key.len());
+        self.ops.push(BatchOp::Delete {
+            cf,
+            key: key.to_vec(),
+        });
+    }
+
+    /// Deletes keys in `[start, end)` from `cf`.
+    ///
+    /// PRE: none. POST: the batch records one `BatchOp::DeleteRange` after
+    /// its recorded operations. INVARIANT: append order equals commit order.
+    pub fn delete_range(&mut self, cf: ColumnFamily, start: &[u8], end: &[u8]) {
+        self.encoded_bytes = self
+            .encoded_bytes
+            .saturating_add(start.len())
+            .saturating_add(end.len());
+        self.ops.push(BatchOp::DeleteRange {
+            cf,
+            start: start.to_vec(),
+            end: end.to_vec(),
+        });
+    }
+
+    /// Consumes the batch and returns its recorded operations.
+    ///
+    /// PRE: none. POST: returns every recorded [`BatchOp`] in the order the
+    /// backend applies it. INVARIANT: consuming it leaves no batch from
+    /// which those operations can be read again.
+    #[must_use]
+    pub fn into_ops(self) -> Vec<BatchOp> {
+        self.ops
+    }
+}
+
+/// Half of `ops` (rounded up; the whole batch for a single op, empty when
+/// `ops` is empty) for the partial-apply fault.
+#[cfg(all(
+    any(feature = "fjall", feature = "redb"),
+    any(test, feature = "test-seam")
+))]
+pub(crate) fn prefix_ops(ops: Vec<BatchOp>) -> std::vec::IntoIter<BatchOp> {
+    let mut ops = ops;
+    let split = ops.len().div_ceil(2).max(1).min(ops.len());
+    ops.truncate(split);
+    ops.into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_metric_counts_range_bounds_and_mixed_operations() {
+        let mut batch = BufferedWriteBatch::default();
+        batch.delete_range(ColumnFamily::BlockBodies, b"a", b"zz");
+        assert_eq!(batch.encoded_bytes, 3);
+        batch.put(ColumnFamily::BlockBodies, b"key", b"value");
+        batch.delete(ColumnFamily::BlockBodies, b"gone");
+        assert_eq!(batch.encoded_bytes, 15);
+    }
+}

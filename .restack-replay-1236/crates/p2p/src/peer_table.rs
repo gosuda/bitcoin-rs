@@ -1,0 +1,1770 @@
+//! Live peer-session table: the single owner of connection leases and the
+//! handshake metadata published for them.
+//!
+//! One connection per remote address is live at a time. Registration replaces
+//! and cancels any predecessor at the same address; every removal path checks
+//! connection identity so a stale handle can never evict its successor. All
+//! consumers (listener, connection threads, block sync, RPC) observe and
+//! mutate peer sessions only through this type, so the registration,
+//! replacement, and cancellation rules have exactly one implementation.
+
+use std::hash::{BuildHasher, RandomState};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use bitcoin::p2p::ServiceFlags;
+use bitcoin_rs_primitives::Hash256;
+use hashbrown::HashMap;
+use parking_lot::RwLock;
+
+use crate::connection::{ConnectionId, PeerLease, PeerSource};
+use crate::counters::PeerCounters;
+use crate::peer::CompactBlockNegotiation;
+use crate::peer_info::PeerInfo;
+#[cfg(test)]
+use crate::peer_info::PeerRole;
+
+/// One live connection joined with its handshake metadata.
+#[derive(Clone, Debug)]
+pub struct PeerSession {
+    /// Remote socket address.
+    pub addr: SocketAddr,
+    /// Control handle for the connection.
+    pub lease: PeerLease,
+    /// Handshake metadata, `None` while the handshake is still in progress.
+    pub info: Option<PeerInfo>,
+    /// Header tips this connection has delivered and the node accepted.
+    pub(crate) demonstrated_tips: Vec<Hash256>,
+    /// Headers tip this connection demonstrated by ending a download-twice
+    /// sync with nothing past it — the cap header selection reads. `None`
+    /// until a presync proves a ceiling; body eligibility keeps reading
+    /// [`PeerInfo::best_known_height`], the P2P-03 credit this does not
+    /// disturb.
+    pub(crate) headers_horizon: Option<u32>,
+    /// Whether we have currently selected this peer for high-bandwidth
+    /// compact-block push — Core's `getpeerinfo.bip152_hb_to`: we asked the
+    /// peer (via `sendcmpct(true)`) to announce new blocks to us as
+    /// unsolicited `cmpctblock` instead of `inv`.
+    pub bip152_hb_to: bool,
+    /// Whether this peer has selected us for high-bandwidth compact-block
+    /// push — Core's `getpeerinfo.bip152_hb_from`: the peer asked us (via
+    /// its `sendcmpct(true)`) to announce new blocks to it as unsolicited
+    /// `cmpctblock` instead of `inv`.
+    pub bip152_hb_from: bool,
+}
+
+/// Announcement-relevant state owned by the live peer connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeerAnnouncementState {
+    pub(crate) last_announced_block: Option<Hash256>,
+    pub(crate) compact_high_bandwidth: Option<bool>,
+    pub(crate) compact_version: Option<u64>,
+    pub(crate) useful_block_sequence: u64,
+    /// Whether the announcement worker currently selects this peer for
+    /// high-bandwidth push (`bip152_hb_to`). Selection authority lives in
+    /// the worker; the table is the snapshot rpc reads, so promotions and
+    /// demotions are written through here.
+    pub(crate) selected_high_bandwidth: bool,
+}
+
+#[derive(Debug)]
+struct Entry {
+    lease: PeerLease,
+    info: Option<PeerInfo>,
+    demonstrated_tips: Vec<Hash256>,
+    headers_horizon: Option<u32>,
+    announcement: PeerAnnouncementState,
+    /// Core's `nKeyedNetGroup`, fixed at inbound admission; 0 for outbound.
+    keyed_netgroup: u64,
+    /// Recency of the last transaction from this connection the mempool
+    /// accepted; 0 when there is none.
+    useful_tx_sequence: u64,
+}
+
+impl Entry {
+    fn fresh(lease: PeerLease) -> Self {
+        Self {
+            lease,
+            info: None,
+            demonstrated_tips: Vec::new(),
+            headers_horizon: None,
+            announcement: PeerAnnouncementState::default(),
+            keyed_netgroup: 0,
+            useful_tx_sequence: 0,
+        }
+    }
+
+    fn session(&self, addr: SocketAddr) -> PeerSession {
+        PeerSession {
+            addr,
+            lease: self.lease.clone(),
+            info: self.info.clone(),
+            demonstrated_tips: self.demonstrated_tips.clone(),
+            headers_horizon: self.headers_horizon,
+            bip152_hb_to: self.announcement.selected_high_bandwidth,
+            bip152_hb_from: self.announcement.compact_high_bandwidth == Some(true),
+        }
+    }
+}
+
+/// The table's live entries plus the traffic accounting it retains of
+/// dropped ones. Keeping both under the same lock makes removal linearizable
+/// for `traffic_totals` readers: a connection's counter set is counted
+/// exactly once, either in `map` or in `retired`/`settled_*`.
+#[derive(Debug, Default)]
+struct TableView {
+    map: HashMap<SocketAddr, Entry>,
+    /// Counter sets of dropped connections whose teardown may still be in
+    /// flight.
+    retired: Vec<Arc<PeerCounters>>,
+    /// Final byte counts of fully torn-down retired connections.
+    settled_recv: u64,
+    settled_sent: u64,
+}
+
+impl std::ops::Deref for TableView {
+    type Target = HashMap<SocketAddr, Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for TableView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+fn live_sessions_of(entries: &TableView) -> Vec<PeerSource> {
+    entries
+        .iter()
+        .filter(|(_, entry)| !entry.lease.is_cancelled())
+        .map(|(addr, entry)| entry.lease.source(*addr))
+        .collect()
+}
+
+/// Authoritative table of live peer connections keyed by remote address.
+#[derive(Debug, Default)]
+pub struct PeerTable {
+    entries: RwLock<TableView>,
+    next_useful_block_sequence: AtomicU64,
+    next_useful_tx_sequence: AtomicU64,
+    /// Process-random key for inbound netgroups, so which netgroups eviction
+    /// protects is unpredictable (Core `RANDOMIZER_ID_NETGROUP`).
+    netgroup_key: RandomState,
+    pub(crate) tx_policy: parking_lot::Mutex<crate::tx_policy::TxPolicy>,
+}
+
+impl PeerTable {
+    /// Creates an empty table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `lease` as the live connection at `addr`, cancelling and
+    /// replacing any predecessor. Returns whether a different connection was
+    /// replaced; re-registering the same connection is a no-op that keeps its
+    /// published metadata.
+    pub fn register(&self, addr: SocketAddr, lease: PeerLease) -> bool {
+        Self::register_locked(&mut self.entries.write(), addr, Entry::fresh(lease))
+    }
+
+    fn register_locked(entries: &mut TableView, addr: SocketAddr, entry: Entry) -> bool {
+        match entries.get(&addr) {
+            Some(current) if current.lease.same_connection(&entry.lease) => false,
+            Some(_) => {
+                let prior = entries.insert(addr, entry);
+                if let Some(prior) = prior {
+                    prior.lease.cancel();
+                    Self::retain_traffic(entries, &prior);
+                }
+                true
+            }
+            None => {
+                entries.insert(addr, entry);
+                false
+            }
+        }
+    }
+
+    /// Register an outbound socket only while the service activity flag is enabled.
+    /// Activity admission and connection replacement share the table write lock.
+    pub(crate) fn try_register_outbound(
+        &self,
+        addr: SocketAddr,
+        lease: PeerLease,
+        activity: &crate::NetworkActivity,
+    ) -> Option<PeerLease> {
+        debug_assert!(!lease.is_inbound(), "only outbound leases register here");
+        let mut entries = self.entries.write();
+        if !activity.is_active() {
+            return None;
+        }
+        Self::register_locked(&mut entries, addr, Entry::fresh(lease.clone()));
+        Some(lease)
+    }
+
+    /// Live inbound connections, including handshakes that have not
+    /// published metadata yet.
+    ///
+    /// PRE: none.
+    /// POST: returns the number of uncancelled leases whose identity is
+    ///   inbound.
+    /// INVARIANT: the count is always derived from the live entry set; no
+    ///   separate inbound counter exists.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn live_inbound_count(&self) -> usize {
+        Self::live_inbound_count_of(&self.entries.read())
+    }
+
+    fn live_inbound_count_of(entries: &TableView) -> usize {
+        entries
+            .values()
+            .filter(|entry| entry.lease.is_inbound() && !entry.lease.is_cancelled())
+            .count()
+    }
+
+    /// Reserves an inbound lease within the Core-derived inbound capacity,
+    /// evicting an inbound connection as Core does when the capacity is
+    /// full, and registers it as the live connection at `addr`.
+    ///
+    /// PRE: `lease.is_inbound()`, `netgroup` is the newcomer's netgroup from
+    ///   [`crate::netgroup::NetGroups::group`], `max_inbound` is the resolved
+    ///   automatic-connection remainder, and `best_block_depth` is
+    ///   [`crate::listener::approximate_best_block_depth`].
+    /// POST: inactive admission returns `None` without mutation, even for an
+    ///   already registered lease. A lease at an address already holding a
+    ///   LIVE inbound connection replaces and cancels it exactly as
+    ///   [`Self::register`] does, which never grows the count. Any other
+    ///   lease, including one over a cancelled predecessor (never counted),
+    ///   grows the count: below `max_inbound` it is registered; at
+    ///   `max_inbound` the connection [`crate::eviction`] selects is removed
+    ///   and cancelled first. When nothing is selectable, or the address
+    ///   holds a live outbound connection the newcomer would also replace,
+    ///   it returns `None` and changes no table state.
+    /// INVARIANT: the activity/count tests, eviction and reservation are one
+    ///   `PeerTable` write operation; every reserved lease is counted until
+    ///   its identity is removed.
+    #[must_use]
+    pub(crate) fn try_register_inbound(
+        &self,
+        addr: SocketAddr,
+        lease: PeerLease,
+        netgroup: &[u8],
+        max_inbound: usize,
+        best_block_depth: u64,
+        activity: &crate::NetworkActivity,
+    ) -> Option<PeerLease> {
+        debug_assert!(lease.is_inbound(), "only inbound leases reserve here");
+        let mut entries = self.entries.write();
+        if !activity.is_active() {
+            return None;
+        }
+        let grows_count = match entries.get(&addr) {
+            Some(current) => {
+                if current.lease.same_connection(&lease) {
+                    return Some(lease);
+                }
+                // A live inbound predecessor is displaced by this insert, so
+                // the net count is unchanged. An outbound predecessor, or an
+                // inbound one already cancelled (and therefore outside the
+                // live count), leaves the new lease as a net addition.
+                !current.lease.is_inbound() || current.lease.is_cancelled()
+            }
+            None => true,
+        };
+        if grows_count
+            && Self::live_inbound_count_of(&entries) >= max_inbound
+            && !Self::evict_inbound_locked(&mut entries, addr, best_block_depth)
+        {
+            return None;
+        }
+        let entry = Entry {
+            keyed_netgroup: self.netgroup_key.hash_one(netgroup),
+            ..Entry::fresh(lease.clone())
+        };
+        Self::register_locked(&mut entries, addr, entry);
+        Some(lease)
+    }
+
+    /// Makes room for an inbound newcomer at `addr` by removing the
+    /// connection Core's `SelectNodeToEvict` chooses (`net.cpp:1819-1826`).
+    /// Returns whether one was removed.
+    fn evict_inbound_locked(
+        entries: &mut TableView,
+        addr: SocketAddr,
+        best_block_depth: u64,
+    ) -> bool {
+        // The newcomer would also replace a live outbound connection at its
+        // address, dropping two connections for one.
+        if entries
+            .get(&addr)
+            .is_some_and(|current| !current.lease.is_inbound() && !current.lease.is_cancelled())
+        {
+            return false;
+        }
+        let candidates = entries
+            .iter()
+            .filter_map(|(addr, entry)| Self::eviction_candidate(*addr, entry, best_block_depth))
+            .collect();
+        let Some(victim) = crate::eviction::select_inbound_to_evict(candidates) else {
+            return false;
+        };
+        if let Some(removed) = entries.remove(&victim) {
+            removed.lease.cancel();
+            Self::retain_traffic(entries, &removed);
+        }
+        tracing::debug!(peer_addr = %victim, "inbound slots full; evicted a connection for a new inbound peer");
+        true
+    }
+
+    /// The eviction view of a live inbound connection without `NoBan`, the set
+    /// Core's `ProtectNoBanConnections` and `ProtectOutboundConnections` leave.
+    fn eviction_candidate(
+        addr: SocketAddr,
+        entry: &Entry,
+        best_block_depth: u64,
+    ) -> Option<crate::eviction::EvictionCandidate> {
+        let lease = &entry.lease;
+        if !lease.is_inbound() || lease.is_cancelled() || lease.is_no_ban() {
+            return None;
+        }
+        let info = entry.info.as_ref();
+        Some(crate::eviction::EvictionCandidate {
+            addr,
+            connected: lease.connected_at(),
+            last_block: entry.announcement.useful_block_sequence,
+            last_tx: entry.useful_tx_sequence,
+            relevant_services: info.is_some_and(|info| {
+                crate::listener::has_all_desirable_service_flags(
+                    ServiceFlags::from(info.services),
+                    best_block_depth,
+                )
+            }),
+            relay_txs: info.is_some_and(|info| info.relay_transactions),
+            keyed_netgroup: entry.keyed_netgroup,
+            is_local: crate::discouragement::is_local(addr.ip()),
+        })
+    }
+
+    /// Linearize the service-owned activity switch with real socket admission.
+    /// Disabling cancels every lease already admitted; their owners remove them.
+    /// Enabling permits fresh admission without reviving cancelled leases.
+    pub(crate) fn set_network_active(&self, flag: &AtomicBool, active: bool) {
+        let entries = self.entries.write();
+        flag.store(active, Ordering::Release);
+        if !active {
+            for entry in entries.values() {
+                entry.lease.cancel();
+            }
+        }
+    }
+
+    /// Publishes handshake metadata for the connection `lease` refers to.
+    pub fn publish_info(&self, addr: SocketAddr, lease: &PeerLease, info: PeerInfo) -> bool {
+        let mut entries = self.entries.write();
+        match entries.get_mut(&addr) {
+            Some(entry) if entry.lease.same_connection(lease) => {
+                entry.info = Some(info);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Records that the live connection accepted `tip_hash` and raises its
+    /// active-chain credit when `height` is supplied.
+    pub(crate) fn note_announced_tip(
+        &self,
+        source: PeerSource,
+        tip_hash: Hash256,
+        height: Option<i32>,
+    ) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        let Some(info) = entry.info.as_mut() else {
+            return false;
+        };
+        if !entry.demonstrated_tips.contains(&tip_hash) {
+            entry.demonstrated_tips.push(tip_hash);
+        }
+        if let Some(height) = height
+            && height > info.best_known_height
+        {
+            info.best_known_height = height;
+            return true;
+        }
+        true
+    }
+
+    /// Replaces the live connection's retained-tip evidence under the same
+    /// identity check as `note_announced_tip`. Used by the credit refresh to
+    /// drop resolved tips that can no longer raise the active-chain maximum —
+    /// see P2P-03 in `docs/contracts/p2p-wire.md`.
+    pub(crate) fn set_demonstrated_tips(&self, source: PeerSource, tips: Vec<Hash256>) {
+        let mut entries = self.entries.write();
+        if let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source))
+        {
+            entry.demonstrated_tips = tips;
+        }
+    }
+
+    /// Raises the active-chain credit for `source`. See P2P-03 in
+    /// `docs/contracts/p2p-wire.md`.
+    pub(crate) fn note_announced_height(&self, source: PeerSource, height: i32) -> bool {
+        let mut entries = self.entries.write();
+        match entries.get_mut(&source.addr) {
+            Some(entry) if entry.lease.is_current(source) && !entry.lease.is_cancelled() => {
+                let Some(info) = entry.info.as_mut() else {
+                    return false;
+                };
+                if height > info.best_known_height {
+                    info.best_known_height = height;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Records `height` as the live connection's demonstrated headers
+    /// horizon after its download-twice sync ended below the work floor
+    /// without releasing headers — the peer proved it has nothing past that
+    /// cursor, and leaving a higher handshake claim in place would keep
+    /// reselecting it while starving every other peer.
+    ///
+    /// The cap is written to its own field, not `best_known_height`: that
+    /// credit also gates block-body eligibility, and a peer with nothing
+    /// left to offer headers can still legitimately serve bodies it
+    /// advertised or demonstrated. Header-selection readers take
+    /// `min(best_known_height, headers_horizon)`; this writer only lowers
+    /// the horizon. Returns `false` for a stale, unpublished, or cancelled
+    /// connection.
+    pub(crate) fn note_headers_horizon(&self, source: PeerSource, height: u32) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        if entry.info.is_none() {
+            return false;
+        }
+        entry.headers_horizon = Some(entry.headers_horizon.map_or(height, |cap| cap.min(height)));
+        true
+    }
+
+    /// Lifts a terminal-page cap when the connection's download-twice sync
+    /// verified headers past it: `height` is the cursor an accepted batch
+    /// reached, so the earlier terminal page was not the connection's tip.
+    /// Announcement credits (`note_announced_*`) never reach here — a claim
+    /// alone does not undo the safeguard; only verified batches do. Returns
+    /// `false` for a stale, unpublished, or cancelled connection.
+    pub(crate) fn note_headers_progress(&self, source: PeerSource, height: u32) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        if entry.info.is_none() {
+            return false;
+        }
+        if entry.headers_horizon.is_some_and(|cap| height > cap) {
+            entry.headers_horizon = None;
+        }
+        true
+    }
+
+    /// Raises the compact-block relay preference for `source` — its live
+    /// connection accepted a post-verack `sendcmpct` with a known version.
+    pub(crate) fn note_compact_relay(&self, source: PeerSource) -> bool {
+        let mut entries = self.entries.write();
+        match entries.get_mut(&source.addr) {
+            Some(entry) if entry.lease.is_current(source) && !entry.lease.is_cancelled() => {
+                let Some(info) = entry.info.as_mut() else {
+                    return false;
+                };
+                info.compact_block_relay = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Copies the connection owner's negotiated compact-announcement
+    /// preference into the shared session snapshot.
+    pub(crate) fn note_compact_announcement(
+        &self,
+        source: PeerSource,
+        negotiation: &CompactBlockNegotiation,
+    ) -> bool {
+        let Some(preference) = negotiation.remote_preference() else {
+            return false;
+        };
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        entry.announcement.compact_high_bandwidth = Some(preference.send_compact);
+        entry.announcement.compact_version = Some(preference.version);
+        true
+    }
+
+    /// Records the last block whose possession was confirmed by an outbound
+    /// headers or compact-block announcement to the current connection.
+    pub(crate) fn note_announced_block(&self, source: PeerSource, hash: Hash256) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        entry.announcement.last_announced_block = Some(hash);
+        true
+    }
+
+    /// Records that a block delivered by the current connection passed
+    /// validation and was committed. The global sequence provides a stable
+    /// recency ordering for high-bandwidth compact-relay selection.
+    pub(crate) fn note_useful_block(&self, source: PeerSource) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        entry.announcement.useful_block_sequence = self
+            .next_useful_block_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        true
+    }
+
+    /// Records that the mempool accepted a transaction the current connection
+    /// delivered (Core `m_last_tx_time`, `net_processing.cpp:4538-4541`). The
+    /// sequence orders inbound eviction protection.
+    pub fn note_useful_transaction(&self, source: PeerSource) -> bool {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return false;
+        };
+        entry.useful_tx_sequence = self
+            .next_useful_tx_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        true
+    }
+
+    /// Records whether the announcement worker currently selects the current
+    /// connection for high-bandwidth compact-block push (`bip152_hb_to`).
+    /// The worker keeps the authoritative set; this mirror exists so the
+    /// `sessions()` snapshot rpc reads reports the live selection.
+    pub(crate) fn note_high_bandwidth_selected(&self, source: PeerSource, selected: bool) {
+        let mut entries = self.entries.write();
+        if let Some(entry) = entries
+            .get_mut(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        {
+            entry.announcement.selected_high_bandwidth = selected;
+        }
+    }
+
+    /// Returns announcement state for the current published connection.
+    pub(crate) fn announcement_state(&self, source: PeerSource) -> Option<PeerAnnouncementState> {
+        let entries = self.entries.read();
+        entries.get(&source.addr).and_then(|entry| {
+            (entry.lease.is_current(source) && entry.info.is_some()).then_some(entry.announcement)
+        })
+    }
+
+    /// Reports whether the live published connection at `addr` requested
+    /// compact-block relay.
+    pub(crate) fn compact_relay_of(&self, addr: SocketAddr) -> bool {
+        let entries = self.entries.read();
+        entries.get(&addr).is_some_and(|entry| {
+            entry
+                .info
+                .as_ref()
+                .is_some_and(|info| info.compact_block_relay)
+        })
+    }
+
+    /// Records that the live connection at `source` negotiated BIP130 `sendheaders`.
+    pub(crate) fn note_send_headers(&self, source: PeerSource) -> bool {
+        let mut entries = self.entries.write();
+        match entries.get_mut(&source.addr) {
+            Some(entry) if entry.lease.is_current(source) && !entry.lease.is_cancelled() => {
+                let Some(info) = entry.info.as_mut() else {
+                    return false;
+                };
+                info.send_headers = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes and cancels the connection `lease` refers to. Returns `false`
+    /// when a different connection is live at `addr`, leaving it untouched.
+    pub fn remove_current(&self, addr: SocketAddr, lease: &PeerLease) -> bool {
+        self.remove_if(addr, |current| current.same_connection(lease))
+    }
+
+    /// Removes and cancels the connection that stamped `source`. Returns
+    /// `false` when that connection is no longer live.
+    pub(crate) fn disconnect_source(&self, source: PeerSource) -> bool {
+        self.remove_if(source.addr, |current| current.is_current(source))
+    }
+
+    /// Removes and cancels whichever connection is live at `addr`.
+    pub fn disconnect(&self, addr: SocketAddr) -> bool {
+        self.remove_if(addr, |_| true)
+    }
+
+    /// Removes and cancels the live connection at `addr` only when its identity is `id`.
+    pub(crate) fn disconnect_connection(&self, addr: SocketAddr, id: ConnectionId) -> bool {
+        self.remove_if(addr, |current| current.connection_id() == id)
+    }
+
+    fn remove_if(&self, addr: SocketAddr, matches: impl FnOnce(&PeerLease) -> bool) -> bool {
+        let mut entries = self.entries.write();
+        if !entries
+            .get(&addr)
+            .is_some_and(|entry| matches(&entry.lease))
+        {
+            return false;
+        }
+        if let Some(removed) = entries.remove(&addr) {
+            removed.lease.cancel();
+            Self::retain_traffic(&mut entries, &removed);
+        }
+        true
+    }
+
+    /// Removes and cancels every connection accepted by `predicate`, returning
+    /// the affected addresses.
+    pub(crate) fn disconnect_matching(
+        &self,
+        predicate: impl Fn(&SocketAddr, &PeerLease) -> bool,
+    ) -> Vec<SocketAddr> {
+        let mut entries = self.entries.write();
+        let targets: Vec<SocketAddr> = entries
+            .iter()
+            .filter(|(addr, entry)| predicate(addr, &entry.lease))
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in &targets {
+            if let Some(removed) = entries.remove(addr) {
+                removed.lease.cancel();
+                Self::retire(&mut entries, &removed);
+            }
+        }
+        Self::settle_retired(&mut entries);
+        targets
+    }
+
+    /// Retains a dropped connection's counter set so `traffic_totals` keeps
+    /// counting it after the entry is gone; unpublished connections carry no
+    /// counters to retain.
+    fn retire(entries: &mut TableView, removed: &Entry) {
+        if let Some(info) = removed.info.as_ref() {
+            entries.retired.push(Arc::clone(&info.counters));
+        }
+    }
+
+    /// Folds in the final counts of retired connections whose teardown provably
+    /// finished — the table holding the last `Arc` means no writer remains, so
+    /// their count is final and the list stays bounded. Runs once per removal
+    /// batch so batched disconnects stay O(N + |retired|).
+    fn settle_retired(entries: &mut TableView) {
+        let TableView {
+            retired,
+            settled_recv,
+            settled_sent,
+            ..
+        } = entries;
+        retired.retain(|counters| {
+            if Arc::strong_count(counters) == 1 {
+                *settled_recv = settled_recv.saturating_add(counters.bytes_recv());
+                *settled_sent = settled_sent.saturating_add(counters.bytes_sent());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Per-removal retention for single-entry removals: retain the dropped
+    /// connection's counter set, then settle retired connections whose
+    /// teardown finished.
+    fn retain_traffic(entries: &mut TableView, removed: &Entry) {
+        Self::retire(entries, removed);
+        Self::settle_retired(entries);
+    }
+
+    /// Traffic the node can account for — `(received, sent)` bytes: the live
+    /// connections' counters plus the retired counters of every connection
+    /// the table has dropped, so the total never decreases across disconnects.
+    pub fn traffic_totals(&self) -> (u64, u64) {
+        let entries = self.entries.read();
+        entries
+            .values()
+            .filter_map(|entry| entry.info.as_ref().map(|info| &info.counters))
+            .chain(entries.retired.iter())
+            .fold(
+                (entries.settled_recv, entries.settled_sent),
+                |(recv, sent), counters| {
+                    (
+                        recv.saturating_add(counters.bytes_recv()),
+                        sent.saturating_add(counters.bytes_sent()),
+                    )
+                },
+            )
+    }
+
+    /// Requests teardown of every live connection without removing its entry.
+    /// Connection owners remove their own session after observing the
+    /// cancellation, so identity checks on the way out still succeed.
+    pub fn cancel_all(&self) {
+        for entry in self.entries.read().values() {
+            entry.lease.cancel();
+        }
+    }
+
+    /// Returns whether any connection is live at `addr`.
+    #[must_use]
+    pub fn is_connected(&self, addr: SocketAddr) -> bool {
+        self.entries.read().contains_key(&addr)
+    }
+
+    /// Returns whether the connection that stamped `source` is still live
+    /// and uncancelled. A cancelled lease is not a schedulable peer.
+    #[must_use]
+    pub fn is_current(&self, source: PeerSource) -> bool {
+        self.entries
+            .read()
+            .get(&source.addr)
+            .is_some_and(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+    }
+
+    /// Clones the lease of the live, uncancelled connection at `addr`.
+    #[must_use]
+    pub fn lease(&self, addr: SocketAddr) -> Option<PeerLease> {
+        self.entries
+            .read()
+            .get(&addr)
+            .filter(|entry| !entry.lease.is_cancelled())
+            .map(|entry| entry.lease.clone())
+    }
+
+    /// Number of live connections, including those still handshaking.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    /// Returns whether no connection is live.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.read().is_empty()
+    }
+
+    /// Identity of every live, uncancelled connection.
+    ///
+    /// PRE: none.
+    /// POST: returns one `PeerSource` per live, uncancelled table entry.
+    /// INVARIANT: every returned source passes `is_current` at snapshot time.
+    #[must_use]
+    pub fn live_sessions(&self) -> Vec<PeerSource> {
+        live_sessions_of(&self.entries.read())
+    }
+
+    /// Runs `operation` on the live-session snapshot while the table read
+    /// lock is held, so a same-address replacement cannot register between
+    /// the snapshot and the ownership mutation.
+    ///
+    /// PRE: `operation` does not acquire the peer-table write lock and does
+    ///   not read the table again (the read lock is not reentrant).
+    /// POST: `operation` observed the complete live set atomically.
+    /// INVARIANT: lock order is peer table, then any lock `operation` takes.
+    pub(crate) fn with_live_sessions(&self, operation: impl FnOnce(&[PeerSource])) {
+        let entries = self.entries.read();
+        operation(&live_sessions_of(&entries));
+    }
+
+    /// Visits handshake-complete leases and their identity-bound metadata.
+    /// Holds table authority through each callback, including an outbound queue
+    /// operation, so replacement cannot change the target or relay preference.
+    pub(crate) fn for_each_ready_lease(
+        &self,
+        mut f: impl FnMut(SocketAddr, &PeerLease, &PeerInfo),
+    ) {
+        for (addr, entry) in self.entries.read().iter() {
+            if entry.lease.is_cancelled() {
+                continue;
+            }
+            if let Some(info) = &entry.info {
+                f(*addr, &entry.lease, info);
+            }
+        }
+    }
+
+    /// Metadata of every handshake-complete connection, ordered by connection
+    /// identity (connection order).
+    #[must_use]
+    pub fn infos(&self) -> Vec<PeerInfo> {
+        let entries = self.entries.read();
+        let mut infos: Vec<(ConnectionId, &PeerInfo)> = entries
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .info
+                    .as_ref()
+                    .map(|info| (entry.lease.connection_id(), info))
+            })
+            .collect();
+        infos.sort_unstable_by_key(|(id, _)| id.get());
+        infos.into_iter().map(|(_, info)| info.clone()).collect()
+    }
+
+    /// Metadata of the one connection at `addr`, if it completed its handshake.
+    #[must_use]
+    pub(crate) fn info_of(&self, addr: SocketAddr) -> Option<PeerInfo> {
+        self.entries
+            .read()
+            .get(&addr)
+            .and_then(|entry| entry.info.clone())
+    }
+
+    /// Snapshot of every live connection, ordered by connection identity.
+    #[must_use]
+    pub fn sessions(&self) -> Vec<PeerSession> {
+        let entries = self.entries.read();
+        let mut sessions: Vec<PeerSession> = entries
+            .iter()
+            .map(|(addr, entry)| entry.session(*addr))
+            .collect();
+        sessions.sort_unstable_by_key(|session| session.lease.connection_id().get());
+        sessions
+    }
+
+    /// The peer-liveness snapshot every scheduler consumes: handshake-complete
+    /// sessions whose leases are not cancelled, ordered by connection
+    /// identity. A cancelled lease is not representable as a schedulable
+    /// peer.
+    #[must_use]
+    pub(crate) fn usable_peers(&self) -> Vec<PeerSession> {
+        let entries = self.entries.read();
+        let mut sessions: Vec<PeerSession> = entries
+            .iter()
+            .filter(|(_, entry)| !entry.lease.is_cancelled() && entry.info.is_some())
+            .map(|(addr, entry)| entry.session(*addr))
+            .collect();
+        sessions.sort_unstable_by_key(|session| session.lease.connection_id().get());
+        sessions
+    }
+
+    /// Counts automatic outbound connections by relay role, including those
+    /// still handshaking.
+    ///
+    /// PRE: none.
+    /// POST: `(full_relay, block_relay)` counts of automatic outbound
+    ///   connections; inbound connections are never counted.
+    /// INVARIANT: inbound, manual, and cancelled leases hold no automatic
+    ///   slot, so none can displace an automatic dial.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn outbound_role_counts(&self) -> (usize, usize) {
+        let mut counts = (0_usize, 0_usize);
+        for entry in self.entries.read().values() {
+            if entry.lease.is_inbound() || entry.lease.is_cancelled() || entry.lease.is_manual() {
+                continue;
+            }
+            match entry.lease.role() {
+                PeerRole::FullRelay => counts.0 += 1,
+                PeerRole::BlockRelayOnly => counts.1 += 1,
+            }
+        }
+        counts
+    }
+
+    /// Returns the current connection source only when `addr` is published as
+    /// ready and its lease is not cancelled. Registration clears predecessor
+    /// metadata, so a handshaking replacement cannot inherit an old scheduler
+    /// decision.
+    #[must_use]
+    pub fn ready_source(&self, addr: SocketAddr) -> Option<PeerSource> {
+        let entries = self.entries.read();
+        let entry = entries.get(&addr)?;
+        entry.info.as_ref()?;
+        if entry.lease.is_cancelled() {
+            return None;
+        }
+        Some(entry.lease.source(addr))
+    }
+
+    /// Starts `operation` only for a current, uncancelled source. The table
+    /// read lock is held for the whole operation so a same-address replacement
+    /// cannot register until the caller finishes.
+    pub(crate) fn with_current(&self, source: PeerSource, operation: impl FnOnce()) -> bool {
+        let entries = self.entries.read();
+        if !entries
+            .get(&source.addr)
+            .is_some_and(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        {
+            return false;
+        }
+        operation();
+        true
+    }
+
+    /// Clones the lease only when it is still the connection identified by
+    /// `source` and has not been cancelled.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lease_source(&self, source: PeerSource) -> Option<PeerLease> {
+        self.entries
+            .read()
+            .get(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+            .map(|entry| entry.lease.clone())
+    }
+
+    /// Sends only to the current, uncancelled connection, holding its
+    /// identity through the nonblocking enqueue. A replacement cannot
+    /// register between validation and enqueue; saturation retains the
+    /// lease's cancellation policy.
+    #[expect(clippy::result_large_err)]
+    pub fn send(&self, source: PeerSource, message: crate::Message) -> Result<(), crate::Message> {
+        let entries = self.entries.read();
+        let Some(entry) = entries
+            .get(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return Err(message);
+        };
+        entry.lease.send(message).map_err(|error| error.0)
+    }
+
+    /// Like [`Self::send`], then runs `published` while the connection's
+    /// identity is still held: a same-address replacement cannot register
+    /// between the enqueue and the caller stamping request ownership under
+    /// that identity.
+    #[expect(clippy::result_large_err)]
+    pub(crate) fn send_then(
+        &self,
+        source: PeerSource,
+        message: crate::Message,
+        published: impl FnOnce(),
+    ) -> Result<(), crate::Message> {
+        let entries = self.entries.read();
+        let Some(entry) = entries
+            .get(&source.addr)
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return Err(message);
+        };
+        entry.lease.send(message).map_err(|error| error.0)?;
+        published();
+        Ok(())
+    }
+
+    /// Snapshots handshake-complete peers together with the connection that
+    /// published them.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn ready_peers(&self) -> Vec<PeerSource> {
+        self.sessions()
+            .into_iter()
+            .filter(|session| !session.lease.is_cancelled())
+            .filter_map(|session| {
+                session
+                    .info
+                    .is_some()
+                    .then(|| session.lease.source(session.addr))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn lease() -> PeerLease {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        PeerLease::new(tx)
+    }
+
+    fn info(addr: SocketAddr, start_height: i32) -> PeerInfo {
+        info_with_counters(
+            addr,
+            start_height,
+            std::sync::Arc::new(crate::counters::PeerCounters::default()),
+        )
+    }
+
+    fn info_with_counters(
+        addr: SocketAddr,
+        start_height: i32,
+        counters: std::sync::Arc<crate::counters::PeerCounters>,
+    ) -> PeerInfo {
+        PeerInfo {
+            addr,
+            version: 70016,
+            wtxid_relay: false,
+            relay_transactions: true,
+            compact_block_relay: false,
+            send_headers: false,
+            services: 0,
+            user_agent: String::new(),
+            start_height,
+            best_known_height: start_height,
+            conn_time: 0,
+            inbound: false,
+            addr_bind: addr,
+            time_offset: 0,
+            counters,
+        }
+    }
+
+    #[test]
+    fn register_replaces_and_cancels_predecessor_only() {
+        let table = PeerTable::new();
+        let first = lease();
+        let second = lease();
+        assert!(!table.register(addr(1), first.clone()));
+        assert!(table.register(addr(1), second.clone()));
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        assert_eq!(table.len(), 1);
+    }
+
+    fn active_network() -> crate::NetworkActivity {
+        crate::NetworkActivity::from_shared(Arc::new(AtomicBool::new(true)))
+    }
+
+    fn inbound_lease() -> PeerLease {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        PeerLease::new_inbound(tx)
+    }
+
+    #[test]
+    fn network_disable_orders_before_or_after_inbound_and_outbound_admission() {
+        for inbound in [false, true] {
+            for disable_first in [false, true] {
+                let table = PeerTable::new();
+                let flag = Arc::new(AtomicBool::new(true));
+                let activity = crate::NetworkActivity::from_shared(Arc::clone(&flag));
+                let first = if inbound { inbound_lease() } else { lease() };
+                if disable_first {
+                    table.set_network_active(&flag, false);
+                }
+                let registered = if inbound {
+                    table.try_register_inbound(addr(1), first.clone(), &[], 1, 0, &activity)
+                } else {
+                    table.try_register_outbound(addr(1), first.clone(), &activity)
+                };
+                assert_eq!(registered.is_some(), !disable_first);
+                if !disable_first {
+                    table.set_network_active(&flag, false);
+                }
+                assert!(!activity.is_active());
+                assert_eq!(first.is_cancelled(), !disable_first);
+                assert!(!table.is_current(first.source(addr(1))));
+                assert_eq!(table.sessions().len(), usize::from(!disable_first));
+                table.set_network_active(&flag, true);
+                assert_eq!(
+                    first.is_cancelled(),
+                    !disable_first,
+                    "enable never revives a cancelled lease"
+                );
+                let fresh = if inbound { inbound_lease() } else { lease() };
+                let registered = if inbound {
+                    table.try_register_inbound(addr(1), fresh.clone(), &[], 1, 0, &activity)
+                } else {
+                    table.try_register_outbound(addr(1), fresh.clone(), &activity)
+                };
+                assert!(registered.is_some());
+                assert!(table.is_current(fresh.source(addr(1))));
+                assert!(!table.is_current(first.source(addr(1))));
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_registration_never_mutates_or_returns_an_existing_lease() {
+        for inbound in [false, true] {
+            let table = PeerTable::new();
+            let activity = crate::NetworkActivity::from_shared(Arc::new(AtomicBool::new(false)));
+            let current = if inbound { inbound_lease() } else { lease() };
+            // The public fixture/registration API retains its unconditional contract.
+            assert!(!table.register(addr(1), current.clone()));
+            let replacement = if inbound { inbound_lease() } else { lease() };
+            for (address, candidate) in [
+                (addr(1), current.clone()),
+                (addr(1), replacement.clone()),
+                (addr(2), replacement.clone()),
+            ] {
+                let registered = if inbound {
+                    table.try_register_inbound(address, candidate, &[], 0, 0, &activity)
+                } else {
+                    table.try_register_outbound(address, candidate, &activity)
+                };
+                assert!(
+                    registered.is_none(),
+                    "activity precedes same-identity and capacity branches"
+                );
+                assert!(table.is_current(current.source(addr(1))));
+                assert!(!current.is_cancelled());
+                assert!(!replacement.is_cancelled());
+                assert_eq!(table.sessions().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn try_register_inbound_refuses_at_zero_capacity() {
+        let table = PeerTable::new();
+        let lease = inbound_lease();
+        assert!(
+            table
+                .try_register_inbound(addr(1), lease, &[], 0, 0, &active_network())
+                .is_none(),
+            "zero capacity refuses"
+        );
+        assert!(table.is_empty(), "a refusal changes no table state");
+    }
+
+    #[test]
+    fn try_register_inbound_admits_below_the_cap_only() {
+        let table = PeerTable::new();
+        let first = inbound_lease();
+        assert!(
+            table
+                .try_register_inbound(addr(1), first, &[], 1, 0, &active_network())
+                .is_some()
+        );
+        assert_eq!(table.live_inbound_count(), 1);
+        let second = inbound_lease();
+        assert!(
+            table
+                .try_register_inbound(addr(2), second.clone(), &[], 1, 0, &active_network())
+                .is_none()
+        );
+        assert!(!second.is_cancelled(), "a refusal cancels nothing");
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn live_inbound_count_ignores_outbound_leases() {
+        let table = PeerTable::new();
+        table.register(addr(1), lease());
+        assert_eq!(table.live_inbound_count(), 0);
+        assert!(
+            table
+                .try_register_inbound(addr(2), inbound_lease(), &[], 1, 0, &active_network())
+                .is_some()
+        );
+        assert_eq!(table.live_inbound_count(), 1);
+    }
+
+    #[test]
+    fn removal_releases_inbound_capacity() -> Result<(), Box<dyn std::error::Error>> {
+        let table = PeerTable::new();
+        let registered = table
+            .try_register_inbound(addr(1), inbound_lease(), &[], 1, 0, &active_network())
+            .ok_or("capacity must admit the first inbound lease")?;
+        assert!(table.remove_current(addr(1), &registered));
+        assert_eq!(table.live_inbound_count(), 0);
+        assert!(
+            table
+                .try_register_inbound(addr(2), inbound_lease(), &[], 1, 0, &active_network())
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inbound_replacement_at_capacity_keeps_the_count_and_cancels_the_predecessor() {
+        let table = PeerTable::new();
+        let first = inbound_lease();
+        assert!(
+            table
+                .try_register_inbound(addr(1), first.clone(), &[], 1, 0, &active_network())
+                .is_some(),
+            "capacity must admit the first inbound lease"
+        );
+        assert!(
+            table
+                .try_register_inbound(addr(1), inbound_lease(), &[], 1, 0, &active_network())
+                .is_some(),
+            "a same-address replacement never grows the count and is admitted at capacity"
+        );
+        assert!(first.is_cancelled());
+        assert_eq!(table.live_inbound_count(), 1);
+    }
+
+    #[test]
+    fn inbound_replacement_over_a_cancelled_predecessor_faces_the_cap() {
+        let table = PeerTable::new();
+        let displaced = inbound_lease();
+        assert!(
+            table
+                .try_register_inbound(addr(1), displaced.clone(), &[], 1, 0, &active_network())
+                .is_some(),
+            "capacity must admit the first inbound lease"
+        );
+        displaced.cancel();
+        assert_eq!(
+            table.live_inbound_count(),
+            0,
+            "a cancelled lease stops counting the moment it is cancelled"
+        );
+        assert!(
+            table
+                .try_register_inbound(addr(2), inbound_lease(), &[], 1, 0, &active_network())
+                .is_some(),
+            "the slot the cancellation freed goes to the next address"
+        );
+        assert!(
+            table
+                .try_register_inbound(addr(1), inbound_lease(), &[], 1, 0, &active_network())
+                .is_none(),
+            "replacing a cancelled inbound lease adds a live entry, so it must face the cap"
+        );
+        assert_eq!(
+            table.live_inbound_count(),
+            1,
+            "the refusal must not admit a second live inbound lease"
+        );
+    }
+
+    fn flooder(port: u16) -> SocketAddr {
+        SocketAddr::from(([1, 2, 3, 4], port))
+    }
+
+    fn newcomer() -> SocketAddr {
+        SocketAddr::from(([5, 6, 7, 8], 8333))
+    }
+
+    fn netgroup(addr: SocketAddr) -> Vec<u8> {
+        crate::netgroup::NetGroups::default().group(addr.ip())
+    }
+
+    /// Offers an inbound `lease` from `addr` to a table capped at
+    /// `max_inbound`.
+    fn offer(
+        table: &PeerTable,
+        addr: SocketAddr,
+        lease: PeerLease,
+        max_inbound: usize,
+    ) -> Option<PeerLease> {
+        table.try_register_inbound(
+            addr,
+            lease,
+            &netgroup(addr),
+            max_inbound,
+            0,
+            &active_network(),
+        )
+    }
+
+    /// Fills `table` to `max_inbound` with inbound connections from one host,
+    /// one millisecond apart and oldest first, at ports `1..=max_inbound`.
+    #[expect(clippy::expect_used)]
+    fn flood(table: &PeerTable, max_inbound: u16, no_ban: bool) -> Vec<PeerLease> {
+        let now = std::time::Instant::now();
+        (1..=max_inbound)
+            .map(|port| {
+                let mut lease = inbound_lease().with_no_ban(no_ban);
+                lease.backdate_for_test(
+                    now.checked_sub(std::time::Duration::from_millis(u64::from(
+                        max_inbound - port + 1,
+                    )))
+                    .expect("the monotonic clock has run longer than the flood"),
+                );
+                offer(table, flooder(port), lease, usize::from(max_inbound))
+                    .expect("below capacity")
+            })
+            .collect()
+    }
+
+    fn cancelled(leases: &[PeerLease]) -> Vec<usize> {
+        (0..leases.len())
+            .filter(|index| leases[*index].is_cancelled())
+            .collect()
+    }
+
+    #[test]
+    fn one_host_filling_every_inbound_slot_gives_way_to_another_netgroup() {
+        let table = PeerTable::new();
+        let flooded = flood(&table, 20, false);
+        let honest = inbound_lease();
+        assert!(
+            offer(&table, newcomer(), honest.clone(), 20).is_some(),
+            "a full table must evict rather than refuse a newcomer"
+        );
+        assert_eq!(table.live_inbound_count(), 20);
+        assert_eq!(cancelled(&flooded).len(), 1);
+        // Reconnecting, the flooding host only displaces itself.
+        assert!(offer(&table, flooder(999), inbound_lease(), 20).is_some());
+        assert!(!honest.is_cancelled());
+        assert_eq!(cancelled(&flooded).len(), 2);
+        assert_eq!(table.live_inbound_count(), 20);
+    }
+
+    #[test]
+    fn noban_inbound_connections_are_never_evicted() {
+        let table = PeerTable::new();
+        let flooded = flood(&table, 20, true);
+        assert!(offer(&table, newcomer(), inbound_lease(), 20).is_none());
+        assert_eq!(cancelled(&flooded), Vec::<usize>::new());
+        assert_eq!(table.live_inbound_count(), 20);
+    }
+
+    #[test]
+    fn a_full_table_refuses_an_inbound_newcomer_at_a_live_outbound_address() {
+        let table = PeerTable::new();
+        let outbound = lease();
+        table.register(newcomer(), outbound.clone());
+        let flooded = flood(&table, 20, false);
+        assert!(
+            offer(&table, newcomer(), inbound_lease(), 20).is_none(),
+            "evicting would drop two connections, the outbound one included, for one"
+        );
+        assert!(!outbound.is_cancelled());
+        assert_eq!(cancelled(&flooded), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn useful_transactions_and_blocks_protect_inbound_connections() {
+        let table = PeerTable::new();
+        let flooded = flood(&table, 13, false);
+        assert!(!table.note_useful_transaction(inbound_lease().source(flooder(12))));
+        assert!(table.note_useful_transaction(flooded[11].source(flooder(12))));
+        assert!(table.note_useful_block(flooded[12].source(flooder(13))));
+        assert!(offer(&table, newcomer(), inbound_lease(), 13).is_some());
+        // Without the two notes the newest connection (index 12) would go.
+        assert_eq!(cancelled(&flooded), [10]);
+    }
+
+    #[test]
+    fn re_registering_current_connection_is_noop_and_keeps_info() {
+        let table = PeerTable::new();
+        let current = lease();
+        table.register(addr(1), current.clone());
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 7)));
+        assert!(!table.register(addr(1), current.clone()));
+        assert!(!current.is_cancelled());
+        assert_eq!(table.infos().len(), 1);
+    }
+
+    #[test]
+    fn publish_info_rejects_stale_connection() {
+        let table = PeerTable::new();
+        let stale = lease();
+        let current = lease();
+        table.register(addr(1), stale.clone());
+        table.register(addr(1), current.clone());
+        assert!(!table.publish_info(addr(1), &stale, info(addr(1), 1)));
+        assert_eq!(table.infos(), []);
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 2)));
+        assert_eq!(table.infos()[0].start_height, 2);
+    }
+
+    #[test]
+    fn stale_handle_cannot_remove_successor() {
+        let table = PeerTable::new();
+        let stale = lease();
+        let current = lease();
+        table.register(addr(1), stale.clone());
+        table.register(addr(1), current.clone());
+        assert!(!table.remove_current(addr(1), &stale));
+        assert!(!table.disconnect_source(stale.source(addr(1))));
+        assert!(table.is_connected(addr(1)));
+        assert!(!current.is_cancelled());
+        assert!(table.disconnect_source(current.source(addr(1))));
+        assert!(current.is_cancelled());
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn disconnect_removes_lease_and_info_together() {
+        let table = PeerTable::new();
+        let current = lease();
+        table.register(addr(1), current.clone());
+        table.publish_info(addr(1), &current, info(addr(1), 1));
+        assert!(table.disconnect(addr(1)));
+        assert!(!table.disconnect(addr(1)));
+        assert!(current.is_cancelled());
+        assert_eq!(table.infos(), []);
+        assert!(table.lease(addr(1)).is_none());
+    }
+
+    #[test]
+    fn disconnect_connection_does_not_remove_replacement() {
+        let table = PeerTable::new();
+        let stale = lease();
+        let replacement = lease();
+        table.register(addr(1), stale.clone());
+        let stale_id = stale.connection_id();
+        table.register(addr(1), replacement.clone());
+        assert!(!table.disconnect_connection(addr(1), stale_id));
+        assert!(table.is_connected(addr(1)));
+        assert!(!replacement.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_all_keeps_entries_for_owner_removal() {
+        let table = PeerTable::new();
+        let a = lease();
+        let b = lease();
+        table.register(addr(1), a.clone());
+        table.register(addr(2), b.clone());
+        table.cancel_all();
+        assert!(a.is_cancelled() && b.is_cancelled());
+        assert_eq!(table.len(), 2);
+        assert!(table.remove_current(addr(1), &a));
+        assert!(table.remove_current(addr(2), &b));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn infos_and_sessions_follow_connection_order() {
+        let table = PeerTable::new();
+        let leases: Vec<PeerLease> = (0..5).map(|_| lease()).collect();
+        for (port, lease) in (10..15).rev().zip(leases.iter()) {
+            table.register(addr(port), lease.clone());
+            table.publish_info(addr(port), lease, info(addr(port), i32::from(port)));
+        }
+        let ports: Vec<u16> = table.infos().iter().map(|info| info.addr.port()).collect();
+        assert_eq!(ports, vec![14, 13, 12, 11, 10]);
+        let session_ports: Vec<u16> = table.sessions().iter().map(|s| s.addr.port()).collect();
+        assert_eq!(session_ports, ports);
+    }
+
+    #[test]
+    fn with_current_rejects_stale_source_and_holds_live_identity() {
+        let table = PeerTable::new();
+        let (stale_tx, stale_rx) = crossbeam_channel::unbounded();
+        let (current_tx, current_rx) = crossbeam_channel::unbounded();
+        let stale = PeerLease::new(stale_tx);
+        let current = PeerLease::new(current_tx);
+        table.register(addr(1), stale.clone());
+        let stale_source = stale.source(addr(1));
+        table.register(addr(1), current.clone());
+        let current_source = current.source(addr(1));
+
+        let mut called = false;
+        assert!(!table.with_current(stale_source, || called = true));
+        assert!(!called);
+        assert!(table.with_current(current_source, || {
+            assert!(table.entries.try_write().is_none());
+            assert!(current.send(crate::Message::Ping(1)).is_ok());
+            called = true;
+        }));
+        assert!(called);
+        assert!(matches!(current_rx.try_recv(), Ok(crate::Message::Ping(1))));
+        assert!(table.send(stale_source, crate::Message::Ping(1)).is_err());
+        assert!(stale_rx.try_recv().is_err());
+        assert!(table.send(current_source, crate::Message::Ping(2)).is_ok());
+        assert!(matches!(current_rx.try_recv(), Ok(crate::Message::Ping(2))));
+
+        current.cancel();
+        assert!(table.send(current_source, crate::Message::Ping(3)).is_err());
+        assert!(current_rx.try_recv().is_err());
+        assert!(!table.with_current(current_source, || panic!("cancelled source")));
+    }
+
+    #[test]
+    fn disconnect_matching_reports_affected_addresses() {
+        let table = PeerTable::new();
+        let a = lease();
+        let b = lease();
+        table.register(addr(1), a.clone());
+        table.register(addr(2), b.clone());
+        let removed = table.disconnect_matching(|addr, _| addr.port() == 2);
+        assert_eq!(removed, vec![addr(2)]);
+        assert!(b.is_cancelled());
+        assert!(!a.is_cancelled());
+        assert_eq!(table.len(), 1);
+    }
+
+    // Contract proof: P2P-03 (docs/contracts/p2p-wire.md).
+    #[test]
+    fn note_announced_height_credits_only_the_delivering_connection() {
+        let table = PeerTable::new();
+        let (stale_tx, _stale_rx) = crossbeam_channel::unbounded();
+        let stale = PeerLease::new(stale_tx);
+        table.register(addr(1), stale.clone());
+        let stale_source = stale.source(addr(1));
+
+        // Same-address replacement: the stale connection is cancelled and
+        // the new connection takes the slot.
+        let (current_tx, _current_rx) = crossbeam_channel::unbounded();
+        let current = PeerLease::new(current_tx);
+        table.register(addr(1), current.clone());
+        let current_source = current.source(addr(1));
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
+
+        assert!(!table.note_announced_height(stale_source, 42));
+        assert_eq!(table.infos()[0].best_known_height, 10);
+
+        assert!(table.note_announced_height(current_source, 42));
+        assert_eq!(table.infos()[0].best_known_height, 42);
+    }
+
+    #[test]
+    fn note_headers_progress_lifts_the_cap_only_on_verified_advance() {
+        let table = PeerTable::new();
+        let current = lease();
+        table.register(addr(1), current.clone());
+        let source = current.source(addr(1));
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 100)));
+
+        assert!(table.note_headers_horizon(source, 5));
+
+        assert!(table.note_headers_progress(source, 5));
+        let sessions = table.sessions();
+        assert_eq!(sessions[0].headers_horizon, Some(5));
+
+        assert!(table.note_headers_progress(source, 12));
+        let sessions = table.sessions();
+        assert_eq!(sessions[0].headers_horizon, None);
+        assert_eq!(
+            sessions[0].info.as_ref().map(|info| info.best_known_height),
+            Some(100)
+        );
+    }
+
+    // Contract proof: P2P-03 (docs/contracts/p2p-wire.md).
+    #[test]
+    fn note_announced_height_raises_monotonically_and_reports_actual_updates() {
+        let table = PeerTable::new();
+        let current = lease();
+        table.register(addr(1), current.clone());
+        let source = current.source(addr(1));
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
+
+        assert!(!table.note_announced_height(source, 10));
+        assert_eq!(table.infos()[0].best_known_height, 10);
+
+        assert!(!table.note_announced_height(source, 9));
+        assert_eq!(table.infos()[0].best_known_height, 10);
+
+        assert!(table.note_announced_height(source, 12));
+        assert_eq!(table.infos()[0].best_known_height, 12);
+
+        let demonstrated_tip = Hash256::from_le_bytes(&[7_u8; 32]);
+        assert!(table.note_announced_tip(source, demonstrated_tip, Some(13)));
+        assert_eq!(table.infos()[0].best_known_height, 13);
+        assert_eq!(
+            table.sessions()[0].demonstrated_tips,
+            vec![demonstrated_tip]
+        );
+
+        let other = lease();
+        let other_source = other.source(addr(2));
+        assert!(!table.note_announced_height(other_source, 99));
+
+        table.register(addr(3), lease());
+        let Some(unpublished) = table.lease(addr(3)) else {
+            return;
+        };
+        let unpublished_source = unpublished.source(addr(3));
+        assert!(!table.note_announced_height(unpublished_source, 50));
+    }
+
+    #[test]
+    fn note_compact_relay_credits_only_the_delivering_connection() {
+        let table = PeerTable::new();
+        let (stale_tx, _stale_rx) = crossbeam_channel::unbounded();
+        let stale = PeerLease::new(stale_tx);
+        table.register(addr(1), stale.clone());
+        let stale_source = stale.source(addr(1));
+
+        // Same-address replacement: the stale connection is cancelled and
+        // the new connection takes the slot.
+        let (current_tx, _current_rx) = crossbeam_channel::unbounded();
+        let current = PeerLease::new(current_tx);
+        table.register(addr(1), current.clone());
+        let current_source = current.source(addr(1));
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
+
+        assert!(!table.note_compact_relay(stale_source));
+        assert!(!table.compact_relay_of(addr(1)));
+
+        assert!(table.note_compact_relay(current_source));
+        assert!(table.compact_relay_of(addr(1)));
+
+        assert!(!table.compact_relay_of(addr(2)));
+        table.register(addr(3), lease());
+        assert!(!table.compact_relay_of(addr(3)));
+    }
+
+    #[test]
+    fn compact_announcement_snapshots_only_negotiated_versions() {
+        let table = PeerTable::new();
+        let current = lease();
+        table.register(addr(1), current.clone());
+        assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
+        let source = current.source(addr(1));
+        let mut negotiation = CompactBlockNegotiation::default();
+
+        negotiation.record_remote_preference(&bitcoin::p2p::message_compact_blocks::SendCmpct {
+            send_compact: true,
+            version: 7,
+        });
+        assert!(!table.note_compact_announcement(source, &negotiation));
+        assert!(!table.sessions()[0].bip152_hb_from);
+        assert_eq!(
+            table.announcement_state(source),
+            Some(PeerAnnouncementState::default())
+        );
+
+        negotiation.record_remote_preference(&bitcoin::p2p::message_compact_blocks::SendCmpct {
+            send_compact: true,
+            version: crate::peer::COMPACT_BLOCK_VERSION,
+        });
+        assert!(table.note_compact_announcement(source, &negotiation));
+        assert!(table.sessions()[0].bip152_hb_from);
+
+        negotiation.record_remote_preference(&bitcoin::p2p::message_compact_blocks::SendCmpct {
+            send_compact: false,
+            version: 1,
+        });
+        assert!(table.note_compact_announcement(source, &negotiation));
+        assert_eq!(
+            table.announcement_state(source),
+            Some(PeerAnnouncementState {
+                compact_high_bandwidth: Some(true),
+                compact_version: Some(crate::peer::COMPACT_BLOCK_VERSION),
+                ..PeerAnnouncementState::default()
+            })
+        );
+        assert!(table.sessions()[0].bip152_hb_from);
+    }
+
+    #[test]
+    fn traffic_totals_stay_monotonic_across_removals() {
+        use std::io::{Cursor, Write as _};
+
+        fn counted(
+            counters: &Arc<crate::counters::PeerCounters>,
+        ) -> crate::counters::CountingStream<Cursor<Vec<u8>>> {
+            crate::counters::CountingStream::new(Cursor::new(Vec::new()), Arc::clone(counters))
+        }
+
+        let table = PeerTable::new();
+        assert_eq!(table.traffic_totals(), (0, 0));
+
+        let first = lease();
+        let counters_first = Arc::new(crate::counters::PeerCounters::default());
+        table.register(addr(1), first.clone());
+        table.publish_info(
+            addr(1),
+            &first,
+            info_with_counters(addr(1), 1, counters_first.clone()),
+        );
+        assert!(counted(&counters_first).write_all(&[0_u8; 10]).is_ok());
+        assert_eq!(table.traffic_totals(), (0, 10));
+
+        let second = lease();
+        assert!(table.register(addr(1), second.clone()));
+        assert_eq!(table.traffic_totals(), (0, 10));
+
+        let counters_second = Arc::new(crate::counters::PeerCounters::default());
+        table.publish_info(
+            addr(1),
+            &second,
+            info_with_counters(addr(1), 2, counters_second.clone()),
+        );
+        let mut stream_second = counted(&counters_second);
+        assert!(stream_second.write_all(&[0_u8; 20]).is_ok());
+        assert_eq!(table.traffic_totals(), (0, 30));
+        assert!(table.disconnect(addr(1)));
+        assert!(stream_second.write_all(&[0_u8; 5]).is_ok());
+        assert_eq!(table.traffic_totals(), (0, 35));
+
+        let third = lease();
+        let counters_third = Arc::new(crate::counters::PeerCounters::default());
+        table.register(addr(2), third.clone());
+        table.publish_info(
+            addr(2),
+            &third,
+            info_with_counters(addr(2), 3, counters_third.clone()),
+        );
+        assert!(counted(&counters_third).write_all(&[0_u8; 7]).is_ok());
+        let removed = table.disconnect_matching(|addr, _| addr.port() == 2);
+        assert_eq!(removed, vec![addr(2)]);
+        assert_eq!(table.traffic_totals(), (0, 42));
+
+        drop(stream_second);
+        drop(counters_first);
+        drop(counters_second);
+        drop(counters_third);
+        let fourth = lease();
+        table.register(addr(3), fourth);
+        assert!(table.disconnect(addr(3)));
+        assert_eq!(table.entries.read().retired, []);
+        assert_eq!(table.traffic_totals(), (0, 42));
+    }
+
+    #[test]
+    fn outbound_role_counts_split_by_relay_role() {
+        let table = PeerTable::new();
+        let (full_tx, _full_rx) = crossbeam_channel::unbounded();
+        table.register(addr(1), PeerLease::new(full_tx));
+        let (second_full_tx, _second_full_rx) = crossbeam_channel::unbounded();
+        table.register(addr(2), PeerLease::new(second_full_tx));
+        let (block_tx, _block_rx) = crossbeam_channel::unbounded();
+        table.register(addr(3), PeerLease::new_block_relay(block_tx));
+        let (inbound_tx, _inbound_rx) = crossbeam_channel::unbounded();
+        table.register(addr(4), PeerLease::new_inbound(inbound_tx));
+        let (dead_tx, _dead_rx) = crossbeam_channel::unbounded();
+        let cancelled = PeerLease::new(dead_tx);
+        cancelled.cancel();
+        table.register(addr(5), cancelled);
+
+        let (manual_tx, _manual_rx) = crossbeam_channel::unbounded();
+        table.register(
+            addr(6),
+            PeerLease::new_manual(manual_tx, crate::peer_info::PeerRole::FullRelay),
+        );
+
+        assert_eq!(
+            table.outbound_role_counts(),
+            (2, 1),
+            "two automatic full-relay and one automatic block-relay connection"
+        );
+    }
+}
