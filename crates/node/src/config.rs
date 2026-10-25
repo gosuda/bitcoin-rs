@@ -1,10 +1,11 @@
 //! Node configuration DTOs, resolution, and validation.
 
-use crate::options::{ChainstateJournalOverrides, UserConfig};
+use crate::options::{ChainstateJournalOverrides, UserConfig, check_index_bundle_path};
 use anyhow::Result;
 use bitcoin_rs_chainstate::{ChainstateJournalConfig, ValidationMode};
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_index::IndexCapabilities;
+use bitcoin_rs_p2p::endpoint::{ClassifiedEndpoint, classify_endpoint};
 use bitcoin_rs_primitives::Network;
 use bitcoin_rs_storage::StorageBackend;
 use core::fmt;
@@ -153,21 +154,26 @@ pub struct P2pConfig {
     /// `NODE_P2P_V2` is advertised. On by default, as Core's `-v2transport` is;
     /// off keeps every connection on v1.
     pub v2_transport: bool,
+    /// The opt-in relay capabilities offered to peers. Every switch is off by
+    /// default and peers relay packages or stale tips only after both sides
+    /// negotiate them. BIP332 stale-tip relay is off by default on every
+    /// network; setting it on a test network is the explicit test override.
+    pub relay_offers: bitcoin_rs_p2p::RelayOffers,
+    /// Overlay transport configuration (Tor/I2P). Defaults disable every
+    /// overlay and preserve direct IP behavior.
+    pub overlay: bitcoin_rs_p2p::OverlayConfig,
 }
 
 /// Resolved RPC configuration.
 #[derive(Clone, Debug)]
 pub struct RpcConfig {
     pub bind: SocketAddr,
-    /// Opt-in separate public REST/Esplora listener.
     pub public_bind: Option<SocketAddr>,
-    /// Connection budget of the shared or management listener.
-    pub max_connections: usize,
-    /// Independent connection budget of the public listener.
-    pub public_max_connections: usize,
     pub rest: bool,
     /// Optional experimental keyless BIP352 read service, off by default.
     pub silent_payments: bool,
+    /// Optional BIP337 compressed-transaction RPCs, off by default.
+    pub compressed_transactions: bool,
     pub auth: Auth,
 }
 
@@ -178,6 +184,12 @@ pub struct IndexConfig {
     /// Optional basic compact-filter index; disabled by default.
     pub blockfilterindex: bool,
     pub script_index: ScriptIndexMode,
+    /// One-shot startup restore of a portable index bundle from this
+    /// directory. Never set by default; excludes [`Self::bundle_export`].
+    pub bundle_import: Option<PathBuf>,
+    /// One-shot startup export of a portable index bundle into this
+    /// directory. Never set by default; excludes [`Self::bundle_import`].
+    pub bundle_export: Option<PathBuf>,
 }
 
 /// Resolved observability configuration.
@@ -249,6 +261,26 @@ impl NodeConfig {
         Self::materialize(&UserConfig::default(), NetworkSelection::from(network))
     }
 
+    fn materialize_overlay(
+        settings: &UserConfig,
+        selection: NetworkSelection,
+        data_dir: &Path,
+    ) -> bitcoin_rs_p2p::OverlayConfig {
+        bitcoin_rs_p2p::OverlayConfig {
+            proxy: settings.p2p.proxy,
+            onion: settings.p2p.onion,
+            proxy_randomize_credentials: settings.p2p.proxy_randomize_credentials.unwrap_or(true),
+            tor_control: settings.p2p.torcontrol.clone(),
+            tor_password: settings.p2p.torpassword.clone(),
+            tor_virtual_port: selection.consensus_network().default_p2p_port(),
+            onion_key_path: Some(data_dir.join("onion_v3_private_key")),
+            i2p_sam: settings.p2p.i2psam,
+            i2p_accept_incoming: settings.p2p.i2pacceptincoming.unwrap_or(false),
+            i2p_key_path: Some(data_dir.join("i2p_private_key")),
+            onlynet: settings.p2p.onlynet.clone().unwrap_or_default(),
+        }
+    }
+
     /// Materializes the resolved settings from one folded layer.
     ///
     /// PRE: `settings` is the overlay of every source layer and `selection`
@@ -268,15 +300,17 @@ impl NodeConfig {
         let mempool_snapshot_restore_timeout_secs = settings
             .mempool_snapshot_restore_timeout_secs
             .unwrap_or_else(|| std::cmp::max(60, mempool_snapshot_max_bytes / (1024 * 1024)));
+        let data_dir = settings
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".bitcoin-rs"));
+        let overlay = Self::materialize_overlay(settings, selection, &data_dir);
         Self {
             network: selection.consensus_network(),
             persist_mempool: settings.persist_mempool.unwrap_or(true),
             mempool_snapshot_max_bytes,
             mempool_snapshot_restore_timeout_secs,
-            data_dir: settings
-                .data_dir
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(".bitcoin-rs")),
+            data_dir,
             storage: StorageConfig {
                 backend: settings.storage.backend.unwrap_or(DEFAULT_STORAGE_BACKEND),
                 dbcache_mb: settings.storage.dbcache_mb.unwrap_or(DEFAULT_DBCACHE_MB),
@@ -291,14 +325,22 @@ impl NodeConfig {
                 connect: settings.p2p.connect.clone().unwrap_or(profile.connect),
                 fast_sync: settings.p2p.fast_sync.unwrap_or(false),
                 v2_transport: settings.p2p.v2_transport.unwrap_or(true),
+                relay_offers: bitcoin_rs_p2p::RelayOffers {
+                    package_relay: settings.p2p.package_relay.unwrap_or(false),
+                    stale_tip_relay: settings.p2p.stale_tip_relay.unwrap_or(false),
+                    stale_tip_prefers_blocks: settings
+                        .p2p
+                        .stale_tip_prefers_blocks
+                        .unwrap_or(false),
+                },
+                overlay,
             },
             rpc: RpcConfig {
                 bind: settings.rpc.bind.unwrap_or(profile.rpc_bind),
                 public_bind: settings.rpc.public_bind,
-                max_connections: settings.rpc.max_connections.unwrap_or(128),
-                public_max_connections: settings.rpc.public_max_connections.unwrap_or(128),
                 rest: settings.rpc.rest.unwrap_or(false),
                 silent_payments: settings.rpc.silent_payments.unwrap_or(false),
+                compressed_transactions: settings.rpc.compressed_transactions.unwrap_or(false),
                 auth: rpc_auth(settings),
             },
             indexes: IndexConfig {
@@ -308,6 +350,8 @@ impl NodeConfig {
                     .indexes
                     .script_index
                     .unwrap_or(ScriptIndexMode::Disabled),
+                bundle_import: settings.indexes.bundle_import.clone(),
+                bundle_export: settings.indexes.bundle_export.clone(),
             },
             observability: ObservabilityConfig {
                 log_level: settings
@@ -371,29 +415,15 @@ impl NodeConfig {
                 "RPC password must not use the publicly known legacy default"
             );
         }
+        if let Some(public_bind) = self.rpc.public_bind {
+            anyhow::ensure!(
+                public_bind != self.rpc.bind,
+                "public RPC bind must not equal rpc.bind"
+            );
+        }
         anyhow::ensure!(
             self.rpc.bind.ip().is_loopback() || self.rpc.auth != Auth::GeneratedCookie,
             "non-loopback RPC bind requires explicit credentials (--rpc-password or --rpc-cookie)"
-        );
-        anyhow::ensure!(
-            self.rpc.max_connections > 0 && self.rpc.public_max_connections > 0,
-            "RPC and public connection limits must be positive"
-        );
-        anyhow::ensure!(
-            self.rpc.public_bind.is_none_or(|address| {
-                let management = self.rpc.bind;
-                // Port zero asks the OS for an unused port. Distinct
-                // concrete IPs may share a port; a same-family wildcard
-                // overlaps every concrete address on that port.
-                // Cross-family dual-stack conflicts remain OS-checked at bind.
-                address.port() == 0
-                    || address.port() != management.port()
-                    || (address.ip() != management.ip()
-                        && (address.is_ipv4() != management.is_ipv4()
-                            || (!address.ip().is_unspecified()
-                                && !management.ip().is_unspecified())))
-            }),
-            "public-bind and rpc-bind must not overlap"
         );
         anyhow::ensure!(
             self.storage.backend.is_compiled_in(),
@@ -406,6 +436,13 @@ impl NodeConfig {
              support is not compiled in (enable the `kernel` feature)",
             self.validation.engine
         );
+        self.validate_overlay()?;
+        anyhow::ensure!(
+            !self.p2p.relay_offers.stale_tip_prefers_blocks
+                || self.p2p.relay_offers.stale_tip_relay,
+            "--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay"
+        );
+        self.validate_index_bundle()?;
         if self.p2p.magic != self.network.magic() {
             anyhow::ensure!(
                 self.network == Network::Mainnet,
@@ -446,6 +483,86 @@ impl NodeConfig {
             journal.max_lag_seconds > 0,
             "chainstate_journal.max_lag_seconds must be positive"
         );
+        Ok(())
+    }
+
+    /// Validates the portable index bundle request.
+    ///
+    /// PRE: none; this reads only resolved fields and opens no path.
+    /// POST: at most one nonempty bundle directory is set, and it is set only
+    /// when the transaction index it moves is enabled.
+    /// INVARIANT: the bundle is an explicit one-shot operator request, so a
+    /// request this node cannot honor fails before any worker starts instead
+    /// of being dropped.
+    fn validate_index_bundle(&self) -> Result<()> {
+        let indexes = &self.indexes;
+        anyhow::ensure!(
+            indexes.bundle_import.is_none() || indexes.bundle_export.is_none(),
+            "--index-bundle-import and --index-bundle-export are mutually exclusive"
+        );
+        for (flag, dir) in [
+            ("--index-bundle-import", &indexes.bundle_import),
+            ("--index-bundle-export", &indexes.bundle_export),
+        ] {
+            let Some(dir) = dir else {
+                continue;
+            };
+            check_index_bundle_path(dir).map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+            anyhow::ensure!(indexes.txindex, "{flag} requires --txindex");
+        }
+        Ok(())
+    }
+
+    /// Validates cross-field overlay transport constraints.
+    ///
+    /// Overlay targets require their routes: an onion target without
+    /// an onion/general proxy, an I2P target without a SAM bridge, or
+    /// an onlynet naming an overlay without its route is refused
+    /// before any worker starts.
+    fn validate_overlay(&self) -> Result<()> {
+        let overlay = &self.p2p.overlay;
+        let onion_route = overlay.onion.is_some() || overlay.proxy.is_some();
+        anyhow::ensure!(
+            !overlay
+                .onlynet
+                .contains(&bitcoin_rs_primitives::NetworkLabel::Onion)
+                || onion_route,
+            "--onlynet=onion requires an onion route (--onion or --proxy)"
+        );
+        anyhow::ensure!(
+            !overlay
+                .onlynet
+                .contains(&bitcoin_rs_primitives::NetworkLabel::I2p)
+                || overlay.i2p_sam.is_some(),
+            "--onlynet=i2p requires an I2P SAM bridge (--i2psam)"
+        );
+        anyhow::ensure!(
+            !overlay.i2p_accept_incoming || overlay.i2p_sam.is_some(),
+            "--i2pacceptincoming requires an I2P SAM bridge (--i2psam)"
+        );
+        for target in &self.p2p.connect {
+            match classify_endpoint(target) {
+                ClassifiedEndpoint::InvalidOverlay => {
+                    anyhow::bail!("--connect target `{target}` is an invalid overlay endpoint");
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::TorV3 {
+                    ..
+                }) => {
+                    anyhow::ensure!(
+                        onion_route,
+                        "--connect onion target requires an onion route (--onion or --proxy)"
+                    );
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::I2p { .. }) => {
+                    anyhow::ensure!(
+                        overlay.i2p_sam.is_some(),
+                        "--connect I2P target requires an I2P SAM bridge (--i2psam)"
+                    );
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::Ip(..))
+                | ClassifiedEndpoint::NonOverlay => {}
+            }
+        }
         Ok(())
     }
 }

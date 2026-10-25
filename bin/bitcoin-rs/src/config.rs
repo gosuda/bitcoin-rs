@@ -291,6 +291,27 @@ impl CoreValue for Option<PathBuf> {
     }
 }
 
+impl CoreValue for Option<SocketAddr> {
+    fn apply(value: &str, slot: &mut Self) {
+        if let Ok(addr) = value.parse() {
+            *slot = Some(addr);
+        }
+    }
+}
+
+impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
+    fn apply(value: &str, slot: &mut Self) {
+        let entries = slot.get_or_insert_with(Vec::new);
+        for item in value.split(',') {
+            if let Ok(label) = bitcoin_rs_node::options::parse_network_label(item.trim()) {
+                if !entries.contains(&label) {
+                    entries.push(label);
+                }
+            }
+        }
+    }
+}
+
 /// Sets the one Core key that no table row can express: `listen` is a boolean
 /// switch over the bind list, not an address, and only its false value is an
 /// override. Returns whether it consumed `key`.
@@ -400,6 +421,7 @@ mod compat_tests {
     use anyhow::Result;
     use bitcoin_rs_node::{Auth, Network, NodeConfig, resolve};
     use std::fs;
+    use std::net::SocketAddr;
 
     fn load_conf(text: &str, network: Network) -> Result<NodeConfig> {
         let temp = tempfile::tempdir()?;
@@ -431,6 +453,55 @@ mod compat_tests {
         assert_eq!(config.p2p.listen, []);
         assert!(config.indexes.txindex);
         assert_eq!(config.storage.dbcache_mb, 768);
+
+        let conf_with_public_bind = load_conf("rpcpublicbind=127.0.0.1:8334\n", Network::Mainnet)?;
+        assert_eq!(
+            conf_with_public_bind.rpc.public_bind,
+            Some(SocketAddr::from(([127, 0, 0, 1], 8334)))
+        );
+
+        let conf_with_overlays = load_conf(
+            r"
+proxy=127.0.0.1:9050
+onion=127.0.0.1:9051
+proxyrandomize=1
+torcontrol=127.0.0.1:9052
+torpassword=secret
+i2psam=127.0.0.1:7656
+i2pacceptincoming=1
+onlynet=onion,i2p
+",
+            Network::Mainnet,
+        )?;
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.proxy,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.onion,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9051)))
+        );
+        assert!(conf_with_overlays.p2p.overlay.proxy_randomize_credentials);
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.tor_control.as_deref(),
+            Some("127.0.0.1:9052")
+        );
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.tor_password.as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.i2p_sam,
+            Some(SocketAddr::from(([127, 0, 0, 1], 7656)))
+        );
+        assert!(conf_with_overlays.p2p.overlay.i2p_accept_incoming);
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.onlynet,
+            vec![
+                bitcoin_rs_node::options::NetworkLabel::Onion,
+                bitcoin_rs_node::options::NetworkLabel::I2p
+            ]
+        );
         Ok(())
     }
 
@@ -498,6 +569,128 @@ assumevalid=0000000000000000000000000000000000000000000000000000000000000000
                 assert_eq!(password, expected_password);
             }
             Auth::Cookie { .. } | Auth::GeneratedCookie => panic!("expected basic auth"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_option_tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use anyhow::Result;
+    use bitcoin_rs_node::{Network, NodeConfig};
+    use clap::Parser as _;
+
+    use super::{CliArgs, parse_for_network, resolve};
+
+    fn load(args: &[&str], vars: &[(&str, &str)]) -> Result<NodeConfig> {
+        let argv = std::iter::once("bitcoin-rs").chain(args.iter().copied());
+        let cli = CliArgs::try_parse_from(argv)?;
+        resolve(
+            cli,
+            vars.iter()
+                .map(|(key, value)| (OsString::from(*key), OsString::from(*value))),
+        )
+    }
+
+    fn refusal(args: &[&str], vars: &[(&str, &str)]) -> String {
+        match load(args, vars) {
+            Ok(_) => panic!("configuration must be refused"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn relay_switches_are_bare_cli_flags_and_the_command_line_beats_environment() -> Result<()> {
+        let off = load(&[], &[])?.p2p.relay_offers;
+        assert!(!off.package_relay && !off.stale_tip_relay && !off.stale_tip_prefers_blocks);
+
+        let on = load(
+            &[
+                "--p2p-package-relay",
+                "--p2p-stale-tip-relay",
+                "--p2p-stale-tip-prefers-blocks",
+            ],
+            &[],
+        )?
+        .p2p
+        .relay_offers;
+        assert!(on.package_relay && on.stale_tip_relay && on.stale_tip_prefers_blocks);
+
+        let env_on = load(&[], &[("BITCOIN_RS_P2P_PACKAGE_RELAY", "true")])?
+            .p2p
+            .relay_offers;
+        assert!(env_on.package_relay);
+        let cli_off = load(
+            &["--p2p-package-relay=false"],
+            &[("BITCOIN_RS_P2P_PACKAGE_RELAY", "true")],
+        )?
+        .p2p
+        .relay_offers;
+        assert!(!cli_off.package_relay);
+
+        let dangling = refusal(&["--p2p-stale-tip-prefers-blocks"], &[]);
+        assert!(dangling.contains("--p2p-stale-tip-relay"));
+        Ok(())
+    }
+
+    #[test]
+    fn index_bundle_directories_resolve_from_the_command_line_and_stay_exclusive() -> Result<()> {
+        let import = load(&["--txindex=true", "--index-bundle-import", "/srv/in"], &[])?.indexes;
+        assert_eq!(import.bundle_import.as_deref(), Some(Path::new("/srv/in")));
+        assert_eq!(import.bundle_export, None);
+
+        let export = load(
+            &["--txindex=true"],
+            &[("BITCOIN_RS_INDEX_BUNDLE_EXPORT", "/srv/out")],
+        )?
+        .indexes;
+        assert_eq!(export.bundle_export.as_deref(), Some(Path::new("/srv/out")));
+
+        // A command-line request never overrides a conflicting environment one.
+        let conflict = refusal(
+            &["--txindex=true", "--index-bundle-import", "/srv/in"],
+            &[("BITCOIN_RS_INDEX_BUNDLE_EXPORT", "/srv/out")],
+        );
+        assert!(conflict.contains("mutually exclusive"));
+        assert!(refusal(&["--index-bundle-export", "/srv/out"], &[]).contains("--txindex"));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_index_bundle_directories_are_refused_by_clap_and_the_environment() {
+        for flag in ["--index-bundle-import", "--index-bundle-export"] {
+            assert!(CliArgs::try_parse_from(["bitcoin-rs", flag, ""]).is_err());
+            assert!(CliArgs::try_parse_from(["bitcoin-rs", flag, "  "]).is_err());
+            assert!(CliArgs::try_parse_from(["bitcoin-rs", flag]).is_err());
+        }
+        for key in [
+            "BITCOIN_RS_INDEX_BUNDLE_IMPORT",
+            "BITCOIN_RS_INDEX_BUNDLE_EXPORT",
+        ] {
+            assert!(load(&["--txindex=true"], &[(key, "")]).is_err());
+        }
+    }
+
+    /// A one-shot restore or export is operator opt-in on the options the
+    /// table names; the Core-compatible file has no spelling for it.
+    #[test]
+    fn bitcoin_conf_cannot_request_a_bundle_or_relay_feature() {
+        let layers = parse_for_network(
+            "
+index-bundle-import=/srv/in
+indexbundleexport=/srv/out
+p2p-package-relay=1
+p2p-stale-tip-relay=1
+",
+            Network::Regtest,
+        );
+        for layer in &layers {
+            assert_eq!(layer.indexes.bundle_import, None);
+            assert_eq!(layer.indexes.bundle_export, None);
+            assert_eq!(layer.p2p.package_relay, None);
+            assert_eq!(layer.p2p.stale_tip_relay, None);
         }
     }
 }
