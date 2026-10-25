@@ -1,6 +1,6 @@
 //! Node configuration DTOs, resolution, and validation.
 
-use crate::options::{ChainstateJournalOverrides, UserConfig};
+use crate::options::{ChainstateJournalOverrides, UserConfig, check_index_bundle_path};
 use anyhow::Result;
 use bitcoin_rs_chainstate::{ChainstateJournalConfig, ValidationMode};
 use bitcoin_rs_consensus::ValidationEngine;
@@ -178,6 +178,12 @@ pub struct IndexConfig {
     /// Optional basic compact-filter index; disabled by default.
     pub blockfilterindex: bool,
     pub script_index: ScriptIndexMode,
+    /// One-shot startup restore of a portable index bundle from this
+    /// directory. Never set by default; excludes [`Self::bundle_export`].
+    pub bundle_import: Option<PathBuf>,
+    /// One-shot startup export of a portable index bundle into this
+    /// directory. Never set by default; excludes [`Self::bundle_import`].
+    pub bundle_export: Option<PathBuf>,
 }
 
 /// Resolved observability configuration.
@@ -308,6 +314,8 @@ impl NodeConfig {
                     .indexes
                     .script_index
                     .unwrap_or(ScriptIndexMode::Disabled),
+                bundle_import: settings.indexes.bundle_import.clone(),
+                bundle_export: settings.indexes.bundle_export.clone(),
             },
             observability: ObservabilityConfig {
                 log_level: settings
@@ -406,6 +414,13 @@ impl NodeConfig {
              support is not compiled in (enable the `kernel` feature)",
             self.validation.engine
         );
+        self.validate_overlay()?;
+        anyhow::ensure!(
+            !self.p2p.relay_offers.stale_tip_prefers_blocks
+                || self.p2p.relay_offers.stale_tip_relay,
+            "--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay"
+        );
+        self.validate_index_bundle()?;
         if self.p2p.magic != self.network.magic() {
             anyhow::ensure!(
                 self.network == Network::Mainnet,
@@ -446,6 +461,86 @@ impl NodeConfig {
             journal.max_lag_seconds > 0,
             "chainstate_journal.max_lag_seconds must be positive"
         );
+        Ok(())
+    }
+
+    /// Validates the portable index bundle request.
+    ///
+    /// PRE: none; this reads only resolved fields and opens no path.
+    /// POST: at most one nonempty bundle directory is set, and it is set only
+    /// when the transaction index it moves is enabled.
+    /// INVARIANT: the bundle is an explicit one-shot operator request, so a
+    /// request this node cannot honor fails before any worker starts instead
+    /// of being dropped.
+    fn validate_index_bundle(&self) -> Result<()> {
+        let indexes = &self.indexes;
+        anyhow::ensure!(
+            indexes.bundle_import.is_none() || indexes.bundle_export.is_none(),
+            "--index-bundle-import and --index-bundle-export are mutually exclusive"
+        );
+        for (flag, dir) in [
+            ("--index-bundle-import", &indexes.bundle_import),
+            ("--index-bundle-export", &indexes.bundle_export),
+        ] {
+            let Some(dir) = dir else {
+                continue;
+            };
+            check_index_bundle_path(dir).map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+            anyhow::ensure!(indexes.txindex, "{flag} requires --txindex");
+        }
+        Ok(())
+    }
+
+    /// Validates cross-field overlay transport constraints.
+    ///
+    /// Overlay targets require their routes: an onion target without
+    /// an onion/general proxy, an I2P target without a SAM bridge, or
+    /// an onlynet naming an overlay without its route is refused
+    /// before any worker starts.
+    fn validate_overlay(&self) -> Result<()> {
+        let overlay = &self.p2p.overlay;
+        let onion_route = overlay.onion.is_some() || overlay.proxy.is_some();
+        anyhow::ensure!(
+            !overlay
+                .onlynet
+                .contains(&bitcoin_rs_primitives::NetworkLabel::Onion)
+                || onion_route,
+            "--onlynet=onion requires an onion route (--onion or --proxy)"
+        );
+        anyhow::ensure!(
+            !overlay
+                .onlynet
+                .contains(&bitcoin_rs_primitives::NetworkLabel::I2p)
+                || overlay.i2p_sam.is_some(),
+            "--onlynet=i2p requires an I2P SAM bridge (--i2psam)"
+        );
+        anyhow::ensure!(
+            !overlay.i2p_accept_incoming || overlay.i2p_sam.is_some(),
+            "--i2pacceptincoming requires an I2P SAM bridge (--i2psam)"
+        );
+        for target in &self.p2p.connect {
+            match classify_endpoint(target) {
+                ClassifiedEndpoint::InvalidOverlay => {
+                    anyhow::bail!("--connect target `{target}` is an invalid overlay endpoint");
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::TorV3 {
+                    ..
+                }) => {
+                    anyhow::ensure!(
+                        onion_route,
+                        "--connect onion target requires an onion route (--onion or --proxy)"
+                    );
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::I2p { .. }) => {
+                    anyhow::ensure!(
+                        overlay.i2p_sam.is_some(),
+                        "--connect I2P target requires an I2P SAM bridge (--i2psam)"
+                    );
+                }
+                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::Ip(..))
+                | ClassifiedEndpoint::NonOverlay => {}
+            }
+        }
         Ok(())
     }
 }

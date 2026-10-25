@@ -578,3 +578,207 @@ p2p_noban = ["192.0.2.99/24", "::1"]
     );
     Ok(())
 }
+
+#[test]
+fn rpc_public_bind_defaults_none_and_resolves_across_layers() -> Result<()> {
+    let default_config = resolve(&[])?;
+    assert_eq!(default_config.rpc.public_bind, None);
+
+    let toml_layer: UserConfig = toml::from_str("rpc_public_bind = \"127.0.0.1:8334\"\n")?;
+    let config = resolve(&[&toml_layer])?;
+    let expected = std::net::SocketAddr::from(([127, 0, 0, 1], 8334));
+    assert_eq!(config.rpc.public_bind, Some(expected));
+
+    let mut env_layer = UserConfig::default();
+    env_layer.apply_env(
+        "BITCOIN_RS_RPC_PUBLIC_BIND",
+        std::ffi::OsStr::new("127.0.0.1:8335"),
+    )?;
+    let config = resolve(&[&toml_layer, &env_layer])?;
+    let expected_env = std::net::SocketAddr::from(([127, 0, 0, 1], 8335));
+    assert_eq!(config.rpc.public_bind, Some(expected_env));
+
+    // Equality with rpc.bind is rejected.
+    let conflicting: UserConfig =
+        toml::from_str("rpc_bind = \"127.0.0.1:8332\"\nrpc_public_bind = \"127.0.0.1:8332\"\n")?;
+    let err = resolve(&[&conflicting]);
+    assert!(err.is_err(), "conflicting binds must fail validation");
+    Ok(())
+}
+
+/// Resolves one environment entry as its own layer.
+fn environment(key: &str, value: &str) -> Result<UserConfig> {
+    let mut layer = UserConfig::default();
+    layer.apply_env(key, std::ffi::OsStr::new(value))?;
+    Ok(layer)
+}
+
+fn refusal(layers: &[&UserConfig]) -> String {
+    match resolve(layers) {
+        Ok(_) => panic!("configuration must be refused"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn relay_features_are_opt_in_per_flag_and_follow_layer_precedence() -> Result<()> {
+    let off = resolve(&[])?.p2p.relay_offers;
+    assert!(!off.package_relay && !off.stale_tip_relay && !off.stale_tip_prefers_blocks);
+
+    // Each switch is its own slot: turning one on never turns another on.
+    let package: UserConfig = toml::from_str("p2p_package_relay = true")?;
+    let offers = resolve(&[&package])?.p2p.relay_offers;
+    assert!(offers.package_relay && !offers.stale_tip_relay && !offers.stale_tip_prefers_blocks);
+
+    let stale: UserConfig = toml::from_str("p2p_stale_tip_relay = true")?;
+    let offers = resolve(&[&stale])?.p2p.relay_offers;
+    assert!(!offers.package_relay && offers.stale_tip_relay && !offers.stale_tip_prefers_blocks);
+
+    // A higher layer's explicit false beats a lower layer's true.
+    let disabled = environment("BITCOIN_RS_P2P_PACKAGE_RELAY", "false")?;
+    assert!(
+        !resolve(&[&package, &disabled])?
+            .p2p
+            .relay_offers
+            .package_relay
+    );
+    let enabled = environment("BITCOIN_RS_P2P_STALE_TIP_RELAY", "on")?;
+    assert!(resolve(&[&enabled])?.p2p.relay_offers.stale_tip_relay);
+
+    // An explicit setting on a test network is honored, not silently dropped.
+    let regtest: UserConfig = toml::from_str("network = \"regtest\"")?;
+    assert!(
+        resolve(&[&regtest, &stale])?
+            .p2p
+            .relay_offers
+            .stale_tip_relay
+    );
+
+    assert!(environment("BITCOIN_RS_P2P_PACKAGE_RELAY", "maybe").is_err());
+    assert!(toml::from_str::<UserConfig>("p2p_stale_tip_relay = \"yes\"").is_err());
+    Ok(())
+}
+
+#[test]
+fn stale_tip_prefers_blocks_needs_the_relay_it_modifies() -> Result<()> {
+    let prefers = environment("BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS", "true")?;
+    assert!(refusal(&[&prefers]).contains("requires --p2p-stale-tip-relay"));
+
+    let relay: UserConfig = toml::from_str("p2p_stale_tip_relay = true")?;
+    let offers = resolve(&[&relay, &prefers])?.p2p.relay_offers;
+    assert!(offers.stale_tip_relay && offers.stale_tip_prefers_blocks);
+
+    // The relay switch folds across layers before the check: a higher layer
+    // that turns the relay off leaves the lower layer's preference dangling.
+    let relay_off = environment("BITCOIN_RS_P2P_STALE_TIP_RELAY", "false")?;
+    assert!(refusal(&[&relay, &prefers, &relay_off]).contains("requires --p2p-stale-tip-relay"));
+
+    // Relay without a preference is the default announcement of headers.
+    assert!(
+        !resolve(&[&relay])?
+            .p2p
+            .relay_offers
+            .stale_tip_prefers_blocks
+    );
+    Ok(())
+}
+
+#[test]
+fn index_bundle_is_an_explicit_one_shot_request() -> Result<()> {
+    let indexes = resolve(&[])?.indexes;
+    assert_eq!((indexes.bundle_import, indexes.bundle_export), (None, None));
+
+    let txindex: UserConfig = toml::from_str("txindex = true")?;
+    let import: UserConfig = toml::from_str("index_bundle_import = \"/srv/bundle\"")?;
+    let indexes = resolve(&[&txindex, &import])?.indexes;
+    assert_eq!(
+        indexes.bundle_import.as_deref(),
+        Some(std::path::Path::new("/srv/bundle"))
+    );
+    assert_eq!(indexes.bundle_export, None);
+
+    // The same key from a higher layer replaces the path; the directory is
+    // never opened while the configuration resolves.
+    let elsewhere = environment("BITCOIN_RS_INDEX_BUNDLE_IMPORT", "/nonexistent/elsewhere")?;
+    let indexes = resolve(&[&txindex, &import, &elsewhere])?.indexes;
+    assert_eq!(
+        indexes.bundle_import.as_deref(),
+        Some(std::path::Path::new("/nonexistent/elsewhere"))
+    );
+
+    let export = environment("BITCOIN_RS_INDEX_BUNDLE_EXPORT", "relative/out")?;
+    let indexes = resolve(&[&txindex, &export])?.indexes;
+    assert_eq!(indexes.bundle_import, None);
+    assert_eq!(
+        indexes.bundle_export.as_deref(),
+        Some(std::path::Path::new("relative/out"))
+    );
+    Ok(())
+}
+
+#[test]
+fn index_bundle_import_and_export_never_resolve_by_precedence() -> Result<()> {
+    let txindex: UserConfig = toml::from_str("txindex = true")?;
+    let import: UserConfig = toml::from_str("index_bundle_import = \"/srv/in\"")?;
+    let export = environment("BITCOIN_RS_INDEX_BUNDLE_EXPORT", "/srv/out")?;
+    for layers in [[&txindex, &import, &export], [&txindex, &export, &import]] {
+        assert!(refusal(&layers).contains("mutually exclusive"));
+    }
+    let both: UserConfig =
+        toml::from_str("index_bundle_import = \"/srv/in\"\nindex_bundle_export = \"/srv/out\"")?;
+    assert!(refusal(&[&txindex, &both]).contains("mutually exclusive"));
+    Ok(())
+}
+
+#[test]
+fn index_bundle_requires_the_transaction_index_it_moves() -> Result<()> {
+    let import: UserConfig = toml::from_str("index_bundle_import = \"/srv/in\"")?;
+    assert!(refusal(&[&import]).contains("--index-bundle-import requires --txindex"));
+    let export = environment("BITCOIN_RS_INDEX_BUNDLE_EXPORT", "/srv/out")?;
+    assert!(refusal(&[&export]).contains("--index-bundle-export requires --txindex"));
+
+    // A higher layer that disables txindex strands a lower layer's request.
+    let txindex: UserConfig = toml::from_str("txindex = true")?;
+    let no_txindex = environment("BITCOIN_RS_TXINDEX", "false")?;
+    assert!(refusal(&[&txindex, &import, &no_txindex]).contains("requires --txindex"));
+    Ok(())
+}
+
+#[test]
+fn index_bundle_rejects_empty_and_unusable_directories_on_every_surface() {
+    for key in ["index_bundle_import", "index_bundle_export"] {
+        for value in ["", "   ", "a\\u0000b"] {
+            let text = format!("{key} = \"{value}\"");
+            assert!(
+                toml::from_str::<UserConfig>(&text).is_err(),
+                "TOML accepted {text}"
+            );
+        }
+    }
+    for key in [
+        "BITCOIN_RS_INDEX_BUNDLE_IMPORT",
+        "BITCOIN_RS_INDEX_BUNDLE_EXPORT",
+    ] {
+        for value in ["", "\t", "a\0b"] {
+            assert!(
+                environment(key, value).is_err(),
+                "environment accepted {key}={value:?}"
+            );
+        }
+    }
+
+    // A programmatic caller bypassing the parser still meets identical
+    // validation for empty, whitespace-only, and NUL-bearing paths.
+    for unusable in ["", "   ", "\t\n", "foo\0bar"] {
+        let mut config = NodeConfig::default_for_network(Network::Regtest);
+        config.indexes.txindex = true;
+        config.indexes.bundle_import = Some(std::path::PathBuf::from(unusable));
+        let error = config.validate().err().map(|error| error.to_string());
+        assert!(
+            error.is_some_and(|error| {
+                error.contains("must not be empty") || error.contains("must not contain a NUL")
+            }),
+            "validate accepted {unusable:?}"
+        );
+    }
+}
