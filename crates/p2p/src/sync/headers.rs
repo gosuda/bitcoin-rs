@@ -7,7 +7,6 @@ use super::HeaderRequest;
 use super::HeaderRequestKind;
 use super::HeaderRequestState;
 use super::LOCATOR_MAX_ENTRIES;
-use super::MAX_DEFERRED_OWNED_FETCHES;
 use super::chain::HeaderAdmission;
 use super::chain::SyncChainError;
 use super::frontier::ChainFrontier;

@@ -217,7 +217,7 @@ impl BlockSync {
             metrics::counter!("node.sync.body_not_found_releases")
                 .increment(u64::try_from(released).unwrap_or(u64::MAX));
             tracing::debug!(
-                peer_addr = ?source.addr,
+                peer_addr = ?source.endpoint,
                 released,
                 "block sync: peer answered notfound for requested blocks; released for replan"
             );

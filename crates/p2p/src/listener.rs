@@ -2760,7 +2760,7 @@ fn run_message_loop<S: std::io::Read + std::io::Write>(
                 shared.send_headers(lease.source(endpoint), headers, true);
             }
             crate::Message::NotFound(items) => {
-                shared.block_not_found(lease.source(peer_addr), &items);
+                shared.block_not_found(lease.source(endpoint), &items);
             }
             crate::Message::Block(block) => {
                 shared.send_block(lease, endpoint, block, raw);
