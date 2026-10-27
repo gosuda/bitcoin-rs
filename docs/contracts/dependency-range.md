@@ -41,8 +41,8 @@ contract.
   further skip for these four names is approved. Package-id cardinality beyond
   one version per name is not mechanically checked; lockfile review pins it.
 - Pool-only test dependencies (the SRI/Noise dev-deps in
-  `crates/node/Cargo.toml`) are optional dev-deps enabled by the existing
-  `pool-sv2` feature, so the default-feature (maximum-lane) graph never
+  `crates/node/Cargo.toml`) live in a `cfg(feature = "pool-sv2")`
+  dev-dependencies table, so the default-feature (maximum-lane) graph never
   resolves the exception chain; only the `--all-features` (minimal-lane)
   graph does, where the exact-version skips above apply.
 - Range-endpoint graphs are in scope: `cargo deny check bans` runs after
