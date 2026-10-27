@@ -128,10 +128,11 @@ impl BlockSync {
             // infer it from the tip movement and retain the old tip for
             // stale-tip relay instead of losing it.
             if matches!(&admission, HeaderAdmission::Rejected(_)) {
-                if let Some(demoted) = bitcoin_rs_chain::header_sync::demoted_tip_after_rejection(
+                let demoted = bitcoin_rs_chain::header_sync::demoted_tip_after_rejection(
                     &self.chain.block_tree(),
                     pre_tip,
-                ) {
+                );
+                if let Some(demoted) = demoted {
                     self.record_demoted_tip(demoted);
                 }
             }
@@ -1712,16 +1713,18 @@ mod stale_tip_routing_tests {
         let mut tree = BlockTree::new();
         let genesis = Network::Regtest.genesis_block();
         tree.insert_node(None, genesis.header, NodeStatus::HeaderValid)
-            .expect("genesis inserts");
+            .unwrap_or_else(|error| panic!("genesis inserts: {error}"));
         let mut prev = genesis.block_hash();
-        let mut tip_id = tree.lookup(Hash256::from(prev)).expect("genesis indexed");
+        let mut tip_id = tree
+            .lookup(Hash256::from(prev))
+            .unwrap_or_else(|| panic!("genesis indexed"));
         for height in 1..=2_u32 {
             let header = bitcoin_rs_chain::regtest_fixture::mined_regtest_header(prev, height)
-                .expect("fixture mines");
+                .unwrap_or_else(|error| panic!("fixture mines: {error}"));
             prev = header.compute_hash();
             tip_id = tree
                 .insert_node(Some(tip_id), header, NodeStatus::HeaderValid)
-                .expect("main header inserts");
+                .unwrap_or_else(|error| panic!("main header inserts: {error}"));
         }
         tree
     }
@@ -1734,13 +1737,12 @@ mod stale_tip_routing_tests {
         let tree = regtest_tree_with_main();
         let floor = ChainWork::from_be_bytes([0xFF_u8; 32]);
         let (sync, _peers, _headers_tx) = routing_sync(tree, floor);
-        let genesis_prev =
-            bitcoin_rs_primitives::BlockHash::from(Network::Regtest.genesis_block().block_hash());
+        let genesis_prev = Network::Regtest.genesis_block().block_hash();
         let first = bitcoin_rs_chain::regtest_fixture::mined_regtest_header(genesis_prev, 101)
-            .expect("fixture mines");
+            .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         let second =
             bitcoin_rs_chain::regtest_fixture::mined_regtest_header(first.compute_hash(), 102)
-                .expect("fixture mines");
+                .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         let valid_page = [first, second];
         // Below the floor with a known parent: the valid page is complete
         // and well-linked, so it defers rather than bypassing the hold.
@@ -1753,7 +1755,7 @@ mod stale_tip_routing_tests {
             "a valid low-work stale-tip page must defer, not admit past the hold"
         );
         // A broken page (unmet proof of work) needs admission to fault.
-        let mut broken = valid_page.clone();
+        let mut broken = valid_page;
         broken[1].nonce = broken[1].nonce.wrapping_add(1).wrapping_mul(7919);
         // The grind above almost surely breaks the target; if it somehow
         // still meets it, flip bits to force the failure deterministically.
@@ -1786,14 +1788,17 @@ mod stale_tip_routing_tests {
         let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
         let (sync, peers, headers_tx) = routing_sync(tree, floor);
         let (source, _rx) = connected_peer(&peers, 18445, 3);
-        let pre_tip = sync.chain.chain_tip().expect("tree has a tip").hash;
-        let genesis_prev =
-            bitcoin_rs_primitives::BlockHash::from(Network::Regtest.genesis_block().block_hash());
+        let pre_tip = sync
+            .chain
+            .chain_tip()
+            .unwrap_or_else(|| panic!("tree has a tip"))
+            .hash;
+        let genesis_prev = Network::Regtest.genesis_block().block_hash();
         let mut batch = Vec::new();
         let mut prev = genesis_prev;
         for height in [101_u32, 102, 103] {
             let header = bitcoin_rs_chain::regtest_fixture::mined_regtest_header(prev, height)
-                .expect("fixture mines");
+                .unwrap_or_else(|error| panic!("fixture mines: {error}"));
             prev = header.compute_hash();
             batch.push(header);
         }
@@ -1802,7 +1807,7 @@ mod stale_tip_routing_tests {
         );
         batch.push(
             bitcoin_rs_chain::regtest_fixture::mined_regtest_header(garbage, 104)
-                .expect("fixture mines"),
+                .unwrap_or_else(|error| panic!("fixture mines: {error}")),
         );
         headers_tx
             .send(crate::InboundHeaders {
@@ -1810,9 +1815,13 @@ mod stale_tip_routing_tests {
                 source: Some(source),
                 wire_response: false,
             })
-            .expect("queue stale-tip batch");
+            .unwrap_or_else(|error| panic!("queue stale-tip batch: {error}"));
         sync.drain_inbound_headers();
-        let moved = sync.chain.chain_tip().expect("tree has a tip").hash;
+        let moved = sync
+            .chain
+            .chain_tip()
+            .unwrap_or_else(|| panic!("tree has a tip"))
+            .hash;
         assert_ne!(
             moved, pre_tip,
             "the above-floor prefix must move the tip before the tail fails"
@@ -1841,10 +1850,13 @@ mod stale_tip_routing_tests {
         let (sync, peers, headers_tx) = routing_sync(tree, floor);
         // Owned case: linear extension at height 3, pre-owned by announcer.
         let (source, rx) = connected_peer(&peers, 18446, 3);
-        let tip = sync.chain.chain_tip().expect("tree has a tip");
+        let tip = sync
+            .chain
+            .chain_tip()
+            .unwrap_or_else(|| panic!("tree has a tip"));
         let prev = bitcoin_rs_primitives::BlockHash::from(tip.hash);
         let header = bitcoin_rs_chain::regtest_fixture::mined_regtest_header(prev, 3)
-            .expect("fixture mines");
+            .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         let tip_hash = Hash256::from(header.compute_hash());
         assert!(
             sync.enqueue_owned_body_fetch(source, tip_hash, || true),
@@ -1856,7 +1868,7 @@ mod stale_tip_routing_tests {
                 source: Some(source),
                 wire_response: true,
             })
-            .expect("queue owned announcement");
+            .unwrap_or_else(|error| panic!("queue owned announcement: {error}"));
         sync.drain_inbound_headers();
         assert!(
             sync.owns_body_fetch(source, tip_hash),
@@ -1875,17 +1887,20 @@ mod stale_tip_routing_tests {
         // Control: a fresh announcement without ownership must fetch,
         // proving this test drives the real direct-fetch path.
         let (control_source, control_rx) = connected_peer(&peers, 18447, 4);
-        let tip = sync.chain.chain_tip().expect("tree has a tip");
+        let tip = sync
+            .chain
+            .chain_tip()
+            .unwrap_or_else(|| panic!("tree has a tip"));
         let prev = bitcoin_rs_primitives::BlockHash::from(tip.hash);
         let control_header = bitcoin_rs_chain::regtest_fixture::mined_regtest_header(prev, 4)
-            .expect("fixture mines");
+            .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         headers_tx
             .send(crate::InboundHeaders {
                 headers: vec![control_header],
                 source: Some(control_source),
                 wire_response: true,
             })
-            .expect("queue control announcement");
+            .unwrap_or_else(|error| panic!("queue control announcement: {error}"));
         sync.drain_inbound_headers();
         let mut control_saw_getdata = false;
         while let Ok(message) = control_rx.try_recv() {
