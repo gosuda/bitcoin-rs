@@ -2601,3 +2601,126 @@ fn stale_sibling_receipt_sends_stale_error_without_closing() {
         [Event::ShareAccepted(_)]
     ));
 }
+
+#[test]
+fn malformed_reject_code_preserves_the_pending_ticket() {
+    // A malformed host code must not drop the acknowledgement: `reject_share`
+    // validates `code_str` before removing the ticket, so the pending share
+    // survives `BadErrorCode` and the valid refusal still lands.
+    let mut s = standard_with_job();
+    let version = s.job.version();
+    let nonce = share_nonce(&s.job, &s.opened.prefix, version);
+    s.wire.submit_standard(
+        s.opened.channel_id,
+        1,
+        s.job.id().get(),
+        nonce,
+        s.job.ntime(),
+        version,
+    );
+    let share = accepted(s.wire.events());
+    let pending_before = s.wire.conn.session().pending_acks();
+    assert_eq!(pending_before, 1);
+    assert!(matches!(
+        s.wire
+            .conn
+            .reject_share(share.ticket, "bad\ncode"),
+        Err(Error::Session(SessionError::BadErrorCode))
+    ));
+    assert_eq!(
+        s.wire.conn.session().pending_acks(),
+        1,
+        "malformed code leaves the ticket pending"
+    );
+    assert!(
+        s.wire
+            .conn
+            .reject_share(
+                share.ticket,
+                bitcoin_rs_stratum_v2::ERROR_CODE_SHARE_NOT_RECORDED
+            )
+            .unwrap_or_else(|error| panic!("valid refusal sends: {error:?}"))
+    );
+    let mut frames = s.wire.drain();
+    let (channel, sequence, code) = share_error(&mut frames);
+    assert_eq!(
+        (channel, sequence, code.as_str()),
+        (s.opened.channel_id, 1, "share-not-recorded")
+    );
+}
+
+#[test]
+fn full_event_queue_fails_before_share_validation_without_orphan_ticket() {
+    // With one event slot already occupied, `submit` must fail with `Backlog`
+    // before `book.validate` records dedup state or inserts a pending ticket.
+    let mut config = server_config();
+    config.limits.max_pending_events = 1;
+    config.limits.max_pending_acks = 8;
+    let mut wire = Wire::with(WHOLE, config, BIP320_VERSION_MASK);
+    let installed = wire
+        .book
+        .install(candidate(100, 0xab, 2), Vec::new())
+        .unwrap_or_else(|error| panic!("install: {error:?}"));
+    wire.setup_mining(FLAG_REQUIRES_STANDARD_JOBS);
+    let mut frames = wire.open_standard(7, "alice.rig1", ALL_ONES);
+    let opened = read_open_standard(&mut frames);
+    let job = read_std_job(&mut frames);
+    assert_eq!(job.job_id, installed.job.id().get());
+    read_prev_hash(&mut frames);
+    // The open left exactly one queued host event; do not drain it.
+    assert_eq!(wire.conn.session().pending_acks(), 0);
+    let version = installed.job.version();
+    let nonce = share_nonce(&installed.job, &opened.prefix, version);
+    let msg = SubmitSharesStandard {
+        channel_id: opened.channel_id,
+        sequence_number: 1,
+        job_id: installed.job.id().get(),
+        nonce,
+        ntime: installed.job.ntime(),
+        version,
+    };
+    // `ChannelOpened` still occupies the single event slot, so validation
+    // cannot proceed and no pending ack is left behind.
+    assert!(matches!(
+        wire.try_exchange(MESSAGE_TYPE_SUBMIT_SHARES_STANDARD, true, msg),
+        Err(Error::Session(SessionError::Backlog { queue: "event", .. }))
+    ));
+    assert_eq!(
+        wire.conn.session().pending_acks(),
+        0,
+        "no orphan ticket is inserted when the event queue is full"
+    );
+}
+
+#[test]
+fn announce_without_fresh_still_delivers_a_missing_job_and_parent() {
+    // `announce` is driven by per-connection delivery state, not the owner's
+    // `fresh` flag: a channel opened before the install still converges on
+    // the current job and its activating `SetNewPrevHash` when the owner
+    // reports `fresh == false` (same template re-install).
+    let mut wire = Wire::new();
+    wire.setup_mining(FLAG_REQUIRES_STANDARD_JOBS);
+    let mut frames = wire.open_standard(7, "late.rig1", ALL_ONES);
+    let opened = read_open_standard(&mut frames);
+    assert!(wire.drain().is_empty());
+    let first = wire
+        .book
+        .install(candidate(100, 0xab, 2), Vec::new())
+        .unwrap_or_else(|error| panic!("install: {error:?}"));
+    assert!(first.fresh);
+    // Same template, time, and outputs: the owner reports nothing new.
+    let second = wire
+        .book
+        .install(candidate(100, 0xab, 2), Vec::new())
+        .unwrap_or_else(|error| panic!("reinstall: {error:?}"));
+    assert!(!second.fresh);
+    wire.conn
+        .announce(&second)
+        .unwrap_or_else(|error| panic!("announce: {error:?}"));
+    let mut announced = wire.drain();
+    let job = read_std_job(&mut announced);
+    assert_eq!(job.job_id, first.job.id().get());
+    let prev = read_prev_hash(&mut announced);
+    assert_eq!(prev.job_id, first.job.id().get());
+    assert_eq!(opened.channel_id, prev.channel_id);
+}
