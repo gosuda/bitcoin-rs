@@ -25,8 +25,8 @@ use bitcoin_rs_mining::{
     GeneratedBlock, MiningControl, MiningControlError, MiningError, MiningInfo, assemble_candidate,
 };
 use bitcoin_rs_primitives::{
-    Amount, Block, BlockHash, CompactTarget, Hash256, Header, LockTime, Network, OutPoint, Script,
-    Sequence, Tx, TxIn, TxOut, Txid, Witness, encode::consensus_bytes,
+    Amount, BlockHash, BlockPayload, CompactTarget, Hash256, Header, LockTime, Network, OutPoint,
+    Script, Sequence, Tx, TxIn, TxOut, Txid, Witness, encode::consensus_bytes,
 };
 use bitcoin_rs_script::VerifyFlags;
 use bitcoin_rs_stratum::{
@@ -1092,7 +1092,7 @@ struct RecordingControl {
     template: Option<BlockTemplate>,
     verdict: Mutex<Result<BlockValidationResult, MiningControlError>>,
     requests: Mutex<Vec<BlockTemplateRequest>>,
-    submitted: Mutex<Vec<(Block, Vec<u8>)>>,
+    submitted: Mutex<Vec<BlockPayload>>,
 }
 
 impl RecordingControl {
@@ -1143,17 +1143,11 @@ impl MiningControl for RecordingControl {
         Err(unused())
     }
 
-    fn submit_block(&self, block: Block) -> Result<BlockValidationResult, MiningControlError> {
-        lock(&self.submitted).push((block, Vec::new()));
-        lock(&self.verdict).clone()
-    }
-
-    fn submit_block_with_bytes(
+    fn submit_block(
         &self,
-        block: Block,
-        raw: Vec<u8>,
+        payload: BlockPayload,
     ) -> Result<BlockValidationResult, MiningControlError> {
-        lock(&self.submitted).push((block, raw));
+        lock(&self.submitted).push(payload);
         lock(&self.verdict).clone()
     }
 
@@ -1207,10 +1201,12 @@ fn found_blocks_reach_the_authoritative_submit_path_and_receipts_map_verdicts() 
     assert_eq!(receipt.coinbase_value, fx.candidate.coinbase_value);
     assert_eq!(receipt.session, fx.session.id());
     assert_eq!(receipt.job, fx.job.id());
-    assert_eq!(
-        *lock(&control.submitted),
-        vec![(found.block.clone(), found.raw.clone())]
-    );
+    {
+        let submitted = lock(&control.submitted);
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].block(), &found.block);
+        assert_eq!(submitted[0].bytes().as_ref(), found.raw.as_slice());
+    }
 
     let cases = [
         (BlockValidationResult::Duplicate, BlockStatus::Applied),
