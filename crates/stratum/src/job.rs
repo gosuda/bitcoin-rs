@@ -27,7 +27,8 @@ use bitcoin_rs_mining::{
     MiningError, STALE_PARENT_REASON,
 };
 use bitcoin_rs_primitives::{
-    Amount, Block, BlockHash, CompactTarget, Hash256, Header, Script, Tx, TxOut, Txid, Witness,
+    Amount, Block, BlockHash, BlockPayload, CompactTarget, Hash256, Header, Script, Tx, TxOut,
+    Txid, Witness,
     encode::{consensus_bytes, double_sha256},
     varint,
 };
@@ -628,7 +629,16 @@ impl FoundBlock {
     /// or an [`BlockStatus::Undetermined`] receipt means the chain outcome is
     /// unknown: the caller must not infer acceptance or rejection.
     pub fn submit(&self, control: &dyn MiningControl) -> Result<BlockReceipt, MiningControlError> {
-        let result = control.submit_block_with_bytes(self.block.clone(), self.raw.clone())?;
+        // The job retains the exact wire bytes built at share time: decode
+        // them once through the shared payload path instead of re-encoding
+        // the block, so the node receives one exact payload with no second
+        // owner and no second decode. A decode failure means our own encoder
+        // just produced bytes the decoder rejects, so it surfaces as an
+        // operational submit failure, never as a share verdict: validation
+        // outcomes are unchanged, and `&self` keeps the block retryable.
+        let payload = BlockPayload::from_raw(self.raw.clone().into())
+            .map_err(|err| MiningControlError::Failed(CompactString::from(err.to_string())))?;
+        let result = control.submit_block(payload)?;
         Ok(BlockReceipt {
             hash: self.share.hash,
             height: self.share.height,
