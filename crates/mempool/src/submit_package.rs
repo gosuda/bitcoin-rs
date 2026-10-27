@@ -106,7 +106,6 @@ fn check_ancestor_shape(txs: &[Tx]) -> Result<(), AcceptanceRejectReason> {
 }
 
 impl MempoolGateway {
-
     /// Atomically submits a native child-with-independent-parents package,
     /// accepting arbitrary input order. No replacement or capacity eviction;
     /// new members pay the aggregate relay/pressure floor. Resident and

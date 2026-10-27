@@ -93,10 +93,7 @@ impl AcceptHeaders {
 /// Single ownership: header admission owns tip mutation; this helper and the
 /// stale-tip retainer only read the displacement it left behind.
 #[must_use]
-pub fn demoted_tip_after_rejection(
-    tree: &BlockTree,
-    pre_tip: Option<Hash256>,
-) -> Option<Hash256> {
+pub fn demoted_tip_after_rejection(tree: &BlockTree, pre_tip: Option<Hash256>) -> Option<Hash256> {
     let pre_hash = pre_tip?;
     let pre_id = tree.lookup(pre_hash)?;
     let current = tree.tip()?;
@@ -631,9 +628,8 @@ mod fixture {
 #[cfg(test)]
 mod contextual_header_tests {
     use super::{
-        HeaderValidationMode, MAX_FUTURE_TIME_SECONDS, accept_headers,
-        demoted_tip_after_rejection, fixture::mine_regtest, next_work_required,
-        validate_contextual_header,
+        HeaderValidationMode, MAX_FUTURE_TIME_SECONDS, accept_headers, demoted_tip_after_rejection,
+        fixture::mine_regtest, next_work_required, validate_contextual_header,
     };
     use crate::{
         ChainError,
@@ -961,8 +957,8 @@ mod contextual_header_tests {
     /// and the helper recovers the stale leaf for relay instead of losing it.
     /// A linear extension that fails the same way reports no demotion.
     #[test]
-    fn partial_prefix_failure_preserves_demoted_tip_via_helper(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn partial_prefix_failure_preserves_demoted_tip_via_helper()
+    -> Result<(), Box<dyn std::error::Error>> {
         let network = Network::Regtest;
         let genesis = network.genesis_block();
         let base_time = genesis.header.time;
@@ -992,8 +988,7 @@ mod contextual_header_tests {
         // Invalid tail on the displaced tip: mined for its garbage parent so
         // proof of work passes, then rejected with `MissingParent` after the
         // prefix has already moved the tip.
-        let garbage =
-            BlockHash::from(Hash256::from_le_bytes(&[0xFF_u8; 32]));
+        let garbage = BlockHash::from(Hash256::from_le_bytes(&[0xFF_u8; 32]));
         let tail = mine_regtest(garbage, 104, base_time + 104 * 600, 4);
         batch.push(tail);
 
