@@ -2651,10 +2651,12 @@ fn malformed_reject_code_preserves_the_pending_ticket() {
 
 #[test]
 fn full_event_queue_fails_before_share_validation_without_orphan_ticket() {
-    // With one event slot already occupied, `submit` must fail with `Backlog`
-    // before `book.validate` records dedup state or inserts a pending ticket.
+    // `SetupCompleted` plus `ChannelOpened` fill both event slots, so `submit`
+    // must fail with `Backlog` before `book.validate` records dedup state or
+    // inserts a pending ticket. (A single slot would already panic at open:
+    // `setup_mining` queues `SetupCompleted` before `ChannelOpened`.)
     let mut config = server_config();
-    config.limits.max_pending_events = 1;
+    config.limits.max_pending_events = 2;
     config.limits.max_pending_acks = 8;
     let mut wire = Wire::with(WHOLE, config, BIP320_VERSION_MASK);
     let installed = wire
@@ -2667,7 +2669,7 @@ fn full_event_queue_fails_before_share_validation_without_orphan_ticket() {
     let job = read_std_job(&mut frames);
     assert_eq!(job.job_id, installed.job.id().get());
     read_prev_hash(&mut frames);
-    // The open left exactly one queued host event; do not drain it.
+    // Setup and open left both event slots occupied; do not drain them.
     assert_eq!(wire.conn.session().pending_acks(), 0);
     let version = installed.job.version();
     let nonce = share_nonce(&installed.job, &opened.prefix, version);
@@ -2679,8 +2681,8 @@ fn full_event_queue_fails_before_share_validation_without_orphan_ticket() {
         ntime: installed.job.ntime(),
         version,
     };
-    // `ChannelOpened` still occupies the single event slot, so validation
-    // cannot proceed and no pending ack is left behind.
+    // Both event slots are occupied, so validation cannot proceed and no
+    // pending ack is left behind.
     assert!(matches!(
         wire.try_exchange(MESSAGE_TYPE_SUBMIT_SHARES_STANDARD, true, msg),
         Err(Error::Session(SessionError::Backlog { queue: "event", .. }))
