@@ -19,6 +19,8 @@ use bitcoin_rs_utxo::{UtxoSet, stats::CoinStatsListener};
 
 use bitcoin_rs_storage::recovery_evidence::{AppliedTipWitness, write_witness};
 
+use bitcoin_rs_storage::checkpoint::fs::open_file;
+
 use crate::{
     ApplyAdmission, UndoStore,
     checkpoint::{self, CheckpointError, CheckpointWrite},
@@ -337,7 +339,10 @@ impl CheckpointPublisher {
         let Ok(CheckpointOpen::Selected { generation_dir, .. }) = opened else {
             return;
         };
-        let Ok(file) = generation_dir.open(UTXO_FILE) else {
+        // Guarded open (nonblocking, no-follow, regular-file-only) so a
+        // substituted FIFO cannot stall publication; any disagreement leaves
+        // the cell untouched.
+        let Ok(file) = open_file(&generation_dir, UTXO_FILE) else {
             return;
         };
         let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
