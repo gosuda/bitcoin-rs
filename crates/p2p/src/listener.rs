@@ -7114,7 +7114,14 @@ mod block_not_found_tests {
             crate::wire::write_message(&mut input, shared.magic, &message).expect("frame");
             let mut peer = Peer::new(std::io::Cursor::new(input), shared.magic);
             peer.state = PeerState::Ready;
-            let _ = run_message_loop(&mut peer, addr, &lease, &shared, None);
+            let _ = run_message_loop(
+                &mut peer,
+                addr,
+                Some(crate::PeerEndpoint::Ip(addr)),
+                &lease,
+                &shared,
+                None,
+            );
         };
 
         // A `notfound` that names only a transaction leaves block state alone
