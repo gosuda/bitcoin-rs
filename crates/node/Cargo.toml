@@ -60,7 +60,7 @@ kernel = ["bitcoin-rs-chainstate/kernel"]
 zmq = ["bitcoin-rs-rpc/zmq"]
 silent-payments = ["bitcoin-rs-rpc/silent-payments"]
 pool = ["bitcoin-rs-rpc/pool", "dep:bitcoin-rs-stratum", "dep:bitcoin-rs-pool-ledger"]
-pool-sv2 = ["pool", "dep:bitcoin-rs-stratum-v2", "dep:zeroize"]
+pool-sv2 = ["pool", "dep:bitcoin-rs-stratum-v2", "dep:zeroize", "dep:binary_sv2", "dep:codec_sv2", "dep:common_messages_sv2", "dep:mining_sv2", "dep:noise_sv2"]
 
 [dependencies]
 hashbrown.workspace = true
@@ -80,6 +80,18 @@ bitcoin-rs-stratum = { workspace = true, optional = true }
 bitcoin-rs-stratum-v2 = { workspace = true, optional = true }
 bitcoin-rs-pool-ledger = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+# Pool-only SRI crates, used solely by the `pool/sv2.rs` host-path regression
+# (which compiles only under `pool-sv2`). Optional normal dependencies: Cargo
+# forbids `optional` dev-dependencies and does not honor `cfg(feature)` in
+# target dev tables, so this is the supported wiring that keeps non-pool
+# graphs from resolving the Noise/secp duplicate-crypto chain documented in
+# deny.toml. The same pinned SRI release family the pool adapter links, never
+# a second wire version.
+binary_sv2 = { workspace = true, optional = true }
+codec_sv2 = { workspace = true, features = ["noise_sv2"], optional = true }
+common_messages_sv2 = { workspace = true, optional = true }
+mining_sv2 = { workspace = true, optional = true }
+noise_sv2 = { workspace = true, optional = true }
 
 bitcoin.workspace = true
 bytes.workspace = true
@@ -122,19 +134,6 @@ rustix.workspace = true
 bitcoin-rs-script.workspace = true
 bitcoin-rs-mempool = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-mining = { workspace = true, features = ["test-seam"] }
-# Miner side of the SV2 host-path regression in `pool/sv2.rs`: the same pinned
-# SRI release family the pool adapter links, never a second wire version.
-# Resolved only when the existing `pool-sv2` feature is enabled — the
-# `pool/sv2.rs` test module compiles solely under it — so non-pool test builds
-# never resolve the Noise/secp duplicate-crypto chain documented in deny.toml.
-# (Cargo forbids `optional` dev-dependencies, hence the feature-gated table
-# instead of `dep:` entries.)
-[target.'cfg(feature = "pool-sv2")'.dev-dependencies]
-binary_sv2.workspace = true
-codec_sv2 = { workspace = true, features = ["noise_sv2"] }
-common_messages_sv2.workspace = true
-mining_sv2.workspace = true
-noise_sv2.workspace = true
 
 [[bench]]
 name = "sync_pipeline"
