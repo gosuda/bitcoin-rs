@@ -2972,7 +2972,7 @@ fn run_message_loop<S: std::io::Read + std::io::Write>(
                 shared.send_headers(lease.source(endpoint), headers, true);
             }
             crate::Message::NotFound(items) => {
-                shared.block_not_found(lease.source(peer_addr), &items);
+                shared.block_not_found(lease.source(endpoint), &items);
             }
             crate::Message::StaleTip(announcement) => {
                 let negotiated = peer.remote_feature(crate::feature::BIP332_ID).is_some();
@@ -7503,13 +7503,8 @@ mod stale_tip_routing_tests {
     fn stale_tip_batch_keeps_identified_peer_without_wire_response() {
         let peer_table = Arc::new(crate::PeerTable::new());
         let (headers_tx, headers_rx) = crossbeam_channel::unbounded();
-        let (_blocks_tx, _blocks_rx) =
-            crossbeam_channel::unbounded::<crate::InboundBlock>();
-        let shared = test_shared(
-            Arc::clone(&peer_table),
-            headers_tx,
-            _blocks_tx,
-        );
+        let (_blocks_tx, _blocks_rx) = crossbeam_channel::unbounded::<crate::InboundBlock>();
+        let shared = test_shared(Arc::clone(&peer_table), headers_tx, _blocks_tx);
         let addr: SocketAddr = ([127, 0, 0, 1], 18444).into();
         let endpoint = crate::PeerEndpoint::Ip(addr);
         let source = crate::PeerSource::for_test(addr);
@@ -7517,9 +7512,7 @@ mod stale_tip_routing_tests {
             .genesis_block()
             .header;
         shared.send_headers(source, vec![header], false);
-        let received = headers_rx
-            .try_recv()
-            .expect("the headers batch is queued");
+        let received = headers_rx.try_recv().expect("the headers batch is queued");
         assert_eq!(
             received.source,
             Some(source),
