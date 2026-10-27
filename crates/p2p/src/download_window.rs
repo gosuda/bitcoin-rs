@@ -1282,9 +1282,9 @@ impl DownloadWindow {
     /// `notfound` answers a question the node asked, so the scheduler
     /// remembers it even though the owner keeps the request.
     pub(crate) fn probe_offered(&self, source: PeerSource, hash: &Hash256) -> bool {
-        self.prefix_probe.as_ref().is_some_and(|probe| {
-            probe.hashes.contains(hash) && probe.racers.contains_key(&source)
-        })
+        self.prefix_probe
+            .as_ref()
+            .is_some_and(|probe| probe.hashes.contains(hash) && probe.racers.contains_key(&source))
     }
 
     /// Whether `source` is the recorded hedge alternate racing for `hash`:
@@ -1296,6 +1296,7 @@ impl DownloadWindow {
             Some(ColdFrontState::Racing {
                 alternate,
                 hash: front,
+                owner: _,
             }) if alternate == source && front == *hash
         )
     }
