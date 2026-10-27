@@ -1542,7 +1542,6 @@ mod stale_tip_routing_tests {
     use super::super::chain::SyncChain;
     use super::super::chain::SyncChainError;
     use super::super::chain::WindowCommitError;
-    use bitcoin::hashes::Hash as _;
     use bitcoin_rs_chain::TipSnapshot;
     use bitcoin_rs_chain::{BlockTree, ChainWork, NodeStatus};
     use bitcoin_rs_primitives::{Hash256, Header, Network};
