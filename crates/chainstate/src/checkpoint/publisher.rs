@@ -399,4 +399,91 @@ mod tests {
         assert!(matches!(error, CheckpointError::FullRevalidationMarker(_)));
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_fifo_does_not_block_or_seal() -> anyhow::Result<()> {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        // Empty set still mints a witness, so the FIFO refusal below exercises
+        // the guarded open rather than a missing-witness path.
+        let set = bitcoin_rs_utxo::UtxoSet::new();
+        let tip = bitcoin_rs_primitives::Hash256::from_le_bytes(&[0_u8; 32]);
+        let mut encoded = Vec::new();
+        let (_, (), witness) = bitcoin_rs_utxo::snapshot::write_snapshot_witnessed(
+            &set, &tip, 0, &mut encoded, (),
+        )?;
+        let Some(witness) = witness else {
+            anyhow::bail!("empty snapshot must mint a witness");
+        };
+        let reference = bitcoin_rs_storage::checkpoint::CheckpointReference {
+            generation: 0,
+            manifest_sha256: [0_u8; 32],
+        };
+
+        let dir = tempfile::tempdir()?;
+        let generation_path = dir
+            .path()
+            .join(bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT)
+            .join("gen-00000000000000000000");
+        std::fs::create_dir_all(&generation_path)?;
+        let fifo_path =
+            generation_path.join(bitcoin_rs_storage::checkpoint::UTXO_FILE);
+        let created = std::process::Command::new("mkfifo").arg(&fifo_path).status()?;
+        assert!(created.success(), "create isolated Unix FIFO");
+
+        let cap_dir =
+            bitcoin_rs_storage::checkpoint::fs::open_data_dir(dir.path())?;
+        let worker_dir = cap_dir.try_clone()?;
+        let cell: bitcoin_rs_utxo::snapshot::SeedOfferCell =
+            std::sync::Arc::new(bitcoin_rs_utxo::snapshot::SeedSlot::new());
+        cell.want();
+        let worker_cell = cell.clone();
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            super::CheckpointPublisher::offer_committed_seed(
+                &worker_dir,
+                &worker_cell,
+                reference,
+                witness,
+            );
+            let _ = sender.send(());
+        });
+        let observed = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        let rescue = if observed.is_err() {
+            // Unblock a regressed blocking reader before reporting failure.
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
+            let mut options = cap_std::fs::OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .follow(FollowSymlinks::No)
+                .nonblock(true);
+            Some(cap_dir.open_with(
+                &format!(
+                    "{}/gen-00000000000000000000/{}",
+                    bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
+                    bitcoin_rs_storage::checkpoint::UTXO_FILE
+                ),
+                &options,
+            )?)
+        } else {
+            None
+        };
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("checkpoint seed worker panicked"))?;
+        drop(rescue);
+        observed.map_err(|_| anyhow::anyhow!("committed FIFO open must not block"))?;
+        assert!(
+            cell.take().is_none(),
+            "committed FIFO must not seal"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_path)?.file_type().is_fifo(),
+            "substituted FIFO is preserved, not consumed"
+        );
+        Ok(())
+    }
 }

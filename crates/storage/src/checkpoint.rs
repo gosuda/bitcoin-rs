@@ -11,7 +11,7 @@ mod tests;
 pub use format::{decode_hex, network_name};
 pub use fs::{
     CURRENT_SCHEMA_FILE, create_file, current_schema_bytes, ensure_current_schema, open_data_dir,
-    open_file, read_file, sync_dir,
+    read_file, sync_dir,
 };
 pub use load::open_checkpoint_generation_at;
 pub use load::open_current_checkpoint_at;
