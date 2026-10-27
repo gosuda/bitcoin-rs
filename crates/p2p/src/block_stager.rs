@@ -154,26 +154,12 @@ impl BlockStager {
         self.received_bytes
     }
 
-    /// Decoded heap bytes owned by currently staged blocks (capacity-based,
-    /// excluding allocator rounding and the preserved serialized buffers).
-    #[must_use]
-    pub(crate) const fn decoded_bytes(&self) -> usize {
-        self.decoded_bytes
-    }
-
     /// Attributed retained bytes of currently staged bodies: decoded heap
     /// bytes plus the preserved serialized buffers. Excludes allocator
     /// rounding and says nothing about process RSS.
     #[must_use]
     pub(crate) const fn retained_attributed_bytes(&self) -> usize {
         self.decoded_bytes.saturating_add(self.received_bytes)
-    }
-
-    /// Highest attributed retained total ever observed this run; feeds the
-    /// retained-bytes high-water gauge.
-    #[must_use]
-    pub(crate) const fn retained_attributed_bytes_high_water(&self) -> usize {
-        self.retained_bytes_high_water
     }
 
     /// Highest staged-block population ever observed this run.
