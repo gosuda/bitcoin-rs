@@ -6193,5 +6193,4 @@ mod scantxoutset_tests {
             .unwrap_or_else(|err| panic!("scantxoutset abort failed: {err}"));
         assert_eq!(result.as_bool(), Some(false));
     }
-
 }
