@@ -271,7 +271,7 @@ impl SnapshotControl {
         cancellation: &LatchReader,
     ) -> Result<SnapshotExport, SnapshotExportError> {
         let shutdown = self.chainstate.shutdown_reader();
-        self.export_until(&output, &|| {
+        self.export_until(output, &|| {
             cancellation.is_triggered() || shutdown.is_triggered()
         })
     }
@@ -1151,14 +1151,11 @@ mod tests {
                 .export(&output, &LatchReader::fixture_never())
                 .err()
                 .ok_or_else(|| anyhow::anyhow!("a held permit must refuse the export"))?;
+            assert!(matches!(error, SnapshotExportError::ExportInProgress));
             assert!(matches!(
-                error,
-                SnapshotExportError::ExportInProgress
+                SnapshotControlError::from(error),
+                SnapshotControlError::Unavailable(_)
             ));
-                    assert!(matches!(
-            SnapshotControlError::from(error),
-            SnapshotControlError::Unavailable(_)
-        ));
         }
         assert!(!output.exists());
         Ok(())
