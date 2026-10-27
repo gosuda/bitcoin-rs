@@ -29,7 +29,7 @@ fn fork_header(tree: &mut BlockTree, parent: NodeId, height: u32, salt: u32) -> 
         bitcoin_rs_chain::current_unix_seconds(),
         bitcoin_rs_chain::HeaderValidationMode::LiveAdmission,
     )?;
-    Ok(accepted.ids[0])
+    Ok(accepted[0])
 }
 
 /// Extends the active chain from `parent` with its canonical fixture header.
@@ -42,7 +42,7 @@ fn active_header(tree: &mut BlockTree, parent: NodeId, height: u32) -> TestResul
         bitcoin_rs_chain::current_unix_seconds(),
         bitcoin_rs_chain::HeaderValidationMode::LiveAdmission,
     )?;
-    Ok(accepted.ids[0])
+    Ok(accepted[0])
 }
 
 /// Active chain 0..=6 (applied at its tip) whose side branches are learned
@@ -64,7 +64,7 @@ fn branched() -> TestResult<Branched> {
     fork_header(&mut tree, main4, 5, 1)?;
     let c3 = fork_header(&mut tree, main2, 3, 2)?;
     fork_header(&mut tree, c3, 4, 2)?;
-    let invalid = tree.invalidate_subtree(c3)?.invalid;
+    let invalid = tree.invalidate_subtree(c3)?;
     let best = active_header(&mut tree, main5, 6)?;
     fork_header(&mut tree, main5, 6, 3)?;
     assert_eq!(
