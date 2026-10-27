@@ -29,8 +29,8 @@ use bitcoin_rs_mining::{
     STALE_PARENT_REASON, assemble_candidate,
 };
 use bitcoin_rs_primitives::{
-    Amount, Block, CompactTarget, Hash256, Header, LockTime, Network, OutPoint, Script, Sequence,
-    Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
+    Amount, BlockPayload, CompactTarget, Hash256, Header, LockTime, Network, OutPoint, Script,
+    Sequence, Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
 };
 use bitcoin_rs_script::VerifyFlags;
 use bitcoin_rs_stratum::{
@@ -2493,14 +2493,9 @@ impl MiningControl for StaleParentControl {
         Err(unused_backend())
     }
 
-    fn submit_block(&self, _block: Block) -> Result<BlockValidationResult, MiningControlError> {
-        Ok(BlockValidationResult::Rejected(STALE_PARENT_REASON.into()))
-    }
-
-    fn submit_block_with_bytes(
+    fn submit_block(
         &self,
-        _block: Block,
-        _raw: Vec<u8>,
+        _payload: BlockPayload,
     ) -> Result<BlockValidationResult, MiningControlError> {
         Ok(BlockValidationResult::Rejected(STALE_PARENT_REASON.into()))
     }
