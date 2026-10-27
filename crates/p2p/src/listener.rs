@@ -4963,6 +4963,10 @@ mod block_forward_tests {
     /// applied chain or a body fetch this connection owns. Anything else is a
     /// header announcement only, and repeating an admitted hash never rescans.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the complete compact reconstruction sequence together"
+    )]
     fn compact_reconstruction_requires_an_earning_header() -> Result<(), Box<dyn std::error::Error>>
     {
         // Genesis plus two blocks, all applied: the applied tip is block 2.
@@ -5897,23 +5901,14 @@ mod block_not_found_tests {
         let mut shared = test_shared(Arc::clone(&table), headers_tx, blocks_tx);
         shared.block_sync = Some(Arc::clone(&sync));
         shared.wake_tx = Some(wake_tx);
-        let lease = table
-            .lease(crate::PeerEndpoint::Ip(addr))
-            .expect("peer registered");
+        let lease = table.lease(addr).expect("peer registered");
 
         let feed = |message: Message| {
             let mut input = Vec::new();
             crate::wire::write_message(&mut input, shared.magic, &message).expect("frame");
             let mut peer = Peer::new(std::io::Cursor::new(input), shared.magic);
             peer.state = PeerState::Ready;
-            let _ = run_message_loop(
-                &mut peer,
-                addr,
-                Some(crate::PeerEndpoint::Ip(addr)),
-                &lease,
-                &shared,
-                None,
-            );
+            let _ = run_message_loop(&mut peer, addr, &lease, &shared, None);
         };
 
         // A `notfound` that names only a transaction leaves block state alone

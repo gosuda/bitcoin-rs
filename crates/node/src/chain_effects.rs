@@ -1062,7 +1062,12 @@ mod tests {
             BlockValidationResult::Accepted,
             "submitblock must not invite retry after authoritative commit"
         );
-        assert!(state.chainstate().shutdown_handle().load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            state
+                .chainstate()
+                .shutdown_handle()
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
         Ok(())
     }
 }

@@ -1259,11 +1259,7 @@ fn compact_owned_body_fetch_marks_the_tip_pending() -> TestResult {
         .or_fail("regtest fixture header");
     let tip_hash = Hash256::from(tip.compute_hash());
 
-    assert!(sync.enqueue_owned_body_fetch(
-        current_source(&peers, peer),
-        tip_hash,
-        || true,
-    ));
+    assert!(sync.enqueue_owned_body_fetch(current_source(&peers, peer), tip_hash, || true,));
     inbound_headers_tx.send(InboundHeaders {
         headers: vec![tip],
         source: Some(current_source(&peers, peer)),
@@ -1444,11 +1440,7 @@ fn owned_fetch_mark_survives_until_its_tip_header_attaches() -> TestResult {
 
     // The tip arrives ahead of `mid`: admission reports MissingParent and
     // the owned-fetch mark is retained rather than dropped.
-    assert!(sync.enqueue_owned_body_fetch(
-        current_source(&peers, peer),
-        tip_hash,
-        || true,
-    ));
+    assert!(sync.enqueue_owned_body_fetch(current_source(&peers, peer), tip_hash, || true,));
     inbound_headers_tx.send(InboundHeaders {
         headers: vec![tip],
         source: Some(current_source(&peers, peer)),
