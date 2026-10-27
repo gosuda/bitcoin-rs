@@ -311,7 +311,7 @@ impl LocatorCheck<'_> {
         let body = self
             .cached
             .as_ref()
-            .map_or(&[], |(_, _, body)| body.as_slice());
+            .map_or(&[][..], |(_, _, body)| body.as_slice());
         let parsed =
             ParsedBlock::parse_exact(body).map_err(|error| IndexBundleError::BodyRead {
                 height,
@@ -402,7 +402,7 @@ impl LocatorCheck<'_> {
         let body = self
             .cached
             .as_ref()
-            .map_or(&[], |(_, _, body)| body.as_slice());
+            .map_or(&[][..], |(_, _, body)| body.as_slice());
         let parsed =
             ParsedBlock::parse_exact(body).map_err(|error| IndexBundleError::BodyRead {
                 height,
