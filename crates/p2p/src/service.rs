@@ -813,7 +813,26 @@ impl P2pService {
                             fallback_port,
                             &accept_shared,
                         ) {
-                            Ok(()) => attempt = 0,
+                            Ok(true) => attempt = 0,
+                            Ok(false) => {
+                                // Shutdown/no-peer answer (inactive or
+                                // full): leave promptly when the epoch is
+                                // over, else back off like an accept error
+                                // so a persistently declining path cannot
+                                // spin.
+                                if shutdown_flag.load(Ordering::Acquire)
+                                    || accept_shared.session_cancel.load()
+                                {
+                                    tracing::debug!("p2p i2p accept ended at shutdown");
+                                    break;
+                                }
+                                attempt = attempt.saturating_add(1);
+                                tracing::debug!(
+                                    attempt,
+                                    "p2p i2p accept declined; backing off"
+                                );
+                                interruptible_backoff(attempt, &shutdown_flag);
+                            }
                             Err(error) => {
                                 if shutdown_flag.load(Ordering::Acquire)
                                     || accept_shared.session_cancel.load()
