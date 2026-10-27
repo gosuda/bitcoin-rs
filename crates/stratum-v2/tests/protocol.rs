@@ -2622,9 +2622,7 @@ fn malformed_reject_code_preserves_the_pending_ticket() {
     let pending_before = s.wire.conn.session().pending_acks();
     assert_eq!(pending_before, 1);
     assert!(matches!(
-        s.wire
-            .conn
-            .reject_share(share.ticket, "bad\ncode"),
+        s.wire.conn.reject_share(share.ticket, "bad\ncode"),
         Err(Error::Session(SessionError::BadErrorCode))
     ));
     assert_eq!(
