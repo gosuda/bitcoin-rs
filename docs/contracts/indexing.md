@@ -514,7 +514,7 @@ Proof: these tests establish the memo-retention rule:
   `bin/bitcoin-rs/src/config.rs` tests
   `index_bundle_directories_resolve_from_the_command_line_and_stay_exclusive`,
   `empty_index_bundle_directories_are_refused_by_clap_and_the_environment`, and
-  `bitcoin_conf_cannot_request_a_bundle_or_relay_feature`; and the
+  `bitcoin_conf_cannot_request_a_bundle_feature`; and the
   `crates/index/tests/portable_bundle.rs` lifecycle tests
   `export_then_restore_serves_the_same_queries_as_backfill`,
   `damaged_bundles_are_refused_before_any_write_or_reset`,

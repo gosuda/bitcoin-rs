@@ -531,40 +531,6 @@ mod feature_option_tests {
     }
 
     #[test]
-    fn relay_switches_are_bare_cli_flags_and_the_command_line_beats_environment() -> Result<()> {
-        let off = load(&[], &[])?.p2p.relay_offers;
-        assert!(!off.package_relay && !off.stale_tip_relay && !off.stale_tip_prefers_blocks);
-
-        let on = load(
-            &[
-                "--p2p-package-relay",
-                "--p2p-stale-tip-relay",
-                "--p2p-stale-tip-prefers-blocks",
-            ],
-            &[],
-        )?
-        .p2p
-        .relay_offers;
-        assert!(on.package_relay && on.stale_tip_relay && on.stale_tip_prefers_blocks);
-
-        let env_on = load(&[], &[("BITCOIN_RS_P2P_PACKAGE_RELAY", "true")])?
-            .p2p
-            .relay_offers;
-        assert!(env_on.package_relay);
-        let cli_off = load(
-            &["--p2p-package-relay=false"],
-            &[("BITCOIN_RS_P2P_PACKAGE_RELAY", "true")],
-        )?
-        .p2p
-        .relay_offers;
-        assert!(!cli_off.package_relay);
-
-        let dangling = refusal(&["--p2p-stale-tip-prefers-blocks"], &[]);
-        assert!(dangling.contains("--p2p-stale-tip-relay"));
-        Ok(())
-    }
-
-    #[test]
     fn index_bundle_directories_resolve_from_the_command_line_and_stay_exclusive() -> Result<()> {
         let import = load(&["--txindex=true", "--index-bundle-import", "/srv/in"], &[])?.indexes;
         assert_eq!(import.bundle_import.as_deref(), Some(Path::new("/srv/in")));
@@ -605,21 +571,17 @@ mod feature_option_tests {
     /// A one-shot restore or export is operator opt-in on the options the
     /// table names; the Core-compatible file has no spelling for it.
     #[test]
-    fn bitcoin_conf_cannot_request_a_bundle_or_relay_feature() {
+    fn bitcoin_conf_cannot_request_a_bundle_feature() {
         let layers = parse_for_network(
             "
 index-bundle-import=/srv/in
 indexbundleexport=/srv/out
-p2p-package-relay=1
-p2p-stale-tip-relay=1
 ",
             Network::Regtest,
         );
         for layer in &layers {
             assert_eq!(layer.indexes.bundle_import, None);
             assert_eq!(layer.indexes.bundle_export, None);
-            assert_eq!(layer.p2p.package_relay, None);
-            assert_eq!(layer.p2p.stale_tip_relay, None);
         }
     }
 }

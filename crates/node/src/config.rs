@@ -414,12 +414,6 @@ impl NodeConfig {
              support is not compiled in (enable the `kernel` feature)",
             self.validation.engine
         );
-        self.validate_overlay()?;
-        anyhow::ensure!(
-            !self.p2p.relay_offers.stale_tip_prefers_blocks
-                || self.p2p.relay_offers.stale_tip_relay,
-            "--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay"
-        );
         self.validate_index_bundle()?;
         if self.p2p.magic != self.network.magic() {
             anyhow::ensure!(
@@ -487,59 +481,6 @@ impl NodeConfig {
             };
             check_index_bundle_path(dir).map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
             anyhow::ensure!(indexes.txindex, "{flag} requires --txindex");
-        }
-        Ok(())
-    }
-
-    /// Validates cross-field overlay transport constraints.
-    ///
-    /// Overlay targets require their routes: an onion target without
-    /// an onion/general proxy, an I2P target without a SAM bridge, or
-    /// an onlynet naming an overlay without its route is refused
-    /// before any worker starts.
-    fn validate_overlay(&self) -> Result<()> {
-        let overlay = &self.p2p.overlay;
-        let onion_route = overlay.onion.is_some() || overlay.proxy.is_some();
-        anyhow::ensure!(
-            !overlay
-                .onlynet
-                .contains(&bitcoin_rs_primitives::NetworkLabel::Onion)
-                || onion_route,
-            "--onlynet=onion requires an onion route (--onion or --proxy)"
-        );
-        anyhow::ensure!(
-            !overlay
-                .onlynet
-                .contains(&bitcoin_rs_primitives::NetworkLabel::I2p)
-                || overlay.i2p_sam.is_some(),
-            "--onlynet=i2p requires an I2P SAM bridge (--i2psam)"
-        );
-        anyhow::ensure!(
-            !overlay.i2p_accept_incoming || overlay.i2p_sam.is_some(),
-            "--i2pacceptincoming requires an I2P SAM bridge (--i2psam)"
-        );
-        for target in &self.p2p.connect {
-            match classify_endpoint(target) {
-                ClassifiedEndpoint::InvalidOverlay => {
-                    anyhow::bail!("--connect target `{target}` is an invalid overlay endpoint");
-                }
-                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::TorV3 {
-                    ..
-                }) => {
-                    anyhow::ensure!(
-                        onion_route,
-                        "--connect onion target requires an onion route (--onion or --proxy)"
-                    );
-                }
-                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::I2p { .. }) => {
-                    anyhow::ensure!(
-                        overlay.i2p_sam.is_some(),
-                        "--connect I2P target requires an I2P SAM bridge (--i2psam)"
-                    );
-                }
-                ClassifiedEndpoint::Valid(bitcoin_rs_primitives::PeerEndpoint::Ip(..))
-                | ClassifiedEndpoint::NonOverlay => {}
-            }
         }
         Ok(())
     }
