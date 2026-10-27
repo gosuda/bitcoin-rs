@@ -993,13 +993,15 @@ impl PoolCore {
                 // idempotent ledger consumer, which is keyed on `share.hash`.
                 match self.deliver_inline(&item) {
                     Ok(RecordOutcome::Recorded) => completion.record(),
-                    Ok(RecordOutcome::AlreadyRecorded) => return Err(SubmitFailure::Duplicate),
-                    // Permanently refused: answer the duplicate identity at
-                    // once with no retry and no buffering. The book already
-                    // burned the hash, so a miner retry converges to the same
-                    // duplicate verdict instead of spinning on an uncurable
-                    // ledger refusal.
-                    Ok(RecordOutcome::Rejected) => return Err(SubmitFailure::Duplicate),
+                    // Already durable (crash restore or post-eviction replay)
+                    // or permanently refused (the ledger judged this work
+                    // first): answer the duplicate identity at once with no
+                    // retry and no buffering. The book already burned the
+                    // hash, so a miner retry converges to the same duplicate
+                    // verdict instead of spinning on an uncurable refusal.
+                    Ok(RecordOutcome::AlreadyRecorded | RecordOutcome::Rejected) => {
+                        return Err(SubmitFailure::Duplicate);
+                    }
                     Err(LedgerUnavailable) => reservation.commit_reserved(item),
                 }
                 Ok(Credited {
@@ -1046,7 +1048,7 @@ impl PoolCore {
                 let mut share_settled = false;
                 match self.deliver_inline(&share_item) {
                     Ok(RecordOutcome::Recorded) => completion.record(),
-                    Ok(RecordOutcome::AlreadyRecorded) | Ok(RecordOutcome::Rejected) => {
+                    Ok(RecordOutcome::AlreadyRecorded | RecordOutcome::Rejected) => {
                         completion.record();
                         share_settled = true;
                     }
@@ -1358,7 +1360,11 @@ impl SessionState {
                 self.on_suggest(request, difficulty, out)
             }
             ClientRequest::Unknown => {
-                emit_reply(request, out, &encode_error(&request.id, &errors::METHOD_NOT_FOUND));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_error(&request.id, &errors::METHOD_NOT_FOUND),
+                );
                 Verdict::Violation
             }
         }
@@ -1371,7 +1377,11 @@ impl SessionState {
         out: &mut Vec<u8>,
     ) -> Verdict {
         if self.work_started {
-            emit_reply(request, out, &encode_error(&request.id, &errors::CONFIGURE_TOO_LATE));
+            emit_reply(
+                request,
+                out,
+                &encode_error(&request.id, &errors::CONFIGURE_TOO_LATE),
+            );
             return Verdict::Violation;
         }
         let mut members: Vec<String> = Vec::new();
@@ -1413,11 +1423,19 @@ impl SessionState {
         out: &mut Vec<u8>,
     ) -> Verdict {
         if self.lease.is_some() {
-            emit_reply(request, out, &encode_error(&request.id, &errors::ALREADY_SUBSCRIBED));
+            emit_reply(
+                request,
+                out,
+                &encode_error(&request.id, &errors::ALREADY_SUBSCRIBED),
+            );
             return Verdict::Violation;
         }
         let Some(lease) = self.shared.pool.open_lease().ok() else {
-            emit_reply(request, out, &encode_error(&request.id, &errors::POOL_AT_CAPACITY));
+            emit_reply(
+                request,
+                out,
+                &encode_error(&request.id, &errors::POOL_AT_CAPACITY),
+            );
             return Verdict::Fatal(SessionEnd::PoolRefused);
         };
         let extranonce1 = encode_hex(lease.session.extranonce_prefix());
@@ -1451,7 +1469,11 @@ impl SessionState {
             .resolve(&authorize.login, &authorize.password)
         else {
             self.auth_failures = self.auth_failures.saturating_add(1);
-            emit_reply(request, out, &encode_reject(&request.id, &errors::UNAUTHORIZED_WORKER_ERROR));
+            emit_reply(
+                request,
+                out,
+                &encode_reject(&request.id, &errors::UNAUTHORIZED_WORKER_ERROR),
+            );
             return if self.auth_failures >= self.shared.config.max_auth_failures {
                 Verdict::Fatal(SessionEnd::TooManyAuthFailures)
             } else {
@@ -1465,7 +1487,11 @@ impl SessionState {
             .any(|(login, _)| *login == authorize.login)
         {
             if self.workers.len() >= self.shared.config.max_workers_per_session {
-                emit_reply(request, out, &encode_error(&request.id, &errors::TOO_MANY_WORKERS));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_error(&request.id, &errors::TOO_MANY_WORKERS),
+                );
                 return Verdict::Violation;
             }
             self.workers.push((authorize.login, identity));
@@ -1484,7 +1510,11 @@ impl SessionState {
         out: &mut Vec<u8>,
     ) -> Verdict {
         if !self.shared.config.difficulty.contains(&difficulty) {
-            emit_reply(request, out, &encode_reject(&request.id, &errors::DIFFICULTY_OUT_OF_RANGE));
+            emit_reply(
+                request,
+                out,
+                &encode_reject(&request.id, &errors::DIFFICULTY_OUT_OF_RANGE),
+            );
             return Verdict::Ignored;
         }
         if difficulty != self.difficulty {
@@ -1511,7 +1541,11 @@ impl SessionState {
 
     fn on_submit(&mut self, request: &Request, submit: &Submit, out: &mut Vec<u8>) -> Verdict {
         let Some(lease) = self.lease.as_ref() else {
-            emit_reply(request, out, &encode_error(&request.id, &errors::NOT_SUBSCRIBED_ERROR));
+            emit_reply(
+                request,
+                out,
+                &encode_error(&request.id, &errors::NOT_SUBSCRIBED_ERROR),
+            );
             return Verdict::Violation;
         };
         let Some(identity) = self
@@ -1520,29 +1554,49 @@ impl SessionState {
             .find(|(login, _)| *login == submit.login)
             .map(|(_, identity)| identity.clone())
         else {
-            emit_reply(request, out, &encode_error(&request.id, &errors::UNAUTHORIZED_WORKER_ERROR));
+            emit_reply(
+                request,
+                out,
+                &encode_error(&request.id, &errors::UNAUTHORIZED_WORKER_ERROR),
+            );
             return Verdict::Violation;
         };
         if let Some(bits) = submit.version_bits {
             let Some(mask) = self.version_rolling else {
-                emit_reply(request, out, &encode_error(&request.id, &errors::UNEXPECTED_VERSION_BITS));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_error(&request.id, &errors::UNEXPECTED_VERSION_BITS),
+                );
                 return Verdict::Violation;
             };
             if bits & !mask != 0 {
-                emit_reply(request, out, &encode_reject(&request.id, &errors::VERSION_BITS_OUTSIDE_MASK));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_reject(&request.id, &errors::VERSION_BITS_OUTSIDE_MASK),
+                );
                 return Verdict::Rejected;
             }
         }
         // Job text this adapter never issued cannot name a job.
         let Some(job) = parse_wire_job_id(&submit.job_id) else {
-            emit_reply(request, out, &encode_reject(&request.id, &errors::JOB_NOT_FOUND_ERROR));
+            emit_reply(
+                request,
+                out,
+                &encode_reject(&request.id, &errors::JOB_NOT_FOUND_ERROR),
+            );
             return Verdict::Rejected;
         };
         // Shed before validation: an accepted share burns its duplicate
         // identity, so a second submit while a completion is outstanding
         // must not enter the book or the outbox.
         if !self.deferred.is_empty() {
-            emit_reply(request, out, &encode_reject(&request.id, &errors::ACCOUNTING_UNAVAILABLE));
+            emit_reply(
+                request,
+                out,
+                &encode_reject(&request.id, &errors::ACCOUNTING_UNAVAILABLE),
+            );
             return Verdict::Ignored;
         }
         // Normalize the wire version bits to the canonical header version
@@ -1571,7 +1625,11 @@ impl SessionState {
             // The book rejects an unknown job before it reads the version;
             // answer here with the same verdict the owner would produce.
             None => {
-                emit_reply(request, out, &encode_reject(&request.id, &errors::JOB_NOT_FOUND_ERROR));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_reject(&request.id, &errors::JOB_NOT_FOUND_ERROR),
+                );
                 return Verdict::Rejected;
             }
         };
@@ -1614,13 +1672,21 @@ impl SessionState {
                 }
             }
             Err(SubmitFailure::Duplicate) => {
-                emit_reply(request, out, &encode_reject(&request.id, &errors::DUPLICATE_SHARE_ERROR));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_reject(&request.id, &errors::DUPLICATE_SHARE_ERROR),
+                );
                 Verdict::Rejected
             }
             Err(SubmitFailure::OutboxFull) => {
                 // The share was rejected BEFORE validation; the hash was NOT burned.
                 // The miner may retry.
-                emit_reply(request, out, &encode_reject(&request.id, &errors::ACCOUNTING_UNAVAILABLE));
+                emit_reply(
+                    request,
+                    out,
+                    &encode_reject(&request.id, &errors::ACCOUNTING_UNAVAILABLE),
+                );
                 Verdict::Ignored
             }
         }
