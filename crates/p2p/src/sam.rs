@@ -1525,7 +1525,7 @@ impl SamSession {
         // release-store in `close` pairs with this acquire-load.
         let line = match conn.read_line(deadline) {
             Ok(line) => line,
-            Err(error) if self.closed.load(Ordering::Acquire) => return Err(session_closed()),
+            Err(_error) if self.closed.load(Ordering::Acquire) => return Err(session_closed()),
             Err(error) => return Err(error),
         };
         let mut parts = line.split_whitespace();
