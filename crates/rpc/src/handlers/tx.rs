@@ -988,6 +988,31 @@ fn send_max_feerate(params: &Value, index: usize) -> Result<Option<u64>, RpcErro
     }
 }
 
+/// `sendrawtransaction`'s fee argument: Core's `maxfeerate` amount, or the
+/// one pre-0.19 `allowhighfees` value that btcd's RPC client still emits.
+///
+/// Core 31.1 takes only an amount here and refuses any boolean as a type
+/// error; `testmempoolaccept` and `submitpackage` keep that strictness. btcd's
+/// client (pinned by LND v0.21.4 through btcwallet) picks the argument shape by
+/// stripping `/Satoshi:` and the trailing `/` from `getnetworkinfo.subversion`
+/// and string-comparing the rest to `0.19.0`. This node's honest
+/// `/bitcoin-rs:…/` user agent sorts below that, so LND broadcasts every
+/// wallet transaction as `["<hex>", false]`, `allowHighFees = false`. Only
+/// that value is accepted, and it means the default ceiling, exactly as an
+/// omitted or null argument. `true` would switch the fee guard off through a
+/// type Core refuses; nothing observed sends it, so it stays a type error.
+fn send_max_feerate(params: &Value, index: usize) -> Result<Option<u64>, RpcError> {
+    let legacy_default = params_array(params)?
+        .get(index)
+        .and_then(JsonValueTrait::as_bool)
+        == Some(false);
+    if legacy_default {
+        Ok(Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB))
+    } else {
+        optional_max_feerate(params, index)
+    }
+}
+
 fn optional_max_feerate(params: &Value, index: usize) -> Result<Option<u64>, RpcError> {
     let Some(value) = params_array(params)?.get(index) else {
         return Ok(Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB));

@@ -746,7 +746,7 @@ mod tests {
                 min_relay_fee_sat_per_kvb: min_relay,
                 ..MempoolLimits::default()
             }))),
-            observer,
+            observer.map(|observer| (observer, crate::BodyInterest::Metadata)),
             ValidationEngine::Native,
             None,
         )

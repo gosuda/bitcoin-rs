@@ -19,12 +19,12 @@ import struct
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Buffer, Callable, Mapping
 from contextlib import redirect_stdout
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, TypeGuard
+from typing import BinaryIO, Protocol, TypeGuard
 from unittest import mock
 
 import corpus
@@ -51,6 +51,19 @@ FIX_MANIFEST_FILE_SHA256 = (
     "f9f5cd66a463490ab5361f43d17abbc6812fd89523aee6afe281d8e70689e739"
 )
 FIX_ARCHIVE_SIZE = 264
+
+
+class _Readable(Protocol):
+    """Narrow read surface the framing tests exercise."""
+
+    def read(self, size: int | None = -1) -> bytes: ...
+    def readinto(self, buffer: bytearray) -> int: ...
+
+
+class _Writable(Protocol):
+    """Narrow write surface the writer tests exercise."""
+
+    def write(self, data: bytes) -> int: ...
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +263,13 @@ def _isolated_products():
             return original_loader(path)
 
         corpus.PRODUCTS_PATH = products
+
+        def _load_isolated(path: Path = products) -> corpus.Freeze:
+            return original_loader(path)
+
+        # Use the module dictionary so ty does not treat the replacement
+        # function as an incompatible attribute assignment.
+        vars(corpus)["load_freeze"] = _load_isolated
         try:
             with mock.patch.object(corpus, "load_freeze", _isolated_load):
                 yield root
@@ -257,20 +277,17 @@ def _isolated_products():
             corpus.PRODUCTS_PATH = _ORIGINAL_PRODUCTS_PATH
 
 
-class _ShortReads(io.RawIOBase):
+class _ShortReads(io.BytesIO, _Readable):
     """Readable stream whose read() may return fewer bytes than requested."""
 
     def __init__(self, data: bytes, chunk: int) -> None:
-        self._buf = io.BytesIO(data)
+        super().__init__(data)
         self._chunk = chunk
 
-    def readable(self) -> bool:
-        return True
-
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
         if size is None or size < 0:
             size = self._chunk
-        return self._buf.read(min(size, self._chunk))
+        return super().read(min(size, self._chunk))
 
     def readinto(self, buffer) -> int:  # type: ignore[override]
         data = self.read(len(buffer))
@@ -278,47 +295,58 @@ class _ShortReads(io.RawIOBase):
         return len(data)
 
 
-class _RecordingReads:
+class _RecordingReads(io.BytesIO, _Readable):
     """Readable stream that records every requested read size."""
 
     def __init__(self, data: bytes) -> None:
-        self._buf = io.BytesIO(data)
+        super().__init__(data)
         self.requests: list[int] = []
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None:
+            size = -1
         self.requests.append(size)
-        return self._buf.read(size)
+        return super().read(size)
 
     def readinto(self, buffer) -> int:
         # A BufferedReader-wrapping implementation would otherwise read the
         # whole stream through this unrecorded path.
         self.requests.append(len(buffer))
-        return self._buf.readinto(buffer)
-
-    def __getattr__(self, name: str):
-        return getattr(self._buf, name)
+        return super().readinto(buffer)
 
 
-class _FlakyWrites:
-    """Writable stream wrapper that can inject a partial write then fail."""
+class _FlakyWrites(io.BytesIO, _Writable):
+    """Writable stream wrapper that can inject a partial write then fail.
+
+    Nominally a BinaryIO so the CorpusWriter seam accepts it; the inherited
+    buffer stays empty and every member below reaches the wrapped real file.
+    Lifecycle stays with the backing handles the tests own.
+    """
 
     def __init__(self, stream: io.BufferedIOBase) -> None:
+        super().__init__()
         self._stream = stream
         self.poisoned = False
 
-    def write(self, data: bytes | bytearray | memoryview) -> int:
+    def write(self, data: Buffer) -> int:
         if self.poisoned:
             self.poisoned = False
-            if len(data) > 1:
-                self._stream.write(data[: len(data) // 2])
+            view = memoryview(data)
+            if len(view) > 1:
+                self._stream.write(view[: len(view) // 2])
             raise OSError("injected partial write failure")
         return self._stream.write(data)
 
-    def read(self, size: int = -1) -> bytes:
-        return self._stream.read(size)
+    def read(self, size: int | None = -1) -> bytes:
+        return self._stream.read(-1 if size is None else size)
 
-    def readline(self, size: int = -1) -> bytes:
-        return self._stream.readline(size)
+    def readline(self, size: int | None = -1) -> bytes:
+        return self._stream.readline(-1 if size is None else size)
+
+    def readinto(self, buffer) -> int:
+        # Found on BytesIO otherwise; forward so reads through this wrapper
+        # reach the wrapped real file, as before.
+        return self._stream.readinto(buffer)
 
     def seek(self, offset: int, whence: int = 0) -> int:
         return self._stream.seek(offset, whence)
@@ -327,12 +355,22 @@ class _FlakyWrites:
         return self._stream.tell()
 
     def truncate(self, size: int | None = None) -> int:
-        if size is None:
-            return self._stream.truncate()
         return self._stream.truncate(size)
 
     def flush(self) -> None:
         self._stream.flush()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def readable(self) -> bool:
+        return self._stream.readable()
+
+    def writable(self) -> bool:
+        return self._stream.writable()
+
+    def seekable(self) -> bool:
+        return self._stream.seekable()
 
     def __getattr__(self, name: str):
         return getattr(self._stream, name)
@@ -394,7 +432,12 @@ class _RestServer(ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def _rest_server(blocks, advertised=None, fallback=None, on_block=None):
+def _rest_server(
+    blocks: dict[int, bytes],
+    advertised: dict[int, str] | None = None,
+    fallback: bytes | None = None,
+    on_block: Callable[[], None] | None = None,
+):
     server = _RestServer(
         blocks, advertised=advertised, fallback=fallback, on_block=on_block
     )
@@ -550,6 +593,18 @@ class Framing(unittest.TestCase):
         self.assertEqual([meta.offset for meta, _ in frames], [0, 88, 176])
         self.assertEqual([meta.payload_length for meta, _ in frames], [80, 80, 80])
         self.assertEqual([payload for _, payload in frames], list(_LINKED))
+        for meta, payload in frames:
+            self.assertEqual(_GOLDEN_ARCHIVE[meta.offset : meta.offset + 4], MAGIC)
+            self.assertEqual(
+                struct.unpack_from("<I", _GOLDEN_ARCHIVE, meta.offset + 4)[0],
+                meta.payload_length,
+            )
+            self.assertEqual(
+                _GOLDEN_ARCHIVE[
+                    meta.offset + 8 : meta.offset + 8 + meta.payload_length
+                ],
+                payload,
+            )
 
     def test_iter_frames_survives_short_reads(self) -> None:
         for chunk in (1, 3, 7):
@@ -627,6 +682,29 @@ class Framing(unittest.TestCase):
         with self.assertRaises(ContractError):
             list(corpus.iter_length_prefixed(_checked_binary(stream)))
         self.assertTrue(all(0 < size <= 4 for size in stream.requests))
+
+    def test_write_frame_round_trips_genesis_payload(self) -> None:
+        framed = corpus.write_frame(_GENESIS)
+        self.assertEqual(framed, _frame(_GENESIS))
+        self.assertEqual(framed[:4], MAGIC)
+        self.assertEqual(struct.unpack_from("<I", framed, 4)[0], 80)
+        self.assertEqual(framed[8:], _GENESIS)
+        recovered = list(corpus.iter_frames(io.BytesIO(framed)))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0][1], _GENESIS)
+
+    def test_write_frame_accepts_max_payload_boundary(self) -> None:
+        payload = b"\x00" * MAX_PAYLOAD
+        framed = corpus.write_frame(payload)
+        self.assertEqual(framed[:4], MAGIC)
+        self.assertEqual(struct.unpack_from("<I", framed, 4)[0], MAX_PAYLOAD)
+        self.assertEqual(len(framed), MAX_PAYLOAD + 8)
+
+    def test_write_frame_refuses_oversize_payload(self) -> None:
+        with self.assertRaisesRegex(
+            ContractError, "exceeds the 4,000,000-byte consensus maximum"
+        ):
+            corpus.write_frame(b"\x00" * (MAX_PAYLOAD + 1))
 
 
 # ---------------------------------------------------------------------------
@@ -832,7 +910,11 @@ class ResumeContract(unittest.TestCase):
                         archive.flush()
                         entries.flush()
                         writer = corpus.CorpusWriter.resume(
-                            freeze, FIX_CORPUS, archive, entries, writer.prefix_facts()
+                            freeze,
+                            FIX_CORPUS,
+                            archive,
+                            entries,
+                            writer.prefix_facts(),
                         )
                     summary, manifest_bytes = _finish_to(
                         root, writer, f"resume{boundary}"
@@ -1300,6 +1382,24 @@ class ManifestSchema(unittest.TestCase):
         with self.assertRaises(ContractError):
             _verify(self.freeze, self.root, _GOLDEN_MANIFEST, bytes(tampered))
 
+    def test_archive_size_mismatch_is_rejected_with_matching_sha(self) -> None:
+        doc = _golden_doc()
+        doc["archive"] = {"size": FIX_ARCHIVE_SIZE + 1, "sha256": FIX_ARCHIVE_SHA256}
+        doc["manifest_sha256"] = _digest_over(doc)
+        with self.assertRaisesRegex(
+            ContractError, "manifest archive size does not match"
+        ):
+            _verify(self.freeze, self.root, _canonical(doc) + b"\n")
+
+    def test_full_entries_with_trailing_archive_bytes_is_rejected(self) -> None:
+        extended = _GOLDEN_ARCHIVE + b"\x00"
+        doc = _golden_doc()
+        doc["archive"] = {"size": len(extended), "sha256": _sha256_hex(extended)}
+        doc["manifest_sha256"] = _digest_over(doc)
+        with self.assertRaisesRegex(
+            ContractError, "carries frames beyond the manifest"
+        ):
+            _verify(self.freeze, self.root, _canonical(doc) + b"\n", extended)
     def test_branch_mixed_middle_is_rejected_despite_matching_genesis_and_stop(
         self,
     ) -> None:
@@ -1335,9 +1435,9 @@ class ManifestSchema(unittest.TestCase):
 
     def test_wrong_entry_count_is_rejected(self) -> None:
         doc = _golden_doc()
-        kept = doc["entries"]
-        assert isinstance(kept, list)
-        doc["entries"] = kept[:2]
+        entries = doc["entries"]
+        assert isinstance(entries, list)
+        doc["entries"] = entries[:2]
         doc["manifest_sha256"] = _digest_over(doc)
         with self.assertRaises(ContractError):
             _verify(self.freeze, self.root, _canonical(doc) + b"\n")

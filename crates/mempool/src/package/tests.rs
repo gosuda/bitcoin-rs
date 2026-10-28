@@ -35,7 +35,7 @@ fn native_package_aggregates_cpfp_atomically_and_ignores_input_order() -> TestRe
         Arc::new(parking_lot::RwLock::new(Mempool::new(
             MempoolLimits::default(),
         ))),
-        Some(seen.clone()),
+        Some((seen.clone(), crate::BodyInterest::Metadata)),
         ValidationEngine::Native,
         None,
     );
@@ -819,7 +819,7 @@ fn gateway_observed(observer: Option<Arc<dyn crate::MempoolObserver>>) -> Mempoo
             min_relay_fee_sat_per_kvb: 0,
             ..MempoolLimits::default()
         }))),
-        observer,
+        observer.map(|leg| (leg, crate::BodyInterest::Metadata)),
         ValidationEngine::Native,
         None,
     )

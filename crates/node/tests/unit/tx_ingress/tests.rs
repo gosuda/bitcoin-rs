@@ -5,7 +5,8 @@ use arc_swap::ArcSwapOption;
 use bitcoin_rs_chain::BlockTree;
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_mempool::{
-    Mempool, MempoolEntry, MempoolLimits, MempoolObserver, MutationEnvelope, MutationOutcome,
+    BodyInterest, Mempool, MempoolEntry, MempoolLimits, MempoolObserver, MutationEnvelope,
+    MutationOutcome,
 };
 use bitcoin_rs_mining::FakeMiningControl;
 use bitcoin_rs_p2p::DEFAULT_TX_RELAY_QUEUE_CAPACITY;
@@ -143,9 +144,12 @@ fn consumer_preserves_exact_connection_id() {
     let recorded_origin = Arc::new(Mutex::new(None));
     let gateway = Arc::new(MempoolGateway::new(
         Arc::clone(&pool),
-        Some(Arc::new(OriginRecorder {
-            captured: Arc::clone(&recorded_origin),
-        })),
+        Some((
+            Arc::new(OriginRecorder {
+                captured: Arc::clone(&recorded_origin),
+            }),
+            BodyInterest::Metadata,
+        )),
         ValidationEngine::Native,
         None,
     ));

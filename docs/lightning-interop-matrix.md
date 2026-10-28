@@ -1,7 +1,7 @@
 # Lightning Interoperability Verification Matrix
 
 *Scope*: Issue #1488, Plan Step 30 (`ENG-94`).  
-*Anchors*: Richard Feynman (truthful observation, no self-deception), Edward Tufte (high data density, explicit comparisons).  
+*Anchors*: Richard Feynman (truthful observation, no self-deception), Edward Tufte (high data density, explicit comparisons).
 *Authoritative Policy*: [`docs/contracts/ecosystem-compatibility.md`](contracts/ecosystem-compatibility.md) (`ECO-01`–`ECO-09`).  
 *Executable Runner*: [`scripts/verify-lightning-interop.sh`](../scripts/verify-lightning-interop.sh).  
 *Related In-Tree Embedding Boundary*: [`docs/lightning-integration.md`](lightning-integration.md) (`ENG-83`, `ENG-96`, Issue #1631).
@@ -16,7 +16,7 @@ In strict compliance with `ECO-08` and `ECO-09`:
 1. **Unmodified Binaries Only**: Verification requires released or revision-pinned upstream binaries running unmodified. No downstream forks, mock shims, or monkey patches are permitted.
 2. **No Version Spoofing or Fake RPCs**: `bitcoin-rs` reports its truthful `client_version()` (`1400` from crate version `0.14.0`). We strictly refuse to spoof Core version numbers (e.g. `290000`) or synthesize mock wallet RPCs to force external tools to pass.
 3. **No Wallet Emulation**: `bitcoin-rs` strictly maintains a [`NO_WALLET`](contracts/wallet-facing.md) boundary. Targets requiring Core wallet RPCs (such as `gettransaction`) are recorded as blocked under `NO_WALLET`.
-4. **Differential Oracle Comparison**: Bitcoin Core 31.1 (`/home/alpha/bitcoin-core-31.1/bin/bitcoind`) serves solely as a differential comparator for suspected failures to distinguish target-side defects from node discrepancies. Core 31.1 is never a fallback, replacement, or surrogate pass.
+4. **Differential Oracle Comparison**: Bitcoin Core 31.1 (`<bitcoind-bin>`) serves solely as a differential comparator for suspected failures to distinguish target-side defects from node discrepancies. Core 31.1 is never a fallback, replacement, or surrogate pass.
 5. **No Nearest-Version Substitution**: Targets without approved pins in the Step 30 specification must remain `not exercised` naming the missing pin prerequisite. Substituting unapproved newer releases is forbidden.
 
 ---
@@ -58,7 +58,7 @@ Each target scenario is evaluated across five distinct observable behaviors:
 | **Lampo** | `backend=core` | `restart/reorg` | `v24.06` (`657f25c`) | `not exercised` | Blocked by startup `NO_WALLET` barrier and unprovisioned binary | Evaluates Lampo SQLite recovery across node restarts. |
 | **LND** | Standard ZMQ | `startup` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: `lnd --noseedbackup` created and unlocked its regtest wallet against the rs backend; `lncli` state sequence `NON_EXISTING>UNLOCKED>RPC_ACTIVE>SERVER_ACTIVE`; identity `03682a87…`; `wallet.db` + `admin.macaroon` present; backend probe 33 rows, `METHOD_NOT_FOUND` none. Provenance limits in §3.1 apply. | Standard ZMQ (`zmqpubrawblock`/`zmqpubrawtx`), never `rpcpolling`. Requires `txindex = true` for confirmation queries. |
 | **LND** | Standard ZMQ | `chain sync` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: `synced_to_chain=true` with `block_height=101` and block hash equal to the rs node tip. Provenance limits in §3.1 apply. | Syncs active tip via RPC `getblock` and ZMQ block notifications. |
-| **LND** | Standard ZMQ | `block/tx detection` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: new block via ZMQ `rawblock`; confirmed coinbase found in a block; unconfirmed incoming tx via ZMQ `rawtx`; confirmation of that tx in a block. Run-contemporary code fact (commit `ce94561`): mempool admission emitted `sequence` only; HEAD commit `4aeb37e3d` publishes admitted mempool transactions over ZMQ (`crates/rpc/src/zmq.rs:536-559`). Classify only from this external run, never by mutating production ZMQ. Provenance limits in §3.1 apply. | Standard ZMQ (`zmqpubrawblock`/`zmqpubrawtx`). Live detection observed in `parent-live-4` against unmodified `lnd`. |
+| **LND** | Standard ZMQ | `block/tx detection` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: new block via ZMQ `rawblock` tip match; confirmed outputs found in a block; unconfirmed sendcoins tx inserted into lnd B's wallet in the broadcast millisecond (`lnd-rs-b.log` BTWL insert `07:22:30.426` equals `lnd-rs-a.log` sendcoins `07:22:30.426`) with `unconfirmed=0.00100000 BTC` before confirmation-in-block. Attributed to the dirty-tree binary, not clean `ce94561`: `summary.json` newest dirty source is `crates/rpc/src/zmq.rs`, older than the node binary, and the `rawtx`-publish change was committed as `4aeb37e3d` two minutes after the run; no topic-level capture was retained and no Core comparison exists. Classify only from an external run, never by mutating production ZMQ. Provenance limits in §3.1 apply. | Standard ZMQ (`zmqpubrawblock`/`zmqpubrawtx`). Push-speed unconfirmed insert plus block confirmation observed in `parent-live-4` against unmodified `lnd`. |
 | **LND** | Standard ZMQ | `broadcast` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: `lncli sendcoins` returned `a1b5269a…` and the rs node's `getrawmempool` lists it (published by `lnd` through the node's `sendrawtransaction`). Provenance limits in §3.1 apply. | Evaluates channel funding transaction broadcast. |
 | **LND** | Standard ZMQ | `restart/reorg` | `v0.21.4-beta` (`390b2d2`) | `passed` | Retained run `parent-live-4`: restart with the same `--noseedbackup` wallet (same identity, tip-synced); one-block reorg (`invalidateblock` of the tip, two replacement blocks). Provenance limits in §3.1 apply. | Evaluates channel state machine across chain reorgs. |
 | **CLN** | `bcli` plugin | `startup` | `v26.06.9` (`a217658`) | `failed` | Retained qualified run `run-2` (`.outline/evidence/lightning-live-cln/run-2/evidence.json`, `2026-10-26T00:47:25Z`): unmodified `lightningd` exited `1` as `bcli_version_gate` (`Unsupported bitcoind version 1400, at least 220000 required`; log refused `1400`, probed `getnetworkinfo.version=1400`) while the identical scenario against Core 31.1 (`version 310100`) reached `getinfo`-ready (`argv` identical except ports/dirs; `pin_status=verified_approved_pin`; no spoofing). Source identity HEAD `aab50bd64`, 7 dirty entries, 758 inputs (`68cf6054…`), no unreadable/missing, `stale_allowed:false`, unchanged during run; node `48129ac5…`; Core `986e63b3…`; artifact `run-2/work/cln-startup-classification.json`. `run-1` retained raw only (mixed runner revision, no claim). | Unmodified `bcli` / `bitcoin-cli` plugin. Version spoofing strictly rejected; no wallet or method changes. |
@@ -134,13 +134,13 @@ Each target scenario is evaluated across five distinct observable behaviors:
   - Client CLI invocation: `lncli --network=regtest --lnddir=<dir> getinfo`
 - **Configuration**: `bitcoin.node=bitcoind` with standard ZMQ endpoints (`bitcoind.zmqpubrawblock`, `bitcoind.zmqpubrawtx`). Never use `rpcpolling`.
 - **Prerequisites**: `bitcoin-rs` must configure `[[notifications.zmq]]` in its TOML configuration. Requires `--txindex=true` for confirmation queries.
-- **Static ZMQ Gap as Run-Contemporary Code Fact**: At the `parent-live-4` commit `ce94561`, static code analysis showed `crates/node/src/chain_effects.rs` invoking `zmq.publish_hashtx` and `publish_rawtx` only during block connection, with mempool admission attaching only `MempoolSequenceObserver` (emitting the `sequence` topic, not `rawtx`/`hashtx`). HEAD commit `4aeb37e3d` ("Publish admitted mempool transactions over ZMQ") changed this: `MempoolSequenceObserver::on_mutation` now publishes `rawtx` for accepted transactions when the subscriber wants it (`crates/rpc/src/zmq.rs:536-559`; attached at `crates/node/src/state/open.rs:585`). This bullet is retained as the run-contemporary fact. Per Richard Feynman's observational discipline, it was not a reproduced external LND failure until an actual run of the unmodified `lnd` binary was executed against `bitcoin-rs`; the retained `parent-live-4` run below now supplies that external observation, and the code fact stands as context, never as a verdict.
+- **Static ZMQ Gap as Run-Contemporary Code Fact**: At the `parent-live-4` commit `ce94561`, static code analysis showed `crates/node/src/chain_effects.rs` invoking `zmq.publish_hashtx` and `publish_rawtx` only during block connection, with mempool admission attaching only `MempoolSequenceObserver` (emitting the `sequence` topic, not `rawtx`/`hashtx`). Commit `4aeb37e3d` ("Publish admitted mempool transactions over ZMQ", carried on this branch as `a5aef4b`) changed this: `MempoolSequenceObserver::on_mutation` now publishes `rawtx` for accepted transactions when the subscriber wants it (`crates/rpc/src/zmq.rs:536-559`; attached at `crates/node/src/state/open.rs:585`). This bullet describes the clean commit, not the run binary. `summary.json` records 61 dirty entries whose newest file is `crates/rpc/src/zmq.rs`, older than the node binary (built `2026-10-25T22:20:50Z`), so the binary ran with uncommitted `zmq.rs` changes; the `rawtx`-publish change was committed directly atop `ce94561` as `4aeb37e3d` two minutes after the run ended. The push-speed unconfirmed insert corroborates a dirty-tree `rawtx` push, but no topic-level capture was retained, so transport attribution rests on timing plus build-order evidence. The code fact stands as context for the clean commit, never as a verdict on the run binary.
 - **Provenance Limits of the Retained `parent-live-4` Run** (`.outline/evidence/lightning-live-lnd/parent-live-4/`, verdict `all_cells_passed`, `summary.json`): pinned-scenario evidence only, not a clean-HEAD or fresh-Core comparison claim.
   - `bitcoin-rs` at git HEAD `ce94561` with **61 dirty entries**; node binary sha256 `eeb1afd3…` (mtime `2026-10-25T22:20:50Z`); no rebuild from a clean tree was performed.
   - The run used the `.outline` runner copy (`sha256 a79fc245…`), **not** `scripts/verify-lightning-interop.sh` (whose sha256 at run time was `79cf7195…` per `summary.json` `runner_original_sha256`; see `runner-delta.diff`); results do not transfer silently to the tracked runner.
   - The upstream release manifest signature was **not verified** (no signature file is retained in `lightning-artifacts/`); identity rests on sha256 equality between the `lnd`/`lncli` executables, the manifest rows, and the tarball members.
   - No fresh Core 31.1 comparison was recorded in this run (`backend_api_probe.core.rows = 0`); the five passes stand on direct observation against `bitcoin-rs` only.
-  - This run does **not** reproduce at current HEAD `d924b5f27`: rerunning requires the parent's rebuild and a new retained run, including the source-identity guard the tracked runner now enforces.
+  - This run does **not** reproduce at the current branch head: rerunning requires the parent's rebuild and a new retained run, including the source-identity guard the tracked runner now enforces plus topic-level ZMQ capture for any transport claim.
 
 #### Core Lightning / CLN (`v26.06.9`, Commit `a2176589f235b63bc1a37e69362dfd6c925397e9`)
 - **Pinned Upstream Sources**:
@@ -239,8 +239,8 @@ scripts/verify-lightning-interop.sh \
 scripts/verify-lightning-interop.sh \
   --bitcoin-rs-bin target/release/bitcoin-rs \
   --target lnd \
-  --lnd-bin /opt/lnd/v0.21.4-beta/lnd \
-  --bitcoind-bin /home/alpha/bitcoin-core-31.1/bin/bitcoind \
+  --lnd-bin <lnd-dir>/lnd \
+  --bitcoind-bin <bitcoind-bin> \
   --output-json target/lnd-evidence.json
 
 # Qualify provisioned artifacts only: no bitcoin-rs node, no Core comparator, no target daemon, no
@@ -252,25 +252,22 @@ scripts/verify-lightning-interop.sh --verify-pins-only --target cln \
   --cln-release-archive <dir>/clightning-v26.06.9-Ubuntu-26.04-amd64.tar.xz
 
 # Live CLN cell (starts a bitcoin-rs regtest node and, if needed, the Core 31.1 comparator).
-# Exact bounded command with the pinned artifacts on this host (--cln-library-path scopes the
+# Portable command shape with caller-provided artifacts (--cln-library-path scopes a
 # privately extracted libpq5 to CLN commands only; no outer LD_LIBRARY_PATH is needed).
 # `timeout` is the wall-clock bound (`--timeout-seconds` bounds each wait only); TERM runs the
 # runner's exit trap, which reaps the node and daemon groups (exit 124 on timeout).
-# Retained qualified run `run-2` used the frozen runner (`86eba76…`, before==after) with the
-# frozen node binary below; parent job `bg_543` ran checksum before plus `bash -n` plus private
-# `ShellCheck` plus real campaign plus checksum after in one chain with exit `0`, recorded in
-# `.outline/evidence/lightning-live-cln/run-2/verification.json` with exact `86eba76…` hash.
-# `run-1` is retained raw only (mixed runner revision, no claim). Re-running requires the
-# parent's rebuild and a new retained run.
+# Historical evidence for this shape is retained in Section 4 prose (`run-2` with its
+# frozen runner digest and verification record); the command below is the portable
+# contract, not the host-specific retained run.
 timeout --signal=TERM --kill-after=30 900 bash scripts/verify-lightning-interop.sh \
-  --bitcoin-rs-bin /home/alpha/blockchain/btcrs/.outline/evidence/lightning-live-cln/bin/bitcoin-rs-aab50bd64 \
-  --bitcoind-bin /home/alpha/bitcoin-core-31.1/bin/bitcoind \
+  --bitcoin-rs-bin <bitcoin-rs-bin> \
+  --bitcoind-bin <bitcoind-bin> \
   --target cln \
-  --cln-bin /home/alpha/blockchain/btcrs/.outline/evidence/lightning-runner-20261025/cln-extract/usr/bin/lightningd \
-  --cln-release-archive /home/alpha/blockchain/btcrs/.outline/evidence/lightning-artifacts/clightning-v26.06.9-Ubuntu-26.04-amd64.tar.xz \
-  --cln-library-path /home/alpha/blockchain/btcrs/.outline/evidence/lightning-runner-20261025/libpq-probe/root/usr/lib/x86_64-linux-gnu \
-  --workdir /home/alpha/blockchain/btcrs/.outline/evidence/lightning-live-cln/run-2/work \
-  --output-json /home/alpha/blockchain/btcrs/.outline/evidence/lightning-live-cln/run-2/evidence.json \
+  --cln-bin <cln-extract-dir>/usr/bin/lightningd \
+  --cln-release-archive <artifact-dir>/clightning-v26.06.9-Ubuntu-26.04-amd64.tar.xz \
+  --cln-library-path <libpq-dir> \
+  --workdir <workdir> \
+  --output-json <output-json> \
   --timeout-seconds 60
 # Source/files needed: scripts/verify-lightning-interop.sh (tracked) + the bitcoin-rs checkout it
 # was built from (source-identity guard, default: the checkout holding the script) + the four
@@ -286,7 +283,7 @@ The exit status reports whether the runner could do its job; the evidence JSON, 
 | Exit | Meaning |
 |---|---|
 | `0` | The run finished and the evidence JSON was written. With `--verify-pins-only`: every selected `ldk-server`/`lampo`/`lnd`/`cln` target printed `PIN-ACCEPTED` (no such target selected also exits `0`). |
-| `1` | Usage or prerequisite error before any target ran: unknown option or target, an option given without its value (`ERROR: option <name> requires a value.`), missing or non-executable `--bitcoin-rs-bin` (optional only with `--verify-pins-only`), `--timeout-seconds` that is not a positive integer, a missing `--cln-library-path` directory, `setsid`/`timeout` missing, or the `bitcoin-rs` source-identity guard failed (a build input is newer than the node binary, a tracked input is missing, or git cannot list them; rerun with `--allow-stale-bitcoin-rs` to record-but-continue). |
+| `1` | Usage or prerequisite error before any target ran: unknown option or target, an option given without its value (`ERROR: option <name> requires a value.`), missing or non-executable `--bitcoin-rs-bin` (optional only with `--verify-pins-only`), `--timeout-seconds` that is not a positive integer, a missing `--cln-library-path` directory, `setsid`/`timeout` missing, or the `bitcoin-rs` source-identity guard failed (a build input is newer than the node binary, a tracked input is missing, git cannot list them, the source root lacks `Cargo.toml` and `crates/` inputs, or the binary is unreadable; rerun with `--allow-stale-bitcoin-rs` to record-but-continue). |
 | `2` | `--verify-pins-only` only: a selected `ldk-server`/`lampo`/`lnd`/`cln` target printed `PIN-REJECTED`, `PIN-HOST-BLOCKED` or `PIN-UNPROVISIONED`. |
 | `130` / `143` | Interrupted by `INT` / terminated by `TERM`; children are reaped by the exit trap. |
 
@@ -314,7 +311,7 @@ Host fact observed 2026-10-25 on the qualification host (Ubuntu 26.04): `ldd` on
 ### Source Identity and Comparator Identity
 
 Before any live run (skipped only with `--verify-pins-only`), the runner records two identity blocks into the evidence JSON's `runner` section:
-- `bitcoin_rs_source_identity`: exact identity (git HEAD, dirty count, per-file sha256 digest) of every tracked and untracked-but-not-ignored build input (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `build.rs`, `.cargo/`, `bin/`, `crates/`) under `--bitcoin-rs-source` (default: the checkout holding the script). The run refuses (exit `1`) when any input is newer than `--bitcoin-rs-bin`, a tracked input is missing from disk, or git cannot list them; `--allow-stale-bitcoin-rs` records the override instead (`stale_allowed: true`). After the run a second record captures whether sources moved mid-run (`bitcoin_rs_build_inputs_changed_during_run`).
+- `bitcoin_rs_source_identity`: exact identity (git HEAD, dirty count, per-file sha256 digest) of every tracked and untracked-but-not-ignored build input (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `build.rs`, `.cargo/`, `bin/`, `crates/`) under `--bitcoin-rs-source` (default: the checkout holding the script). The run refuses (exit `1`) when any input is newer than `--bitcoin-rs-bin`, a tracked input is missing from disk, git cannot list them, the source root lacks `Cargo.toml` and `crates/` inputs, or the binary is unreadable; `--allow-stale-bitcoin-rs` records the override instead (`stale_allowed: true`). After the run a second record captures whether sources moved mid-run (`bitcoin_rs_build_inputs_changed_during_run`).
 - `core_comparator_identity`: the `bitcoind --version` first line (required: exactly `Bitcoin Core daemon version v31.1.0 bitcoind`, probed inside an owned scratch datadir so the default `~/.bitcoin` is never touched) and the comparator binary sha256. A wrong-version `bitcoind` can never serve as the differential comparator.
 
 ### Generated Artifacts
