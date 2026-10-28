@@ -80,6 +80,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bech32"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,6 +250,7 @@ name = "bitcoin-rs-p2p"
 version = "0.14.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "bitcoin",
  "bitcoin-rs-chain",
  "bitcoin-rs-chainstate",
@@ -276,6 +283,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "ruint",
+ "serde",
  "sha2",
  "sha3",
  "thiserror",

@@ -52,6 +52,7 @@ fn info(addr: SocketAddr) -> PeerInfo {
         wtxid_relay: false,
         relay_transactions: true,
         compact_block_relay: false,
+        addr: bitcoin_rs_p2p::PeerRemote::from(addr),
         endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(addr)),
         network: bitcoin_rs_p2p::PeerEndpoint::Ip(addr).net(),
         send_headers: false,

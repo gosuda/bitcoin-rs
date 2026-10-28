@@ -3389,6 +3389,7 @@ fn fanout_eligibility_requires_block_service_flags() {
     fn peer(services: u64, inbound: bool) -> PeerInfo {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
         PeerInfo {
+            addr: crate::PeerRemote::from(addr),
             endpoint: Some(crate::PeerEndpoint::Ip(addr)),
             network: crate::PeerEndpoint::Ip(addr).net(),
             version: 70_016,

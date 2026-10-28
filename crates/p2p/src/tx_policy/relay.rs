@@ -1,7 +1,9 @@
 //! Fee-aware queued inventory, contained in the transaction policy owner.
+#[cfg(test)]
+use bitcoin_rs_primitives::PeerEndpoint;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash as _;
@@ -24,6 +26,8 @@ const INVENTORY_TARGET: usize = 70;
 /// Core v31.1 net.cpp builds `m_network_key` from remote `GetNetClass` plus
 /// bound address bytes and port. Socket scope/flow and the remote address/port
 /// are not part of this identity.
+/// Accepted I2P SAM streams use their ephemeral local bind endpoint, so their
+/// clocks are per stream; they do not share a destination-wide inbound clock.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct InboundClockKey {
     network: NetworkClass,
@@ -32,9 +36,11 @@ pub(super) struct InboundClockKey {
 }
 
 impl InboundClockKey {
-    fn new(remote: IpAddr, bind: SocketAddr) -> Self {
+    fn new(remote: crate::PeerRemote, bind: std::net::SocketAddr) -> Self {
         Self {
-            network: network_class(remote),
+            network: remote.endpoint().map_or(NetworkClass::Onion, |endpoint| {
+                network_class(endpoint.address())
+            }),
             bind_ip: canonical_ip(bind.ip()),
             bind_port: bind.port(),
         }
@@ -201,20 +207,12 @@ impl PeerTable {
             let inbound = session
                 .lease
                 .is_inbound()
-                .then(|| {
-                    session
-                        .endpoint
-                        .and_then(crate::PeerEndpoint::as_ip)
-                        .map(|socket| {
-                            InboundClockKey::new(socket.ip(), info.addr_bind.socket_addr())
-                        })
-                })
-                .flatten();
+                .then(|| InboundClockKey::new(session.addr, info.addr_bind.socket_addr()));
             let TxPolicy {
                 relay, inbound_inv, ..
             } = &mut *policy;
             let peer = relay
-                .entry(session.lease.source(session.endpoint))
+                .entry(session.lease.source(session.addr))
                 .or_insert_with(|| RelayPeer::new(now, inbound, inbound_inv, rng));
             if request.source == Some(session.lease.node_id()) {
                 peer.note_known(Identity::Txid(request.txid.0));
@@ -266,13 +264,7 @@ impl PeerTable {
         let inbound = session
             .lease
             .is_inbound()
-            .then(|| {
-                session
-                    .endpoint
-                    .and_then(crate::PeerEndpoint::as_ip)
-                    .map(|socket| InboundClockKey::new(socket.ip(), info.addr_bind.socket_addr()))
-            })
-            .flatten();
+            .then(|| InboundClockKey::new(session.addr, info.addr_bind.socket_addr()));
         {
             let mut policy = self.tx_policy.lock();
             if let Some(peer) = policy.relay.get_mut(&source) {
@@ -317,13 +309,7 @@ impl PeerTable {
         let inbound = session
             .lease
             .is_inbound()
-            .then(|| {
-                session
-                    .endpoint
-                    .and_then(crate::PeerEndpoint::as_ip)
-                    .map(|socket| InboundClockKey::new(socket.ip(), info.addr_bind.socket_addr()))
-            })
-            .flatten();
+            .then(|| InboundClockKey::new(session.addr, info.addr_bind.socket_addr()));
         {
             let mut policy = self.tx_policy.lock();
             if let Some(peer) = policy.relay.get_mut(&source) {
@@ -368,7 +354,7 @@ impl PeerTable {
             let sessions = self.usable_peers();
             let live: HashSet<_> = sessions
                 .iter()
-                .map(|session| session.lease.source(session.endpoint))
+                .map(|session| session.lease.source(session.addr))
                 .collect();
             policy.relay.retain(|source, _| live.contains(source));
             sessions
@@ -378,19 +364,11 @@ impl PeerTable {
             if !session.lease.role().relays_transactions() {
                 continue;
             }
-            let source = session.lease.source(session.endpoint);
+            let source = session.lease.source(session.addr);
             let inbound = session
                 .lease
                 .is_inbound()
-                .then(|| {
-                    session
-                        .endpoint
-                        .and_then(crate::PeerEndpoint::as_ip)
-                        .map(|socket| {
-                            InboundClockKey::new(socket.ip(), info.addr_bind.socket_addr())
-                        })
-                })
-                .flatten();
+                .then(|| InboundClockKey::new(session.addr, info.addr_bind.socket_addr()));
             let requests = {
                 let mut policy = self.tx_policy.lock();
                 let TxPolicy {
@@ -554,7 +532,7 @@ impl PeerTable {
                 }
             }
             Err(crate::OutboundRefusal::Closed(_)) => {
-                tracing::debug!(peer_addr = ?source.endpoint, "relay inventory queue closed; connection cancelled");
+                tracing::debug!(peer_addr = %source.addr, "relay inventory queue closed; connection cancelled");
             }
         }
     }
@@ -676,14 +654,14 @@ mod tests {
         role: crate::PeerRole,
         ready: bool,
     ) -> (PeerSource, MessageReceiver) {
-        let addr = ([127, 0, 0, 1], port).into();
+        let addr: crate::PeerEndpoint = ([127, 0, 0, 1], port).into();
         connect_at(table, addr, addr, inbound, wtxid, role, ready)
     }
 
     fn connect_at(
         table: &PeerTable,
-        addr: SocketAddr,
-        bind: SocketAddr,
+        addr: PeerEndpoint,
+        bind: PeerEndpoint,
         inbound: bool,
         wtxid: bool,
         role: crate::PeerRole,
@@ -697,8 +675,8 @@ mod tests {
         } else {
             crate::PeerLease::new(sender)
         };
-        let source = lease.source_ip(addr);
-        table.register(crate::PeerEndpoint::Ip(addr), lease.clone());
+        let source = lease.source(addr);
+        table.register(addr, lease.clone());
         if ready {
             let version = crate::handshake::version_message(
                 1,
@@ -708,14 +686,15 @@ mod tests {
             );
             let mut info = crate::PeerInfo::outbound_from_version(
                 addr,
-                bind,
+                bind.socket_addr()
+                    .unwrap_or_else(|| panic!("expected IP fixture")),
                 &version,
                 0,
                 0,
                 Arc::new(crate::PeerCounters::default()),
             );
             info.wtxid_relay = wtxid;
-            table.publish_info(crate::PeerEndpoint::Ip(addr), &lease, info);
+            table.publish_info(addr, &lease, info);
         }
         (source, receiver)
     }
@@ -775,34 +754,31 @@ mod tests {
         remote: &str,
         bind: &str,
         inbound: bool,
-    ) -> Result<(PeerSource, MessageReceiver), Box<dyn std::error::Error>> {
+    ) -> (PeerSource, MessageReceiver) {
         let connected = connect_at(
             table,
             remote
                 .parse()
-                .map_err(|error| std::io::Error::other(format!("remote fixture: {error}")))?,
+                .unwrap_or_else(|error| panic!("remote fixture: {error}")),
             bind.parse()
-                .map_err(|error| std::io::Error::other(format!("bind fixture: {error}")))?,
+                .unwrap_or_else(|error| panic!("bind fixture: {error}")),
             inbound,
             false,
             crate::PeerRole::FullRelay,
             true,
         );
         let source = connected.0;
-        let endpoint = source
-            .endpoint
-            .ok_or_else(|| std::io::Error::other("clock fixture endpoint"))?;
         let lease = table
-            .lease(endpoint)
-            .ok_or_else(|| std::io::Error::other("clock fixture lease"))?;
+            .lease(source.addr)
+            .unwrap_or_else(|| panic!("clock fixture lease"));
         let mut info = table
-            .info_of(endpoint)
-            .ok_or_else(|| std::io::Error::other("clock fixture info"))?;
+            .info_of(source.addr)
+            .unwrap_or_else(|| panic!("clock fixture info"));
         // A pre-BIP133 peer isolates inventory clock draws from fee-filter
         // refreshes without substituting the scheduler under test.
         info.version = 70_012;
-        table.publish_info(endpoint, &lease, info);
-        Ok(connected)
+        table.publish_info(source.addr, &lease, info);
+        connected
     }
 
     fn clock(table: &PeerTable, source: PeerSource) -> Instant {
@@ -810,10 +786,9 @@ mod tests {
     }
 
     #[test]
-    fn nontransaction_inventory_does_not_create_relay_state_or_clocks()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn nontransaction_inventory_does_not_create_relay_state_or_clocks() {
         let table = PeerTable::new();
-        let (source, _) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true)?;
+        let (source, _) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true);
         table.note_transaction_inventory(source, &[]);
         table.note_transaction_inventory(
             source,
@@ -824,7 +799,6 @@ mod tests {
         let policy = table.tx_policy.lock();
         assert!(policy.relay.is_empty());
         assert!(policy.inbound_inv.is_empty());
-        Ok(())
     }
 
     #[test]
@@ -833,9 +807,10 @@ mod tests {
         // GetPort. IPv4 mapped bind bytes are identical; scope/flow are absent.
         let key = |remote: &str, bind: &str| {
             InboundClockKey::new(
-                remote
-                    .parse()
-                    .unwrap_or_else(|error| panic!("remote: {error}")),
+                remote.parse::<crate::PeerAddress>().map_or_else(
+                    |error| panic!("remote: {error}"),
+                    |address| crate::PeerEndpoint::new(address, 0).into(),
+                ),
                 bind.parse().unwrap_or_else(|error| panic!("bind: {error}")),
             )
         };
@@ -850,22 +825,24 @@ mod tests {
         let plain: std::net::Ipv6Addr = "fe80::1"
             .parse()
             .unwrap_or_else(|error| panic!("IPv6: {error}"));
-        let bind = SocketAddr::V6(std::net::SocketAddrV6::new(plain, 8333, 123, 456));
+        let bind = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(plain, 8333, 123, 456));
         assert_eq!(
             key("8.8.8.8", "[fe80::1]:8333"),
-            InboundClockKey::new(([8, 8, 8, 8]).into(), bind),
+            InboundClockKey::new(
+                crate::PeerRemote::from(std::net::SocketAddr::from(([8, 8, 8, 8], 0))),
+                bind,
+            ),
         );
     }
 
     #[test]
-    fn inbound_peers_share_cycles_without_suppressing_due_siblings()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn inbound_peers_share_cycles_without_suppressing_due_siblings() {
         let table = PeerTable::new();
         let gateway = gateway();
         let now = Instant::now();
         let mut rng = CountingRng::new();
-        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true)?;
-        let (b, b_rx) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true)?;
+        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true);
+        let (b, b_rx) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true);
         let request = insert(&gateway, &transaction(1, None), 1_000);
         table.queue_transaction_relay(request, now, &mut rng);
         assert_eq!(rng.draws, 1, "one initial draw for the shared key");
@@ -874,7 +851,7 @@ mod tests {
         table.poll_transaction_relay(&gateway, now, false, &mut rng);
         assert!(inventory(&a_rx).is_empty() && inventory(&b_rx).is_empty());
         // Joining an already-due key must not postpone existing siblings.
-        let (c, c_rx) = clock_peer(&table, "1.1.1.1:3000", "10.0.0.1:8333", true)?;
+        let (c, c_rx) = clock_peer(&table, "1.1.1.1:3000", "10.0.0.1:8333", true);
         let draws = rng.draws;
         table.queue_transaction_relay(request, due, &mut rng);
         assert_eq!(rng.draws, draws);
@@ -897,30 +874,28 @@ mod tests {
         for receiver in [&a_rx, &b_rx, &c_rx] {
             assert_eq!(inventory(receiver), Vec::<Inventory>::new());
         }
-        Ok(())
     }
 
     #[test]
-    fn inbound_future_clock_survives_all_creation_paths_and_reconnects()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn inbound_future_clock_survives_all_creation_paths_and_reconnects() {
         let table = PeerTable::new();
         let gateway = gateway();
         let now = Instant::now();
         let mut rng = CountingRng::new();
-        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true)?;
+        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true);
         let request = insert(&gateway, &transaction(1, None), 1_000);
         table.queue_transaction_relay(request, now, &mut rng);
         let due = clock(&table, a);
-        let (b, _) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true)?;
+        let (b, _) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true);
         table.receive_fee_filter(b, 1_000);
-        let (c, _) = clock_peer(&table, "1.1.1.1:3000", "10.0.0.1:8333", true)?;
+        let (c, _) = clock_peer(&table, "1.1.1.1:3000", "10.0.0.1:8333", true);
         table.note_transaction_inventory(
             c,
             &[Inventory::Transaction(bitcoin::Txid::from_byte_array(
                 *request.txid.as_bytes(),
             ))],
         );
-        let (d, _) = clock_peer(&table, "8.8.4.4:4000", "10.0.0.1:8333", true)?;
+        let (d, _) = clock_peer(&table, "8.8.4.4:4000", "10.0.0.1:8333", true);
         table.poll_transaction_relay(&gateway, now, false, &mut rng);
         for source in [a, b, c, d] {
             assert_eq!(clock(&table, source), due);
@@ -940,7 +915,7 @@ mod tests {
         }
         table.poll_transaction_relay(&gateway, now, false, &mut rng);
         assert!(table.tx_policy.lock().relay.is_empty());
-        let (replacement, rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true)?;
+        let (replacement, rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true);
         table.queue_transaction_relay(request, now, &mut rng);
         assert_ne!(a, replacement);
         assert_eq!(clock(&table, replacement), due);
@@ -955,18 +930,16 @@ mod tests {
             inventory(&a_rx).is_empty(),
             "old lease never receives inventory"
         );
-        Ok(())
     }
 
     #[test]
-    fn empty_inbound_ticks_advance_the_shared_clock_without_admissions()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn empty_inbound_ticks_advance_the_shared_clock_without_admissions() {
         let table = PeerTable::new();
         let gateway = gateway();
         let now = Instant::now();
         let mut rng = CountingRng::new();
-        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true)?;
-        let (b, b_rx) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true)?;
+        let (a, a_rx) = clock_peer(&table, "8.8.8.8:1000", "10.0.0.1:8333", true);
+        let (b, b_rx) = clock_peer(&table, "9.9.9.9:2000", "10.0.0.1:8333", true);
         table.poll_transaction_relay(&gateway, now, false, &mut rng);
         let due = clock(&table, a);
         let draws = rng.draws;
@@ -983,12 +956,10 @@ mod tests {
         table.poll_transaction_relay(&gateway, next, false, &mut rng);
         assert_eq!(inventory(&a_rx).len(), 1);
         assert_eq!(inventory(&b_rx).len(), 1);
-        Ok(())
     }
 
     #[test]
-    fn different_inbound_keys_and_outbound_peers_sample_independently()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn different_inbound_keys_and_outbound_peers_sample_independently() {
         let table = PeerTable::new();
         let gateway = gateway();
         let now = Instant::now();
@@ -1004,7 +975,7 @@ mod tests {
             ("8.8.8.8:7000", "10.0.0.1:8333", false),
             ("8.8.8.8:8000", "10.0.0.1:8333", false),
         ] {
-            sources.push(clock_peer(&table, remote, bind, inbound)?.0);
+            sources.push(clock_peer(&table, remote, bind, inbound).0);
         }
         let request = insert(&gateway, &transaction(1, None), 1_000);
         table.queue_transaction_relay(request, now, &mut rng);
@@ -1020,7 +991,6 @@ mod tests {
             7,
             "distinct controlled draws remain independent"
         );
-        Ok(())
     }
 
     #[test]
@@ -1085,11 +1055,11 @@ mod tests {
         port: u16,
         aggregate: &Arc<crate::connection::SharedOutboundBudget>,
     ) -> (PeerSource, MessageReceiver) {
-        let addr = ([127, 0, 0, 1], port).into();
+        let addr: crate::PeerEndpoint = ([127, 0, 0, 1], port).into();
         let (sender, receiver) = message_channel_bounded(1024);
         let lease = crate::PeerLease::new(sender).with_shared_budget(aggregate);
-        let source = lease.source_ip(addr);
-        table.register(crate::PeerEndpoint::Ip(addr), lease.clone());
+        let source = lease.source(addr);
+        table.register(addr, lease.clone());
         let version = crate::handshake::version_message(
             1,
             0,
@@ -1098,14 +1068,15 @@ mod tests {
         );
         let mut info = crate::PeerInfo::outbound_from_version(
             addr,
-            addr,
+            addr.socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
             &version,
             0,
             0,
             Arc::new(crate::PeerCounters::default()),
         );
         info.wtxid_relay = true;
-        table.publish_info(crate::PeerEndpoint::Ip(addr), &lease, info);
+        table.publish_info(addr, &lease, info);
         (source, receiver)
     }
 
@@ -1386,8 +1357,7 @@ mod tests {
         );
     }
     #[test]
-    fn remote_relay_optout_and_announced_inventory_suppress_only_that_connection()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn remote_relay_optout_and_announced_inventory_suppress_only_that_connection() {
         let table = PeerTable::new();
         let gateway = gateway();
         let now = Instant::now();
@@ -1396,17 +1366,14 @@ mod tests {
             connect(&table, 1, false, false, crate::PeerRole::FullRelay, true);
         let (known, known_rx) = connect(&table, 2, false, true, crate::PeerRole::FullRelay, true);
         let (_, other_rx) = connect(&table, 3, false, true, crate::PeerRole::FullRelay, true);
-        let endpoint = optout
-            .endpoint
-            .ok_or_else(|| std::io::Error::other("identified fixture"))?;
-        let Some(lease) = table.lease(endpoint) else {
-            return Err(std::io::Error::other("live fixture lease").into());
+        let Some(lease) = table.lease(optout.addr) else {
+            panic!("live fixture lease")
         };
-        let Some(mut info) = table.info_of(endpoint) else {
-            return Err(std::io::Error::other("published fixture info").into());
+        let Some(mut info) = table.info_of(optout.addr) else {
+            panic!("published fixture info")
         };
         info.relay_transactions = false;
-        table.publish_info(endpoint, &lease, info);
+        table.publish_info(optout.addr, &lease, info);
         let request = insert(&gateway, &transaction(1, None), 1_000);
         table.note_transaction_inventory(
             known,

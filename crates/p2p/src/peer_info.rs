@@ -1,5 +1,6 @@
 //! Public peer metadata published after a successful handshake.
 
+use crate::PeerRemote;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -41,9 +42,14 @@ impl PeerRole {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct PeerInfo {
+    /// Logical remote Bitcoin endpoint (typed identity; anonymous Tor
+    /// sessions carry their connection id).
+    pub addr: PeerRemote,
     /// Logical peer endpoint; `None` for unidentified inbound sessions.
+    /// Derived from `addr` for branch compatibility.
     pub endpoint: Option<PeerEndpoint>,
     /// Network classification, set at accept/dial construction.
+    /// Derived from `addr` for branch compatibility.
     pub network: NetworkLabel,
     /// Protocol version advertised by the remote.
     pub version: u32,
@@ -94,7 +100,7 @@ impl PeerInfo {
     /// Constructs a `PeerInfo` for an inbound peer from the captured remote `VersionMessage`.
     #[must_use]
     pub fn inbound_from_version(
-        addr: SocketAddr,
+        addr: impl Into<PeerRemote>,
         addr_bind: SocketAddr,
         version: &VersionMessage,
         conn_time: u64,
@@ -117,21 +123,39 @@ impl PeerInfo {
     /// Constructs a `PeerInfo` for an outbound peer from the captured remote `VersionMessage`.
     #[must_use]
     pub(crate) fn outbound_from_version(
-        addr: SocketAddr,
+        addr: impl Into<PeerRemote>,
         addr_bind: SocketAddr,
         version: &VersionMessage,
         conn_time: u64,
         version_received_time: u64,
         counters: Arc<PeerCounters>,
     ) -> Self {
-        Self::outbound_from_version_endpoint(
-            PeerEndpoint::Ip(addr),
-            addr_bind,
-            version,
+        let remote: PeerRemote = addr.into();
+        let endpoint = remote.endpoint();
+        let network = endpoint.map_or(NetworkLabel::Onion, |e| e.net());
+        Self {
+            addr: remote,
+            endpoint,
+            network,
+            version: version.version,
+            wtxid_relay: false,
+            relay_transactions: version.relay,
+            compact_block_relay: false,
+            send_headers: false,
+            services: version.services.to_u64(),
+            user_agent: version.user_agent.clone(),
+            start_height: version.start_height,
+            best_known_height: version.start_height,
             conn_time,
-            version_received_time,
+            inbound: false,
+            addr_bind: TransportRemote::new(addr_bind),
+            // Freeze the offset at version receipt, not handshake completion.
+            time_offset: version
+                .timestamp
+                .saturating_sub(i64::try_from(version_received_time).unwrap_or(i64::MAX)),
             counters,
-        )
+            transport: crate::TransportProtocol::V1,
+        }
     }
 
     /// Endpoint-identified form of [`Self::outbound_from_version`]: the
@@ -146,6 +170,7 @@ impl PeerInfo {
         counters: Arc<PeerCounters>,
     ) -> Self {
         Self {
+            addr: PeerRemote::Endpoint(endpoint),
             endpoint: Some(endpoint),
             network: endpoint.net(),
             version: version.version,
@@ -197,7 +222,8 @@ pub fn service_flag_names(flags: u64) -> Vec<&'static str> {
 mod tests {
     use super::*;
 
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use crate::PeerRemote;
+    use std::net::{IpAddr, Ipv4Addr};
 
     use bitcoin::p2p::ServiceFlags;
     use bitcoin::p2p::address::Address;
@@ -209,11 +235,11 @@ mod tests {
             services: ServiceFlags::NETWORK,
             timestamp: 0,
             receiver: Address::new(
-                &SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333),
+                &std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333),
                 ServiceFlags::NONE,
             ),
             sender: Address::new(
-                &SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)), 8333),
+                &std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)), 8333),
                 ServiceFlags::NETWORK,
             ),
             nonce: 0,
@@ -224,10 +250,22 @@ mod tests {
     }
 
     fn peer_info_with_services(services: u64) -> PeerInfo {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
+        let addr = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        ));
         PeerInfo {
             services,
-            ..PeerInfo::outbound_from_version(addr, addr, &fake_version(), 0, 0, counters())
+            ..PeerInfo::outbound_from_version(
+                addr,
+                addr.endpoint()
+                    .and_then(crate::PeerEndpoint::socket_addr)
+                    .unwrap_or_else(|| panic!("expected IP fixture")),
+                &fake_version(),
+                0,
+                0,
+                counters(),
+            )
         }
     }
 
@@ -245,12 +283,17 @@ mod tests {
 
     #[test]
     fn time_offset_is_the_peers_clock_against_ours() {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
+        let addr = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        ));
         let mut version = fake_version();
         version.timestamp = 1_700_000_120;
         let info = PeerInfo::inbound_from_version(
             addr,
-            addr,
+            addr.endpoint()
+                .and_then(crate::PeerEndpoint::socket_addr)
+                .unwrap_or_else(|| panic!("expected IP fixture")),
             &version,
             1_700_000_000,
             1_700_000_000,
@@ -261,7 +304,9 @@ mod tests {
         version.timestamp = 1_699_999_940;
         let behind = PeerInfo::inbound_from_version(
             addr,
-            addr,
+            addr.endpoint()
+                .and_then(crate::PeerEndpoint::socket_addr)
+                .unwrap_or_else(|| panic!("expected IP fixture")),
             &version,
             1_700_000_000,
             1_700_000_000,
@@ -274,25 +319,48 @@ mod tests {
     fn peer_table_projection_keeps_remote_and_bind_apart() {
         use crate::peer_table::PeerTable;
 
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 51_234);
+        let peer = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        ));
+        let bind = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            51_234,
+        ));
         let table = PeerTable::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(tx);
-        assert!(!table.register(crate::PeerEndpoint::Ip(peer), lease.clone()));
+        assert!(!table.register(peer, lease.clone()));
         assert!(
             table.publish_info(
-                crate::PeerEndpoint::Ip(peer),
+                peer,
                 &lease,
-                PeerInfo::inbound_from_version(peer, bind, &fake_version(), 0, 0, counters())
+                PeerInfo::inbound_from_version(
+                    peer,
+                    bind.endpoint()
+                        .and_then(crate::PeerEndpoint::socket_addr)
+                        .unwrap_or_else(|| panic!("expected IP fixture")),
+                    &fake_version(),
+                    0,
+                    0,
+                    counters()
+                )
             ),
             "the live connection publishes"
         );
 
         let infos = table.infos();
         assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].endpoint, Some(crate::PeerEndpoint::Ip(peer)));
-        assert_eq!(infos[0].addr_bind, crate::TransportRemote::new(bind));
+        assert_eq!(infos[0].addr, peer);
+        assert_eq!(infos[0].endpoint, peer.endpoint());
+        assert_eq!(
+            infos[0].addr_bind,
+            crate::TransportRemote::new(
+                bind.endpoint()
+                    .and_then(crate::PeerEndpoint::socket_addr)
+                    .unwrap_or_else(|| panic!("expected IP fixture"))
+            )
+        );
         assert_ne!(
             infos[0].endpoint,
             Some(crate::PeerEndpoint::Ip(infos[0].addr_bind.socket_addr()))
@@ -301,12 +369,32 @@ mod tests {
 
     #[test]
     fn constructors_preserve_direction_and_handshake_metadata() {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
+        let addr = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        ));
         let version = fake_version();
         let counters = counters();
-        let inbound =
-            PeerInfo::inbound_from_version(addr, addr, &version, 100, 50, Arc::clone(&counters));
-        let outbound = PeerInfo::outbound_from_version(addr, addr, &version, 100, 50, counters);
+        let inbound = PeerInfo::inbound_from_version(
+            addr,
+            addr.endpoint()
+                .and_then(crate::PeerEndpoint::socket_addr)
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+            &version,
+            100,
+            50,
+            Arc::clone(&counters),
+        );
+        let outbound = PeerInfo::outbound_from_version(
+            addr,
+            addr.endpoint()
+                .and_then(crate::PeerEndpoint::socket_addr)
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+            &version,
+            100,
+            50,
+            counters,
+        );
         assert!(inbound.inbound);
         assert!(!outbound.inbound);
         assert_eq!(outbound.start_height, 7);
@@ -327,8 +415,20 @@ mod tests {
     #[test]
     fn services_names_decodes_inbound_peer_with_network_witness() {
         let version = version_with_services(ServiceFlags::NETWORK | ServiceFlags::WITNESS);
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
-        let info = PeerInfo::inbound_from_version(addr, addr, &version, 0, 0, counters());
+        let addr = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        ));
+        let info = PeerInfo::inbound_from_version(
+            addr,
+            addr.endpoint()
+                .and_then(crate::PeerEndpoint::socket_addr)
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+            &version,
+            0,
+            0,
+            counters(),
+        );
         assert_eq!(info.services_names(), vec!["NETWORK", "WITNESS"]);
     }
 

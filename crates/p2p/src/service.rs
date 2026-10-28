@@ -4,11 +4,11 @@
 //! acts on it. The node supplies chain read/query and inbound event sinks, but
 //! does not construct listener, dial, DNS, or fixed-peer workers itself.
 
+use bitcoin_rs_primitives::PeerEndpoint;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +19,8 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use thiserror::Error;
+
+mod pinned;
 
 use crate::listener::ListenerError;
 
@@ -67,7 +69,9 @@ const MAX_PARKED_DIALS: usize = 64;
 #[derive(Clone, Debug)]
 pub struct P2pServiceConfig {
     /// Addresses on which inbound P2P connections are accepted.
-    pub listen_addrs: Vec<SocketAddr>,
+    pub listen_addrs: Vec<std::net::SocketAddr>,
+    /// Opt-in overlay routing and service configuration.
+    pub overlay: Arc<crate::OverlayConfig>,
     /// Network message-start bytes.
     pub magic: Magic,
     /// Auxiliary peer-book base/legacy path. The owner adds the P2P magic to
@@ -126,6 +130,7 @@ impl Default for P2pServiceConfig {
     fn default() -> Self {
         Self {
             listen_addrs: Vec::new(),
+            overlay: Arc::default(),
             magic: Magic::from_bytes([0; 4]),
             address_book_path: None,
             asmap_path: None,
@@ -233,6 +238,9 @@ pub enum P2pJoinError {
 /// Errors returned by RPC-facing P2P control operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum P2pControlError {
+    /// Destination network excluded by routing configuration.
+    #[error("destination network disabled")]
+    NetworkDisabled,
     /// The destination is covered by an active manual ban.
     #[error("destination is banned")]
     Banned,
@@ -334,8 +342,8 @@ impl Workers {
 ///   still knows which dials were asked for by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutboundDial {
-    /// The endpoint to dial.
-    pub addr: crate::PeerEndpoint,
+    /// The address to dial.
+    pub addr: PeerEndpoint,
     /// Whether the operator asked for this address by name.
     pub manual: bool,
     purpose: DialPurpose,
@@ -351,7 +359,7 @@ enum DialPurpose {
 impl OutboundDial {
     /// A dial the seed list or the address book produced.
     #[must_use]
-    pub const fn auto(addr: crate::PeerEndpoint) -> Self {
+    pub const fn auto(addr: PeerEndpoint) -> Self {
         Self {
             addr,
             manual: false,
@@ -361,7 +369,7 @@ impl OutboundDial {
 
     /// A dial the operator pinned with `--connect` or `addnode`.
     #[must_use]
-    pub const fn pinned(addr: crate::PeerEndpoint) -> Self {
+    pub const fn pinned(addr: PeerEndpoint) -> Self {
         Self {
             addr,
             manual: true,
@@ -387,6 +395,7 @@ pub struct BannedReader {
     inner: Arc<RwLock<Vec<crate::BannedSubnet>>>,
     discouraged: Arc<Mutex<crate::discouragement::DiscouragedPeers>>,
     protected: Arc<[crate::IpSubnet]>,
+    routing: Arc<crate::OverlayConfig>,
 }
 
 impl BannedReader {
@@ -406,6 +415,7 @@ impl BannedReader {
                 crate::discouragement::DiscouragedPeers::default(),
             )),
             protected: protected.into(),
+            routing: Arc::new(crate::OverlayConfig::default()),
         }
     }
 
@@ -422,23 +432,25 @@ impl BannedReader {
             discouraged,
             protected: Arc::clone(&self.protected),
             now,
+            routing: Arc::clone(&self.routing),
         }
     }
 
-    /// Whether operator configuration protects this actual socket address.
+    /// Whether operator configuration protects this logical remote IP.
     #[must_use]
-    pub fn is_noban(&self, ip: std::net::IpAddr) -> bool {
-        self.protected.iter().any(|subnet| subnet.contains(ip))
+    pub fn is_noban(&self, ip: impl Into<crate::PeerAddress>) -> bool {
+        ip.into()
+            .ip()
+            .is_some_and(|ip| self.protected.iter().any(|subnet| subnet.contains(ip)))
     }
 
     /// Exact-IP ephemeral avoidance, kept separate from the manual ban view.
     #[must_use]
-    pub fn is_discouraged(&self, ip: std::net::IpAddr) -> bool {
-        !self.is_noban(ip)
-            && self
-                .discouraged
-                .lock()
-                .contains(crate::EndpointHost::Ip(ip), Instant::now())
+    pub fn is_discouraged(&self, ip: impl Into<crate::PeerAddress>) -> bool {
+        {
+            let host = crate::EndpointHost::from(ip.into());
+            !self.is_noban(host) && self.discouraged.lock().contains(host, Instant::now())
+        }
     }
 
     /// Whether an endpoint host is discouraged (port zeroed via host).
@@ -466,8 +478,14 @@ impl BannedReader {
             .insert(endpoint.host(), Instant::now());
     }
 
+    pub(crate) fn discourage(&self, ip: impl Into<crate::PeerAddress>) -> bool {
+        self.discouraged
+            .lock()
+            .insert(crate::EndpointHost::from(ip.into()), Instant::now())
+    }
+
     #[cfg(test)]
-    pub(crate) fn discourage(&self, ip: std::net::IpAddr) {
+    pub(crate) fn discourage_ip(&self, ip: std::net::IpAddr) {
         self.discourage_endpoint(Some(crate::PeerEndpoint::Ip(std::net::SocketAddr::new(
             ip, 0,
         ))));
@@ -480,8 +498,10 @@ impl BannedReader {
 
     /// Returns whether the given IP is banned at the given time.
     #[must_use]
-    pub fn is_banned(&self, ip: std::net::IpAddr, now: SystemTime) -> bool {
-        crate::subnet::is_banned(&self.inner.read(), ip, now)
+    pub fn is_banned(&self, ip: impl Into<crate::PeerAddress>, now: SystemTime) -> bool {
+        ip.into()
+            .ip()
+            .is_some_and(|ip| crate::subnet::is_banned(&self.inner.read(), ip, now))
     }
 
     /// Returns an empty fixture reader for tests.
@@ -500,6 +520,7 @@ impl From<Arc<RwLock<Vec<crate::BannedSubnet>>>> for BannedReader {
 
 /// The sole runtime owner of P2P control state and workers.
 pub struct P2pService {
+    overlay: Arc<crate::overlay::OverlayTransport>,
     config: P2pServiceConfig,
     shutdown: bitcoin_rs_chain::LatchReader,
     worker_shutdown: Mutex<Arc<AtomicBool>>,
@@ -507,7 +528,9 @@ pub struct P2pService {
     peer_table: Arc<crate::PeerTable>,
     banned: BannedReader,
     address_book: Arc<crate::addrman::AddressBook>,
-    added_nodes: Arc<RwLock<Vec<crate::PeerEndpoint>>>,
+    added_nodes: Arc<RwLock<Vec<PeerEndpoint>>>,
+    /// Current fixed-peer resolution, published only by the resolver worker.
+    fixed_destinations: Arc<RwLock<Vec<PeerEndpoint>>>,
     outbound_tx: Sender<OutboundDial>,
     outbound_rx: Arc<Mutex<Receiver<OutboundDial>>>,
     inbound_headers_tx: Sender<crate::InboundHeaders>,
@@ -527,11 +550,6 @@ pub struct P2pService {
     /// Overlay service endpoints (onion service, I2P destination) the
     /// service currently publishes, for `getnetworkinfo` reporting.
     overlay_addresses: Arc<Mutex<Vec<crate::PeerEndpoint>>>,
-    /// `shutdown` calls so far. It survives the per-start epoch tokens that
-    /// `start` replaces, so a `start` that read it before taking the worker
-    /// slot sees every later `shutdown`, even one that is still waiting for
-    /// that slot.
-    stop_requests: AtomicU64,
 }
 
 impl std::fmt::Debug for P2pService {
@@ -560,11 +578,16 @@ impl P2pService {
             config.allow_local_addresses,
             config.asmap_path.as_deref(),
         );
-        let banned = BannedReader::with_protection(
+        let overlay = Arc::new(crate::overlay::OverlayTransport::new(Arc::clone(
+            &config.overlay,
+        )));
+        let mut banned = BannedReader::with_protection(
             Arc::new(RwLock::new(Vec::new())),
             config.noban_subnets.clone(),
         );
+        banned.routing = Arc::clone(&overlay.config);
         Self {
+            overlay,
             config,
             address_book,
             shutdown: shutdown.into(),
@@ -574,6 +597,7 @@ impl P2pService {
             session_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             banned,
             added_nodes: Arc::new(RwLock::new(Vec::new())),
+            fixed_destinations: Arc::new(RwLock::new(Vec::new())),
             outbound_tx,
             outbound_rx: Arc::new(Mutex::new(outbound_rx)),
             inbound_headers_tx,
@@ -583,7 +607,6 @@ impl P2pService {
             workers: Mutex::new(None),
             shared_outbound: Arc::new(crate::connection::SharedOutboundBudget::new()),
             overlay_addresses: Arc::new(Mutex::new(Vec::new())),
-            stop_requests: AtomicU64::new(0),
         }
     }
 
@@ -592,6 +615,22 @@ impl P2pService {
     #[must_use]
     pub fn overlay_addresses(&self) -> Vec<crate::PeerEndpoint> {
         self.overlay_addresses.lock().clone()
+    }
+
+    /// SOCKS credential isolation policy.
+    pub fn proxy_randomize_credentials(&self) -> bool {
+        self.config.overlay.proxy_randomize_credentials
+    }
+
+    /// Current configured routing and live operational state by remote network.
+    pub fn network_states(&self) -> Vec<crate::OverlayNetworkState> {
+        self.overlay.states(&self.peer_table)
+    }
+
+    /// Resolve a manually supplied destination through its configured route.
+    pub fn resolve_peer(&self, endpoint: &str) -> io::Result<Vec<PeerEndpoint>> {
+        self.overlay
+            .resolve(endpoint, &|| self.shutdown.is_triggered())
     }
 
     /// Returns the aggregate outbound queued-byte budget this service's
@@ -620,10 +659,6 @@ impl P2pService {
         peer_ready: &Arc<dyn Fn(crate::PeerSource) + Send + Sync>,
         extras: crate::listener::ListenerExtras,
     ) -> Result<(), P2pServiceError> {
-        // Read before the slot is taken: a `shutdown` that increments the
-        // counter after this point cancels this start, whether or not it
-        // has reached the slot yet.
-        let stop_baseline = self.stop_requests.load(Ordering::Acquire);
         let mut slot = self.workers.lock();
         if slot.is_some() {
             return Err(P2pServiceError::AlreadyStarted);
@@ -636,9 +671,10 @@ impl P2pService {
 
         let mut workers = Workers::new(Arc::clone(&epoch_shutdown), Arc::clone(&session_cancel));
 
+        self.config.overlay.validate()?;
+
         match self.start_workers(
             &mut workers,
-            stop_baseline,
             chain_query,
             sync_wake_tx,
             peer_ready,
@@ -661,7 +697,6 @@ impl P2pService {
     fn start_workers(
         &self,
         workers: &mut Workers,
-        stop_baseline: u64,
         chain_query: Option<&Arc<dyn crate::ChainQuery + 'static>>,
         sync_wake_tx: Option<&Sender<()>>,
         peer_ready: &Arc<dyn Fn(crate::PeerSource) + Send + Sync>,
@@ -669,6 +704,13 @@ impl P2pService {
     ) -> Result<(), P2pServiceError> {
         let mut bound_listeners = Vec::with_capacity(self.config.listen_addrs.len());
         for addr in &self.config.listen_addrs {
+            if !self
+                .config
+                .overlay
+                .allows(PeerEndpoint::from(*addr).address().network())
+            {
+                continue;
+            }
             let listener = crate::listener::bind_listener(*addr)?;
             tracing::info!(addr = %addr, "p2p listener bound");
             bound_listeners.push((*addr, listener));
@@ -690,17 +732,24 @@ impl P2pService {
             extras,
         );
         self.config.apply_to(&mut shared);
+        shared.overlay = Arc::clone(&self.overlay);
         shared.address_book = Some(Arc::clone(&self.address_book));
         shared = shared.with_shared_outbound(&self.shared_outbound);
 
-        // Overlay transports: build dial routes from resolved config.
-        // The SAM session (one persistent STREAM root) is established
-        // before any worker can dial; a corrupt persisted key fails the
-        // start closed. Tor control and I2P accept workers own threads
-        // in `Workers::overlay_threads`.
-        let overlay = self.config.overlay.clone();
-        self.start_overlay_workers(workers, stop_baseline, &overlay, &mut shared)?;
-
+        // Overlay transports (Tor control, SAM session) start before any
+        // worker can dial; a corrupt persisted key fails the start closed.
+        // Their threads join with the listeners, and epoch teardown cancels
+        // them with everything else.
+        workers.listeners.extend(
+            self.overlay
+                .start(&shared, &workers.shutdown)
+                .map_err(P2pServiceError::Overlay)?,
+        );
+        // Wire which overlay transports `addrv2` gossip may carry.
+        self.address_book.set_addrv2_gossip(
+            self.config.overlay.tor_control.is_some(),
+            self.config.overlay.i2p_sam.is_some(),
+        );
         for (listener_addr, listener) in bound_listeners {
             let shutdown = Arc::clone(&workers.shutdown);
             let shared = shared.clone();
@@ -721,107 +770,6 @@ impl P2pService {
         Ok(())
     }
 
-    fn start_overlay_workers(
-        &self,
-        workers: &mut Workers,
-        stop_baseline: u64,
-        overlay: &crate::OverlayConfig,
-        shared: &mut crate::listener::ConnectionShared,
-    ) -> Result<(), P2pServiceError> {
-        shared.dial_routes = overlay.dial_routes();
-        if overlay.i2p_sam.is_some() {
-            // Startup is cancelled by the process latch, by any `shutdown`
-            // call after this start began, or by this epoch's own tokens.
-            // `shutdown` counts itself before it waits for the worker slot
-            // this start holds, so the counter, unlike the per-start epoch
-            // tokens, cannot be lost to their replacement; the tokens stay
-            // as the epoch's own cancellation signal.
-            let epoch_shutdown = &workers.shutdown;
-            let session_cancel = &workers.session_cancel;
-            let cancelled = || {
-                self.shutdown.is_triggered()
-                    || self.stop_requests.load(Ordering::Acquire) != stop_baseline
-                    || epoch_shutdown.load(Ordering::Acquire)
-                    || session_cancel.load(Ordering::Acquire)
-            };
-            let session =
-                establish_i2p_session(overlay, &cancelled).map_err(P2pServiceError::Overlay)?;
-            workers.sam_session = Some(Arc::clone(&session));
-            let endpoint = session
-                .local_endpoint(overlay.tor_virtual_port)
-                .map_err(P2pServiceError::Overlay)?;
-            tracing::info!(i2p = %endpoint, "p2p i2p session established");
-            let mut addresses = self.overlay_addresses.lock();
-            addresses.retain(|e| !matches!(e, crate::PeerEndpoint::I2p { .. }));
-            addresses.push(endpoint);
-            shared.dial_routes.sam_session = Some(session);
-        }
-        self.address_book
-            .set_addrv2_gossip(overlay.tor_configured(), overlay.i2p_configured());
-
-        // Tor hidden service: managed by TorControlOwner, which recreates the
-        // target listener per control generation upon successful service registration,
-        // and retires exact generation sessions on control loss.
-        if let Some(control) = &overlay.tor_control {
-            let target = crate::tor_control::TorControlTarget::parse(control).ok_or_else(|| {
-                P2pServiceError::Overlay(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "torcontrol target is neither a socket address nor a unix path",
-                ))
-            })?;
-            let authority = Arc::new(crate::listener::OnionServiceAuthority::new());
-            let manager = TorControlOwner {
-                target,
-                password: overlay.tor_password.clone(),
-                key_path: overlay.onion_key_path.clone(),
-                virtual_port: overlay.tor_virtual_port,
-                addresses: Arc::clone(&self.overlay_addresses),
-                shutdown: Arc::clone(&workers.shutdown),
-                peer_table: Arc::clone(&self.peer_table),
-                authority,
-                shared: shared.clone(),
-            };
-            let control_handle = thread::Builder::new()
-                .name("bitcoin-rs-tor-control".to_owned())
-                .spawn(move || manager.run())?;
-            workers.overlay_threads.push(control_handle);
-        }
-
-        // I2P inbound: one accept worker per service start, bounded by
-        // short accept waits so shutdown is observed promptly.
-        if overlay.i2p_accept_incoming
-            && let Some(session) = &workers.sam_session
-        {
-            let session = Arc::clone(session);
-            let accept_shared = shared.clone();
-            let shutdown_flag = Arc::clone(&workers.shutdown);
-            let fallback_port = overlay.tor_virtual_port;
-            let i2p_handle = thread::Builder::new()
-                .name("bitcoin-rs-p2p-i2p-accept".to_owned())
-                .spawn(move || {
-                    while !shutdown_flag.load(Ordering::Acquire)
-                        && !accept_shared.session_cancel.load()
-                    {
-                        match crate::listener::accept_i2p_stream(
-                            &session,
-                            Duration::from_secs(1),
-                            fallback_port,
-                            &accept_shared,
-                        ) {
-                            Ok(_) => {}
-                            Err(error) => {
-                                tracing::debug!(%error, "p2p i2p accept wait ended");
-                                thread::sleep(Duration::from_millis(250));
-                            }
-                        }
-                    }
-                })?;
-            workers.overlay_threads.push(i2p_handle);
-        }
-
-        Ok(())
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "One drain loop owns active handles, parked admission, and teardown in one epoch"
@@ -833,6 +781,7 @@ impl P2pService {
     ) -> Result<JoinHandle<()>, io::Error> {
         let address_book = Arc::clone(&self.address_book);
         let manual_nodes = Arc::clone(&self.added_nodes);
+        let fixed_destinations = Arc::clone(&self.fixed_destinations);
         let outbound_rx = Arc::clone(&self.outbound_rx);
         let peer_table = Arc::clone(&self.peer_table);
         let shutdown = Arc::clone(shutdown);
@@ -845,19 +794,22 @@ impl P2pService {
         thread::Builder::new()
             .name("bitcoin-rs-p2p-outbound-drain".to_owned())
             .spawn(move || {
-                let mut active: HashMap<crate::PeerEndpoint, ActiveOutbound> = HashMap::new();
+                let mut active: HashMap<PeerEndpoint, ActiveOutbound> = HashMap::new();
                 // Automatic dials that arrived while the automatic cap was
                 // full, retried in order once a slot opens.
                 let mut parked: VecDeque<OutboundDial> = VecDeque::new();
                 let mut handles = Vec::new();
+                let mut pinned = pinned::PinnedPeers::default();
                 let mut next_extra_peer_check = Instant::now() + EXTRA_PEER_CHECK_INTERVAL;
                 let mut next_feeler = Instant::now() + feeler_delay(bitcoin::secp256k1::rand::thread_rng().next_u64());
                 while !shutdown.load(Ordering::Acquire)
                     && !shared.session_cancel.load()
                     && !process_shutdown.is_triggered()
                 {
-                    reap_finished_outbound_connections(&mut active, &mut handles, &address_book);
                     let now = Instant::now();
+                    for endpoint in reap_finished_outbound_connections(&mut active, &mut handles, &address_book) {
+                        pinned.finished(endpoint, now);
+                    }
                     if now >= next_extra_peer_check {
                         next_extra_peer_check = now + EXTRA_PEER_CHECK_INTERVAL;
                         retire_extra_full_relay_connection(
@@ -910,6 +862,17 @@ impl P2pService {
                         let manual = manual_nodes.read();
                         spawn_feeler(&shared, &address_book, &manual, &mut active, &mut handles, max_peer_connections);
                     }
+                    {
+                        let manual = manual_nodes.read();
+                        let fixed = fixed_destinations.read();
+                        let mut configured = manual.clone();
+                        configured.extend_from_slice(&fixed);
+                        for endpoint in pinned.due(&configured, &active, &peer_table, now) {
+                            spawn_outbound_dial(&OutboundDial::pinned(endpoint), &shared, &mut active, &mut handles,
+                                full_relay_slots, block_relay_slots, extra_dial, max_peer_connections);
+                            if !active.contains_key(&endpoint) { pinned.finished(endpoint, now); }
+                        }
+                    }
                     let received = outbound_rx.lock().recv_timeout(Duration::from_secs(1));
                     let Ok(dial) = received else {
                         if matches!(
@@ -932,6 +895,8 @@ impl P2pService {
                         continue;
                     }
                     let manual = manual_nodes.read();
+                    let fixed = fixed_destinations.read();
+                    if dial.manual && (is_manual_endpoint(&manual, dial.addr) || is_manual_endpoint(&fixed, dial.addr)) { continue; }
                     if !dial.manual && is_manual_endpoint(&manual, dial.addr) {
                         defer_rejected_dial(&dial, &address_book, &active);
                         continue;
@@ -960,18 +925,18 @@ impl P2pService {
         if !self.config.fixed_peers.is_empty() {
             let shutdown = Arc::clone(shutdown);
             let network_active = Arc::clone(&self.network_active);
-            let peer_table = Arc::clone(&self.peer_table);
-            let outbound_tx = self.outbound_tx.clone();
+            let destinations = Arc::clone(&self.fixed_destinations);
             let endpoints = self.config.fixed_peers.clone();
+            let overlay = Arc::clone(&self.overlay);
             return thread::Builder::new()
                 .name("bitcoin-rs-fixed-peer-bootstrap".to_owned())
                 .spawn(move || {
-                    run_fixed_peer_bootstrap(
+                    run_fixed_peer_resolution(
                         shutdown,
                         network_active,
-                        peer_table,
-                        outbound_tx,
+                        destinations,
                         endpoints,
+                        overlay,
                     );
                 })
                 .map(Some);
@@ -981,7 +946,7 @@ impl P2pService {
         let peer_table = Arc::clone(&self.peer_table);
         let outbound_tx = self.outbound_tx.clone();
         let port = self.config.dns_port;
-        let seeds = if self.config.dns_seeds_enabled {
+        let seeds = if self.config.dns_seeds_enabled && self.config.overlay.local_dns_allowed() {
             self.config.dns_seeds.clone()
         } else {
             Vec::new()
@@ -1010,10 +975,10 @@ impl P2pService {
 
     /// Stops P2P workers and asks all current connection owners to tear down.
     pub fn shutdown(&self) {
-        // Counted first: a `start` in progress holds the worker slot below,
-        // and its overlay startup polls this counter, so this is what lets
-        // it abort instead of making this call wait out its budget.
-        self.stop_requests.fetch_add(1, Ordering::AcqRel);
+        // A `start` in progress holds the worker slot below through its
+        // short synchronous setup, so this waits for it before cancelling
+        // the workers it published; overlay workers poll the epoch shutdown
+        // token and observe cancellation promptly on their own.
         if let Some(workers) = self.workers.lock().as_mut() {
             workers.cancel(&self.peer_table, &self.overlay_addresses);
         }
@@ -1211,18 +1176,16 @@ impl P2pService {
 
     /// Returns configured addnode add addresses.
     #[must_use]
-    pub fn added_nodes(&self) -> Vec<crate::PeerEndpoint> {
+    pub fn added_nodes(&self) -> Vec<PeerEndpoint> {
         self.added_nodes.read().clone()
     }
 
     /// Applies Core-like addnode state and requests a connection.
-    pub fn add_node(
-        &self,
-        addr: crate::PeerEndpoint,
-        persist: bool,
-    ) -> Result<(), P2pControlError> {
-        if matches!(addr, crate::PeerEndpoint::Ip(socket) if crate::subnet::is_banned(&self.banned.read(), socket.ip(), SystemTime::now()))
-        {
+    pub fn add_node(&self, addr: PeerEndpoint, persist: bool) -> Result<(), P2pControlError> {
+        if !self.overlay.config.allows(addr.address().network()) {
+            return Err(P2pControlError::NetworkDisabled);
+        }
+        if self.banned.is_banned(addr.address(), SystemTime::now()) {
             return Err(P2pControlError::Banned);
         }
         if persist {
@@ -1243,12 +1206,12 @@ impl P2pService {
     }
 
     /// Removes one configured addnode add address.
-    pub fn remove_node(&self, addr: crate::PeerEndpoint) {
+    pub fn remove_node(&self, addr: PeerEndpoint) {
         self.added_nodes.write().retain(|current| *current != addr);
     }
 
     /// Disconnects any active connection with the given address.
-    pub fn disconnect(&self, addr: crate::PeerEndpoint) -> bool {
+    pub fn disconnect(&self, addr: impl Into<crate::PeerRemote>) -> bool {
         self.peer_table.disconnect(addr)
     }
 
@@ -1284,7 +1247,7 @@ impl P2pService {
     #[cfg(test)]
     pub(crate) fn test_queue_automatic_dial(
         &self,
-        addr: crate::PeerEndpoint,
+        addr: PeerEndpoint,
     ) -> Result<(), crossbeam_channel::SendError<OutboundDial>> {
         self.outbound_tx.send(OutboundDial::auto(addr))
     }
@@ -1311,7 +1274,7 @@ impl P2pService {
 fn defer_rejected_dial(
     dial: &OutboundDial,
     book: &crate::addrman::AddressBook,
-    active: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    active: &HashMap<PeerEndpoint, ActiveOutbound>,
 ) {
     if dial.manual
         || active.iter().any(|(addr, running)| {
@@ -1330,11 +1293,8 @@ fn defer_rejected_dial(
 
 fn finish_outbound_epoch(
     parked: VecDeque<OutboundDial>,
-    active: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
-    handles: Vec<(
-        crate::PeerEndpoint,
-        JoinHandle<Result<(), crate::PeerError>>,
-    )>,
+    active: &HashMap<PeerEndpoint, ActiveOutbound>,
+    handles: Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     book: &crate::addrman::AddressBook,
 ) {
     for dial in parked {
@@ -1350,13 +1310,11 @@ fn finish_outbound_epoch(
 }
 
 fn reap_finished_outbound_connections(
-    active: &mut HashMap<crate::PeerEndpoint, ActiveOutbound>,
-    handles: &mut Vec<(
-        crate::PeerEndpoint,
-        JoinHandle<Result<(), crate::PeerError>>,
-    )>,
+    active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
+    handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     book: &crate::addrman::AddressBook,
-) {
+) -> Vec<PeerEndpoint> {
+    let mut finished = Vec::new();
     let mut index = 0;
     while index < handles.len() {
         if !handles[index].1.is_finished() {
@@ -1364,8 +1322,12 @@ fn reap_finished_outbound_connections(
             continue;
         }
         let (addr, handle) = handles.swap_remove(index);
-        if active.remove(&addr).is_some_and(|dial| !dial.manual) {
-            book.unqueue(addr);
+        if let Some(dial) = active.remove(&addr) {
+            if dial.manual {
+                finished.push(addr);
+            } else {
+                book.unqueue(addr);
+            }
         }
         match handle.join() {
             Ok(Ok(())) => tracing::debug!(addr = %addr, "p2p outbound connection exited cleanly"),
@@ -1375,6 +1337,7 @@ fn reap_finished_outbound_connections(
             Err(_) => tracing::warn!(addr = %addr, "p2p outbound connection panicked"),
         }
     }
+    finished
 }
 
 /// Use the existing outbound owner for one bounded probe; a feeler bypasses
@@ -1382,12 +1345,9 @@ fn reap_finished_outbound_connections(
 fn spawn_feeler(
     shared: &crate::listener::ConnectionShared,
     book: &crate::addrman::AddressBook,
-    manual: &[crate::PeerEndpoint],
-    active: &mut HashMap<crate::PeerEndpoint, ActiveOutbound>,
-    handles: &mut Vec<(
-        crate::PeerEndpoint,
-        JoinHandle<Result<(), crate::PeerError>>,
-    )>,
+    manual: &[PeerEndpoint],
+    active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
+    handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     max_peer_connections: usize,
 ) {
     if active.values().any(|entry| entry.feeler)
@@ -1404,7 +1364,7 @@ fn spawn_feeler(
         .sessions()
         .into_iter()
         .filter(|session| !session.lease.is_cancelled())
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     let mut addresses: Vec<_> = active.keys().copied().collect();
     addresses.extend_from_slice(&connected);
@@ -1435,7 +1395,7 @@ fn spawn_feeler(
 
 /// Compare endpoint identities using the address book's canonical spelling.
 /// Keep the configured spelling in the operator-owned list itself.
-fn is_manual_endpoint(manual: &[crate::PeerEndpoint], addr: crate::PeerEndpoint) -> bool {
+fn is_manual_endpoint(manual: &[PeerEndpoint], addr: PeerEndpoint) -> bool {
     let addr = crate::addrman::canonical(addr);
     manual
         .iter()
@@ -1454,6 +1414,9 @@ fn wait_for_shutdown(shutdown: &AtomicBool, delay: Duration) -> bool {
     true
 }
 
+/// Typed fixed-peer resolution exercised directly by unit tests; production
+/// starts resolve through [`crate::overlay::OverlayTransport`].
+#[cfg(test)]
 fn bootstrap_fixed_peer_endpoints<R, I>(
     network_active: &AtomicBool,
     peer_table: &crate::PeerTable,
@@ -1462,7 +1425,7 @@ fn bootstrap_fixed_peer_endpoints<R, I>(
     mut resolve: R,
 ) where
     R: FnMut(&str) -> io::Result<I>,
-    I: IntoIterator<Item = SocketAddr>,
+    I: IntoIterator<Item = std::net::SocketAddr>,
 {
     'endpoints: for endpoint in endpoints {
         if !network_active.load(Ordering::Acquire) {
@@ -1515,12 +1478,12 @@ fn bootstrap_fixed_peer_endpoints<R, I>(
 }
 
 #[expect(clippy::needless_pass_by_value)]
-fn run_fixed_peer_bootstrap(
+fn run_fixed_peer_resolution(
     shutdown: Arc<AtomicBool>,
     network_active: Arc<AtomicBool>,
-    peer_table: Arc<crate::PeerTable>,
-    outbound_tx: Sender<OutboundDial>,
+    destinations: Arc<RwLock<Vec<PeerEndpoint>>>,
     endpoints: Vec<String>,
+    overlay: Arc<crate::overlay::OverlayTransport>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
         if !network_active.load(Ordering::Acquire) {
@@ -1529,19 +1492,23 @@ fn run_fixed_peer_bootstrap(
             }
             continue;
         }
-        bootstrap_fixed_peer_endpoints(
-            &network_active,
-            &peer_table,
-            &outbound_tx,
-            &endpoints,
-            ToSocketAddrs::to_socket_addrs,
-        );
+        let mut resolved = Vec::new();
+        for endpoint in &endpoints {
+            match overlay.resolve(endpoint, &|| {
+                shutdown.load(Ordering::Acquire) || !network_active.load(Ordering::Acquire)
+            }) {
+                Ok(addresses) => resolved.extend(addresses),
+                Err(error) => tracing::warn!(endpoint, %error, "fixed peer resolution failed"),
+            }
+        }
+        // Resolution owns desired destinations; the outbound drain owns all
+        // connection eligibility, active handles and retry timing.
+        *destinations.write() = resolved;
         if wait_for_shutdown(&shutdown, Duration::from_secs(2)) {
             break;
         }
     }
 }
-
 /// Chooses the role of one dial, pinned or automatic.
 ///
 /// PRE: `dial` is a dequeued outbound request; the remaining arguments are
@@ -1557,7 +1524,7 @@ fn run_fixed_peer_bootstrap(
 fn dial_outbound_role(
     dial: &OutboundDial,
     peer_table: &crate::PeerTable,
-    pending: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    pending: &HashMap<PeerEndpoint, ActiveOutbound>,
     full_relay_slots: usize,
     block_relay_slots: usize,
     extra_full_relay: bool,
@@ -1595,10 +1562,11 @@ fn count_address_failure(
             !session.lease.is_inbound()
                 && !session.lease.is_cancelled()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| book.is_feeler(addr))
         })
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     book.count_failure(&outbound, maximum)
 }
@@ -1608,11 +1576,8 @@ fn count_address_failure(
 fn spawn_outbound_dial(
     dial: &OutboundDial,
     shared: &crate::listener::ConnectionShared,
-    active: &mut HashMap<crate::PeerEndpoint, ActiveOutbound>,
-    handles: &mut Vec<(
-        crate::PeerEndpoint,
-        JoinHandle<Result<(), crate::PeerError>>,
-    )>,
+    active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
+    handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     full_relay_slots: usize,
     block_relay_slots: usize,
     extra_dial: bool,
@@ -1630,7 +1595,9 @@ fn spawn_outbound_dial(
             book.ordinary_services_eligible(dial.addr, depth)
         });
     let allowed = if dial.manual {
-        !matches!(dial.addr, crate::PeerEndpoint::Ip(socket) if shared.banned.is_banned(socket.ip(), SystemTime::now()))
+        !shared
+            .banned
+            .is_banned(dial.addr.address(), SystemTime::now())
     } else {
         shared
             .banned
@@ -1648,11 +1615,9 @@ fn spawn_outbound_dial(
     if active
         .keys()
         .any(|addr| crate::addrman::canonical(*addr) == dial.addr)
-        || peer_table.sessions().iter().any(|session| {
-            !session.lease.is_cancelled()
-                && session
-                    .endpoint
-                    .is_some_and(|endpoint| crate::addrman::canonical(endpoint) == dial.addr)
+                    || peer_table.sessions().iter().any(|session| {
+                !session.lease.is_cancelled()
+                    && session.addr.endpoint().map(crate::addrman::canonical) == Some(dial.addr)
         })
     {
         // A manual request cannot release a queued automatic request's claim.
@@ -1739,7 +1704,7 @@ fn spawn_outbound_dial(
 ///   assigned full relay by the caller and never reaches this chooser.
 fn next_outbound_role(
     peer_table: &crate::PeerTable,
-    pending: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    pending: &HashMap<PeerEndpoint, ActiveOutbound>,
     full_relay_slots: usize,
     block_relay_slots: usize,
     extra_full_relay: bool,
@@ -1757,9 +1722,11 @@ fn next_outbound_role(
             !session.lease.is_inbound()
                 && !session.lease.is_cancelled()
                 && !session.lease.is_manual()
-                && !session.endpoint.is_some_and(|endpoint| {
-                    pending.get(&endpoint).is_some_and(|entry| entry.feeler)
-                })
+                && !session
+                    .addr
+                    .endpoint()
+                    .and_then(|addr| pending.get(&addr))
+                    .is_some_and(|entry| entry.feeler)
         })
         .collect();
     let connected_full = census
@@ -1781,7 +1748,7 @@ fn next_outbound_role(
                     && outbound.role == want
                     && !census
                         .iter()
-                        .any(|session| session.endpoint == Some(**addr))
+                        .any(|session| session.addr.endpoint() == Some(**addr))
             })
             .count()
     };
@@ -1826,11 +1793,9 @@ fn retire_extra_full_relay_connection(
     }) else {
         return;
     };
-    if session.endpoint.is_some_and(|endpoint| {
-        peer_table.disconnect_connection(endpoint, session.lease.connection_id())
-    }) {
+    if peer_table.disconnect_connection(session.addr, session.lease.connection_id()) {
         tracing::info!(
-            peer_addr = ?session.endpoint,
+            peer_addr = ?session.addr,
             "p2p retiring the extra full-relay connection: the tip is moving again"
         );
     }
@@ -1887,14 +1852,14 @@ fn newest_excess_full_relay(
         .find(|session| {
             now.saturating_duration_since(session.lease.connected_at())
                 >= crate::download_window::MINIMUM_CONNECT_TIME
-                && !is_downloading(session.lease.source(session.endpoint))
+                && !is_downloading(session.lease.source(session.addr))
         })
         .cloned()
 }
 
 fn dial_has_capacity(
     dial: &OutboundDial,
-    active: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    active: &HashMap<PeerEndpoint, ActiveOutbound>,
     total: usize,
     blocks: usize,
     extra: bool,
@@ -1911,7 +1876,7 @@ fn dial_has_capacity(
 }
 
 fn has_automatic_outbound_capacity(
-    active: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    active: &HashMap<PeerEndpoint, ActiveOutbound>,
     active_limit: usize,
     extra_dial: bool,
 ) -> bool {
@@ -1935,14 +1900,14 @@ struct AddressMaintenance {
     chain_query: Option<Arc<dyn crate::ChainQuery>>,
     address_book: Arc<crate::addrman::AddressBook>,
     banned: BannedReader,
-    manual_nodes: Arc<RwLock<Vec<crate::PeerEndpoint>>>,
+    manual_nodes: Arc<RwLock<Vec<PeerEndpoint>>>,
 }
 
 fn park_automatic_dial(
     parked: &mut VecDeque<OutboundDial>,
     dial: OutboundDial,
     book: &crate::addrman::AddressBook,
-    active: &HashMap<crate::PeerEndpoint, ActiveOutbound>,
+    active: &HashMap<PeerEndpoint, ActiveOutbound>,
 ) -> bool {
     if parked.len() >= MAX_PARKED_DIALS {
         defer_rejected_dial(&dial, book, active);
@@ -1965,269 +1930,14 @@ fn ready_address_count(peer_table: &crate::PeerTable, book: &crate::addrman::Add
                 && !session.lease.is_cancelled()
                 && session.info.is_some()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| book.is_feeler(addr))
         })
         .count()
 }
 
-/// Owner deadline for I2P startup: one key step, one full root readiness
-/// window (the pinned bridge may take its whole readiness wait to answer
-/// `SESSION CREATE`), and the longest pause between two attempts.
-const I2P_STARTUP_BUDGET: Duration = crate::sam::EXCHANGE_BUDGET
-    .saturating_add(crate::sam::ROOT_READINESS_BUDGET)
-    .saturating_add(crate::sam::MAX_RETRY_PAUSE);
-
-/// Establish the persistent SAM session under one absolute owner deadline
-/// ([`I2P_STARTUP_BUDGET`], monotonic) and `cancelled`. The identity is
-/// loaded or generated once; every network step and every pause is clipped to
-/// the remaining deadline, and a cancelled start returns `Interrupted` with
-/// no session published. A corrupt persisted key fails immediately and
-/// closed; transient bridge failures retry. A bridge that never accepts a
-/// connection is given up on after 20 s, not after the whole deadline, so a
-/// mistyped `--i2psam` address does not hold the listeners back.
-fn establish_i2p_session(
-    overlay: &crate::OverlayConfig,
-    cancelled: &dyn Fn() -> bool,
-) -> io::Result<Arc<crate::sam::SamSession>> {
-    let sam = overlay.i2p_sam.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "i2p SAM bridge is not configured",
-        )
-    })?;
-    crate::sam::SamSession::establish_startup(
-        sam,
-        overlay.i2p_key_path.as_deref(),
-        Instant::now() + I2P_STARTUP_BUDGET,
-        cancelled,
-    )
-    .map(Arc::new)
-}
-
-/// Owner of one Tor control connection and its hidden service.
-///
-/// Registers the service on connect, polls the control connection while
-/// running, retires the service when the connection drops or shutdown
-/// begins (`DEL_ONION` on the way out), and reconnects with a bounded
-/// budget. Key material is loaded/persisted through mode-`0600`
-/// create-only files and never logged.
-/// Bounded, jittered retry pause shared by overlay workers that promptly observes shutdown.
-fn interruptible_backoff(attempt: u32, shutdown: &AtomicBool) {
-    use bitcoin::secp256k1::rand::{Rng, thread_rng};
-    let base_ms = u64::from(attempt.min(10)) * 250;
-    let jitter_ms = thread_rng().gen_range(0..=250);
-    let total = Duration::from_millis(base_ms + jitter_ms);
-    let start = Instant::now();
-    while !shutdown.load(Ordering::Acquire) && start.elapsed() < total {
-        thread::sleep(Duration::from_millis(50).min(total.saturating_sub(start.elapsed())));
-    }
-}
-
-struct TorControlOwner {
-    target: crate::tor_control::TorControlTarget,
-    password: Option<String>,
-    key_path: Option<std::path::PathBuf>,
-    virtual_port: u16,
-    addresses: Arc<Mutex<Vec<crate::PeerEndpoint>>>,
-    shutdown: Arc<AtomicBool>,
-    peer_table: Arc<crate::PeerTable>,
-    authority: Arc<crate::listener::OnionServiceAuthority>,
-    shared: crate::listener::ConnectionShared,
-}
-
-struct GenGuard<'a> {
-    owner: &'a TorControlOwner,
-    generation: u64,
-    generation_cancel: Arc<AtomicBool>,
-    worker_handle: Option<JoinHandle<Result<(), crate::listener::ListenerError>>>,
-    controller: &'a mut crate::tor_control::TorController,
-}
-
-impl Drop for GenGuard<'_> {
-    fn drop(&mut self) {
-        self.generation_cancel.store(true, Ordering::Release);
-        self.owner
-            .authority
-            .deactivate_and_retire(self.generation, &self.owner.peer_table);
-        self.owner
-            .addresses
-            .lock()
-            .retain(|endpoint| !matches!(endpoint, crate::PeerEndpoint::TorV3 { .. }));
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
-        let _ = self.controller.del_onion();
-    }
-}
-
-impl TorControlOwner {
-    fn read_key_blob(&self) -> io::Result<Option<String>> {
-        match &self.key_path {
-            Some(path) => match crate::sam::read_key_file(path) {
-                Ok(blob) => {
-                    // Accept Core-form `ED25519-V3:<blob>`; persist and reuse
-                    // the bare blob so `add_onion` emits exactly one prefix.
-                    let bare = blob.strip_prefix("ED25519-V3:").unwrap_or(&blob).to_owned();
-                    if crate::tor_control::valid_key_blob(&bare) {
-                        Ok(Some(bare))
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "persisted onion v3 key is corrupt",
-                        ))
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-            },
-            None => Ok(None),
-        }
-    }
-
-    fn spawn_onion_worker(
-        &self,
-        onion_listener: TcpListener,
-        generation: u64,
-        cancel_flag: Arc<AtomicBool>,
-    ) -> Result<JoinHandle<Result<(), crate::listener::ListenerError>>, io::Error> {
-        let worker_shutdown = Arc::clone(&self.shutdown);
-        let worker_shared = self.shared.clone();
-        let worker_authority = Arc::clone(&self.authority);
-
-        thread::Builder::new()
-            .name(format!("bitcoin-rs-p2p-onion-{generation}"))
-            .spawn(move || {
-                crate::listener::serve_onion(
-                    &onion_listener,
-                    &worker_shutdown,
-                    &cancel_flag,
-                    &worker_shared,
-                    &worker_authority,
-                    generation,
-                )
-            })
-    }
-
-    fn run(self) {
-        let mut consecutive_failures = 0u32;
-        while !self.shutdown.load(Ordering::Acquire) {
-            match self.run_once(&mut consecutive_failures) {
-                Ok(()) => {
-                    // Normal loop exit (e.g. shutdown).
-                }
-                Err(error) => {
-                    consecutive_failures += 1;
-                    tracing::warn!(%error, failures = consecutive_failures, "tor control connection ended; retiring onion service");
-                    if consecutive_failures >= 10 {
-                        tracing::error!(
-                            "tor control reconnect budget exhausted; onion service retired"
-                        );
-                        self.authority.mark_exhausted(&self.peer_table);
-                        return;
-                    }
-                }
-            }
-            if !self.shutdown.load(Ordering::Acquire) {
-                interruptible_backoff(consecutive_failures.max(1), &self.shutdown);
-            }
-        }
-    }
-
-    fn run_once(&self, consecutive_failures: &mut u32) -> io::Result<()> {
-        let mut controller =
-            crate::tor_control::TorController::connect(&self.target, self.password.as_deref())?;
-        let key_blob = self.read_key_blob()?;
-
-        // Recreate the target listener per control generation so old backlog cannot survive.
-        let onion_listener =
-            crate::listener::bind_listener(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
-                .map_err(|error| match error {
-                    ListenerError::Bind { source, .. } | ListenerError::Accept(source) => source,
-                })?;
-        let target_addr = onion_listener.local_addr()?;
-
-        let service = controller.add_onion(key_blob.as_deref(), self.virtual_port, target_addr)?;
-        if let Some(private) = &service.private_key
-            && let Some(path) = &self.key_path
-        {
-            // Persist before advertising; failure retires the service.
-            if let Err(error) = crate::sam::write_key_file(path, private) {
-                let _ = controller.del_onion();
-                return Err(error);
-            }
-        }
-
-        // Successful service establishment resets consecutive failures.
-        *consecutive_failures = 0;
-
-        let Some(generation) = self.authority.activate() else {
-            let _ = controller.del_onion();
-            return Err(io::Error::other(
-                "onion service authority is exhausted or already active",
-            ));
-        };
-
-        if let Some(endpoint) = onion_endpoint(&service.service_id, self.virtual_port) {
-            tracing::info!(onion = %endpoint, generation, "p2p onion service registered");
-            let mut addresses = self.addresses.lock();
-            addresses.retain(|e| !matches!(e, crate::PeerEndpoint::TorV3 { .. }));
-            addresses.push(endpoint);
-        }
-
-        let generation_cancel = Arc::new(AtomicBool::new(false));
-        let worker_handle = match self.spawn_onion_worker(
-            onion_listener,
-            generation,
-            Arc::clone(&generation_cancel),
-        ) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.authority
-                    .deactivate_and_retire(generation, &self.peer_table);
-                self.addresses
-                    .lock()
-                    .retain(|endpoint| !matches!(endpoint, crate::PeerEndpoint::TorV3 { .. }));
-                let _ = controller.del_onion();
-                return Err(error);
-            }
-        };
-
-        let guard = GenGuard {
-            owner: self,
-            generation,
-            generation_cancel,
-            worker_handle: Some(worker_handle),
-            controller: &mut controller,
-        };
-
-        let mut last_poll = Instant::now();
-        while !self.shutdown.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(100));
-            if self.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            if last_poll.elapsed() >= Duration::from_secs(1) {
-                guard.controller.poll_alive()?;
-                last_poll = Instant::now();
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// Typed endpoint for a Tor service id at `port`.
-fn onion_endpoint(service_id: &str, port: u16) -> Option<crate::PeerEndpoint> {
-    let payload = bitcoin_rs_primitives::endpoint::base32_decode(service_id)?;
-    let key = bitcoin_rs_primitives::endpoint::tor_v3_key_from_payload(&payload)?;
-    Some(crate::PeerEndpoint::TorV3 { key, port })
-}
-
-fn anchor_peers(
-    table: &crate::PeerTable,
-    book: &crate::addrman::AddressBook,
-) -> Vec<crate::PeerEndpoint> {
+fn anchor_peers(table: &crate::PeerTable, book: &crate::addrman::AddressBook) -> Vec<PeerEndpoint> {
     table
         .sessions()
         .into_iter()
@@ -2239,10 +1949,11 @@ fn anchor_peers(
                 && session.info.is_some()
                 && !session.demonstrated_tips.is_empty()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| book.is_feeler(addr))
         })
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect()
 }
 
@@ -2250,9 +1961,9 @@ fn anchor_peers(
 /// bounded channel and eligibility policy as automatic dialing.
 fn queue_restart_anchors(
     maintenance: &AddressMaintenance,
-    anchors: &mut VecDeque<crate::PeerEndpoint>,
-    attempting: &mut Option<crate::PeerEndpoint>,
-    active: &mut Vec<crate::PeerEndpoint>,
+    anchors: &mut VecDeque<PeerEndpoint>,
+    attempting: &mut Option<PeerEndpoint>,
+    active: &mut Vec<PeerEndpoint>,
     now: u64,
 ) -> usize {
     if maintenance.shutdown.load(Ordering::Acquire)
@@ -2270,10 +1981,11 @@ fn queue_restart_anchors(
                 && session.lease.role() == crate::PeerRole::BlockRelayOnly
                 && session.info.is_some()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| maintenance.address_book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| maintenance.address_book.is_feeler(addr))
         })
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     if let Some(addr) = *attempting
         && maintenance.address_book.anchor_eligible(addr, &[], now)
@@ -2361,8 +2073,7 @@ fn run_address_maintenance(maintenance: &AddressMaintenance) {
         let tick_time = SystemTime::now();
         let now = tick_time
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+            .map_or(0, |duration| duration.as_secs());
         let ready_count = ready_address_count(&maintenance.peer_table, &maintenance.address_book);
         if maintenance.network_active.load(Ordering::Acquire) {
             if !anchors_taken && maintenance.block_slots > 0 {
@@ -2382,7 +2093,7 @@ fn run_address_maintenance(maintenance: &AddressMaintenance) {
                 .sessions()
                 .into_iter()
                 .filter(|session| !session.lease.is_cancelled())
-                .filter_map(|session| session.endpoint)
+                .filter_map(|session| session.addr.endpoint())
                 .collect();
             let policy = maintenance.banned.automatic_snapshot(tick_time);
             {
@@ -2429,10 +2140,11 @@ fn run_address_maintenance(maintenance: &AddressMaintenance) {
                     !session.lease.is_cancelled()
                         && !session.lease.is_inbound()
                         && !session
-                            .endpoint
-                            .is_some_and(|endpoint| maintenance.address_book.is_feeler(endpoint))
+                            .addr
+                            .endpoint()
+                            .is_some_and(|addr| maintenance.address_book.is_feeler(addr))
                 })
-                .filter_map(|session| session.endpoint)
+                .filter_map(|session| session.addr.endpoint())
                 .collect();
             let reserved = queue_restart_anchors(
                 maintenance,
@@ -2502,7 +2214,7 @@ fn queue_address_candidates(
     let mut active: Vec<_> = sessions
         .iter()
         .filter(|session| !session.lease.is_cancelled())
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     let grouped: Vec<_> = sessions
         .iter()
@@ -2510,10 +2222,11 @@ fn queue_address_candidates(
             !session.lease.is_cancelled()
                 && !session.lease.is_inbound()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| maintenance.address_book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| maintenance.address_book.is_feeler(addr))
         })
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     let automatic: Vec<_> = sessions
         .iter()
@@ -2522,10 +2235,11 @@ fn queue_address_candidates(
                 && !session.lease.is_inbound()
                 && !session.lease.is_manual()
                 && !session
-                    .endpoint
-                    .is_some_and(|endpoint| maintenance.address_book.is_feeler(endpoint))
+                    .addr
+                    .endpoint()
+                    .is_some_and(|addr| maintenance.address_book.is_feeler(addr))
         })
-        .filter_map(|session| session.endpoint)
+        .filter_map(|session| session.addr.endpoint())
         .collect();
     let occupied = automatic.len() + maintenance.address_book.pending_count_excluding(&automatic);
     let needed = (maintenance.target + extra).saturating_sub(occupied + reserved_anchors);
@@ -2568,7 +2282,8 @@ fn queue_address_candidates(
 mod tests {
     use super::*;
     use crate::PeerSource;
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use bitcoin_rs_primitives::PeerEndpoint;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -2638,8 +2353,12 @@ mod tests {
 
     #[test]
     fn start_fails_when_listener_cannot_bind() {
-        let occupied =
-            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("occupy port");
+        let occupied = TcpListener::bind(
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 0))
+                .socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+        )
+        .expect("occupy port");
         let addr = occupied.local_addr().expect("local_addr");
         let service = P2pService::new(
             P2pServiceConfig {
@@ -2713,7 +2432,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(tx);
         table.register(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into(),
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333)),
             lease.clone(),
         );
         let flag = AtomicBool::new(true);
@@ -2735,11 +2454,11 @@ mod tests {
         let table = crate::PeerTable::new();
         let (manual_tx, _manual_rx) = crossbeam_channel::unbounded();
         table.register(
-            SocketAddr::from(([127, 0, 0, 1], 1)).into(),
+            PeerEndpoint::from(([127, 0, 0, 1], 1)),
             PeerLease::new_manual(manual_tx, PeerRole::FullRelay),
         );
         let mut pending = HashMap::from([(
-            SocketAddr::from(([127, 0, 0, 1], 2)).into(),
+            PeerEndpoint::from(([127, 0, 0, 1], 2)),
             ActiveOutbound {
                 feeler: false,
 
@@ -2747,7 +2466,7 @@ mod tests {
                 manual: true,
             },
         )]);
-        let automatic_dial = OutboundDial::auto(SocketAddr::from(([127, 0, 0, 1], 3)).into());
+        let automatic_dial = OutboundDial::auto(PeerEndpoint::from(([127, 0, 0, 1], 3)));
 
         assert_eq!(
             dial_outbound_role(&automatic_dial, &table, &pending, 1, 1, false),
@@ -2760,7 +2479,7 @@ mod tests {
         );
 
         pending.insert(
-            SocketAddr::from(([127, 0, 0, 1], 4)).into(),
+            PeerEndpoint::from(([127, 0, 0, 1], 4)),
             ActiveOutbound {
                 feeler: false,
 
@@ -2788,7 +2507,7 @@ mod tests {
 
         let (full_tx, _full_rx) = crossbeam_channel::unbounded();
         table.register(
-            SocketAddr::from(([127, 0, 0, 1], 1)).into(),
+            PeerEndpoint::from(([127, 0, 0, 1], 1)),
             PeerLease::new(full_tx),
         );
         assert!(
@@ -2808,7 +2527,7 @@ mod tests {
 
         let (block_tx, _block_rx) = crossbeam_channel::unbounded();
         table.register(
-            SocketAddr::from(([127, 0, 0, 1], 2)).into(),
+            PeerEndpoint::from(([127, 0, 0, 1], 2)),
             PeerLease::new_block_relay(block_tx),
         );
         assert!(
@@ -2825,10 +2544,10 @@ mod tests {
         use crate::peer_info::PeerRole;
 
         let table = crate::PeerTable::new();
-        let mut pending: HashMap<crate::PeerEndpoint, ActiveOutbound> = HashMap::new();
+        let mut pending: HashMap<PeerEndpoint, ActiveOutbound> = HashMap::new();
         for port in 1..=8_u16 {
             pending.insert(
-                SocketAddr::from(([127, 0, 0, 1], port)).into(),
+                PeerEndpoint::from(([127, 0, 0, 1], port)),
                 ActiveOutbound {
                     feeler: false,
 
@@ -2846,7 +2565,7 @@ mod tests {
         );
         for port in 9..=10_u16 {
             pending.insert(
-                SocketAddr::from(([127, 0, 0, 1], port)).into(),
+                PeerEndpoint::from(([127, 0, 0, 1], port)),
                 ActiveOutbound {
                     feeler: false,
 
@@ -2870,9 +2589,9 @@ mod tests {
         use crate::peer_info::PeerRole;
 
         let table = crate::PeerTable::new();
-        let mut pending: HashMap<crate::PeerEndpoint, ActiveOutbound> = HashMap::new();
+        let mut pending: HashMap<PeerEndpoint, ActiveOutbound> = HashMap::new();
         for port in 1..=5_u16 {
-            let addr = SocketAddr::from(([127, 0, 0, 1], port)).into();
+            let addr = PeerEndpoint::from(([127, 0, 0, 1], port));
             let (tx, _rx) = crossbeam_channel::unbounded();
             table.register(addr, PeerLease::new(tx));
             pending.insert(
@@ -2900,8 +2619,8 @@ mod tests {
         use crate::download_window::MINIMUM_CONNECT_TIME;
         use crate::peer_info::PeerRole;
 
-        fn addr(port: u16) -> crate::PeerEndpoint {
-            SocketAddr::from(([127, 0, 0, 1], port)).into()
+        fn addr(port: u16) -> PeerEndpoint {
+            PeerEndpoint::from(([127, 0, 0, 1], port))
         }
 
         let now = Instant::now();
@@ -2940,8 +2659,8 @@ mod tests {
         let excess = newest_excess_full_relay(&table, 2, now, |_| false)
             .expect("three full-relay peers are one extra");
         assert_eq!(
-            excess.endpoint.expect("identified excess peer"),
-            addr(6),
+            excess.addr,
+            crate::PeerRemote::Endpoint(addr(6)),
             "the newest aged connection is the one"
         );
         assert_eq!(excess.lease.role(), PeerRole::FullRelay);
@@ -2966,7 +2685,7 @@ mod tests {
         use crate::peer_info::PeerRole;
 
         let table = crate::PeerTable::new();
-        let addr = SocketAddr::from(([127, 0, 0, 1], 1)).into();
+        let addr = PeerEndpoint::from(([127, 0, 0, 1], 1));
         let (tx, _rx) = crossbeam_channel::unbounded();
         table.register(addr, PeerLease::new(tx));
 
@@ -2980,7 +2699,7 @@ mod tests {
         assert!(
             matches!(
                 dial_outbound_role(
-                    &OutboundDial::pinned(SocketAddr::from(([127, 0, 0, 1], 2)).into()),
+                    &OutboundDial::pinned(PeerEndpoint::from(([127, 0, 0, 1], 2))),
                     &table,
                     &HashMap::new(),
                     1,
@@ -2998,8 +2717,8 @@ mod tests {
         use crate::connection::PeerLease;
         use crate::download_window::MINIMUM_CONNECT_TIME;
 
-        fn addr(port: u16) -> crate::PeerEndpoint {
-            SocketAddr::from(([127, 0, 0, 1], port)).into()
+        fn addr(port: u16) -> PeerEndpoint {
+            PeerEndpoint::from(([127, 0, 0, 1], port))
         }
 
         let now = Instant::now();
@@ -3028,7 +2747,7 @@ mod tests {
         table.register(addr(4), downloading);
         let source = table
             .lease(addr(4))
-            .map(|lease| lease.source(Some(addr(4))))
+            .map(|lease| lease.source(addr(4)))
             .expect("the downloading excess peer is registered");
 
         assert!(
@@ -3038,9 +2757,8 @@ mod tests {
         assert_eq!(
             newest_excess_full_relay(&table, 2, now, |_| false)
                 .expect("the aged excess peer is eligible")
-                .endpoint
-                .expect("identified excess peer"),
-            addr(4),
+                .addr,
+            crate::PeerRemote::Endpoint(addr(4)),
             "the same peer is the victim once its download completes"
         );
     }
@@ -3051,8 +2769,8 @@ mod tests {
         use crate::download_window::MINIMUM_CONNECT_TIME;
         use crate::peer_info::PeerRole;
 
-        fn addr(port: u16) -> crate::PeerEndpoint {
-            SocketAddr::from(([127, 0, 0, 1], port)).into()
+        fn addr(port: u16) -> PeerEndpoint {
+            PeerEndpoint::from(([127, 0, 0, 1], port))
         }
 
         let now = Instant::now();
@@ -3085,9 +2803,8 @@ mod tests {
         assert_eq!(
             newest_excess_full_relay(&table, 2, now, |_| false)
                 .expect("three automatic connections are one extra")
-                .endpoint
-                .expect("identified excess peer"),
-            addr(4),
+                .addr,
+            crate::PeerRemote::Endpoint(addr(4)),
             "a real automatic excess still retires its newest aged peer"
         );
     }
@@ -3101,8 +2818,8 @@ mod tests {
             },
             Arc::new(AtomicBool::new(false)),
         );
-        let addr1: crate::PeerEndpoint = crate::parse_endpoint("127.0.0.1:8333").expect("addr");
-        let addr2: crate::PeerEndpoint = crate::parse_endpoint("127.0.0.2:8333").expect("addr");
+        let addr1: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
+        let addr2: PeerEndpoint = "127.0.0.2:8333".parse().expect("addr");
 
         assert!(service.add_node(addr1, true).is_ok());
         assert_eq!(service.added_nodes().as_slice(), &[addr1]);
@@ -3130,7 +2847,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         service.set_network_active(false);
-        let addr: crate::PeerEndpoint = crate::parse_endpoint("127.0.0.1:8333").expect("addr");
+        let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
         assert!(service.add_node(addr, true).is_ok());
         assert_eq!(service.added_nodes().as_slice(), &[addr]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
@@ -3149,14 +2866,14 @@ mod tests {
             banned_until: None,
             reason: String::new(),
         });
-        let addr: crate::PeerEndpoint = crate::parse_endpoint("127.0.0.1:8333").expect("addr");
+        let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
         assert_eq!(service.add_node(addr, true), Err(P2pControlError::Banned));
         assert_eq!(service.added_nodes().as_slice(), &[]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
     }
     #[test]
     fn parked_overflow_releases_the_address_for_another_selection() {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
+        let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         let book = crate::addrman::AddressBook::open(None, [1; 4], true, None);
         book.learn_dns("seed", &[address], 10_000);
         book.queued(address);
@@ -3177,13 +2894,9 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(16);
         let book = crate::addrman::AddressBook::open(None, [1; 4], false, None);
         for n in 1..100 {
-            let addr = SocketAddr::from(([8, n, 1, 1], 8333)).into();
+            let addr = PeerEndpoint::from(([8, n, 1, 1], 8333));
             book.learn_dns("seed", &[addr], 10_000);
-            book.learn_peer(
-                addr.as_ip().expect("ip test peer").ip(),
-                &[(addr, 9, 10_000)],
-                10_000,
-            );
+            book.learn_peer(addr.address(), &[(addr, 9, 10_000)], 10_000);
         }
         (
             AddressMaintenance {
@@ -3244,10 +2957,10 @@ mod tests {
     #[test]
     fn block_relay_readiness_counts_for_dns_without_refreshing_gossip_time() {
         let book = crate::addrman::AddressBook::open(None, [1; 4], false, None);
-        let full = SocketAddr::from(([8, 1, 1, 1], 8333)).into();
+        let full = PeerEndpoint::from(([8, 1, 1, 1], 8333));
         book.learn_dns("seed", &[full], 5000);
         let block = (2..=255)
-            .map(|n| SocketAddr::from(([8, n, 1, 1], 8333)).into())
+            .map(|n| PeerEndpoint::from(([8, n, 1, 1], 8333)))
             .find(|peer| {
                 book.learn_dns("seed", &[*peer], 5000);
                 book.len() == 2
@@ -3263,6 +2976,7 @@ mod tests {
             };
             table.register(addr, lease.clone());
             let info = crate::PeerInfo {
+                addr: crate::PeerRemote::Endpoint(addr),
                 endpoint: Some(addr),
                 network: addr.net(),
                 version: 70016,
@@ -3296,9 +3010,9 @@ mod tests {
         for (addr, expected) in [(full, 5000), (block, 5000)] {
             let timestamp = response
                 .iter()
-                .find(|(_, advertised)| advertised.socket_addr().ok() == addr.as_ip())
+                .find(|row| crate::endpoint::endpoint_from_addrv2(row) == Some(addr))
                 .expect("advertised")
-                .0;
+                .time;
             assert_eq!(
                 timestamp, expected,
                 "active connections never refresh gossip timestamp"
@@ -3314,17 +3028,14 @@ mod tests {
         assert!(count_address_failure(&table, 1, &book));
         let (tx, _) = crossbeam_channel::bounded(1);
         let automatic = crate::PeerLease::new(tx.clone());
-        table.register(SocketAddr::from(([8, 1, 1, 1], 8333)).into(), automatic);
+        table.register(PeerEndpoint::from(([8, 1, 1, 1], 8333)), automatic);
         assert!(!count_address_failure(&table, 125, &book));
         assert!(count_address_failure(&table, 2, &book));
         let same_group = crate::PeerLease::new_manual(tx.clone(), crate::PeerRole::FullRelay);
-        table.register(SocketAddr::from(([8, 1, 2, 2], 8333)).into(), same_group);
+        table.register(PeerEndpoint::from(([8, 1, 2, 2], 8333)), same_group);
         assert!(!count_address_failure(&table, 125, &book));
         let manual = crate::PeerLease::new_manual(tx.clone(), crate::PeerRole::FullRelay);
-        table.register(
-            SocketAddr::from(([8, 2, 1, 1], 8333)).into(),
-            manual.clone(),
-        );
+        table.register(PeerEndpoint::from(([8, 2, 1, 1], 8333)), manual.clone());
         assert!(
             table
                 .sessions()
@@ -3336,20 +3047,17 @@ mod tests {
             "Core counts established TCP sessions before handshake publication"
         );
         manual.cancel();
-        let probe = SocketAddr::from(([9, 4, 1, 1], 8333)).into();
+        let probe = PeerEndpoint::from(([9, 4, 1, 1], 8333));
         assert!(book.queued_feeler(probe));
         let probe_lease = register_ready_block_peer(&table, probe);
         assert!(!count_address_failure(&table, 125, &book));
         assert!(count_address_failure(&table, 2, &book));
         assert_eq!(ready_address_count(&table, &book), 0);
-        assert_eq!(
-            anchor_peers(&table, &book),
-            Vec::<crate::PeerEndpoint>::new()
-        );
+        assert_eq!(anchor_peers(&table, &book), Vec::<PeerEndpoint>::new());
         table.remove_current(probe, &probe_lease);
         book.unqueue(probe);
         table.register(
-            SocketAddr::from(([8, 3, 1, 1], 8333)).into(),
+            PeerEndpoint::from(([8, 3, 1, 1], 8333)),
             crate::PeerLease::new_inbound(tx),
         );
         assert!(
@@ -3371,11 +3079,11 @@ mod tests {
         let table = crate::PeerTable::new();
         let (tx, _) = crossbeam_channel::bounded(1);
         table.register(
-            crate::parse_endpoint("8.8.0.1:8333").expect("peer"),
+            "8.8.0.1:8333".parse::<PeerEndpoint>().expect("peer"),
             crate::PeerLease::new(tx.clone()),
         );
         table.register(
-            crate::parse_endpoint("9.9.0.1:8333").expect("same ASN"),
+            "9.9.0.1:8333".parse::<PeerEndpoint>().expect("same ASN"),
             crate::PeerLease::new_manual(tx.clone(), crate::PeerRole::FullRelay),
         );
         assert!(
@@ -3385,7 +3093,9 @@ mod tests {
         assert!(count_address_failure(&table, 2, &book));
         let independent = crate::PeerLease::new_manual(tx.clone(), crate::PeerRole::FullRelay);
         table.register(
-            crate::parse_endpoint("8.8.1.1:8333").expect("independent ASN"),
+            "8.8.1.1:8333"
+                .parse::<PeerEndpoint>()
+                .expect("independent ASN"),
             independent.clone(),
         );
         assert!(
@@ -3402,7 +3112,7 @@ mod tests {
         assert!(count_address_failure(&table, 125, &book));
         independent.cancel();
         table.register(
-            crate::parse_endpoint("8.8.1.2:8333").expect("inbound"),
+            "8.8.1.2:8333".parse::<PeerEndpoint>().expect("inbound"),
             crate::PeerLease::new_inbound(tx),
         );
         assert!(!count_address_failure(&table, 125, &book));
@@ -3413,7 +3123,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let base = dir.path().join("peers.dat");
         let book = crate::addrman::AddressBook::open(Some(base.clone()), [1; 4], true, None);
-        let addr = SocketAddr::from(([127, 0, 0, 1], 8333)).into();
+        let addr = PeerEndpoint::from(([127, 0, 0, 1], 8333));
         book.learn_dns("seed", &[addr], 10_000);
         let tick = Instant::now();
         let mut next = tick + Duration::from_mins(15);
@@ -3432,12 +3142,13 @@ mod tests {
         assert_eq!(
             crate::addrman::AddressBook::open(Some(base.clone()), [1; 4], true, None)
                 .gossip(20_000)[0]
-                .0,
+                .time,
             10_000
         );
         book.save();
         assert_eq!(
-            crate::addrman::AddressBook::open(Some(base), [1; 4], true, None).gossip(20_000)[0].0,
+            crate::addrman::AddressBook::open(Some(base), [1; 4], true, None).gossip(20_000)[0]
+                .time,
             20_000,
             "shutdown and anchor-consumption barriers bypass the periodic throttle"
         );
@@ -3455,8 +3166,14 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         let reader = service.banned_reader();
-        reader.discourage(ip);
-        assert!(reader.is_noban("::ffff:8.8.8.8".parse().expect("mapped ip")));
+        reader.discourage_ip(ip);
+        assert!(
+            reader.is_noban(
+                "::ffff:8.8.8.8"
+                    .parse::<std::net::IpAddr>()
+                    .expect("mapped ip")
+            )
+        );
         assert!(reader.automatic_snapshot(SystemTime::now()).allows(ip));
         service.set_ban(crate::BannedSubnet {
             subnet: protected,
@@ -3474,13 +3191,11 @@ mod tests {
         let (maintenance, queue) = maintenance_fixture(4);
         let now = crate::addrman::now();
         for n in 1..100 {
-            let addr = SocketAddr::from(([8, n, 1, 1], 8333)).into();
+            let addr = PeerEndpoint::from(([8, n, 1, 1], 8333));
             maintenance.address_book.learn_dns("seed", &[addr], now);
-            maintenance.address_book.learn_peer(
-                addr.as_ip().expect("ip test peer").ip(),
-                &[(addr, 9, now)],
-                now,
-            );
+            maintenance
+                .address_book
+                .learn_peer(addr.address(), &[(addr, 9, now)], now);
         }
         assert!(
             maintenance
@@ -3497,14 +3212,14 @@ mod tests {
         for n in 1..100 {
             maintenance
                 .banned
-                .discourage(std::net::IpAddr::from([8, n, 1, 1]));
+                .discourage_ip(std::net::IpAddr::from([8, n, 1, 1]));
         }
         queue_address_candidates(&maintenance, now, SystemTime::now(), 0);
         assert!(
             queue.is_empty(),
             "regular selection must apply the policy snapshot"
         );
-        let address = SocketAddr::from(([8, 1, 1, 1], 8333)).into();
+        let address = PeerEndpoint::from(([8, 1, 1, 1], 8333));
         maintenance.address_book.succeeded(address, 9, now);
         maintenance.address_book.remember_anchors(&[address], now);
         let mut anchors: VecDeque<_> = maintenance.address_book.take_restart_anchors(now).into();
@@ -3589,7 +3304,7 @@ mod tests {
         assert_eq!(rx.len(), 3, "the live session and its claim count once");
         let (tx, _rx) = crossbeam_channel::unbounded();
         maintenance.peer_table.register(
-            SocketAddr::from(([9, 9, 1, 1], 8333)).into(),
+            PeerEndpoint::from(([9, 9, 1, 1], 8333)),
             crate::PeerLease::new_manual(tx, crate::PeerRole::FullRelay),
         );
         maintenance.target = 5;
@@ -3645,7 +3360,7 @@ mod tests {
             },
             Arc::new(AtomicBool::new(false)),
         );
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
+        let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         let now = crate::addrman::now();
         service.address_book.learn_dns("seed", &[address], now);
         service.address_book.queued(address);
@@ -3721,7 +3436,7 @@ mod tests {
         );
         let book = crate::addrman::AddressBook::open(None, [1; 4], true, None);
         shared.address_book = Some(book.clone());
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
+        let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         book.queued(address);
         let mut active = HashMap::from([(
             address,
@@ -3761,7 +3476,7 @@ mod tests {
             handles.push((address, thread::spawn(|| Ok(()))));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !handles.is_empty() && Instant::now() < deadline {
-                reap_finished_outbound_connections(&mut active, &mut handles, &book);
+                let _ = reap_finished_outbound_connections(&mut active, &mut handles, &book);
                 thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(handles.len(), 0);
@@ -3775,7 +3490,7 @@ mod tests {
         let table = crate::PeerTable::new();
         let mut leases = Vec::new();
         for port in 1..=4_u16 {
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, port));
             let (sender, _receiver) = crossbeam_channel::unbounded();
             let lease = match port {
                 1 | 2 => crate::PeerLease::new_block_relay(sender),
@@ -3790,17 +3505,19 @@ mod tests {
             );
             let info = crate::PeerInfo::outbound_from_version(
                 address,
-                address,
+                address
+                    .socket_addr()
+                    .unwrap_or_else(|| panic!("expected IP fixture")),
                 &version,
                 10_000,
                 10_000,
                 Arc::new(crate::PeerCounters::default()),
             );
-            table.register(crate::PeerEndpoint::Ip(address), lease.clone());
-            assert!(table.publish_info(crate::PeerEndpoint::Ip(address), &lease, info));
+            table.register(address, lease.clone());
+            assert!(table.publish_info(address, &lease, info));
             if port != 1 {
                 assert!(table.note_announced_tip(
-                    lease.source_ip(address),
+                    lease.source(address),
                     bitcoin_rs_primitives::Hash256::from_le_bytes(&[7; 32]),
                     Some(2)
                 ));
@@ -3809,19 +3526,16 @@ mod tests {
         }
         assert_eq!(
             anchor_peers(&table, &book),
-            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 2)).into()]
+            vec![PeerEndpoint::from((Ipv4Addr::LOCALHOST, 2))]
         );
         leases[1].cancel();
-        assert_eq!(
-            anchor_peers(&table, &book),
-            Vec::<crate::PeerEndpoint>::new()
-        );
+        assert_eq!(anchor_peers(&table, &book), Vec::<PeerEndpoint>::new());
     }
 
     #[test]
     fn anchor_dials_prefer_block_slots_without_displacing_manual_roles() {
         let table = crate::PeerTable::new();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
+        let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         let anchor = OutboundDial {
             addr: address,
             manual: false,
@@ -3869,8 +3583,8 @@ mod tests {
         maintenance.outbound_tx = sender;
         let book = crate::addrman::AddressBook::open(None, [1; 4], false, None);
         maintenance.address_book = Arc::clone(&book);
-        let first: crate::PeerEndpoint = crate::parse_endpoint("8.1.1.1:8333").expect("first");
-        let other: crate::PeerEndpoint = crate::parse_endpoint("9.2.1.1:8333").expect("other");
+        let first: PeerEndpoint = "8.1.1.1:8333".parse().expect("first");
+        let other: PeerEndpoint = "9.2.1.1:8333".parse().expect("other");
         for addr in [first, other] {
             book.learn_dns("seed", &[addr], 10_000);
             book.succeeded(addr, 9, 10_001);
@@ -3913,7 +3627,7 @@ mod tests {
             10_003,
         );
         assert_eq!(receiver.try_recv().expect("diverse second").addr, other);
-        assert_eq!(anchors, VecDeque::<crate::PeerEndpoint>::new());
+        assert_eq!(anchors, VecDeque::<PeerEndpoint>::new());
         // A queued but never accepted anchor is returned, not discarded.
         book.defer_anchor(other);
         book.return_restart_anchors(10_004);
@@ -3987,7 +3701,7 @@ mod tests {
         for n in 1..100 {
             maintenance.address_book.learn_dns(
                 "seed",
-                &[SocketAddr::from(([8, n, 1, 1], 8333)).into()],
+                &[PeerEndpoint::from(([8, n, 1, 1], 8333))],
                 now,
             );
         }
@@ -4007,9 +3721,10 @@ mod tests {
             "unproven probe candidates exist"
         );
         for n in 1..100 {
-            maintenance.manual_nodes.write().push(
-                SocketAddr::new(Ipv4Addr::new(8, n, 1, 1).to_ipv6_mapped().into(), 8333).into(),
-            );
+            maintenance.manual_nodes.write().push(PeerEndpoint::new(
+                std::net::IpAddr::V6(Ipv4Addr::new(8, n, 1, 1).to_ipv6_mapped()),
+                8333,
+            ));
         }
         queue_address_candidates(&maintenance, now, SystemTime::now(), 0);
         assert!(
@@ -4022,7 +3737,7 @@ mod tests {
             queue.try_recv().is_err(),
             "anchor selection must honor mapped manual pins"
         );
-        assert_eq!(anchors, VecDeque::<crate::PeerEndpoint>::new());
+        assert_eq!(anchors, VecDeque::<PeerEndpoint>::new());
         let (headers, _) = crossbeam_channel::bounded(1);
         let (blocks, _) = crossbeam_channel::bounded(1);
         // An inactive transport makes a regression fail locally before any TCP
@@ -4065,21 +3780,15 @@ mod tests {
                 .manual_nodes
                 .read()
                 .iter()
-                .all(|endpoint| matches!(endpoint, crate::PeerEndpoint::Ip(SocketAddr::V6(_)))),
+                .all(PeerEndpoint::is_ipv6),
             "operator spelling is retained"
         );
         assert!(
-            !is_manual_endpoint(
-                &pins,
-                SocketAddr::new(anchor.as_ip().expect("ip anchor").ip(), 8334).into()
-            ),
+            !is_manual_endpoint(&pins, PeerEndpoint::new(anchor.address(), 8334)),
             "a different port is a different endpoint"
         );
     }
-    fn register_ready_block_peer(
-        table: &crate::PeerTable,
-        addr: crate::PeerEndpoint,
-    ) -> crate::PeerLease {
+    fn register_ready_block_peer(table: &crate::PeerTable, addr: PeerEndpoint) -> crate::PeerLease {
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new_block_relay(sender);
         let version = crate::handshake::version_message(
@@ -4089,8 +3798,9 @@ mod tests {
             ServiceFlags::NETWORK | ServiceFlags::WITNESS,
         );
         let info = crate::PeerInfo::outbound_from_version(
-            addr.as_ip().expect("ip test peer"),
-            addr.as_ip().expect("ip test peer"),
+            addr,
+            addr.socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
             &version,
             10_000,
             10_000,
@@ -4099,7 +3809,7 @@ mod tests {
         table.register(addr, lease.clone());
         assert!(table.publish_info(addr, &lease, info));
         assert!(table.note_announced_tip(
-            lease.source(Some(addr)),
+            lease.source(addr),
             bitcoin_rs_primitives::Hash256::from_le_bytes(&[7; 32]),
             Some(1)
         ));
@@ -4114,11 +3824,9 @@ mod tests {
             maintenance.block_slots = 1;
             let book = crate::addrman::AddressBook::open(None, [1; 4], false, None);
             maintenance.address_book = Arc::clone(&book);
-            let first: crate::PeerEndpoint = crate::parse_endpoint("8.1.1.1:8333").expect("first");
-            let second: crate::PeerEndpoint =
-                crate::parse_endpoint("9.2.1.1:8333").expect("second");
-            let full: crate::PeerEndpoint =
-                crate::parse_endpoint("11.3.1.1:8333").expect("ordinary full relay");
+            let first: PeerEndpoint = "8.1.1.1:8333".parse().expect("first");
+            let second: PeerEndpoint = "9.2.1.1:8333".parse().expect("second");
+            let full: PeerEndpoint = "11.3.1.1:8333".parse().expect("ordinary full relay");
             for addr in [first, second, full] {
                 book.learn_dns("seed", &[addr], 10_000);
             }
@@ -4204,8 +3912,8 @@ mod tests {
 
     #[test]
     fn a_queued_anchor_waits_for_its_block_slot_without_blocking_a_full_slot() {
-        let first: crate::PeerEndpoint = crate::parse_endpoint("8.1.1.1:8333").expect("first");
-        let second: crate::PeerEndpoint = crate::parse_endpoint("9.2.1.1:8333").expect("second");
+        let first: PeerEndpoint = "8.1.1.1:8333".parse().expect("first");
+        let second: PeerEndpoint = "9.2.1.1:8333".parse().expect("second");
         let busy = HashMap::from([(
             first,
             ActiveOutbound {
@@ -4250,7 +3958,7 @@ mod tests {
             },
             Arc::new(AtomicBool::new(false)),
         );
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
+        let addr = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         let now = crate::addrman::now();
         service.address_book.learn_dns("fixture", &[addr], now);
         service.address_book.succeeded(addr, 9, now);
@@ -4269,8 +3977,7 @@ mod tests {
     #[test]
     fn rejected_duplicates_preserve_active_feeler_and_dispatched_anchor_claims_until_join() {
         for feeler in [false, true] {
-            let address: crate::PeerEndpoint =
-                crate::parse_endpoint("127.0.0.1:8333").expect("address");
+            let address: PeerEndpoint = "127.0.0.1:8333".parse().expect("address");
             let book = crate::addrman::AddressBook::open(None, [1; 4], true, None);
             book.learn_dns("seed", &[address], 10_000);
             if feeler {
@@ -4310,8 +4017,10 @@ mod tests {
                 crate::listener::ListenerExtras::default(),
             );
             shared.address_book = Some(Arc::clone(&book));
-            let mapped =
-                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 8333).into();
+            let mapped = PeerEndpoint::new(
+                std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                8333,
+            );
             let duplicate = OutboundDial::auto(mapped);
             let mut handles = Vec::new();
             spawn_outbound_dial(
@@ -4373,8 +4082,8 @@ mod tests {
         let path = directory.path().join("peers-01010101.dat");
         let book = crate::addrman::AddressBook::open(Some(base), [1; 4], false, Some(&map));
         maintenance.address_book = Arc::clone(&book);
-        let anchor: crate::PeerEndpoint = crate::parse_endpoint("8.8.0.1:8333").expect("anchor");
-        let same_as: crate::PeerEndpoint = crate::parse_endpoint("9.9.0.1:8333").expect("same ASN");
+        let anchor: PeerEndpoint = "8.8.0.1:8333".parse::<PeerEndpoint>().expect("anchor");
+        let same_as: PeerEndpoint = "9.9.0.1:8333".parse::<PeerEndpoint>().expect("same ASN");
         book.learn_dns("seed", &[anchor], 10_000);
         book.succeeded(anchor, 9, 10_000);
         // Promotion frees New before learning the same-AS peer: two fresh
@@ -4422,7 +4131,7 @@ mod tests {
         let book = crate::addrman::AddressBook::open(Some(base), [1; 4], false, None);
         maintenance.address_book = Arc::clone(&book);
         maintenance.network_active.store(false, Ordering::Release);
-        let address: crate::PeerEndpoint = crate::parse_endpoint("8.8.8.8:8333").expect("address");
+        let address: PeerEndpoint = "8.8.8.8:8333".parse().expect("address");
         let now = crate::addrman::now();
         book.learn_dns("seed", &[address], now);
         book.succeeded(address, 9, now);
@@ -4516,12 +4225,8 @@ mod tests {
             });
             let query: Arc<dyn crate::ChainQuery> = tip.clone();
             let book = crate::addrman::AddressBook::open(None, [1; 4], true, None);
-            book.learn_dns("seed", &[crate::PeerEndpoint::Ip(address)], now);
-            book.succeeded(
-                crate::PeerEndpoint::Ip(address),
-                if tip_changes { 1032 } else { 9 },
-                now,
-            );
+            book.learn_dns("seed", &[address.into()], now);
+            book.succeeded(address.into(), if tip_changes { 1032 } else { 9 }, now);
             let (mut maintenance, queue) = maintenance_fixture(1);
             maintenance.address_book = Arc::clone(&book);
             maintenance.chain_query = Some(Arc::clone(&query));
@@ -4540,7 +4245,7 @@ mod tests {
                     Ordering::Release,
                 );
             } else {
-                book.set_services(crate::PeerEndpoint::Ip(address), 1);
+                book.set_services(address.into(), 1);
             }
             let mut shared = crate::listener::ConnectionShared::new(
                 Arc::clone(&maintenance.peer_table),
@@ -4576,11 +4281,11 @@ mod tests {
                 "stale parked metadata never starts a worker"
             );
             assert!(
-                !book.is_pending(crate::PeerEndpoint::Ip(address)),
+                !book.is_pending(address.into()),
                 "rejected ordinary claim is released"
             );
             let result = crate::listener::spawn_outbound_connection(
-                crate::PeerEndpoint::Ip(address),
+                address.into(),
                 shared,
                 crate::PeerRole::FullRelay,
             )
@@ -4613,8 +4318,8 @@ mod tests {
             None,
         );
         maintenance.address_book = Arc::clone(&book);
-        let bad: crate::PeerEndpoint = crate::parse_endpoint("8.8.8.8:8333").expect("incomplete");
-        let healthy: crate::PeerEndpoint = crate::parse_endpoint("9.9.9.9:8333").expect("healthy");
+        let bad: PeerEndpoint = "8.8.8.8:8333".parse().expect("incomplete");
+        let healthy: PeerEndpoint = "9.9.9.9:8333".parse().expect("healthy");
         book.learn_dns("seed", &[bad, healthy], 10_000);
         book.succeeded(bad, 9, 10_000);
         book.succeeded(healthy, 9, 10_000);
@@ -4663,10 +4368,8 @@ mod tests {
         let now = crate::addrman::now();
         service
             .address_book
-            .learn_dns("loopback", &[crate::PeerEndpoint::Ip(address)], now);
-        service
-            .address_book
-            .set_services(crate::PeerEndpoint::Ip(address), 9);
+            .learn_dns("loopback", &[address.into()], now);
+        service.address_book.set_services(address.into(), 9);
         let (entered, entered_rx) = crossbeam_channel::bounded(1);
         let (release, release_rx) = crossbeam_channel::bounded(1);
         let query: Arc<dyn crate::ChainQuery> = Arc::new(ServiceTip {
@@ -4694,7 +4397,7 @@ mod tests {
         );
         shared.address_book = Some(Arc::clone(&service.address_book));
         let worker = crate::listener::spawn_outbound_connection(
-            crate::PeerEndpoint::Ip(address),
+            address.into(),
             shared,
             crate::PeerRole::FullRelay,
         );
@@ -4724,241 +4427,21 @@ mod tests {
         let result = worker.join().expect("outbound worker");
         disabled.expect("disable does not wait for socket I/O or metadata query");
         assert_eq!(received.expect("closed without handshake"), 0);
-        assert!(matches!(
-            result,
-            Err(crate::PeerError::Protocol("network inactive"))
-        ));
+        assert!(
+            matches!(
+                result,
+                Err(crate::PeerError::Protocol(
+                    "transport or network unavailable"
+                ))
+            ),
+            "unexpected outbound result: {result:?}"
+        );
         assert_eq!(service.peer_table.sessions().len(), 0);
         assert_eq!(ready.load(Ordering::Relaxed), 0);
         service.address_book.save();
         let record = &saved_book(&directory.path().join("peers-fabfb5da.dat"))["records"][0];
         assert_eq!(record["last_success"], 0);
         assert_eq!(record["tried"], false);
-    }
-
-    #[test]
-    fn tor_control_reconnect_stops_immediately_on_shutdown() {
-        let port = {
-            let listener =
-                TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");
-            listener.local_addr().expect("addr").port()
-        };
-        let target = crate::tor_control::TorControlTarget::Tcp(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            port,
-        )));
-        let authority = Arc::new(crate::listener::OnionServiceAuthority::new());
-        let addresses = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let peer_table = Arc::new(crate::PeerTable::new());
-
-        let (headers_tx, _) = crossbeam_channel::unbounded();
-        let (blocks_tx, _) = crossbeam_channel::unbounded();
-        let shared = crate::listener::ConnectionShared::new(
-            Arc::clone(&peer_table),
-            crate::BannedReader::fixture_empty(),
-            Arc::new(crate::NetworkActivity::from_shared(Arc::new(
-                AtomicBool::new(true),
-            ))),
-            bitcoin_rs_chain::LatchReader::new(Arc::clone(&shutdown)),
-            None,
-            Magic::REGTEST,
-            headers_tx,
-            blocks_tx,
-            None,
-            None,
-            crate::listener::ListenerExtras::default(),
-        );
-
-        let owner = TorControlOwner {
-            target,
-            password: None,
-            key_path: None,
-            virtual_port: 8333,
-            addresses: Arc::clone(&addresses),
-            shutdown: Arc::clone(&shutdown),
-            peer_table,
-            authority: Arc::clone(&authority),
-            shared,
-        };
-
-        // Signal shutdown before running:
-        shutdown.store(true, Ordering::Release);
-        owner.run();
-
-        // Must exit immediately without looping:
-        assert!(!authority.is_active());
-        assert!(!authority.is_exhausted());
-        assert!(addresses.lock().is_empty());
-    }
-
-    fn mock_tor_control_server(
-        onion_service_id: &str,
-    ) -> (
-        SocketAddr,
-        std::sync::mpsc::Receiver<String>,
-        Arc<AtomicBool>,
-        JoinHandle<()>,
-    ) {
-        use std::io::{BufRead, Write};
-        let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) else {
-            panic!("bind");
-        };
-        let Ok(addr) = listener.local_addr() else {
-            panic!("addr");
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let running = Arc::new(AtomicBool::new(true));
-        let flag = Arc::clone(&running);
-        let service_id = onion_service_id.to_owned();
-        let handle = std::thread::spawn(move || {
-            let Ok((stream, _)) = listener.accept() else {
-                return;
-            };
-            let Ok(stream_clone) = stream.try_clone() else {
-                return;
-            };
-            let mut reader = std::io::BufReader::new(stream_clone);
-            let mut writer = stream;
-            let mut line = String::new();
-            while flag.load(Ordering::Acquire) {
-                line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-                let _ = tx.send(trimmed.clone());
-                let reply = if trimmed.starts_with("ADD_ONION") {
-                    format!("250-ServiceID={service_id}\r\n250 OK\r\n")
-                } else {
-                    "250 OK\r\n".to_owned()
-                };
-                if writer.write_all(reply.as_bytes()).is_err() {
-                    break;
-                }
-            }
-        });
-        (addr, rx, running, handle)
-    }
-
-    #[test]
-    fn tor_control_run_once_successful_establishment_resets_consecutive_failures() {
-        let onion = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead";
-        let (addr, rx, running, mock_handle) = mock_tor_control_server(onion);
-        let target = crate::tor_control::TorControlTarget::Tcp(addr);
-        let authority = Arc::new(crate::listener::OnionServiceAuthority::new());
-        let addresses = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let peer_table = Arc::new(crate::PeerTable::new());
-
-        let (headers_tx, _) = crossbeam_channel::unbounded();
-        let (blocks_tx, _) = crossbeam_channel::unbounded();
-        let shared = crate::listener::ConnectionShared::new(
-            Arc::clone(&peer_table),
-            crate::BannedReader::fixture_empty(),
-            Arc::new(crate::NetworkActivity::from_shared(Arc::new(
-                AtomicBool::new(true),
-            ))),
-            bitcoin_rs_chain::LatchReader::new(Arc::clone(&shutdown)),
-            None,
-            Magic::REGTEST,
-            headers_tx,
-            blocks_tx,
-            None,
-            None,
-            crate::listener::ListenerExtras::default(),
-        );
-
-        let owner = TorControlOwner {
-            target,
-            password: Some("secret".to_owned()),
-            key_path: None,
-            virtual_port: 8333,
-            addresses: Arc::clone(&addresses),
-            shutdown: Arc::clone(&shutdown),
-            peer_table,
-            authority: Arc::clone(&authority),
-            shared,
-        };
-
-        let mut consecutive_failures = 7u32;
-        // Signal shutdown so after successful add_onion and activation, run_once exits its poll loop:
-        shutdown.store(true, Ordering::Release);
-        let res = owner.run_once(&mut consecutive_failures);
-        assert!(res.is_ok());
-
-        // Successful add_onion executed *consecutive_failures = 0:
-        assert_eq!(consecutive_failures, 0);
-
-        // GenGuard cleaned up on loop exit:
-        assert!(!authority.is_active());
-        assert!(addresses.lock().is_empty());
-
-        let cmds: Vec<String> = rx.try_iter().collect();
-        assert!(
-            cmds.iter()
-                .any(|c| c.starts_with("AUTHENTICATE \"secret\""))
-        );
-        assert!(cmds.iter().any(|c| c.starts_with("ADD_ONION")));
-        assert!(cmds.iter().any(|c| c.starts_with("DEL_ONION")));
-        running.store(false, Ordering::Release);
-        let _ = mock_handle.join();
-    }
-
-    #[test]
-    fn tor_control_run_once_fails_on_unreachable_target_without_activating_authority() {
-        let port = {
-            let listener =
-                TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");
-            listener.local_addr().expect("addr").port()
-        };
-        let target = crate::tor_control::TorControlTarget::Tcp(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            port,
-        )));
-        let authority = Arc::new(crate::listener::OnionServiceAuthority::new());
-        let addresses = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let peer_table = Arc::new(crate::PeerTable::new());
-
-        let (headers_tx, _) = crossbeam_channel::unbounded();
-        let (blocks_tx, _) = crossbeam_channel::unbounded();
-        let shared = crate::listener::ConnectionShared::new(
-            Arc::clone(&peer_table),
-            crate::BannedReader::fixture_empty(),
-            Arc::new(crate::NetworkActivity::from_shared(Arc::new(
-                AtomicBool::new(true),
-            ))),
-            bitcoin_rs_chain::LatchReader::new(Arc::clone(&shutdown)),
-            None,
-            Magic::REGTEST,
-            headers_tx,
-            blocks_tx,
-            None,
-            None,
-            crate::listener::ListenerExtras::default(),
-        );
-
-        let owner = TorControlOwner {
-            target,
-            password: None,
-            key_path: None,
-            virtual_port: 8333,
-            addresses: Arc::clone(&addresses),
-            shutdown: Arc::clone(&shutdown),
-            peer_table,
-            authority: Arc::clone(&authority),
-            shared,
-        };
-
-        let mut consecutive_failures = 4u32;
-        let res = owner.run_once(&mut consecutive_failures);
-        assert!(res.is_err());
-        // Since connect failed, consecutive_failures was NOT reset:
-        assert_eq!(consecutive_failures, 4);
-        assert!(!authority.is_active());
-        assert_eq!(authority.current_generation(), None);
-        assert!(addresses.lock().is_empty());
     }
 
     #[test]
@@ -5220,513 +4703,3 @@ mod tests {
         assert!(bounded_rx.try_recv().is_ok());
         assert!(bounded_rx.try_recv().is_err());
     }
-
-    #[test]
-    fn i2p_startup_observes_cancellation_before_any_network_step() {
-        // Nothing listens on port 1, so any network step would fail with a
-        // refusal; a cancelled start must report the cancellation instead.
-        let overlay = crate::OverlayConfig {
-            i2p_sam: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
-            ..crate::OverlayConfig::default()
-        };
-        let Err(error) = establish_i2p_session(&overlay, &|| true) else {
-            panic!("a cancelled startup must not publish a session");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    }
-
-    /// Structurally valid I2P destination (384 zero key bytes plus an
-    /// Ed25519/X25519 key certificate), base64-encoded.
-    fn sam_destination() -> String {
-        format!("{}BQAEAAcABA==", "A".repeat(512))
-    }
-
-    /// [`sam_destination`] followed by 64 private key bytes.
-    fn sam_private_destination() -> String {
-        format!(
-            "{}BQAEAAcABAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
-            "A".repeat(512)
-        )
-    }
-
-    /// The endpoint a session on the fixture bridge publishes.
-    fn sam_endpoint() -> crate::PeerEndpoint {
-        let bytes =
-            crate::sam::i2p_base64_decode(&sam_destination()).expect("fixture destination decodes");
-        crate::PeerEndpoint::I2p {
-            hash: crate::sam::destination_hash(&bytes),
-            port: 8333,
-        }
-    }
-
-    /// Shared state of one [`SamBridge`].
-    struct BridgeState {
-        /// While false, the `SESSION CREATE` reply is withheld.
-        release: AtomicBool,
-        stop: AtomicBool,
-        /// How many leading `HELLO` commands are answered with version 3.1,
-        /// which the client refuses at once.
-        unsupported_hellos: AtomicUsize,
-        create_seen: Sender<()>,
-        hung_up: Sender<()>,
-    }
-
-    /// Scripted SAM bridge. It answers every command at once, except that
-    /// the `SESSION CREATE` reply waits for `release`: the pinned bridge
-    /// answers it only once its destination is ready, which can take two
-    /// minutes.
-    struct SamBridge {
-        addr: SocketAddr,
-        state: Arc<BridgeState>,
-        /// One signal per `SESSION CREATE` the bridge received.
-        create_seen: Receiver<()>,
-        /// One signal per client that closed its connection while the
-        /// `SESSION CREATE` reply was held.
-        hung_up: Receiver<()>,
-        accept: Option<JoinHandle<()>>,
-        connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    }
-
-    impl SamBridge {
-        /// A bridge that withholds the `SESSION CREATE` reply until
-        /// [`SamBridge::release`].
-        fn holding_session_create() -> Self {
-            Self::spawn(0)
-        }
-
-        /// A bridge whose first `HELLO` negotiates 3.1, which the client
-        /// refuses for good, and whose later ones negotiate 3.3.
-        fn refusing_first_hello() -> Self {
-            // No client has connected yet, so releasing here is not a race.
-            let bridge = Self::spawn(1);
-            bridge.release();
-            bridge
-        }
-
-        /// Starts a bridge that holds `SESSION CREATE` replies until
-        /// [`SamBridge::release`].
-        fn spawn(unsupported_hellos: usize) -> Self {
-            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .expect("bind sam bridge");
-            let addr = listener.local_addr().expect("sam bridge address");
-            let (create_seen_tx, create_seen) = crossbeam_channel::unbounded();
-            let (hung_up_tx, hung_up) = crossbeam_channel::unbounded();
-            let state = Arc::new(BridgeState {
-                release: AtomicBool::new(false),
-                stop: AtomicBool::new(false),
-                unsupported_hellos: AtomicUsize::new(unsupported_hellos),
-                create_seen: create_seen_tx,
-                hung_up: hung_up_tx,
-            });
-            let connections = Arc::new(Mutex::new(Vec::new()));
-            let accept = {
-                let state = Arc::clone(&state);
-                let connections = Arc::clone(&connections);
-                thread::spawn(move || {
-                    for stream in listener.incoming() {
-                        let Ok(stream) = stream else { break };
-                        if state.stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let state = Arc::clone(&state);
-                        connections
-                            .lock()
-                            .push(thread::spawn(move || serve_sam_connection(&stream, &state)));
-                    }
-                })
-            };
-            Self {
-                addr,
-                state,
-                create_seen,
-                hung_up,
-                accept: Some(accept),
-                connections,
-            }
-        }
-
-        /// Answers every withheld and later `SESSION CREATE`.
-        fn release(&self) {
-            self.state.release.store(true, Ordering::Release);
-        }
-    }
-
-    impl Drop for SamBridge {
-        fn drop(&mut self) {
-            self.state.stop.store(true, Ordering::Release);
-            self.release();
-            // A throwaway connection wakes the blocking accept loop.
-            let _ = TcpStream::connect(self.addr);
-            if let Some(accept) = self.accept.take() {
-                let _ = accept.join();
-            }
-            let connections = std::mem::take(&mut *self.connections.lock());
-            for connection in connections {
-                let _ = connection.join();
-            }
-        }
-    }
-
-    /// Releases a bridge's hold when dropped, so a start parked on a held
-    /// reply ends on every exit path, a failed assertion included.
-    struct ReleaseOnDrop(Arc<BridgeState>);
-
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            self.0.release.store(true, Ordering::Release);
-        }
-    }
-
-    fn timed_out(error: &io::Error) -> bool {
-        matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        )
-    }
-
-    /// Waits out the withheld `SESSION CREATE` reply. False when the bridge
-    /// stopped, or the client closed the connection, before the release.
-    fn wait_for_release(reader: &mut impl std::io::Read, state: &BridgeState) -> bool {
-        let mut byte = [0u8; 1];
-        while !state.release.load(Ordering::Acquire) {
-            if state.stop.load(Ordering::Acquire) {
-                return false;
-            }
-            match reader.read(&mut byte) {
-                Ok(read) if read > 0 => {}
-                Err(error) if timed_out(&error) => {}
-                // End of stream or a reset: the client gave up on the reply.
-                Ok(_) | Err(_) => {
-                    let _ = state.hung_up.send(());
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// The bridge's reply to `command`; `None` ends the connection.
-    fn bridge_reply(
-        command: &str,
-        state: &BridgeState,
-        reader: &mut impl std::io::Read,
-    ) -> Option<String> {
-        let destination = sam_destination();
-        if command.starts_with("HELLO") {
-            let refused = state
-                .unsupported_hellos
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok();
-            let version = if refused { "3.1" } else { "3.3" };
-            Some(format!("HELLO REPLY RESULT=OK VERSION={version}\n"))
-        } else if command.starts_with("DEST GENERATE") {
-            Some(format!(
-                "DEST REPLY PUB={destination} PRIV={}\n",
-                sam_private_destination()
-            ))
-        } else if command.starts_with("SESSION CREATE") {
-            let _ = state.create_seen.send(());
-            wait_for_release(reader, state)
-                .then(|| format!("SESSION STATUS RESULT=OK DESTINATION={destination}\n"))
-        } else if command.starts_with("NAMING LOOKUP") {
-            Some(format!(
-                "NAMING REPLY RESULT=OK NAME=ME VALUE={destination}\n"
-            ))
-        } else {
-            Some("SESSION STATUS RESULT=I2P_ERROR\n".to_owned())
-        }
-    }
-
-    /// Serves one bridge connection until the client or the bridge ends it.
-    fn serve_sam_connection(stream: &TcpStream, state: &BridgeState) {
-        use std::io::{BufRead as _, BufReader, Write as _};
-
-        // A short read timeout lets the worker notice `stop`, and a client
-        // that closed its end while a reply is held.
-        if stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .is_err()
-        {
-            return;
-        }
-        let Ok(clone) = stream.try_clone() else {
-            return;
-        };
-        let mut reader = BufReader::new(clone);
-        let mut writer = stream;
-        let mut pending = Vec::new();
-        while !state.stop.load(Ordering::Acquire) {
-            match reader.read_until(b'\n', &mut pending) {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(error) if timed_out(&error) => continue,
-                Err(_) => return,
-            }
-            if pending.last() != Some(&b'\n') {
-                continue;
-            }
-            let command = String::from_utf8_lossy(&pending).trim_end().to_owned();
-            pending.clear();
-            let Some(reply) = bridge_reply(&command, state, &mut reader) else {
-                return;
-            };
-            if writer.write_all(reply.as_bytes()).is_err() {
-                return;
-            }
-        }
-    }
-
-    /// A service whose only overlay is the I2P bridge at `bridge`.
-    fn i2p_service(bridge: SocketAddr) -> P2pService {
-        P2pService::new(
-            P2pServiceConfig {
-                overlay: crate::OverlayConfig {
-                    i2p_sam: Some(bridge),
-                    tor_virtual_port: 8333,
-                    ..crate::OverlayConfig::default()
-                },
-                ..P2pServiceConfig::default()
-            },
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
-
-    /// Polls `condition` until it holds; false once `limit` has passed.
-    fn wait_until(limit: Duration, condition: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + limit;
-        while !condition() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        true
-    }
-
-    /// A `shutdown` must end a `start` parked in the SAM bridge's readiness
-    /// wait: the wait lasts up to two minutes, and `shutdown` itself needs
-    /// the worker slot that start holds. The failed start publishes neither
-    /// a route nor an address, and a restart the operator then permits works.
-    ///
-    /// Removing the cancellation (the stop counter in the startup predicate,
-    /// or its increment in `shutdown`) leaves the start parked until the gate
-    /// opens, so `interrupted` fails.
-    #[test]
-    fn shutdown_interrupts_an_i2p_start_held_in_root_readiness_and_a_restart_publishes() {
-        let bridge = SamBridge::holding_session_create();
-        let service = i2p_service(bridge.addr);
-        let queued: crate::PeerEndpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 8333)).into();
-        service
-            .outbound_tx
-            .try_send(OutboundDial::auto(queued))
-            .expect("queue a dial for the route probe");
-
-        let (held, interrupted, hung_up, started) = thread::scope(|scope| {
-            let _unhold = ReleaseOnDrop(Arc::clone(&bridge.state));
-            let start = scope.spawn(|| {
-                service.start(
-                    None,
-                    None,
-                    &idle_ready(),
-                    crate::listener::ListenerExtras::default(),
-                )
-            });
-            // The bridge has the `SESSION CREATE` and is withholding its
-            // reply, so the start is inside the readiness wait.
-            let held = bridge
-                .create_seen
-                .recv_timeout(Duration::from_secs(10))
-                .is_ok();
-            let stopper = scope.spawn(|| service.shutdown());
-            let interrupted = wait_until(Duration::from_secs(10), || start.is_finished());
-            // The bridge still holds its reply, so the only way it learns of
-            // the abandoned root is the client closing that connection.
-            let hung_up = bridge.hung_up.recv_timeout(Duration::from_secs(5)).is_ok();
-            bridge.release();
-            let started = start.join().expect("start thread");
-            stopper.join().expect("shutdown thread");
-            (held, interrupted, hung_up, started)
-        });
-
-        assert!(held, "the start never reached the bridge's readiness wait");
-        assert!(
-            interrupted,
-            "shutdown must end a start held in root readiness"
-        );
-        assert!(
-            matches!(
-                &started,
-                Err(P2pServiceError::Overlay(error)) if error.kind() == io::ErrorKind::Interrupted
-            ),
-            "an interrupted start reports the cancellation, got {started:?}"
-        );
-        assert!(
-            service.overlay_addresses().is_empty(),
-            "an interrupted start publishes no overlay address"
-        );
-        assert!(
-            service.workers.lock().is_none(),
-            "an interrupted start publishes no workers, so no route"
-        );
-        assert_eq!(
-            service.outbound_rx.lock().len(),
-            1,
-            "no outbound worker exists to drain the queued dial"
-        );
-        assert!(
-            hung_up,
-            "the abandoned root exchange must be closed, not left on the bridge"
-        );
-        service
-            .join()
-            .expect("an interrupted start leaves the service joinable");
-
-        service
-            .outbound_rx
-            .lock()
-            .try_recv()
-            .expect("drain the probe dial");
-        service.set_network_active(true);
-        service
-            .start(
-                None,
-                None,
-                &idle_ready(),
-                crate::listener::ListenerExtras::default(),
-            )
-            .expect("a restart after the interrupted start");
-        assert_eq!(service.overlay_addresses(), vec![sam_endpoint()]);
-        service.shutdown();
-        service.join().expect("restarted join");
-        assert_eq!(
-            service.overlay_addresses(),
-            Vec::<crate::PeerEndpoint>::new()
-        );
-    }
-
-    /// A failed `start` tears its own epoch down while it still holds the
-    /// worker slot, so a `start` that follows cannot publish before that
-    /// teardown ends, and the teardown cannot erase what the next epoch
-    /// published. The failed teardown's address-list clear is its last step
-    /// and is parked here; its peer cancellation, the step before it,
-    /// reports through the registered peer.
-    ///
-    /// Releasing the slot before the teardown, or dropping the teardown's
-    /// cancellation, fails this test: the slot is free once the peer is
-    /// cancelled, the next start reaches the bridge while the teardown is
-    /// still parked, or the peer is never cancelled. The final address
-    /// assertion is an end-to-end check of the surviving epoch, not the
-    /// discriminating one.
-    #[test]
-    fn failed_start_finishes_its_teardown_before_the_next_start_can_publish() {
-        /// What the race scenario observed, read only after every thread ended.
-        struct Observed {
-            /// The failed start's teardown reached its peer cancellation.
-            torn_down: bool,
-            /// The worker slot was still held at that point.
-            slot_held: bool,
-            /// The bridge observation while the prior teardown was parked.
-            early_create: Result<(), crossbeam_channel::RecvTimeoutError>,
-            /// The next start reached the bridge once the teardown ended.
-            reached_bridge: bool,
-            failed: Result<(), P2pServiceError>,
-            next: Result<(), P2pServiceError>,
-        }
-        // The first start's key step meets a bridge that does not speak 3.3,
-        // which fails at once and for good; the next start meets a healthy one.
-        let bridge = SamBridge::refusing_first_hello();
-        let service = i2p_service(bridge.addr);
-        let (frames, _outbound) = crossbeam_channel::unbounded();
-        let peer = crate::PeerLease::new(frames);
-        service.peer_table.register(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8334)).into(),
-            peer.clone(),
-        );
-
-        let observed = thread::scope(|scope| {
-            let parked = service.overlay_addresses.lock();
-            let failed = scope.spawn(|| {
-                service.start(
-                    None,
-                    None,
-                    &idle_ready(),
-                    crate::listener::ListenerExtras::default(),
-                )
-            });
-            let torn_down = wait_until(Duration::from_secs(10), || peer.is_cancelled());
-            let slot_held = service.workers.try_lock().is_none();
-            let next = scope.spawn(|| {
-                service.start(
-                    None,
-                    None,
-                    &idle_ready(),
-                    crate::listener::ListenerExtras::default(),
-                )
-            });
-            // Only the next start sends `SESSION CREATE`; the failed one stops
-            // at its first `HELLO`. While the failed teardown is parked, the
-            // next start cannot take the slot, so it cannot reach the bridge.
-            // This probe is bounded: it can miss a late scheduler, but it can
-            // never fail a correct implementation. The slot probe above is the
-            // deterministic check.
-            let early_create = bridge.create_seen.recv_timeout(Duration::from_millis(500));
-            drop(parked);
-            let failed = failed.join().expect("failed start thread");
-            let next = next.join().expect("next start thread");
-            let reached_bridge = bridge
-                .create_seen
-                .recv_timeout(Duration::from_secs(5))
-                .is_ok();
-            Observed {
-                torn_down,
-                slot_held,
-                early_create,
-                reached_bridge,
-                failed,
-                next,
-            }
-        });
-
-        assert!(
-            observed.torn_down,
-            "the failed start must cancel its peers in its teardown"
-        );
-        assert!(
-            observed.slot_held,
-            "the failed start must keep the worker slot until its teardown ends"
-        );
-        assert!(
-            matches!(
-                observed.early_create,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout)
-            ),
-            "the live bridge must receive no new root while the prior teardown is running"
-        );
-        assert!(
-            observed.reached_bridge,
-            "the next start proceeds once the failed teardown has ended"
-        );
-        assert!(
-            matches!(
-                &observed.failed,
-                Err(P2pServiceError::Overlay(error)) if error.kind() == io::ErrorKind::Unsupported
-            ),
-            "the first start fails on the bridge's version, got {:?}",
-            observed.failed
-        );
-        observed.next.expect("the start after the failed one");
-        assert_eq!(
-            service.overlay_addresses(),
-            vec![sam_endpoint()],
-            "the failed teardown must not clear what the next epoch published"
-        );
-        assert!(
-            service.workers.lock().is_some(),
-            "the next epoch owns the worker slot"
-        );
-        service.shutdown();
-        service.join().expect("join");
-    }
-}

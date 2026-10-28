@@ -12,7 +12,8 @@ pub mod chain_constants {
 
 /// Native consensus encoding and decoding for protocol types.
 pub mod encode;
-/// Typed logical peer endpoint identity (IP, Tor v3, I2P).
+/// Typed logical peer endpoint identity (IP, Tor v3, I2P) and logical peer
+/// network destinations, independent of any socket.
 pub mod endpoint;
 /// Fixed-width 256-bit hash type.
 pub mod hash;
@@ -43,7 +44,7 @@ pub use block::{Block, BlockBodyMetadata, BlockPayload};
 pub use encode::{
     ConsensusDecode, ConsensusEncode, DecodeError, Sink, consensus_bytes, deserialize,
 };
-pub use endpoint::{EndpointHost, NetworkLabel, PeerEndpoint};
+pub use endpoint::{EndpointHost, NetworkLabel, PeerAddress, PeerEndpoint, PeerNetwork};
 pub use hash::{Hash256, HashError};
 pub use header::Header;
 pub use ids::{BlockHash, Txid, Wtxid};

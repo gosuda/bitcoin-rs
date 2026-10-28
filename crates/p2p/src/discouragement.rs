@@ -1,4 +1,4 @@
-//! Bounded, process-local avoidance of protocol-invalid remote IP addresses.
+//! Bounded, process-local avoidance of protocol-invalid remote peer addresses.
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hashbrown::{HashMap, HashSet};
 
-/// Maximum exact IPs retained independently of the auxiliary address book.
+/// Maximum exact peer addresses retained independently of the auxiliary address book.
 pub const MAX_DISCOURAGED_IPS: usize = 4_096;
 /// A single violation temporarily avoids automatic reconnection for one hour.
 pub const DISCOURAGEMENT_LIFETIME: Duration = Duration::from_hours(1);
@@ -39,14 +39,15 @@ impl DiscouragedPeers {
         }
     }
 
-    pub(crate) fn insert(&mut self, host: EndpointHost, now: Instant) {
+    /// Record a reconnectable host and report whether it is retained.
+    pub(crate) fn insert(&mut self, host: EndpointHost, now: Instant) -> bool {
         self.expire(now);
         let host = canonical_host(host);
         if self.deadlines.contains_key(&host) {
-            return;
+            return true;
         }
         let Some(until) = now.checked_add(DISCOURAGEMENT_LIFETIME) else {
-            return;
+            return false;
         };
         if self.deadlines.len() == MAX_DISCOURAGED_IPS
             && let Some(oldest) = self.oldest.pop_front()
@@ -55,6 +56,7 @@ impl DiscouragedPeers {
         }
         self.deadlines.insert(host, until);
         self.oldest.push_back(host);
+        true
     }
 
     pub(crate) fn contains(&mut self, host: EndpointHost, now: Instant) -> bool {
@@ -75,6 +77,7 @@ pub struct AutomaticPeerPolicy {
     pub(crate) discouraged: HashSet<EndpointHost>,
     pub(crate) protected: std::sync::Arc<[crate::IpSubnet]>,
     pub(crate) now: SystemTime,
+    pub(crate) routing: std::sync::Arc<crate::OverlayConfig>,
 }
 
 impl AutomaticPeerPolicy {
@@ -86,6 +89,8 @@ impl AutomaticPeerPolicy {
 
     /// Whether automatic dialing may use `endpoint`. Manual bans are
     /// IP-only; overlay hosts are discouraged by their port-free host.
+    /// Network routing (`onlynet`/unconfigured overlays) is enforced by
+    /// the service layer via `OverlayConfig::allows`, not here.
     #[must_use]
     pub fn allows_endpoint(&self, endpoint: PeerEndpoint) -> bool {
         match endpoint {
@@ -201,10 +206,10 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
         ] {
-            assert!(is_local(ip.parse()?));
+            assert!(is_local(ip.parse::<IpAddr>()?));
         }
         for ip in ["8.8.8.8", "10.1.2.3", "::", "2001:4860::1"] {
-            assert!(!is_local(ip.parse()?));
+            assert!(!is_local(ip.parse::<IpAddr>()?));
         }
         Ok(())
     }

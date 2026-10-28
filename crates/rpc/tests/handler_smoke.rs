@@ -828,6 +828,10 @@ fn network_peer_methods_read_shared_peer_table() -> Result<(), Box<dyn std::erro
         relay_transactions: true,
         compact_block_relay: false,
         send_headers: false,
+        addr: bitcoin_rs_p2p::PeerRemote::from(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8333,
+        )),
         endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,

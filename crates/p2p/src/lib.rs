@@ -40,6 +40,9 @@ pub mod inv;
 /// Inbound accept loop, outbound dial, and their shared start-epoch wiring.
 pub mod listener;
 pub(crate) mod netgroup;
+/// Opt-in Tor and IVNP I2P transport configuration.
+pub mod overlay;
+pub use overlay::{OverlayConfig, OverlayNetworkState};
 
 /// Bitcoin Core `net:*` tracepoint payload mapping.
 mod net_trace;
@@ -90,13 +93,15 @@ pub(crate) use block_stager::BlockStager;
 pub use chain_query::{ActiveChainQuery, RecentBlockSlot};
 pub use compact_blocks::{CompactBlockHints, Reconstruction};
 pub use compat::{COMMANDS, CORE_UNTYPED_COMMANDS, PINNED_CORE_VERSION};
-pub use connection::{ConnectionId, OutboundRefusal, PeerLease, PeerSource, QueuedFrame};
+pub use connection::{
+    ConnectionId, OutboundRefusal, PeerLease, PeerRemote, PeerSource, QueuedFrame,
+};
 pub use counters::{CountingStream, PeerCounters};
 pub use dispatch::{
     ChainQuery, FilterRequest, FilterServing, InventoryServing, StaleTipHeaders, TxInventory,
 };
 pub use endpoint::{
-    DialFailure, DialRoutes, OverlayConfig, TransportRemote, accepted_ip_identity,
+    DialFailure, DialRoutes, TransportRemote, accepted_ip_identity,
     addrv2_gossip_enabled, connect_peer_stream, dialed_ip_identity, endpoint_from_addrv2,
     endpoint_to_addrv2, format_endpoint, parse_endpoint,
 };
@@ -135,3 +140,5 @@ pub use sync::StaleTipRetainer;
 
 /// Bounded automatic reconnect avoidance; manual bans retain their owner.
 pub mod discouragement;
+
+pub use bitcoin_rs_primitives::{PeerAddress, PeerEndpoint, PeerNetwork};

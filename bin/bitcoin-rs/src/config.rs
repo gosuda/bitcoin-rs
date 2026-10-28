@@ -497,7 +497,11 @@ onlynet=onion,i2p
         );
         assert!(conf_with_overlays.p2p.overlay.proxy_randomize_credentials);
         assert_eq!(
-            conf_with_overlays.p2p.overlay.tor_control.as_deref(),
+            conf_with_overlays.p2p.overlay.tor_control,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9052)))
+        );
+        assert_eq!(
+            conf_with_overlays.p2p.overlay.torcontrol.as_deref(),
             Some("127.0.0.1:9052")
         );
         assert_eq!(
@@ -512,8 +516,8 @@ onlynet=onion,i2p
         assert_eq!(
             conf_with_overlays.p2p.overlay.onlynet,
             vec![
-                bitcoin_rs_node::options::NetworkLabel::Onion,
-                bitcoin_rs_node::options::NetworkLabel::I2p
+                bitcoin_rs_node::options::PeerNetwork::Onion,
+                bitcoin_rs_node::options::PeerNetwork::I2p
             ]
         );
         Ok(())

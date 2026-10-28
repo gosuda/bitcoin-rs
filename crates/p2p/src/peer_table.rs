@@ -9,7 +9,7 @@
 //! replacement, and cancellation rules have exactly one implementation.
 
 use bitcoin_rs_primitives::PeerEndpoint;
-
+use crate::PeerRemote;
 /// Private session-table key: a known endpoint, or an unidentified
 /// connection distinguished only by its connection id. Only the peer
 /// table constructs these; eviction consumes them through the table.
@@ -39,10 +39,27 @@ impl SessionKey {
             Self::Unidentified(_) => None,
         }
     }
+
+    /// Connection-aware remote identity for this key: identified sessions
+    /// project to their endpoint, anonymous sessions to their connection id.
+    #[must_use]
+    fn as_remote(self) -> PeerRemote {
+        match self {
+            Self::Endpoint(endpoint) => PeerRemote::Endpoint(endpoint),
+            Self::Unidentified(id) => PeerRemote::AnonymousTor(id),
+        }
+    }
+}
+
+impl From<PeerRemote> for SessionKey {
+    fn from(remote: PeerRemote) -> Self {
+        match remote {
+            PeerRemote::Endpoint(endpoint) => Self::Endpoint(endpoint),
+            PeerRemote::AnonymousTor(id) => Self::Unidentified(id),
+        }
+    }
 }
 use std::hash::{BuildHasher, RandomState};
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -61,7 +78,11 @@ use crate::peer_info::PeerRole;
 /// One live connection joined with its handshake metadata.
 #[derive(Clone, Debug)]
 pub struct PeerSession {
+    /// Logical remote Bitcoin endpoint (typed identity; anonymous Tor
+    /// sessions carry their connection id).
+    pub addr: PeerRemote,
     /// Logical peer endpoint; `None` for unidentified sessions.
+    /// Derived from the session key for branch compatibility.
     pub endpoint: Option<PeerEndpoint>,
     /// Control handle for the connection.
     pub lease: PeerLease,
@@ -138,6 +159,7 @@ impl Entry {
 
     fn session(&self, key: SessionKey) -> PeerSession {
         PeerSession {
+            addr: key.as_remote(),
             endpoint: key.endpoint(),
             lease: self.lease.clone(),
             info: self.info.clone(),
@@ -178,15 +200,11 @@ impl std::ops::DerefMut for TableView {
     }
 }
 
-fn key_for(endpoint: PeerEndpoint, _lease: &PeerLease) -> SessionKey {
-    SessionKey::Endpoint(endpoint)
-}
-
 fn live_sessions_of(entries: &TableView) -> Vec<PeerSource> {
     entries
         .iter()
         .filter(|(_, entry)| !entry.lease.is_cancelled())
-        .map(|(key, entry)| entry.lease.source(key.endpoint()))
+        .map(|(key, entry)| entry.lease.source(key.as_remote()))
         .collect()
 }
 
@@ -209,12 +227,23 @@ impl PeerTable {
         Self::default()
     }
 
+    /// The transport owner revokes its epoch, then asks the table to wake only
+    /// that epoch's leases. Connection owners retain identity-checked removal;
+    /// neither a late teardown nor a replacement epoch can remove its successor.
+    pub(crate) fn cancel_transport_epoch(&self, epoch: &Arc<AtomicBool>) {
+        for entry in self.entries.read().values() {
+            if entry.lease.belongs_to_transport_epoch(epoch) {
+                entry.lease.cancel();
+            }
+        }
+    }
+
     /// Registers `lease` as the live connection at `addr`, cancelling and
     /// replacing any predecessor. Returns whether a different connection was
     /// replaced; re-registering the same connection is a no-op that keeps its
     /// published metadata.
-    pub fn register(&self, endpoint: PeerEndpoint, lease: PeerLease) -> bool {
-        let key = key_for(endpoint, &lease);
+    pub fn register(&self, addr: impl Into<PeerRemote>, lease: PeerLease) -> bool {
+        let key = SessionKey::from(addr.into());
         Self::register_locked(&mut self.entries.write(), key, Entry::fresh(lease))
     }
 
@@ -252,20 +281,23 @@ impl PeerTable {
 
     /// Register an outbound socket only while the service activity flag is enabled.
     /// Activity admission and connection replacement share the table write lock.
+    /// Inactive admission or a cancelled lease (including a revoked transport
+    /// epoch) returns `None` without changing the table.
     pub(crate) fn try_register_outbound(
         &self,
-        addr: PeerEndpoint,
+        addr: impl Into<PeerRemote>,
         lease: PeerLease,
         activity: &crate::NetworkActivity,
     ) -> Option<PeerLease> {
+        let addr = addr.into();
         debug_assert!(!lease.is_inbound(), "only outbound leases register here");
         let mut entries = self.entries.write();
-        if !activity.is_active() {
+        if !activity.is_active() || lease.is_cancelled() {
             return None;
         }
         Self::register_locked(
             &mut entries,
-            key_for(addr, &lease),
+            SessionKey::from(addr),
             Entry::fresh(lease.clone()),
         );
         Some(lease)
@@ -300,7 +332,8 @@ impl PeerTable {
     ///   [`crate::netgroup::NetGroups::group`], `max_inbound` is the resolved
     ///   automatic-connection remainder, and `best_block_depth` is
     ///   [`crate::listener::approximate_best_block_depth`].
-    /// POST: inactive admission returns `None` without mutation, even for an
+    /// POST: inactive admission or a cancelled lease (including a revoked
+    /// transport epoch) returns `None` without mutation, even for an
     ///   already registered lease. A lease at an address already holding a
     ///   LIVE inbound connection replaces and cancels it exactly as
     ///   [`Self::register`] does, which never grows the count. Any other
@@ -316,19 +349,20 @@ impl PeerTable {
     #[must_use]
     pub(crate) fn try_register_inbound(
         &self,
-        addr: PeerEndpoint,
+        addr: impl Into<PeerRemote>,
         lease: PeerLease,
         netgroup: &[u8],
         max_inbound: usize,
         best_block_depth: u64,
         activity: &crate::NetworkActivity,
     ) -> Option<PeerLease> {
+        let addr = addr.into();
         debug_assert!(lease.is_inbound(), "only inbound leases reserve here");
         let mut entries = self.entries.write();
-        if !activity.is_active() {
+        if !activity.is_active() || lease.is_cancelled() {
             return None;
         }
-        let key = key_for(addr, &lease);
+        let key = SessionKey::from(addr);
         let grows_count = match entries.get(&key) {
             Some(current) => {
                 if current.lease.same_connection(&lease) {
@@ -480,8 +514,13 @@ impl PeerTable {
     }
 
     /// Publishes handshake metadata for the connection `lease` refers to.
-    pub fn publish_info(&self, addr: PeerEndpoint, lease: &PeerLease, info: PeerInfo) -> bool {
-        self.publish_info_key(key_for(addr, lease), lease, info)
+    pub fn publish_info(
+        &self,
+        addr: impl Into<PeerRemote>,
+        lease: &PeerLease,
+        info: PeerInfo,
+    ) -> bool {
+        self.publish_info_key(SessionKey::from(addr.into()), lease, info)
     }
 
     /// Publish info for an unidentified session (accept-only anonymous path).
@@ -649,7 +688,7 @@ impl PeerTable {
                 if entry.lease.is_cancelled() {
                     return None;
                 }
-                let current = entry.lease.source(key.endpoint());
+                let current = entry.lease.source(key.as_remote());
                 (current.endpoint() == source.endpoint
                     && current.connection_id().get() == source.connection_id)
                     .then_some(entry.announcement.package_relay)
@@ -669,7 +708,7 @@ impl PeerTable {
         subject: Wtxid,
     ) -> bool {
         let source = self.entries.read().iter().find_map(|(key, entry)| {
-            let current = entry.lease.source(key.endpoint());
+            let current = entry.lease.source(key.as_remote());
             (current.endpoint() == source.endpoint
                 && current.connection_id().get() == source.connection_id
                 && !entry.lease.is_cancelled())
@@ -815,10 +854,10 @@ impl PeerTable {
 
     /// Reports whether the live published connection at `addr` requested
     /// compact-block relay.
-    pub(crate) fn compact_relay_of(&self, addr: PeerEndpoint) -> bool {
+    pub(crate) fn compact_relay_of(&self, addr: impl Into<PeerRemote>) -> bool {
         let entries = self.entries.read();
         entries
-            .get(&SessionKey::Endpoint(addr))
+            .get(&SessionKey::from(addr.into()))
             .is_some_and(|entry| {
                 entry
                     .info
@@ -844,8 +883,8 @@ impl PeerTable {
 
     /// Removes and cancels the connection `lease` refers to. Returns `false`
     /// when a different connection is live at `addr`, leaving it untouched.
-    pub fn remove_current(&self, addr: PeerEndpoint, lease: &PeerLease) -> bool {
-        self.remove_if(key_for(addr, lease), |current| {
+    pub fn remove_current(&self, addr: impl Into<PeerRemote>, lease: &PeerLease) -> bool {
+        self.remove_if(SessionKey::from(addr.into()), |current| {
             current.same_connection(lease)
         })
     }
@@ -872,8 +911,8 @@ impl PeerTable {
     /// whatever connection is live at `addr` at the moment of removal. An
     /// operator-facing caller that works from `getpeerinfo` must use the
     /// `disconnect_ready*` family instead.
-    pub fn disconnect(&self, addr: PeerEndpoint) -> bool {
-        self.remove_if(SessionKey::Endpoint(addr), |_| true)
+    pub fn disconnect(&self, addr: impl Into<PeerRemote>) -> bool {
+        self.remove_if(SessionKey::from(addr.into()), |_| true)
     }
 
     /// Removes and cancels the connection live at `addr` only when it has
@@ -888,13 +927,13 @@ impl PeerTable {
     /// PRE: none.
     /// POST: `false` with no mutation when `addr` is vacant or its session has
     ///   published no [`PeerInfo`].
-    pub fn disconnect_ready(&self, addr: PeerEndpoint) -> bool {
-        self.remove_entry_if(SessionKey::Endpoint(addr), |entry| entry.info.is_some())
+    pub fn disconnect_ready(&self, addr: impl Into<PeerRemote>) -> bool {
+        self.remove_entry_if(SessionKey::from(addr.into()), |entry| entry.info.is_some())
     }
 
     /// Removes and cancels the live connection at `addr` only when its identity is `id`.
-    pub(crate) fn disconnect_connection(&self, addr: PeerEndpoint, id: ConnectionId) -> bool {
-        self.remove_if(SessionKey::Endpoint(addr), |current| {
+    pub(crate) fn disconnect_connection(&self, addr: impl Into<PeerRemote>, id: ConnectionId) -> bool {
+        self.remove_if(SessionKey::from(addr.into()), |current| {
             current.connection_id() == id
         })
     }
@@ -943,8 +982,8 @@ impl PeerTable {
     /// POST: `false` with no mutation when `addr` is vacant, its session has
     ///   published no [`PeerInfo`], or it holds a connection with a different
     ///   node id.
-    pub fn disconnect_ready_node_id_at(&self, addr: PeerEndpoint, node_id: u64) -> bool {
-        self.remove_entry_if(SessionKey::Endpoint(addr), |entry| {
+    pub fn disconnect_ready_node_id_at(&self, addr: impl Into<PeerRemote>, node_id: u64) -> bool {
+        self.remove_entry_if(SessionKey::from(addr.into()), |entry| {
             entry.info.is_some() && entry.lease.node_id() == node_id
         })
     }
@@ -998,26 +1037,28 @@ impl PeerTable {
     }
 
     /// Removes and cancels every connection accepted by `predicate`, returning
-    /// the affected connection ids. The private session key never leaves
-    /// the table; callers see only the endpoint and the lease.
+    /// the affected addresses.
     pub(crate) fn disconnect_matching(
         &self,
-        predicate: impl Fn(Option<PeerEndpoint>, &PeerLease) -> bool,
-    ) -> Vec<ConnectionId> {
+        predicate: impl Fn(&PeerRemote, &PeerLease) -> bool,
+    ) -> Vec<PeerRemote> {
         let mut entries = self.entries.write();
-        let targets: Vec<(SessionKey, ConnectionId)> = entries
+        let targets: Vec<SessionKey> = entries
             .iter()
-            .filter(|(addr, entry)| predicate(addr.endpoint(), &entry.lease))
-            .map(|(addr, entry)| (*addr, entry.lease.connection_id()))
+            .filter(|(key, entry)| {
+                let remote = key.as_remote();
+                predicate(&remote, &entry.lease)
+            })
+            .map(|(key, _)| *key)
             .collect();
-        for (addr, _) in &targets {
-            if let Some(removed) = entries.remove(addr) {
+        for key in &targets {
+            if let Some(removed) = entries.remove(key) {
                 removed.lease.cancel();
                 Self::retire(&mut entries, &removed);
             }
         }
         Self::settle_retired(&mut entries);
-        targets.into_iter().map(|(_, id)| id).collect()
+        targets.into_iter().map(SessionKey::as_remote).collect()
     }
 
     /// Retains a dropped connection's counter set so `traffic_totals` keeps
@@ -1090,10 +1131,10 @@ impl PeerTable {
 
     /// Returns whether any connection is live at `addr`.
     #[must_use]
-    pub fn is_connected(&self, addr: PeerEndpoint) -> bool {
+    pub fn is_connected(&self, addr: impl Into<PeerRemote>) -> bool {
         self.entries
             .read()
-            .contains_key(&SessionKey::Endpoint(addr))
+            .contains_key(&SessionKey::from(addr.into()))
     }
 
     /// Returns whether the connection that stamped `source` is still live
@@ -1108,10 +1149,10 @@ impl PeerTable {
 
     /// Clones the lease of the live, uncancelled connection at `addr`.
     #[must_use]
-    pub fn lease(&self, addr: PeerEndpoint) -> Option<PeerLease> {
+    pub fn lease(&self, addr: impl Into<PeerRemote>) -> Option<PeerLease> {
         self.entries
             .read()
-            .get(&SessionKey::Endpoint(addr))
+            .get(&SessionKey::from(addr.into()))
             .filter(|entry| !entry.lease.is_cancelled())
             .map(|entry| entry.lease.clone())
     }
@@ -1156,14 +1197,14 @@ impl PeerTable {
     /// operation, so replacement cannot change the target or relay preference.
     pub(crate) fn for_each_ready_lease(
         &self,
-        mut f: impl FnMut(Option<PeerEndpoint>, &PeerLease, &PeerInfo),
+        mut f: impl FnMut(PeerRemote, &PeerLease, &PeerInfo),
     ) {
         for (addr, entry) in self.entries.read().iter() {
             if entry.lease.is_cancelled() {
                 continue;
             }
             if let Some(info) = &entry.info {
-                f(addr.endpoint(), &entry.lease, info);
+                f(addr.as_remote(), &entry.lease, info);
             }
         }
     }
@@ -1189,10 +1230,10 @@ impl PeerTable {
     /// Metadata of the one connection at `addr`, if it completed its handshake.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn info_of(&self, addr: PeerEndpoint) -> Option<PeerInfo> {
+    pub(crate) fn info_of(&self, addr: impl Into<PeerRemote>) -> Option<PeerInfo> {
         self.entries
             .read()
-            .get(&SessionKey::Endpoint(addr))
+            .get(&SessionKey::from(addr.into()))
             .and_then(|entry| entry.info.clone())
     }
 
@@ -1265,14 +1306,15 @@ impl PeerTable {
     /// metadata, so a handshaking replacement cannot inherit an old scheduler
     /// decision.
     #[must_use]
-    pub fn ready_source(&self, addr: PeerEndpoint) -> Option<PeerSource> {
+    pub fn ready_source(&self, addr: impl Into<PeerRemote>) -> Option<PeerSource> {
+        let key = SessionKey::from(addr.into());
         let entries = self.entries.read();
-        let entry = entries.get(&SessionKey::Endpoint(addr))?;
+        let entry = entries.get(&key)?;
         entry.info.as_ref()?;
         if entry.lease.is_cancelled() {
             return None;
         }
-        Some(entry.lease.source(Some(addr)))
+        Some(entry.lease.source(key.as_remote()))
     }
 
     /// Starts `operation` only for a current, uncancelled source. The table
@@ -1357,7 +1399,7 @@ impl PeerTable {
                 session
                     .info
                     .is_some()
-                    .then(|| session.lease.source(session.endpoint))
+                    .then(|| session.lease.source(session.addr))
             })
             .collect()
     }
@@ -1366,10 +1408,98 @@ impl PeerTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_an_epoch_wakes_its_leases_without_cancelling_a_replacement() {
+        let table = PeerTable::new();
+        let old_epoch = Arc::new(AtomicBool::new(true));
+        let new_epoch = Arc::new(AtomicBool::new(true));
+        let address = crate::PeerEndpoint::new(crate::PeerAddress::I2p([7; 32]), 8333);
+        let other = crate::PeerEndpoint::new(crate::PeerAddress::I2p([8; 32]), 8333);
+        let old = lease().with_transport_alive(Some(Arc::clone(&old_epoch)));
+        let remaining = lease().with_transport_alive(Some(Arc::clone(&old_epoch)));
+        table.register(address, old.clone());
+        table.register(other, remaining.clone());
+        let successor = lease().with_transport_alive(Some(new_epoch));
+        table.register(address, successor.clone());
+
+        // The SAM worker revokes admission before waking the old epoch's I/O.
+        old_epoch.store(false, Ordering::Release);
+        assert!(remaining.close_signal().try_recv().is_err());
+        table.cancel_transport_epoch(&old_epoch);
+        assert!(remaining.close_signal().try_recv().is_ok());
+        assert!(!successor.is_cancelled());
+        assert!(!table.remove_current(address, &old));
+        assert!(
+            table
+                .lease(address)
+                .is_some_and(|lease| lease.same_connection(&successor))
+        );
+        table.cancel_transport_epoch(&old_epoch);
+        assert!(!successor.is_cancelled());
+    }
+
+    #[test]
+    fn anonymous_sources_keep_independent_leases_and_roundtrip_mempool_attribution() {
+        let table = PeerTable::new();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let first = PeerLease::new_inbound(sender.clone());
+        let second = PeerLease::new_inbound(sender);
+        let first_remote = PeerRemote::AnonymousTor(first.connection_id());
+        let second_remote = PeerRemote::AnonymousTor(second.connection_id());
+        table.register(first_remote, first.clone());
+        table.register(second_remote, second.clone());
+        let source = first.source(first_remote);
+        let token = bitcoin_rs_mempool::PeerToken::from(source);
+        assert_eq!(token.endpoint, None);
+        assert_eq!(PeerSource::from(token), source);
+        assert_ne!(
+            token,
+            bitcoin_rs_mempool::PeerToken::from(second.source(second_remote))
+        );
+        assert_eq!(table.live_inbound_count(), 2);
+        assert!(table.remove_current(first_remote, &first));
+        assert!(!table.is_current(PeerSource::from(token)));
+        assert!(table.is_current(second.source(second_remote)));
+        assert_eq!(table.live_inbound_count(), 1);
+    }
+
+    #[test]
+    fn revoked_overlay_epoch_cannot_replace_a_successor_during_late_admission() {
+        let table = PeerTable::new();
+        let address = PeerRemote::Endpoint(crate::PeerEndpoint::new(
+            crate::PeerAddress::I2p([7; 32]),
+            8333,
+        ));
+        let activity = crate::NetworkActivity::from_shared(Arc::new(AtomicBool::new(true)));
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let successor = PeerLease::new(sender.clone());
+        table.register(address, successor.clone());
+        let dead = Arc::new(AtomicBool::new(false));
+        let stale_outbound =
+            PeerLease::new(sender.clone()).with_transport_alive(Some(Arc::clone(&dead)));
+        assert!(
+            table
+                .try_register_outbound(address, stale_outbound, &activity)
+                .is_none()
+        );
+        let stale_inbound = PeerLease::new_inbound(sender).with_transport_alive(Some(dead));
+        assert!(
+            table
+                .try_register_inbound(address, stale_inbound, &[5, 7], 10, u64::MAX, &activity)
+                .is_none()
+        );
+        assert!(!successor.is_cancelled());
+        assert!(
+            table
+                .lease(address)
+                .is_some_and(|lease| lease.same_connection(&successor))
+        );
+    }
     use crate::test_support::QueuedMessages as _;
 
-    fn addr(port: u16) -> PeerEndpoint {
-        PeerEndpoint::Ip(SocketAddr::from(([127, 0, 0, 1], port)))
+    fn addr(port: u16) -> PeerRemote {
+        PeerRemote::from(([127, 0, 0, 1], port))
     }
 
     fn lease() -> PeerLease {
@@ -1377,7 +1507,7 @@ mod tests {
         PeerLease::new(tx)
     }
 
-    fn info(addr: PeerEndpoint, start_height: i32) -> PeerInfo {
+    fn info(addr: PeerRemote, start_height: i32) -> PeerInfo {
         info_with_counters(
             addr,
             start_height,
@@ -1386,13 +1516,18 @@ mod tests {
     }
 
     fn info_with_counters(
-        addr: PeerEndpoint,
+        addr: PeerRemote,
         start_height: i32,
         counters: std::sync::Arc<crate::counters::PeerCounters>,
     ) -> PeerInfo {
+        let endpoint = addr.endpoint();
         PeerInfo {
-            endpoint: Some(addr),
-            network: addr.net(),
+            addr,
+            endpoint,
+            network: endpoint.map_or(
+                bitcoin_rs_primitives::NetworkLabel::Onion,
+                |e| e.net(),
+            ),
             version: 70016,
             wtxid_relay: false,
             relay_transactions: true,
@@ -1404,10 +1539,11 @@ mod tests {
             best_known_height: start_height,
             conn_time: 0,
             inbound: false,
-            addr_bind: crate::TransportRemote::new(match addr.as_ip() {
-                Some(ip) => ip,
-                None => panic!("ip test peer"),
-            }),
+            addr_bind: crate::TransportRemote::new(
+                addr.endpoint()
+                    .and_then(crate::PeerEndpoint::socket_addr)
+                    .unwrap_or_else(|| panic!("expected IP fixture")),
+            ),
             time_offset: 0,
             counters,
             transport: crate::TransportProtocol::V1,
@@ -1648,7 +1784,7 @@ mod tests {
                 }
                 assert!(!activity.is_active());
                 assert_eq!(first.is_cancelled(), !disable_first);
-                assert!(!table.is_current(first.source(Some(addr(1)))));
+                assert!(!table.is_current(first.source(addr(1)))));
                 assert_eq!(table.sessions().len(), usize::from(!disable_first));
                 table.set_network_active(&flag, true);
                 assert_eq!(
@@ -1663,8 +1799,8 @@ mod tests {
                     table.try_register_outbound(addr(1), fresh.clone(), &activity)
                 };
                 assert!(registered.is_some());
-                assert!(table.is_current(fresh.source(Some(addr(1)))));
-                assert!(!table.is_current(first.source(Some(addr(1)))));
+                assert!(table.is_current(fresh.source(addr(1)))));
+                assert!(!table.is_current(first.source(addr(1)))));
             }
         }
     }
@@ -1692,7 +1828,7 @@ mod tests {
                     registered.is_none(),
                     "activity precedes same-identity and capacity branches"
                 );
-                assert!(table.is_current(current.source(Some(addr(1)))));
+                assert!(table.is_current(current.source(addr(1)))));
                 assert!(!current.is_cancelled());
                 assert!(!replacement.is_cancelled());
                 assert_eq!(table.sessions().len(), 1);
@@ -1817,26 +1953,27 @@ mod tests {
         );
     }
 
-    fn flooder(port: u16) -> PeerEndpoint {
-        PeerEndpoint::Ip(SocketAddr::from(([1, 2, 3, 4], port)))
+    fn flooder(port: u16) -> PeerRemote {
+        PeerRemote::from(([1, 2, 3, 4], port))
     }
 
-    fn newcomer() -> PeerEndpoint {
-        PeerEndpoint::Ip(SocketAddr::from(([5, 6, 7, 8], 8333)))
+    fn newcomer() -> PeerRemote {
+        PeerRemote::from(([5, 6, 7, 8], 8333))
     }
 
-    fn netgroup(addr: PeerEndpoint) -> Vec<u8> {
-        let Some(ip) = addr.as_ip() else {
-            panic!("ip test peer");
-        };
-        crate::netgroup::NetGroups::default().group(ip.ip())
+    fn netgroup(addr: PeerRemote) -> Vec<u8> {
+        crate::netgroup::NetGroups::default().group(
+            addr.endpoint()
+                .unwrap_or_else(|| panic!("known destination"))
+                .address(),
+        )
     }
 
     /// Offers an inbound `lease` from `addr` to a table capped at
     /// `max_inbound`.
     fn offer(
         table: &PeerTable,
-        addr: PeerEndpoint,
+        addr: PeerRemote,
         lease: PeerLease,
         max_inbound: usize,
     ) -> Option<PeerLease> {
@@ -1921,9 +2058,9 @@ mod tests {
     fn useful_transactions_and_blocks_protect_inbound_connections() {
         let table = PeerTable::new();
         let flooded = flood(&table, 13, false);
-        assert!(!table.note_useful_transaction(inbound_lease().source(Some(flooder(12)))));
-        assert!(table.note_useful_transaction(flooded[11].source(Some(flooder(12)))));
-        assert!(table.note_useful_block(flooded[12].source(Some(flooder(13)))));
+        assert!(!table.note_useful_transaction(inbound_lease().source(flooder(12)))));
+        assert!(table.note_useful_transaction(flooded[11].source(flooder(12)))));
+        assert!(table.note_useful_block(flooded[12].source(flooder(13)))));
         assert!(offer(&table, newcomer(), inbound_lease(), 13).is_some());
         // Without the two notes the newest connection (index 12) would go.
         assert_eq!(cancelled(&flooded), [10]);
@@ -1961,10 +2098,10 @@ mod tests {
         table.register(addr(1), stale.clone());
         table.register(addr(1), current.clone());
         assert!(!table.remove_current(addr(1), &stale));
-        assert!(!table.disconnect_source(stale.source(Some(addr(1)))));
+        assert!(!table.disconnect_source(stale.source(addr(1)))));
         assert!(table.is_connected(addr(1)));
         assert!(!current.is_cancelled());
-        assert!(table.disconnect_source(current.source(Some(addr(1)))));
+        assert!(table.disconnect_source(current.source(addr(1)))));
         assert!(current.is_cancelled());
         assert!(table.is_empty());
     }
@@ -1997,7 +2134,7 @@ mod tests {
 
     /// Registers `lease` at `endpoint` and publishes its handshake metadata,
     /// so the session is one `getpeerinfo` lists.
-    fn register_ready(table: &PeerTable, endpoint: PeerEndpoint, lease: &PeerLease) {
+    fn register_ready(table: &PeerTable, endpoint: PeerRemote, lease: &PeerLease) {
         table.register(endpoint, lease.clone());
         assert!(table.publish_info(endpoint, lease, info(endpoint, 0)));
     }
@@ -2120,12 +2257,14 @@ mod tests {
         let anon2 = inbound_lease();
         assert!(!table.register_unidentified(anon1.clone()));
         assert!(!table.register_unidentified(anon2.clone()));
-        let anonymous = PeerInfo {
+        let anonymous_for = |lease: &PeerLease| PeerInfo {
+            addr: PeerRemote::AnonymousTor(lease.connection_id()),
             endpoint: None,
+            network: bitcoin_rs_primitives::NetworkLabel::Onion,
             ..info(addr(9), 0)
         };
-        assert!(table.publish_info_unidentified(&anon1, anonymous.clone()));
-        assert!(table.publish_info_unidentified(&anon2, anonymous));
+        assert!(table.publish_info_unidentified(&anon1, anonymous_for(&anon1)));
+        assert!(table.publish_info_unidentified(&anon2, anonymous_for(&anon2)));
 
         assert!(table.disconnect_ready_node_id(anon1.node_id()));
         assert!(anon1.is_cancelled());
@@ -2177,18 +2316,22 @@ mod tests {
         let ports: Vec<u16> = table
             .infos()
             .iter()
-            .map(|info| match info.endpoint.as_ref() {
-                Some(ep) => ep.port(),
-                None => panic!("endpoint"),
+            .map(|info| {
+                info.addr
+                    .endpoint()
+                    .unwrap_or_else(|| panic!("known destination"))
+                    .port()
             })
             .collect();
         assert_eq!(ports, vec![14, 13, 12, 11, 10]);
         let session_ports: Vec<u16> = table
             .sessions()
             .iter()
-            .map(|s| match s.endpoint.as_ref() {
-                Some(ep) => ep.port(),
-                None => panic!("endpoint"),
+            .map(|s| {
+                s.addr
+                    .endpoint()
+                    .unwrap_or_else(|| panic!("known destination"))
+                    .port()
             })
             .collect();
         assert_eq!(session_ports, ports);
@@ -2202,9 +2345,9 @@ mod tests {
         let stale = PeerLease::new(stale_tx);
         let current = PeerLease::new(current_tx);
         table.register(addr(1), stale.clone());
-        let stale_source = stale.source(Some(addr(1)));
+        let stale_source = stale.source(addr(1));
         table.register(addr(1), current.clone());
-        let current_source = current.source(Some(addr(1)));
+        let current_source = current.source(addr(1));
 
         let mut called = false;
         assert!(!table.with_current(stale_source, || called = true));
@@ -2240,10 +2383,13 @@ mod tests {
         let b = lease();
         table.register(addr(1), a.clone());
         table.register(addr(2), b.clone());
-        let removed = table.disconnect_matching(|endpoint, _| {
-            endpoint.is_some_and(|endpoint| endpoint.port() == 2)
+        let removed = table.disconnect_matching(|addr, _| {
+            addr.endpoint()
+                .unwrap_or_else(|| panic!("known destination"))
+                .port()
+                == 2
         });
-        assert_eq!(removed, vec![b.connection_id()]);
+        assert_eq!(removed, vec![addr(2)]);
         assert!(b.is_cancelled());
         assert!(!a.is_cancelled());
         assert_eq!(table.len(), 1);
@@ -2256,14 +2402,14 @@ mod tests {
         let (stale_tx, _stale_rx) = crossbeam_channel::unbounded();
         let stale = PeerLease::new(stale_tx);
         table.register(addr(1), stale.clone());
-        let stale_source = stale.source(Some(addr(1)));
+        let stale_source = stale.source(addr(1));
 
         // Same-address replacement: the stale connection is cancelled and
         // the new connection takes the slot.
         let (current_tx, _current_rx) = crossbeam_channel::unbounded();
         let current = PeerLease::new(current_tx);
         table.register(addr(1), current.clone());
-        let current_source = current.source(Some(addr(1)));
+        let current_source = current.source(addr(1));
         assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
 
         assert!(!table.note_announced_height(stale_source, 42));
@@ -2278,7 +2424,7 @@ mod tests {
         let table = PeerTable::new();
         let current = lease();
         table.register(addr(1), current.clone());
-        let source = current.source(Some(addr(1)));
+        let source = current.source(addr(1));
         assert!(table.publish_info(addr(1), &current, info(addr(1), 100)));
 
         assert!(table.note_headers_horizon(source, 5));
@@ -2302,7 +2448,7 @@ mod tests {
         let table = PeerTable::new();
         let current = lease();
         table.register(addr(1), current.clone());
-        let source = current.source(Some(addr(1)));
+        let source = current.source(addr(1));
         assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
 
         assert!(!table.note_announced_height(source, 10));
@@ -2323,14 +2469,14 @@ mod tests {
         );
 
         let other = lease();
-        let other_source = other.source(Some(addr(2)));
+        let other_source = other.source(addr(2));
         assert!(!table.note_announced_height(other_source, 99));
 
         table.register(addr(3), lease());
         let Some(unpublished) = table.lease(addr(3)) else {
             return;
         };
-        let unpublished_source = unpublished.source(Some(addr(3)));
+        let unpublished_source = unpublished.source(addr(3));
         assert!(!table.note_announced_height(unpublished_source, 50));
     }
 
@@ -2340,14 +2486,14 @@ mod tests {
         let (stale_tx, _stale_rx) = crossbeam_channel::unbounded();
         let stale = PeerLease::new(stale_tx);
         table.register(addr(1), stale.clone());
-        let stale_source = stale.source(Some(addr(1)));
+        let stale_source = stale.source(addr(1));
 
         // Same-address replacement: the stale connection is cancelled and
         // the new connection takes the slot.
         let (current_tx, _current_rx) = crossbeam_channel::unbounded();
         let current = PeerLease::new(current_tx);
         table.register(addr(1), current.clone());
-        let current_source = current.source(Some(addr(1)));
+        let current_source = current.source(addr(1));
         assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
 
         assert!(!table.note_compact_relay(stale_source));
@@ -2367,7 +2513,7 @@ mod tests {
         let current = lease();
         table.register(addr(1), current.clone());
         assert!(table.publish_info(addr(1), &current, info(addr(1), 10)));
-        let source = current.source(Some(addr(1)));
+        let source = current.source(addr(1));
         let mut negotiation = CompactBlockNegotiation::default();
 
         negotiation.record_remote_preference(&bitcoin::p2p::message_compact_blocks::SendCmpct {
@@ -2454,10 +2600,13 @@ mod tests {
             info_with_counters(addr(2), 3, counters_third.clone()),
         );
         assert!(counted(&counters_third).write_all(&[0_u8; 7]).is_ok());
-        let removed = table.disconnect_matching(|endpoint, _| {
-            endpoint.is_some_and(|endpoint| endpoint.port() == 2)
+        let removed = table.disconnect_matching(|addr, _| {
+            addr.endpoint()
+                .unwrap_or_else(|| panic!("known destination"))
+                .port()
+                == 2
         });
-        assert_eq!(removed.len(), 1);
+        assert_eq!(removed, vec![addr(2)]);
         assert_eq!(table.traffic_totals(), (0, 42));
 
         drop(stream_second);

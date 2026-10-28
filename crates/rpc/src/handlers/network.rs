@@ -101,8 +101,9 @@ fn optional_u64(params: &Value, index: usize, default: u64) -> Result<u64, RpcEr
 ///
 /// Reachability is *outbound* reachability: Core reports `reachable` for a
 /// network we can dial, and `limited` when we cannot. For onion that means the
-/// SOCKS route an onion dial goes through — `--onion`, or `--proxy` as its
-/// documented fallback (`DialRoutes::onion`) — and nothing else.
+/// effective SOCKS route an onion dial goes through — `--onion-proxy` wins,
+/// then `--onion`, then `--proxy` as its documented fallback — and nothing
+/// else.
 ///
 /// A Tor control connection is deliberately not enough. `tor_control` only
 /// publishes an inbound onion service and retires stale inbound streams; it
@@ -115,14 +116,12 @@ fn optional_u64(params: &Value, index: usize, default: u64) -> Result<u64, RpcEr
 fn configured_networks(overlay: &bitcoin_rs_p2p::OverlayConfig) -> Vec<GetNetworkInfoNetwork> {
     let onlynet = &overlay.onlynet;
     let allowed =
-        |label: bitcoin_rs_primitives::NetworkLabel| onlynet.is_empty() || onlynet.contains(&label);
-    let onion_proxy = overlay.onion.or(overlay.proxy);
-    let ipv4_reachable = allowed(bitcoin_rs_primitives::NetworkLabel::Ipv4);
-    let ipv6_reachable = allowed(bitcoin_rs_primitives::NetworkLabel::Ipv6);
-    let onion_reachable =
-        allowed(bitcoin_rs_primitives::NetworkLabel::Onion) && onion_proxy.is_some();
-    let i2p_reachable =
-        allowed(bitcoin_rs_primitives::NetworkLabel::I2p) && overlay.i2p_sam.is_some();
+        |network: bitcoin_rs_p2p::PeerNetwork| onlynet.is_empty() || onlynet.contains(&network);
+    let onion_proxy = overlay.onion_route();
+    let ipv4_reachable = allowed(bitcoin_rs_p2p::PeerNetwork::Ipv4);
+    let ipv6_reachable = allowed(bitcoin_rs_p2p::PeerNetwork::Ipv6);
+    let onion_reachable = allowed(bitcoin_rs_p2p::PeerNetwork::Onion) && onion_proxy.is_some();
+    let i2p_reachable = allowed(bitcoin_rs_p2p::PeerNetwork::I2p) && overlay.i2p_sam.is_some();
     [
         (
             "ipv4",
@@ -175,6 +174,61 @@ fn configured_networks(overlay: &bitcoin_rs_p2p::OverlayConfig) -> Vec<GetNetwor
     .collect()
 }
 
+/// Whether the P2P service carries an explicit overlay policy: a restricted
+/// `onlynet` or a set proxy route. A fresh/default service reports every
+/// network allowed with no proxy, and the RPC-layer overlay snapshot stays
+/// authoritative for those.
+fn p2p_overlay_is_explicit(states: &[bitcoin_rs_p2p::OverlayNetworkState]) -> bool {
+    states
+        .iter()
+        .any(|state| !state.allowed || state.proxy.is_some())
+}
+
+/// Reachability from live P2P state: a network counts as reachable only when
+/// the service reports it allowed, active, and operational.
+fn operational_networks(
+    ctx: &Arc<Context>,
+    network_active: bool,
+    states: &[bitcoin_rs_p2p::OverlayNetworkState],
+) -> Vec<GetNetworkInfoNetwork> {
+    states
+        .iter()
+        .map(|state| GetNetworkInfoNetwork {
+            name: state.network.name().to_owned(),
+            limited: !state.allowed,
+            reachable: state.allowed
+                && network_active
+                && match state.network {
+                    bitcoin_rs_p2p::PeerNetwork::Ipv4 | bitcoin_rs_p2p::PeerNetwork::Ipv6 => {
+                        state.proxy.is_none() || state.operational
+                    }
+                    _ => state.operational,
+                },
+            proxy: state
+                .proxy
+                .map_or_else(String::new, |socket| socket.to_string()),
+            proxy_randomize_credentials: state.proxy.is_some()
+                && state.network != bitcoin_rs_p2p::PeerNetwork::I2p
+                && ctx.network.p2p.proxy_randomize_credentials(),
+        })
+        .collect()
+}
+
+/// Published service endpoints from live P2P state.
+fn operational_addresses(
+    states: &[bitcoin_rs_p2p::OverlayNetworkState],
+) -> Vec<corepc_types::v17::GetNetworkInfoAddress> {
+    states
+        .iter()
+        .filter_map(|state| state.local_address)
+        .map(|endpoint| corepc_types::v17::GetNetworkInfoAddress {
+            address: endpoint.address().to_string(),
+            port: endpoint.port(),
+            score: 1,
+        })
+        .collect()
+}
+
 pub(crate) fn getnetworkinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     ensure_no_params(params)?;
     let peers = ctx.network.peer_table.infos();
@@ -182,21 +236,33 @@ pub(crate) fn getnetworkinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value
     let inbound = peers.iter().filter(|p| p.inbound).count();
     let outbound = total.saturating_sub(inbound);
     let network_active = ctx.network.p2p.network_active();
-    // Reachability and proxy strings are *configured*, never probed:
-    // they state what the operator configured, exactly as Core reports
-    // its configured proxies without testing them.
-    let networks = configured_networks(&ctx.network.overlay);
-    let local_addresses = ctx
-        .network
-        .p2p
-        .overlay_addresses()
-        .into_iter()
-        .map(|endpoint| v31::GetNetworkInfoAddress {
-            address: endpoint.host().to_string(),
-            port: endpoint.port(),
-            score: 0,
-        })
-        .collect::<Vec<_>>();
+    // Two reporting sources, one explicit contract: an explicitly configured
+    // P2P overlay policy (a restricted `onlynet` or a set proxy route) is
+    // authoritative for reachability; otherwise the RPC-layer overlay
+    // snapshot reports Core's configured-means-reachable view, where proxy
+    // strings are *configured*, never probed, exactly as Core reports its
+    // configured proxies without testing them.
+    let states = ctx.network.p2p.network_states();
+    let explicit = p2p_overlay_is_explicit(&states);
+    let networks = if explicit {
+        operational_networks(&ctx, network_active, &states)
+    } else {
+        configured_networks(&ctx.network.overlay)
+    };
+    let local_addresses = if explicit {
+        operational_addresses(&states)
+    } else {
+        ctx.network
+            .p2p
+            .overlay_addresses()
+            .into_iter()
+            .map(|endpoint| v31::GetNetworkInfoAddress {
+                address: endpoint.host().to_string(),
+                port: endpoint.port(),
+                score: 0,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut local_services =
         ctx.network.local_services & !bitcoin::p2p::ServiceFlags::COMPACT_FILTERS.to_u64();
     if ctx
@@ -314,7 +380,7 @@ pub(crate) fn getpeerinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, R
             let fee_filter = sat_to_btc(
                 ctx.network
                     .peer_table
-                    .transaction_fee_filter(session.lease.source(session.endpoint)),
+                    .transaction_fee_filter(session.lease.source(session.addr)),
             );
             Some(peer_info_wire(session, peer, fee_filter))
         })
@@ -589,12 +655,38 @@ pub(crate) fn ping(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcErro
     Ok(Value::new_null())
 }
 
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "The lowercased I2P DNS suffix selects a transport, not a filesystem extension"
+)]
 pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let node = required_str(params, 0, "node is required")?;
     let command = required_str(params, 1, "command is required")?;
-    let addr = bitcoin_rs_p2p::parse_endpoint(node).ok_or(RpcError::InvalidParams(
-        "node must be a valid host:port address",
-    ))?;
+    if !matches!(command, "add" | "onetry" | "remove") {
+        return Err(RpcError::InvalidParams(
+            "command must be one of: add, remove, onetry",
+        ));
+    }
+    let addr = if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(node) {
+        endpoint
+    } else if command != "remove"
+        && node
+            .to_ascii_lowercase()
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.ends_with(".i2p"))
+    {
+        ctx.network
+            .p2p
+            .resolve_peer(node)
+            .map_err(|_| RpcError::InvalidParams("I2P name resolution failed"))?
+            .into_iter()
+            .next()
+            .ok_or(RpcError::InvalidParams("I2P name has no destination"))?
+    } else {
+        return Err(RpcError::InvalidParams(
+            "node must be a valid host:port address",
+        ));
+    };
     match command {
         "add" => {
             ctx.network
@@ -622,6 +714,9 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
 
 fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcError {
     match error {
+        bitcoin_rs_p2p::P2pControlError::NetworkDisabled => {
+            RpcError::InvalidParams("destination network disabled")
+        }
         bitcoin_rs_p2p::P2pControlError::Banned => RpcError::InvalidParams("node is banned"),
         bitcoin_rs_p2p::P2pControlError::QueueFull => {
             RpcError::Internal("p2p outbound queue full".to_owned())
@@ -800,6 +895,57 @@ mod tests {
     use sonic_rs::{JsonContainerTrait, JsonValueTrait, json};
 
     #[test]
+    fn configured_overlay_route_is_reported_without_claiming_an_operational_peer() {
+        let mut ctx = Context::new();
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::OverlayConfig {
+                    onion_proxy: Some(
+                        "127.0.0.1:9050"
+                            .parse()
+                            .unwrap_or_else(|error| panic!("proxy: {error}")),
+                    ),
+                    onlynet: vec![bitcoin_rs_p2p::PeerNetwork::Onion],
+                    ..bitcoin_rs_p2p::OverlayConfig::default()
+                }
+                .into(),
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_chain::LatchReader::fixture_never(),
+        ));
+        ctx.network.peer_table = p2p.table();
+        ctx.network.p2p = p2p;
+        let ctx = Arc::new(ctx);
+        let result =
+            getnetworkinfo(&ctx, &json!([])).unwrap_or_else(|error| panic!("RPC: {error}"));
+        let networks = result
+            .get("networks")
+            .and_then(|value| value.as_array())
+            .unwrap_or_else(|| panic!("networks"));
+        for row in networks {
+            let name = row
+                .get("name")
+                .and_then(JsonValueTrait::as_str)
+                .unwrap_or_default();
+            assert_eq!(
+                row.get("reachable").and_then(JsonValueTrait::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                row.get("limited").and_then(JsonValueTrait::as_bool),
+                Some(name != "onion")
+            );
+            if name == "onion" {
+                assert_eq!(
+                    row.get("proxy").and_then(JsonValueTrait::as_str),
+                    Some("127.0.0.1:9050")
+                );
+            }
+        }
+        assert!(addnode(&ctx, &json!(["127.0.0.1:8333", "onetry"])).is_err());
+    }
+
+    #[test]
     fn getnetworkinfo_reports_zero_connections_on_fresh_context() {
         let ctx = Arc::new(Context::new());
         let result = getnetworkinfo(&ctx, &json!(null))
@@ -894,7 +1040,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ctx = Context::new();
         ctx.network.overlay = bitcoin_rs_p2p::OverlayConfig {
-            tor_control: Some("127.0.0.1:9051".to_owned()),
+            tor_control: Some("127.0.0.1:9051".parse().expect("control socket")),
             onion_key_path: Some(std::path::PathBuf::from("/tmp/onion_v3_private_key")),
             tor_virtual_port: 8333,
             ..bitcoin_rs_p2p::OverlayConfig::default()
@@ -1232,7 +1378,10 @@ mod addnode_validation_tests {
         let persisted = bitcoin_rs_p2p::PeerEndpoint::Ip(SocketAddr::from(([127, 0, 0, 1], 8333)));
         let result = addnode(&ctx, &json!(["127.0.0.1:8333", "add"]));
         assert!(result.is_ok());
-        assert_eq!(ctx.network.p2p.added_nodes().as_slice(), &[persisted]);
+        assert_eq!(
+            ctx.network.p2p.added_nodes().as_slice(),
+            &[persisted.into()]
+        );
 
         ctx.network.p2p.set_network_active(true);
         let result = addnode(&ctx, &json!(["127.0.0.2:8333", "onetry"]));
@@ -1354,6 +1503,7 @@ mod addnode_validation_tests {
             relay_transactions: true,
             compact_block_relay: false,
             send_headers: false,
+            addr: bitcoin_rs_p2p::PeerRemote::from(addr),
             endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(addr)),
             network: bitcoin_rs_p2p::PeerEndpoint::Ip(addr).net(),
             version: 70_016,
@@ -1394,6 +1544,7 @@ mod addnode_validation_tests {
             relay_transactions: true,
             compact_block_relay: false,
             send_headers: false,
+            addr: bitcoin_rs_p2p::PeerRemote::from(addr),
             endpoint: Some(endpoint),
             network: endpoint.net(),
             version: 70_016,
@@ -2191,6 +2342,7 @@ mod peer_counter_tests {
             relay_transactions: true,
             compact_block_relay: false,
             send_headers: false,
+            addr: bitcoin_rs_p2p::PeerRemote::from(parse(addr)),
             endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(parse(addr))),
             network: bitcoin_rs_p2p::PeerEndpoint::Ip(parse(addr)).net(),
             version: 70_016,
@@ -2609,6 +2761,7 @@ mod getnodeaddresses_tests {
             relay_transactions: true,
             compact_block_relay: false,
             send_headers: false,
+            addr: bitcoin_rs_p2p::PeerRemote::from(parsed),
             endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(parsed)),
             network: bitcoin_rs_p2p::PeerEndpoint::Ip(parsed).net(),
             version: 70_016,
@@ -2636,6 +2789,37 @@ mod getnodeaddresses_tests {
             &lease,
             info,
         );
+    }
+
+    #[test]
+    fn anonymous_handles_are_visible_and_disconnectable_but_not_destinations() {
+        let ctx = Context::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = PeerLease::new_inbound(tx);
+        let remote = bitcoin_rs_p2p::PeerRemote::AnonymousTor(lease.connection_id());
+        let mut info = peer("127.0.0.1:8333", 9);
+        info.addr = remote;
+        info.inbound = true;
+        ctx.network.peer_table.register(remote, lease.clone());
+        ctx.network.peer_table.publish_info(remote, &lease, info);
+        let ctx = Arc::new(ctx);
+        let listed = getpeerinfo(&ctx, &json!([])).expect("peer info");
+        let row = &listed.as_array().expect("peers")[0];
+        let handle = remote.to_string();
+        assert_eq!(
+            row.get("addr").and_then(JsonValueTrait::as_str),
+            Some(handle.as_str())
+        );
+        assert_eq!(
+            row.get("network").and_then(JsonValueTrait::as_str),
+            Some("onion")
+        );
+        let destinations = getnodeaddresses(&ctx, &json!([0])).expect("destinations");
+        assert_eq!(destinations.as_array().expect("addresses").len(), 0);
+        assert!(addnode(&ctx, &json!([handle.as_str(), "add"])).is_err());
+        assert!(disconnectnode(&ctx, &json!([handle.as_str()])).is_ok());
+        assert!(lease.is_cancelled());
+        assert!(ctx.network.peer_table.is_empty());
     }
 
     #[test]

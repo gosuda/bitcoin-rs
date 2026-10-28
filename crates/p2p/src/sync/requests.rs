@@ -505,7 +505,7 @@ impl BlockSync {
             let Some(peer) = session.info else {
                 continue;
             };
-            let source = session.lease.source(session.endpoint);
+            let source = session.lease.source(session.addr);
             // One capability rule for every path that asks for a body: the
             // same `body_capability` the frontier's usable-peer view
             // precomputes, so the hedge and the scheduler can never disagree

@@ -202,7 +202,6 @@ pub(crate) enum AdmissionMode {
     SingleSubmit,
     PackageTest,
     PackageSubmit,
-    PackageRpcSubmit(Option<u64>),
 }
 
 #[allow(
@@ -217,18 +216,6 @@ enum ReplacementStage {
 }
 
 impl PreparedAdmission {
-    pub(crate) fn check_package_max_feerate(&mut self, maximum: Option<u64>) {
-        if self.rejection.is_none()
-            && maximum
-                .is_some_and(|max| self.fact.effective_fee_rate.is_some_and(|rate| rate > max))
-        {
-            self.reject(
-                AdmitError::Policy(crate::standardness::AcceptanceRejectReason::MaxFeeExceeded),
-                RejectScope::Transaction,
-            );
-        }
-    }
-
     fn reject(&mut self, error: AdmitError, scope: RejectScope) {
         self.replacement = ReplacementStage::Rejected;
         self.fact.allowed = Some(false);
@@ -373,14 +360,8 @@ impl PreparedAdmission {
         // The caller's cap gates the bump like scripts do — Core applies
         // `client_maxfeerate` in PreChecks, before any trim can touch the
         // floor. A capped candidate keeps its Full report but earns nothing.
-        let fee_for_max = self
-            .fact
-            .modified_fee
-            .map(|fee| u64::try_from(fee.max(0)).unwrap_or(u64::MAX))
-            .or(self.fact.base_fee)
-            .unwrap_or(0);
         if crate::standardness::exceeds_max_feerate(
-            fee_for_max,
+            self.fact.base_fee.unwrap_or(0),
             self.fact.vsize,
             request.max_feerate_sat_per_kvb,
         ) {
@@ -1158,11 +1139,7 @@ impl MempoolGateway {
             _ => LimitEnforcement::Full,
         };
         let deferred = enforcement == LimitEnforcement::Deferred;
-        let floor = if deferred
-            || matches!(
-                mode,
-                AdmissionMode::PackageSubmit | AdmissionMode::PackageRpcSubmit(_)
-            ) {
+        let floor = if deferred || mode == AdmissionMode::PackageSubmit {
             None
         } else {
             Some(pool.min_fee_sat_per_kvb(bitcoin_rs_primitives::unix_time_secs()))
@@ -1217,9 +1194,7 @@ impl MempoolGateway {
         }
         if matches!(
             mode,
-            AdmissionMode::PackageTest
-                | AdmissionMode::PackageSubmit
-                | AdmissionMode::PackageRpcSubmit(_)
+            AdmissionMode::PackageTest | AdmissionMode::PackageSubmit
         ) {
             // Package previews and native submissions forbid replacement;
             // an already resident tx retains its duplicate result here.
@@ -1604,26 +1579,6 @@ impl MempoolGateway {
             lifecycle.reject(&request.tx, scope);
             if retains_rejected_body(pool, &request.tx, error) {
                 self.retain_for_reconstruction(&request.tx);
-            }
-        }
-    }
-
-    /// Hands each individually refused member of a refused package, in package
-    /// (dependency) order, to the peer lifecycle exactly as a refused single
-    /// transaction would be. Members with no individual refusal, such as those
-    /// caught only by an aggregate fee, topology or cluster check, are not
-    /// recorded. `requests` and `prepared` are the same-length batch the
-    /// refusal was decided on, and a non-peer origin records nothing. PRE: the
-    /// caller holds the pool write lock with the stamped state revalidated.
-    pub(crate) fn record_peer_package_refusal(
-        &self,
-        pool: &Mempool,
-        requests: &[AdmissionRequest],
-        prepared: &[PreparedAdmission],
-    ) {
-        for (request, job) in requests.iter().zip(prepared) {
-            if let Some((error, scope)) = job.rejection {
-                self.record_peer_failure(pool, request, error, scope);
             }
         }
     }
@@ -3920,9 +3875,7 @@ mod tests {
         candidate.inputs.push(candidate.inputs[0].clone());
         candidate.inputs[0].witness = Witness::from_stack(vec![vec![1]]);
         let origin = AdmissionOrigin::Peer(crate::PeerToken {
-            endpoint: Some(bitcoin_rs_primitives::PeerEndpoint::Ip(
-                core::net::SocketAddr::from(([127, 0, 0, 1], 8333)),
-            )),
+            endpoint: Some(core::net::SocketAddr::from(([127, 0, 0, 1], 8333)).into()),
             connection_id: 7,
         });
         let request = admit_request(&gateway, &candidate, origin);

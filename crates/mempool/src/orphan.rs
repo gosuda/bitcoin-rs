@@ -588,9 +588,7 @@ mod tests {
     };
     fn source(id: u64) -> PeerToken {
         PeerToken {
-            endpoint: Some(bitcoin_rs_primitives::PeerEndpoint::Ip(
-                core::net::SocketAddr::from(([127, 0, 0, 1], 8333)),
-            )),
+            endpoint: Some(core::net::SocketAddr::from(([127, 0, 0, 1], 8333)).into()),
             connection_id: id,
         }
     }

@@ -641,7 +641,7 @@ impl BlockSync {
                         .is_some_and(|info| info.services & required == required)
             })
             .min_by_key(|session| session.endpoint)
-            .map(|session| session.lease.source(session.endpoint));
+            .map(|session| session.lease.source(session.addr));
         self.request_headers_from(source);
     }
 
@@ -714,7 +714,7 @@ impl BlockSync {
                             .is_some_and(|info| *height > info.best_known_height)
                     });
                     (needs_prune || credit.is_some())
-                        .then(|| (session.lease.source(session.endpoint), credit, keep))
+                        .then(|| (session.lease.source(session.addr), credit, keep))
                 })
                 .collect()
         };

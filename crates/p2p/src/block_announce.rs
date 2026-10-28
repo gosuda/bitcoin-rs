@@ -306,7 +306,7 @@ impl BlockAnnouncer {
             .sessions()
             .into_iter()
             .filter_map(|session| {
-                let source = session.lease.source(session.endpoint);
+                let source = session.lease.source(session.addr);
                 let info = session.info.as_ref()?;
                 let announcement = self.peers.announcement_state(source)?;
                 (!session.lease.is_cancelled()
@@ -450,7 +450,7 @@ impl BlockAnnouncer {
         crate::peer_table::PeerAnnouncementState,
         Option<(Hash256, u32)>,
     ) {
-        let source = session.lease.source(session.endpoint);
+        let source = session.lease.source(session.addr);
         let peer_state = self.peers.announcement_state(source).unwrap_or_default();
         let known_position = peer_state
             .last_announced_block
@@ -498,7 +498,7 @@ impl BlockAnnouncer {
             return None;
         }
         build().map(|message| PlannedAnnouncement {
-            source: session.lease.source(session.endpoint),
+            source: session.lease.source(session.addr),
             message,
             confirms_tip: true,
         })
@@ -801,7 +801,7 @@ impl BlockAnnouncer {
         let mut sent = Vec::new();
 
         for session in live_sessions {
-            let source = session.lease.source(session.endpoint);
+            let source = session.lease.source(session.addr);
             let Some(announcement_state) = self.peers.announcement_state(source) else {
                 continue;
             };
@@ -1081,6 +1081,7 @@ mod tests {
 
     fn test_peer_info(addr: crate::PeerEndpoint, send_headers: bool) -> PeerInfo {
         PeerInfo {
+            addr: crate::PeerRemote::from(addr),
             endpoint: Some(addr),
             network: addr.net(),
             version: 70016,

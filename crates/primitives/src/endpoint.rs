@@ -3,11 +3,259 @@
 //! A `PeerEndpoint` identifies the logical peer. A socket address is only
 //! the identity for direct-IP peers; Tor v3 and I2P peers are identified by
 //! their overlay keys/hashes and never by a proxy's loopback socket.
+//!
+//! Logical Bitcoin peer destinations are likewise independent of the socket
+//! carrying them: [`PeerAddress`] is the port-free identity, [`PeerNetwork`]
+//!/// and [`NetworkLabel`] classify the transport family, and the
+//! format/parse helpers round-trip every textual and BIP155 form.
 
 use core::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha3::{Digest, Sha3_256};
+
+/// Network used by a logical peer destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerNetwork {
+    /// IPv4 TCP.
+    Ipv4,
+    /// IPv6 TCP.
+    Ipv6,
+    /// Tor v3.
+    Onion,
+    /// I2P streaming.
+    I2p,
+}
+
+impl PeerNetwork {
+    /// RPC/configuration spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Onion => "onion",
+            Self::I2p => "i2p",
+        }
+    }
+}
+
+impl fmt::Display for PeerNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for PeerNetwork {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ipv4" => Ok(Self::Ipv4),
+            "ipv6" => Ok(Self::Ipv6),
+            "onion" => Ok(Self::Onion),
+            "i2p" => Ok(Self::I2p),
+            _ => Err("expected ipv4, ipv6, onion, or i2p"),
+        }
+    }
+}
+
+/// Network classification of an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkLabel {
+    /// IPv4.
+    Ipv4,
+    /// IPv6.
+    Ipv6,
+    /// Tor onion.
+    Onion,
+    /// I2P.
+    I2p,
+}
+
+impl NetworkLabel {
+    /// Core `getnetworkinfo` / `getpeerinfo` spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Onion => "onion",
+            Self::I2p => "i2p",
+        }
+    }
+}
+
+impl fmt::Display for NetworkLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NetworkLabel {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ipv4" => Ok(Self::Ipv4),
+            "ipv6" => Ok(Self::Ipv6),
+            "onion" => Ok(Self::Onion),
+            "i2p" => Ok(Self::I2p),
+            _ => Err("expected ipv4, ipv6, onion, or i2p"),
+        }
+    }
+}
+
+impl From<NetworkLabel> for PeerNetwork {
+    fn from(label: NetworkLabel) -> Self {
+        match label {
+            NetworkLabel::Ipv4 => Self::Ipv4,
+            NetworkLabel::Ipv6 => Self::Ipv6,
+            NetworkLabel::Onion => Self::Onion,
+            NetworkLabel::I2p => Self::I2p,
+        }
+    }
+}
+
+impl From<PeerNetwork> for NetworkLabel {
+    fn from(network: PeerNetwork) -> Self {
+        match network {
+            PeerNetwork::Ipv4 => Self::Ipv4,
+            PeerNetwork::Ipv6 => Self::Ipv6,
+            PeerNetwork::Onion => Self::Onion,
+            PeerNetwork::I2p => Self::I2p,
+        }
+    }
+}
+
+/// Routable Bitcoin peer address, independent of a live connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum PeerAddress {
+    /// Ordinary IP address.
+    Ip(IpAddr),
+    /// Tor v3 service public key.
+    Onion([u8; 32]),
+    /// SHA256 of an I2P public Destination.
+    I2p([u8; 32]),
+}
+
+impl PeerAddress {
+    /// Canonicalize mapped IPs without changing overlay identities.
+    #[must_use]
+    pub fn to_canonical(self) -> Self {
+        match self {
+            Self::Ip(ip) => Self::Ip(ip.to_canonical()),
+            other => other,
+        }
+    }
+    /// IP when this is an IP identity.
+    pub const fn ip(self) -> Option<IpAddr> {
+        if let Self::Ip(ip) = self {
+            Some(ip)
+        } else {
+            None
+        }
+    }
+    /// Transport network.
+    pub const fn network(self) -> PeerNetwork {
+        match self {
+            Self::Ip(IpAddr::V4(_)) => PeerNetwork::Ipv4,
+            Self::Ip(IpAddr::V6(ip)) => {
+                if ip.to_ipv4_mapped().is_some() {
+                    PeerNetwork::Ipv4
+                } else {
+                    PeerNetwork::Ipv6
+                }
+            }
+            Self::Onion(_) => PeerNetwork::Onion,
+            Self::I2p(_) => PeerNetwork::I2p,
+        }
+    }
+    /// Whether an IP identity is loopback. Overlay identities never inherit proxy exemptions.
+    pub fn is_loopback(self) -> bool {
+        self.ip().is_some_and(|ip| ip.is_loopback())
+    }
+    /// Whether an IP identity is unspecified.
+    pub fn is_unspecified(self) -> bool {
+        self.ip().is_some_and(|ip| ip.is_unspecified())
+    }
+    /// Whether an IP identity is multicast.
+    pub fn is_multicast(self) -> bool {
+        self.ip().is_some_and(|ip| ip.is_multicast())
+    }
+}
+
+impl From<IpAddr> for PeerAddress {
+    fn from(ip: IpAddr) -> Self {
+        Self::Ip(ip)
+    }
+}
+
+impl From<EndpointHost> for PeerAddress {
+    fn from(host: EndpointHost) -> Self {
+        match host {
+            EndpointHost::Ip(ip) => Self::Ip(ip),
+            EndpointHost::TorV3 { key } => Self::Onion(key),
+            EndpointHost::I2p { hash } => Self::I2p(hash),
+        }
+    }
+}
+
+impl fmt::Display for PeerAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Onion(key) => write!(f, "{}.onion", base32_encode(&onion_bytes(key))),
+            Self::I2p(hash) => write!(f, "{}.b32.i2p", base32_encode(hash)),
+        }
+    }
+}
+
+impl FromStr for PeerAddress {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Ok(ip) = value.parse::<IpAddr>() {
+            return Ok(Self::Ip(ip));
+        }
+        let text = value.to_ascii_lowercase();
+        if let Some(name) = text.strip_suffix(".onion") {
+            if name.len() != 56 {
+                return Err("only Tor v3 destinations are supported");
+            }
+            let bytes = base32_decode_fixed::<35>(name)?;
+            let mut key = [0; 32];
+            key.copy_from_slice(&bytes[..32]);
+            if bytes != onion_bytes(&key) {
+                return Err("invalid Tor v3 checksum or version");
+            }
+            return Ok(Self::Onion(key));
+        }
+        if let Some(name) = text.strip_suffix(".b32.i2p") {
+            if name.len() != 52 {
+                return Err("invalid I2P base32 destination length");
+            }
+            return Ok(Self::I2p(base32_decode_fixed(name)?));
+        }
+        Err("expected IP, Tor v3, or I2P base32 destination")
+    }
+}
+
+impl Serialize for PeerAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let address: Self = String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)?;
+        Ok(address)
+    }
+}
 
 /// Logical identity of one peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,39 +296,26 @@ pub enum EndpointHost {
     },
 }
 
-/// Network classification of an endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NetworkLabel {
-    /// IPv4.
-    Ipv4,
-    /// IPv6.
-    Ipv6,
-    /// Tor onion.
-    Onion,
-    /// I2P.
-    I2p,
-}
-
-impl NetworkLabel {
-    /// Core `getnetworkinfo` / `getpeerinfo` spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ipv4 => "ipv4",
-            Self::Ipv6 => "ipv6",
-            Self::Onion => "onion",
-            Self::I2p => "i2p",
+impl PeerEndpoint {
+    /// Construct an endpoint from its logical identity and port.
+    pub fn new(address: impl Into<PeerAddress>, port: u16) -> Self {
+        match address.into() {
+            PeerAddress::Ip(ip) => Self::Ip(SocketAddr::new(ip, port)),
+            PeerAddress::Onion(key) => Self::TorV3 { key, port },
+            PeerAddress::I2p(hash) => Self::I2p { hash, port },
         }
     }
-}
 
-impl fmt::Display for NetworkLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    /// Logical remote identity, without port.
+    #[must_use]
+    pub const fn address(self) -> PeerAddress {
+        match self {
+            Self::Ip(addr) => PeerAddress::Ip(addr.ip()),
+            Self::TorV3 { key, .. } => PeerAddress::Onion(key),
+            Self::I2p { hash, .. } => PeerAddress::I2p(hash),
+        }
     }
-}
 
-impl PeerEndpoint {
     /// BIP155 network id: 1 `IPv4`, 2 `IPv6`, 4 `TorV3`, 5 `I2P`.
     #[must_use]
     pub const fn network_id(self) -> u8 {
@@ -124,11 +359,26 @@ impl PeerEndpoint {
         }
     }
 
+    /// Transport network.
+    #[must_use]
+    pub const fn network(self) -> PeerNetwork {
+        self.address().network()
+    }
+
     /// Direct-IP socket, when this is an IP endpoint.
     #[must_use]
     pub const fn as_ip(self) -> Option<SocketAddr> {
         match self {
             Self::Ip(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Direct TCP address, only for IP destinations.
+    #[must_use]
+    pub fn socket_addr(self) -> Option<SocketAddr> {
+        match self {
+            Self::Ip(socket) => Some(socket),
             _ => None,
         }
     }
@@ -141,6 +391,32 @@ impl PeerEndpoint {
             Self::TorV3 { key, .. } => Self::TorV3 { key, port },
             Self::I2p { hash, .. } => Self::I2p { hash, port },
         }
+    }
+
+    /// Canonical IP identity with native IPv6 socket scope retained.
+    #[must_use]
+    pub fn to_canonical(self) -> Self {
+        match self {
+            Self::Ip(socket) => {
+                let canonical = socket.ip().to_canonical();
+                if canonical == socket.ip() {
+                    self
+                } else {
+                    Self::Ip(SocketAddr::new(canonical, socket.port()))
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether this is an IPv4 destination.
+    pub const fn is_ipv4(&self) -> bool {
+        matches!(self.address(), PeerAddress::Ip(IpAddr::V4(_)))
+    }
+
+    /// Whether this is an IPv6 destination.
+    pub const fn is_ipv6(&self) -> bool {
+        matches!(self.address(), PeerAddress::Ip(IpAddr::V6(_)))
     }
 
     /// Full 56-character Tor v3 onion hostname (without `.onion` suffix
@@ -191,6 +467,16 @@ impl EndpointHost {
     }
 }
 
+impl From<PeerAddress> for EndpointHost {
+    fn from(address: PeerAddress) -> Self {
+        match address {
+            PeerAddress::Ip(ip) => Self::Ip(ip),
+            PeerAddress::Onion(key) => Self::TorV3 { key },
+            PeerAddress::I2p(hash) => Self::I2p { hash },
+        }
+    }
+}
+
 impl fmt::Display for EndpointHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -201,9 +487,18 @@ impl fmt::Display for EndpointHost {
     }
 }
 
-impl From<std::net::SocketAddr> for PeerEndpoint {
-    fn from(socket: std::net::SocketAddr) -> Self {
+impl From<SocketAddr> for PeerEndpoint {
+    fn from(socket: SocketAddr) -> Self {
         Self::Ip(socket)
+    }
+}
+
+impl<T> From<(T, u16)> for PeerEndpoint
+where
+    SocketAddr: From<(T, u16)>,
+{
+    fn from(value: (T, u16)) -> Self {
+        Self::from(SocketAddr::from(value))
     }
 }
 
@@ -215,6 +510,40 @@ impl fmt::Display for PeerEndpoint {
                 write!(f, "{}:{port}", self.host())
             }
         }
+    }
+}
+
+impl FromStr for PeerEndpoint {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Ok(socket) = value.parse::<SocketAddr>() {
+            return Ok(Self::from(socket));
+        }
+        let (host, port) = value
+            .rsplit_once(':')
+            .ok_or("destination requires a port")?;
+        if host.contains(':') {
+            return Err("IPv6 endpoints require brackets");
+        }
+        Ok(Self::new(
+            host.parse::<PeerAddress>()?,
+            port.parse().map_err(|_| "invalid destination port")?,
+        ))
+    }
+}
+
+impl Serialize for PeerEndpoint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerEndpoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let endpoint: Self = String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)?;
+        Ok(endpoint)
     }
 }
 
@@ -255,6 +584,11 @@ pub fn tor_v3_key_from_payload(payload: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     Some(key)
+}
+
+/// 35-byte Tor v3 onion payload shared by display and parsing.
+fn onion_bytes(key: &[u8; 32]) -> [u8; 35] {
+    tor_v3_payload(key)
 }
 
 const B32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -315,8 +649,42 @@ pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Fixed-width base32 destination decode for parsing; rejects trailing data
+/// and non-zero padding.
+fn base32_decode_fixed<const N: usize>(text: &str) -> Result<[u8; N], &'static str> {
+    let mut output = [0; N];
+    let mut index = 0;
+    let mut bits = 0_u32;
+    let mut count = 0;
+    for ch in text.bytes() {
+        let value = match ch {
+            b'a'..=b'z' => ch - b'a',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return Err("invalid base32 destination"),
+        };
+        bits = (bits << 5) | u32::from(value);
+        count += 5;
+        if count >= 8 {
+            count -= 8;
+            *output.get_mut(index).ok_or("oversized destination")? =
+                u8::try_from((bits >> count) & 255).unwrap_or_default();
+            index += 1;
+            // Keep only the not-yet-emitted low `count` bits.
+            bits &= (1 << count) - 1;
+        }
+    }
+    if index != N || bits & ((1 << count) - 1) != 0 {
+        return Err("invalid destination length or padding");
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
-mod tests {
+#[expect(clippy::expect_used)]
+mod tests;
+
+#[cfg(test)]
+mod enum_endpoint_tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -379,5 +747,24 @@ mod tests {
         assert_eq!(base32_decode("aa").map(|v| v.len()), Some(1));
         assert_eq!(base32_decode("ab"), None);
         assert_eq!(base32_decode("ac"), None);
+    }
+
+    #[test]
+    fn enum_and_address_views_agree() {
+        let endpoint = PeerEndpoint::new(PeerAddress::Onion([5u8; 32]), 8333);
+        assert_eq!(endpoint, PeerEndpoint::TorV3 { key: [5u8; 32], port: 8333 });
+        assert_eq!(endpoint.address(), PeerAddress::Onion([5u8; 32]));
+        assert_eq!(endpoint.network(), PeerNetwork::Onion);
+        assert_eq!(endpoint.socket_addr(), None);
+        assert!(endpoint.to_string().ends_with(".onion:8333"));
+
+        let ip = PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        assert_eq!(ip.address(), PeerAddress::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(ip.network(), PeerNetwork::Ipv4);
+        assert!(ip.is_ipv4());
+        assert!(!ip.is_ipv6());
+        assert_eq!(ip.socket_addr(), Some(SocketAddr::from(([127, 0, 0, 1], 8333))));
+        assert_eq!(ip.to_canonical(), ip);
+        assert_eq!("127.0.0.1:8333".parse::<PeerEndpoint>().expect("parse"), ip);
     }
 }

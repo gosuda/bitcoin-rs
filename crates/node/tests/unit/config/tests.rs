@@ -342,7 +342,7 @@ fn generated_rpc_cookie_is_private_and_rotates() -> anyhow::Result<()> {
 fn overlay_targets_without_routes_are_rejected() -> anyhow::Result<()> {
     let onlynet_onion = UserConfig {
         p2p: P2pOverrides {
-            onlynet: Some(vec![bitcoin_rs_primitives::NetworkLabel::Onion]),
+            onlynet: Some(vec![bitcoin_rs_primitives::PeerNetwork::Onion]),
             ..P2pOverrides::default()
         },
         ..UserConfig::default()
@@ -351,7 +351,7 @@ fn overlay_targets_without_routes_are_rejected() -> anyhow::Result<()> {
 
     let onlynet_i2p = UserConfig {
         p2p: P2pOverrides {
-            onlynet: Some(vec![bitcoin_rs_primitives::NetworkLabel::I2p]),
+            onlynet: Some(vec![bitcoin_rs_primitives::PeerNetwork::I2p]),
             ..P2pOverrides::default()
         },
         ..UserConfig::default()
@@ -376,8 +376,8 @@ fn overlay_targets_without_routes_are_rejected() -> anyhow::Result<()> {
             i2psam: Some(SocketAddr::from(([127, 0, 0, 1], 7656))),
             i2pacceptincoming: Some(true),
             onlynet: Some(vec![
-                bitcoin_rs_primitives::NetworkLabel::Onion,
-                bitcoin_rs_primitives::NetworkLabel::I2p,
+                bitcoin_rs_primitives::PeerNetwork::Onion,
+                bitcoin_rs_primitives::PeerNetwork::I2p,
             ]),
             ..P2pOverrides::default()
         },

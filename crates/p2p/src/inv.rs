@@ -135,7 +135,7 @@ pub(crate) const fn is_within_inventory_bound(items: &[Inventory]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use bitcoin_rs_primitives::PeerEndpoint;
 
     use bitcoin::hashes::Hash as _;
 
