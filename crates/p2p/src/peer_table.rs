@@ -31,6 +31,16 @@ impl SessionKey {
         }
     }
 
+    /// Key for a typed remote identity. Anonymous Tor never maps to the
+    /// loopback forwarder/proxy IP; it stays `Unidentified`.
+    #[must_use]
+    fn from_remote(remote: crate::connection::PeerRemote) -> Self {
+        match remote {
+            crate::connection::PeerRemote::Endpoint(endpoint) => Self::Endpoint(endpoint),
+            crate::connection::PeerRemote::AnonymousTor(id) => Self::Unidentified(id),
+        }
+    }
+
     /// Logical endpoint, if identified.
     #[must_use]
     fn endpoint(self) -> Option<PeerEndpoint> {
@@ -2444,6 +2454,49 @@ mod tests {
             table.outbound_role_counts(),
             (2, 1),
             "two automatic full-relay and one automatic block-relay connection"
+        );
+    }
+
+    #[test]
+    fn overlay_identity_session_key_never_uses_proxy_ip() {
+        use crate::connection::PeerRemote;
+        let loopback =
+            PeerEndpoint::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], 8333)));
+        let anon_id = ConnectionId::for_test_raw(123);
+        let anon = PeerRemote::AnonymousTor(anon_id);
+        assert_eq!(
+            SessionKey::from_remote(anon),
+            SessionKey::Unidentified(anon_id),
+            "anonymous Tor must stay Unidentified, never loopback Endpoint"
+        );
+        assert_eq!(SessionKey::from_remote(anon).endpoint(), None);
+        assert_ne!(
+            SessionKey::from_remote(anon),
+            SessionKey::Endpoint(loopback),
+            "no proxy IP enters SessionKey"
+        );
+        let tor = PeerEndpoint::TorV3 {
+            key: [7u8; 32],
+            port: 8333,
+        };
+        assert_eq!(
+            SessionKey::from_remote(PeerRemote::Endpoint(tor)),
+            SessionKey::Endpoint(tor),
+            "identified Tor keeps its typed endpoint"
+        );
+        let i2p = PeerEndpoint::I2p {
+            hash: [9u8; 32],
+            port: 7656,
+        };
+        assert_eq!(
+            SessionKey::from_remote(PeerRemote::Endpoint(i2p)),
+            SessionKey::Endpoint(i2p),
+            "SAM-attested I2P keeps its typed endpoint"
+        );
+        assert_eq!(
+            SessionKey::from_remote(PeerRemote::from_endpoint(None, anon_id)),
+            SessionKey::Unidentified(anon_id),
+            "None endpoint is anonymous, never the forwarder socket"
         );
     }
 }

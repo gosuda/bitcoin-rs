@@ -1000,20 +1000,25 @@ impl AddressBook {
     }
     pub(crate) fn learn_peer(
         &self,
-        source: IpAddr,
+        source: crate::connection::PeerRemote,
         addresses: &[(PeerEndpoint, u64, u64)],
         now: u64,
     ) {
+        // Anonymous Tor inbound has no dialable address: its loopback
+        // forwarder socket is never a source. Return early so no
+        // proxy/loopback IP enters `Source` or the bucket groups.
+        let source = match source {
+            crate::connection::PeerRemote::AnonymousTor(_) => return,
+            crate::connection::PeerRemote::Endpoint(PeerEndpoint::Ip(socket)) => {
+                Source::Ip(socket.ip())
+            }
+            crate::connection::PeerRemote::Endpoint(endpoint) => {
+                Source::Overlay(endpoint.host())
+            }
+        };
         let mut manager = self.state.lock();
         for &(addr, services, seen) in addresses.iter().take(MAX_GOSSIP) {
-            manager.learn(
-                addr,
-                Some(services),
-                Source::Ip(source),
-                seen,
-                now,
-                2 * 60 * 60,
-            );
+            manager.learn(addr, Some(services), source.clone(), seen, now, 2 * 60 * 60);
         }
     }
     /// Exact endpoint exclusion includes inbound; diversity excludes only outbound

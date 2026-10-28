@@ -2711,7 +2711,10 @@ fn run_message_loop<S: std::io::Read + std::io::Write>(
                 learn_addresses(
                     shared,
                     lease,
-                    peer_addr,
+                    crate::connection::PeerRemote::from_endpoint(
+                        endpoint,
+                        lease.connection_id(),
+                    ),
                     &addresses,
                     &mut address_budget,
                     &mut last_address_refill,
@@ -2729,7 +2732,10 @@ fn run_message_loop<S: std::io::Read + std::io::Write>(
                 learn_addresses(
                     shared,
                     lease,
-                    peer_addr,
+                    crate::connection::PeerRemote::from_endpoint(
+                        endpoint,
+                        lease.connection_id(),
+                    ),
                     &addresses,
                     &mut address_budget,
                     &mut last_address_refill,
@@ -3019,7 +3025,7 @@ fn resume_parked_getdata<S>(
 fn learn_addresses(
     shared: &ConnectionShared,
     lease: &crate::PeerLease,
-    peer_addr: SocketAddr,
+    remote: crate::connection::PeerRemote,
     addresses: &[(crate::PeerEndpoint, u64, u64)],
     budget: &mut u64,
     last_refill: &mut u64,
@@ -3034,7 +3040,7 @@ fn learn_addresses(
     let count = addresses.len().min(usize::try_from(*budget).unwrap_or(0));
     *budget = budget.saturating_sub(u64::try_from(count).unwrap_or(0));
     if let Some(book) = &shared.address_book {
-        book.learn_peer(peer_addr.ip(), &addresses[..count], now);
+        book.learn_peer(remote, &addresses[..count], now);
     }
 }
 
@@ -6199,7 +6205,7 @@ mod feeler_tests {
         let book =
             crate::addrman::AddressBook::open(Some(base), shared.magic.to_bytes(), true, None);
         book.learn_peer(
-            address.ip(),
+            crate::connection::PeerRemote::Endpoint(crate::PeerEndpoint::Ip(address)),
             &[(crate::PeerEndpoint::Ip(address), 9, unix_time_secs())],
             unix_time_secs(),
         );
@@ -6370,7 +6376,7 @@ mod feeler_tests {
         );
         let book = crate::addrman::AddressBook::open(None, shared.magic.to_bytes(), true, None);
         book.learn_peer(
-            address.ip(),
+            crate::connection::PeerRemote::Endpoint(crate::PeerEndpoint::Ip(address)),
             &[(crate::PeerEndpoint::Ip(address), 1, unix_time_secs())],
             unix_time_secs(),
         );
@@ -6434,7 +6440,7 @@ mod discouragement_tests {
             if self.update_at.is_some_and(|at| self.bytes.position() >= at) {
                 self.update_at = None;
                 self.book.learn_peer(
-                    self.addr.ip(),
+                    crate::connection::PeerRemote::Endpoint(crate::PeerEndpoint::Ip(self.addr)),
                     &[(crate::PeerEndpoint::Ip(self.addr), 1024, unix_time_secs())],
                     unix_time_secs(),
                 );
@@ -6467,7 +6473,7 @@ mod discouragement_tests {
                 None,
             );
             book.learn_peer(
-                address.ip(),
+                crate::connection::PeerRemote::Endpoint(crate::PeerEndpoint::Ip(address)),
                 &[(crate::PeerEndpoint::Ip(address), 9, unix_time_secs())],
                 unix_time_secs(),
             );

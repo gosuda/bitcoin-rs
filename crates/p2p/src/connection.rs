@@ -95,6 +95,57 @@ impl PeerSource {
     }
 }
 
+/// Typed identity of the remote peer for address-book attribution.
+///
+/// `Endpoint` is the SAM-attested or directly-dialed logical peer;
+/// `AnonymousTor` is an inbound Tor circuit whose onion address is not
+/// knowable from the loopback forwarder socket and must never be
+/// attributed under the forwarder/proxy IP.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PeerRemote {
+    /// Identified logical peer (direct IP, outbound Tor, or SAM-attested I2P).
+    Endpoint(crate::PeerEndpoint),
+    /// Anonymous inbound Tor circuit, keyed only by connection.
+    AnonymousTor(ConnectionId),
+}
+
+impl PeerRemote {
+    /// Logical endpoint, if identified.
+    #[must_use]
+    pub const fn endpoint(self) -> Option<crate::PeerEndpoint> {
+        match self {
+            Self::Endpoint(endpoint) => Some(endpoint),
+            Self::AnonymousTor(_) => None,
+        }
+    }
+
+    /// Mint from an optional logical endpoint and its connection.
+    /// `None` (unidentified Tor inbound) becomes `AnonymousTor` and never
+    /// carries the loopback forwarder/proxy socket as identity.
+    #[must_use]
+    pub const fn from_endpoint(
+        endpoint: Option<crate::PeerEndpoint>,
+        connection_id: ConnectionId,
+    ) -> Self {
+        match endpoint {
+            Some(endpoint) => Self::Endpoint(endpoint),
+            None => Self::AnonymousTor(connection_id),
+        }
+    }
+
+    /// Mint from a `PeerSource` token.
+    #[must_use]
+    pub fn from_source(source: PeerSource) -> Self {
+        Self::from_endpoint(source.endpoint(), source.connection_id())
+    }
+}
+
+impl From<PeerSource> for PeerRemote {
+    fn from(source: PeerSource) -> Self {
+        Self::from_source(source)
+    }
+}
+
 impl From<PeerSource> for bitcoin_rs_mempool::PeerToken {
     fn from(source: PeerSource) -> Self {
         Self {

@@ -3218,7 +3218,7 @@ mod tests {
             let addr = SocketAddr::from(([8, n, 1, 1], 8333)).into();
             book.learn_dns("seed", &[addr], 10_000);
             book.learn_peer(
-                addr.as_ip().expect("ip test peer").ip(),
+                crate::connection::PeerRemote::Endpoint(addr),
                 &[(addr, 9, 10_000)],
                 10_000,
             );
@@ -3516,7 +3516,7 @@ mod tests {
             let addr = SocketAddr::from(([8, n, 1, 1], 8333)).into();
             maintenance.address_book.learn_dns("seed", &[addr], now);
             maintenance.address_book.learn_peer(
-                addr.as_ip().expect("ip test peer").ip(),
+                crate::connection::PeerRemote::Endpoint(addr),
                 &[(addr, 9, now)],
                 now,
             );
