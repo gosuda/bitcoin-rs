@@ -1898,21 +1898,26 @@ fn render_response_head(head: &ResponseHead<'_>) -> String {
         methods,
         headers,
         expose,
-        allow_origin: Some(allow_origin),
+        allow_origin,
     } = &head.cors_policy
     {
-        header.push_str("Access-Control-Allow-Origin: ");
-        header.push_str(allow_origin);
-        header.push_str("\r\n");
-        for (name, values) in [
-            ("Access-Control-Allow-Methods", *methods),
-            ("Access-Control-Allow-Headers", *headers),
-            ("Access-Control-Expose-Headers", *expose),
-        ] {
-            header.push_str(name);
-            header.push_str(": ");
-            header.push_str(&values.join(", "));
+        if let Some(allow_origin) = allow_origin {
+            header.push_str("Access-Control-Allow-Origin: ");
+            header.push_str(allow_origin);
             header.push_str("\r\n");
+            for (name, values) in [
+                ("Access-Control-Allow-Methods", *methods),
+                ("Access-Control-Allow-Headers", *headers),
+                ("Access-Control-Expose-Headers", *expose),
+            ] {
+                header.push_str(name);
+                header.push_str(": ");
+                header.push_str(&values.join(", "));
+                header.push_str("\r\n");
+            }
+        }
+        if allow_origin.as_deref() != Some("*") {
+            header.push_str("Vary: Origin\r\n");
         }
     }
     if head.status != 204 {
@@ -2472,6 +2477,7 @@ mod tests {
                 response.contains("Access-Control-Allow-Origin: *"),
                 "{response}"
             );
+            assert!(!response.contains("Vary: Origin"), "{response}");
             let policy = PublicPolicy {
                 allowed_origins: vec!["https://app.example".to_owned()],
                 ..PublicPolicy::default()
@@ -2485,6 +2491,7 @@ mod tests {
                 echoed.contains("Access-Control-Allow-Origin: https://app.example"),
                 "{echoed}"
             );
+            assert!(echoed.contains("Vary: Origin"), "{echoed}");
             let withheld = guarded.request(
                 b"OPTIONS /api/tx HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
             )?;
@@ -2492,6 +2499,7 @@ mod tests {
                 !withheld.contains("Access-Control-Allow-Origin:"),
                 "{withheld}"
             );
+            assert!(withheld.contains("Vary: Origin"), "{withheld}");
             Ok(())
         }
     }
