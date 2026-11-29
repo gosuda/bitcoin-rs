@@ -136,9 +136,10 @@ impl PublicPolicy {
         if origin.is_empty() {
             return None;
         }
+        let lowered = origin.to_ascii_lowercase();
         self.allowed_origins
             .iter()
-            .any(|allowed| allowed.trim() == origin)
+            .any(|allowed| allowed.trim().to_ascii_lowercase() == lowered)
             .then(|| origin.to_owned())
     }
 }
@@ -2536,6 +2537,32 @@ mod tests {
                 "{withheld}"
             );
             assert!(withheld.contains("Vary: Origin"), "{withheld}");
+            Ok(())
+        }
+        // API-08
+        #[test]
+        fn public_origin_allowlist_matches_case_insensitively() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let policy = PublicPolicy {
+                allowed_origins: vec!["https://App.Example".to_owned()],
+                ..PublicPolicy::default()
+            };
+            let guarded =
+                RunningServer::start_with_policy(&context, RpcSurface::Public, 8, policy)?;
+            let echoed = guarded.request(
+                b"OPTIONS /api/tx HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(
+                echoed.contains("Access-Control-Allow-Origin: https://app.example"),
+                "{echoed}"
+            );
+            let withheld = guarded.request(
+                b"OPTIONS /api/tx HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(
+                !withheld.contains("Access-Control-Allow-Origin:"),
+                "{withheld}"
+            );
             Ok(())
         }
 
