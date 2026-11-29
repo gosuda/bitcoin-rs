@@ -14229,7 +14229,7 @@ mod tests {
             );
             assert!(
                 merged.pending_tips.is_empty(),
-                "the merge commits every drained tip"
+                "the merge drains every pending tip"
             );
             Ok(())
         }
