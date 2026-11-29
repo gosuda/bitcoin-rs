@@ -282,74 +282,42 @@ mod tests {
     // P2P-08
     #[test]
     fn network_ratio_matches_core_v31_1_vectors() {
-        struct Case {
-            count: u16,
-            local: &'static [u16],
-            i2p: &'static [u16],
-            onion: &'static [u16],
-            expected: &'static [u16],
-        }
-
+        use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+        let data: sonic_rs::Value = sonic_rs::from_str(include_str!(
+            "../../../testdata/wire/data/core-eviction-v31.1.json"
+        ))
+        .unwrap_or_else(|_| panic!("Core eviction vectors load"));
         let base = Instant::now();
-        let cases = [
-            Case {
-                count: 4,
-                local: &[2],
-                i2p: &[3],
-                onion: &[1],
-                expected: &[1, 2],
-            },
-            Case {
-                count: 7,
-                local: &[4],
-                i2p: &[6],
-                onion: &[5],
-                expected: &[2, 3, 4, 5],
-            },
-            Case {
-                count: 8,
-                local: &[6],
-                i2p: &[5],
-                onion: &[4],
-                expected: &[2, 3, 4, 7],
-            },
-            Case {
-                count: 16,
-                local: &[6, 12, 13, 14, 15],
-                i2p: &[7, 11],
-                onion: &[9, 10],
-                expected: &[4, 5, 8, 10, 12, 13, 14, 15],
-            },
-            Case {
-                count: 24,
-                local: &[12],
-                i2p: &[15, 16, 17, 18, 19, 20, 21, 22],
-                onion: &[23],
-                expected: &[6, 7, 8, 9, 10, 11, 13, 14, 19, 20, 21, 22],
-            },
-            Case {
-                count: 24,
-                local: &[15],
-                i2p: &[12, 14, 17],
-                onion: &[18, 19, 20, 21, 22, 23],
-                expected: &[6, 7, 8, 9, 10, 11, 13, 16, 20, 21, 22, 23],
-            },
-            Case {
-                count: 24,
-                local: &[13],
-                i2p: &[17, 18, 19, 20, 21, 22, 23],
-                onion: &[12, 14, 15, 16],
-                expected: &[6, 7, 8, 9, 10, 11, 16, 19, 20, 21, 22, 23],
-            },
-        ];
-        for Case {
-            count,
-            local,
-            i2p,
-            onion,
-            expected,
-        } in cases
+        for case in data["cases"]
+            .as_array()
+            .unwrap_or_else(|| panic!("eviction vector cases"))
         {
+            let ports = |key: &str| {
+                case[key]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("eviction vector ports"))
+                    .iter()
+                    .map(|port| {
+                        u16::try_from(
+                            port.as_u64()
+                                .unwrap_or_else(|| panic!("eviction vector port")),
+                        )
+                        .unwrap_or_else(|_| panic!("eviction vector port fits"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let count = u16::try_from(
+                case["count"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("eviction vector count")),
+            )
+            .unwrap_or_else(|_| panic!("eviction vector count fits"));
+            let (local, i2p, onion, expected) = (
+                ports("local"),
+                ports("i2p"),
+                ports("onion"),
+                ports("expected"),
+            );
             for anonymous in [false, true] {
                 for reverse in [false, true] {
                     let mut candidates: Vec<_> = (0..count)
