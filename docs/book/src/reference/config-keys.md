@@ -86,6 +86,8 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `rpc_password` | `BITCOIN_RS_RPC_PASSWORD` | `rpcpassword` | unset |
 | `rpc_cookie` | `BITCOIN_RS_RPC_COOKIE` | `rpccookiefile` | unset |
 
+`public_allowed_hosts` and `public_allowed_origins` take TOML arrays of strings; CLI and environment values take comma-separated lists. A blank environment value is an error; unset the variable to keep the file value.
+
 ### Indexes
 
 | TOML key | Environment | `bitcoin.conf` | Default |
