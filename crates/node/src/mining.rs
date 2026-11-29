@@ -550,19 +550,35 @@ impl MiningControl for MiningCoordinator {
         &self,
         payload: BlockImage,
     ) -> Result<BlockValidationResult, MiningControlError> {
+        let block_hash: Hash256 = payload.block_hash().into();
         {
             let _transition = match self.chainstate.lock_transition() {
                 Ok(lock) => lock,
                 Err(error) => return map_apply_error(error),
             };
             if matches!(
-                self.known_block_result(payload.block_hash().into()),
+                self.known_block_result(block_hash),
                 Some(BlockValidationResult::Duplicate)
             ) {
                 return Ok(BlockValidationResult::Duplicate);
             }
         }
-        let payload = self.account_image(payload)?;
+        let payload = match self.account_image(payload) {
+            Ok(accounted) => accounted,
+            Err(refusal) => {
+                let _transition = match self.chainstate.lock_transition() {
+                    Ok(lock) => lock,
+                    Err(error) => return map_apply_error(error),
+                };
+                if matches!(
+                    self.known_block_result(block_hash),
+                    Some(BlockValidationResult::Duplicate)
+                ) {
+                    return Ok(BlockValidationResult::Duplicate);
+                }
+                return Err(refusal);
+            }
+        };
         let segwit_active = {
             let tree = self.block_tree.read();
             tree.lookup(payload.image.header().prev_blockhash.into())
