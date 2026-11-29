@@ -584,6 +584,7 @@ impl BlockSync {
                     let pending = self
                         .peer_table
                         .take_pending_tips(session.lease.source(session.endpoint));
+                    let drained = !pending.is_empty();
                     let mut candidates = session.demonstrated_tips;
                     candidates.extend(pending);
                     let mut argmax: Option<(u32, Hash256)> = None;
@@ -608,8 +609,10 @@ impl BlockSync {
                     let mut branch_kept: Vec<NodeId> = Vec::new();
                     let mut keep = Vec::with_capacity(unresolved.len() + 1);
                     let mut best_shared = argmax.map_or(0, |(height, _)| height);
+                    let unresolved_cap = MAX_UNRESOLVED_DEMONSTRATED_TIPS
+                        .saturating_sub(usize::from(argmax.is_some()));
                     for (node_id, height, hash) in unresolved {
-                        if keep.len() >= MAX_UNRESOLVED_DEMONSTRATED_TIPS {
+                        if keep.len() >= unresolved_cap {
                             break;
                         }
                         if branch_kept.iter().any(|&kept_id| {
@@ -631,7 +634,7 @@ impl BlockSync {
                             .info
                             .is_some_and(|info| *height > info.best_known_height)
                     });
-                    (needs_prune || credit.is_some())
+                    (needs_prune || credit.is_some() || drained)
                         .then(|| (session.lease.source(session.endpoint), credit, keep))
                 })
                 .collect()

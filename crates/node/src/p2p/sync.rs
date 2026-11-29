@@ -14177,6 +14177,65 @@ mod tests {
 
         // P2P-03
         #[test]
+        fn active_tip_survives_pending_merge_at_capacity() -> TestResult {
+            let (tree, blocks) = mined_chain(10, 0)?;
+            let SyncHarness {
+                sync,
+                peers,
+                inbound_headers_tx,
+                ..
+            } = SyncHarness::new(tree);
+
+            let peer = test_addr(9710, 0)?;
+            let _rx = connect_peer(&peers, synthetic_peer(peer, 0));
+            let source = current_source(&peers, peer);
+
+            let active_hash = Hash256::from(blocks[9].block_hash());
+            peers.note_announced_tip(source, active_hash, Some(10));
+
+            let mut branch_tips = Vec::new();
+            for (index, parent) in blocks.iter().enumerate().skip(1).take(8) {
+                let height = u32::try_from(index + 2)?;
+                let tip = regtest_fixture::mined_regtest_header(parent.block_hash(), height)
+                    .or_fail("regtest fixture header");
+                branch_tips.push(tip);
+                inbound_headers_tx.send(InboundHeaders {
+                    headers: vec![tip],
+                    source: Some(source),
+                    wire_response: true,
+                })?;
+            }
+            sync.drain_inbound_headers();
+
+            let merged = peers
+                .sessions()
+                .into_iter()
+                .find(|session| session.endpoint == peer.endpoint())
+                .ok_or("peer session missing")?;
+            assert!(
+                merged.demonstrated_tips.contains(&active_hash),
+                "the active tip survives the pending merge"
+            );
+            assert!(
+                merged
+                    .demonstrated_tips
+                    .contains(&Hash256::from(branch_tips[7].compute_hash())),
+                "the deepest pending tip is committed, not dropped"
+            );
+            assert_eq!(
+                merged.demonstrated_tips.len(),
+                8,
+                "the merged set respects the per-session cap"
+            );
+            assert!(
+                merged.pending_tips.is_empty(),
+                "the merge commits every drained tip"
+            );
+            Ok(())
+        }
+
+        // P2P-03
+        #[test]
         fn delivered_tip_evidence_is_compacted_to_the_max_resolving_tip() -> TestResult {
             let mut tree = BlockTree::new();
             let genesis = genesis_header();
