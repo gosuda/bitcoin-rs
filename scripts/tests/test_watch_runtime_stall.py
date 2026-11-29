@@ -184,7 +184,7 @@ class RuntimeStallTests(unittest.TestCase):
         executable.write_text(f"#!{sys.executable}\nprint({text!r})\nraise SystemExit(0)\n")
         executable.chmod(0o755)
         task_dir = Path(f"/proc/{identity.pid}/task")
-        fake_tasks = [Path(f"{task_dir}/{index}") for index in range(300)]
+        fake_tasks = [Path(f"{task_dir}/{index}") for index in range(1_000_000, 1_000_300)]
         pulls: list[Path] = []
         real_iterdir = Path.iterdir
 
