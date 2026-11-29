@@ -91,12 +91,21 @@ impl PublicPolicy {
         let value = value.trim();
         let value = match value.strip_prefix('[') {
             Some(rest) => match rest.split_once(']') {
-                Some((inside, _)) => inside,
-                None => value,
+                Some((inside, after))
+                    if after.is_empty()
+                        || after.strip_prefix(':').is_some_and(|port| {
+                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        }) =>
+                {
+                    inside
+                }
+                _ => value,
             },
             None => match value.rsplit_once(':') {
                 Some((host, port))
-                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                    if value.matches(':').count() == 1
+                        && !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit()) =>
                 {
                     host
                 }
@@ -2462,6 +2471,41 @@ mod tests {
                 b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
             )?;
             assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+            Ok(())
+        }
+        // API-08
+        #[test]
+        fn public_host_allowlist_matches_ipv6_literals_exactly() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let policy = PublicPolicy {
+                allowed_hosts: vec!["::1".to_owned()],
+                ..PublicPolicy::default()
+            };
+            let public = RunningServer::start_with_policy(&context, RpcSurface::Public, 8, policy)?;
+            for host in ["[::1]:3000", "[::1]", "::1"] {
+                let allowed = public.request(
+                    format!(
+                        "GET /api/blocks/tip/height HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )?;
+                assert!(
+                    !allowed.starts_with("HTTP/1.1 403 Forbidden"),
+                    "{host}: {allowed}"
+                );
+            }
+            for host in ["[::1]evil", "[::1]:http", "127.0.0.1"] {
+                let denied = public.request(
+                    format!(
+                        "GET /api/blocks/tip/height HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )?;
+                assert!(
+                    denied.starts_with("HTTP/1.1 403 Forbidden"),
+                    "{host}: {denied}"
+                );
+            }
             Ok(())
         }
 
