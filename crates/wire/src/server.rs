@@ -801,7 +801,6 @@ fn serve_connection_with_policy(
             &request,
             handler,
             rest_enabled,
-            surface,
             &policy,
         )? {
             return Ok(());
@@ -894,7 +893,6 @@ fn dispatch_http_request(
     request: &HttpRequest,
     handler: &Handler,
     rest_enabled: bool,
-    rpc_surface: RpcSurface,
     policy: &PublicPolicy,
 ) -> io::Result<bool> {
     let keep_alive = request.keep_alive;
@@ -913,7 +911,7 @@ fn dispatch_http_request(
             path,
             query,
         } => {
-            let allow_origin = if rpc_surface == RpcSurface::Public {
+            let allow_origin = if surface == HttpSurface::EsploraPublic {
                 policy.cors_allow_origin(request.origin.as_deref())
             } else {
                 Some("*".to_owned())
@@ -934,7 +932,7 @@ fn dispatch_http_request(
             )?;
         }
         HttpRoute::EsploraPost { surface, path } => {
-            let allow_origin = if rpc_surface == RpcSurface::Public {
+            let allow_origin = if surface == HttpSurface::EsploraPublic {
                 policy.cors_allow_origin(request.origin.as_deref())
             } else {
                 Some("*".to_owned())
@@ -961,11 +959,7 @@ fn dispatch_http_request(
                 content_type: "text/plain",
                 body: Vec::new(),
             };
-            let allow_origin = if rpc_surface == RpcSurface::Public {
-                policy.cors_allow_origin(request.origin.as_deref())
-            } else {
-                Some("*".to_owned())
-            };
+            let allow_origin = policy.cors_allow_origin(request.origin.as_deref());
             write_response(
                 stream,
                 &response,
@@ -2545,6 +2539,32 @@ mod tests {
                 "{withheld}"
             );
             assert!(withheld.contains("Vary: Origin"), "{withheld}");
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn shared_listener_applies_origin_allowlist_to_public_routes() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let policy = PublicPolicy {
+                allowed_origins: vec!["https://app.example".to_owned()],
+                ..PublicPolicy::default()
+            };
+            let shared = RunningServer::start_with_policy(&context, RpcSurface::Shared, 8, policy)?;
+            let echoed = shared.request(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(
+                echoed.contains("Access-Control-Allow-Origin: https://app.example"),
+                "{echoed}"
+            );
+            let withheld = shared.request(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(
+                !withheld.contains("Access-Control-Allow-Origin:"),
+                "{withheld}"
+            );
             Ok(())
         }
     }
