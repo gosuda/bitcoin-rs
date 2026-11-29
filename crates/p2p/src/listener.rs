@@ -3070,6 +3070,16 @@ pub fn process_compact_wire_message(
                 ),
                 Err(error) => {
                     tracing::error!(peer_addr = %peer_addr, %error, "compact reconstruction image reservation refused");
+                    if let crate::Message::CmpctBlock(cmpct) = message
+                        && let Some(header) =
+                            crate::compact_blocks::native_header(&cmpct.compact_block.header)
+                    {
+                        shared.send_embedded_headers(
+                            lease,
+                            lease.source(peer_addr.endpoint()),
+                            vec![header],
+                        );
+                    }
                     return;
                 }
             }
