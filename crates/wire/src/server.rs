@@ -736,7 +736,7 @@ fn serve_connection_with_policy(
             write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
             return Ok(());
         }
-        if surface == RpcSurface::Public && !policy.is_host_allowed(head.host.as_deref()) {
+        if surface != RpcSurface::Management && !policy.is_host_allowed(head.host.as_deref()) {
             write_forbidden(reader.get_mut().socket_mut(), false)?;
             return Ok(());
         }
@@ -2441,6 +2441,25 @@ mod tests {
             )?;
             assert!(!allowed.starts_with("HTTP/1.1 403 Forbidden"), "{allowed}");
             let denied = public.request(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+            Ok(())
+        }
+        // API-08
+        #[test]
+        fn shared_listener_applies_host_allowlist_to_public_routes() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let policy = PublicPolicy {
+                allowed_hosts: vec!["example.com".to_owned()],
+                ..PublicPolicy::default()
+            };
+            let shared = RunningServer::start_with_policy(&context, RpcSurface::Shared, 8, policy)?;
+            let allowed = shared.request(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )?;
+            assert!(!allowed.starts_with("HTTP/1.1 403 Forbidden"), "{allowed}");
+            let denied = shared.request(
                 b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
             )?;
             assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
