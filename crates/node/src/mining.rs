@@ -595,8 +595,8 @@ impl MiningControl for MiningCoordinator {
         if image_needs_witness_reserved_value(&payload.image, segwit_active == Some(true)) {
             let mut trial = payload.image.materialize();
             if self.fill_uncommitted_witness(&mut trial) {
-                let filled = self.encode_local(trial)?;
                 drop(payload);
+                let filled = self.encode_local(trial)?;
                 return self.submit(&filled, None);
             }
         }
