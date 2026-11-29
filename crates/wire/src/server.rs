@@ -1127,9 +1127,10 @@ fn read_headers(reader: &mut impl BufRead, mut header_bytes: usize) -> io::Resul
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("host") {
-            if host.is_none() {
-                host = Some(value.to_owned());
+            if host.is_some() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate host"));
             }
+            host = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("origin") {
             if origin.is_none() {
                 origin = Some(value.to_owned());
@@ -3295,6 +3296,26 @@ mod tests {
             panic!("identical content-length fields must decode");
         };
         assert_eq!(received.body, b"{}");
+        Ok(())
+    }
+
+    // API-08
+    #[test]
+    fn duplicate_host_headers_are_rejected() -> io::Result<()> {
+        for hosts in [
+            "Host: example.com\r\nHost: example.com",
+            "Host: example.com\r\nHost: evil.example",
+        ] {
+            let request = format!(
+                "GET /api/blocks/tip/height HTTP/1.1\r\n{hosts}\r\nConnection: close\r\n\r\n"
+            );
+            match read_fed_request(request.into_bytes(), usize::MAX)? {
+                Err(RequestReadError::Io(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                }
+                _ => panic!("duplicate host headers were accepted: {hosts:?}"),
+            }
+        }
         Ok(())
     }
 
