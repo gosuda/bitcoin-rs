@@ -746,7 +746,7 @@ fn serve_connection_with_policy(
             route: route.label(),
         };
         if !surface.allows(&route) {
-            write_not_found(reader.get_mut().socket_mut(), false)?;
+            write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
             return Ok(());
         }
         if surface == RpcSurface::Public && !policy.is_host_allowed(head.host.as_deref()) {
@@ -754,11 +754,17 @@ fn serve_connection_with_policy(
             return Ok(());
         }
         if is_esplora_route(&route) && !policy.esplora_enabled {
-            write_not_found(reader.get_mut().socket_mut(), false)?;
+            write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
             return Ok(());
         }
         if is_broadcast_route(&route) && !policy.broadcast_enabled {
-            write_not_found(reader.get_mut().socket_mut(), false)?;
+            let allow_origin = policy.cors_allow_origin(head.origin.as_deref());
+            let HttpRoute::EsploraPost { surface, .. } = route else {
+                write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
+                return Ok(());
+            };
+            let cors = surface.cors_policy(allow_origin);
+            write_not_found(reader.get_mut().socket_mut(), false, cors)?;
             return Ok(());
         }
         if authenticate_json_rpc_head(auth, &mut reader, &head)? {
@@ -959,7 +965,7 @@ fn dispatch_http_request(
             )?;
         }
         HttpRoute::NotFound => {
-            write_not_found(stream, keep_alive)?;
+            write_not_found(stream, keep_alive, CorsPolicy::Disabled)?;
         }
         HttpRoute::JsonRpc => {
             let response = handle_json(handler, &request.body);
@@ -1793,7 +1799,11 @@ fn esplora_surface(surface: HttpSurface) -> crate::esplora::Surface {
     }
 }
 
-fn write_not_found(stream: &mut TcpStream, keep_alive: bool) -> io::Result<()> {
+fn write_not_found(
+    stream: &mut TcpStream,
+    keep_alive: bool,
+    cors_policy: CorsPolicy,
+) -> io::Result<()> {
     write_response(
         stream,
         &crate::rest::Response {
@@ -1803,7 +1813,7 @@ fn write_not_found(stream: &mut TcpStream, keep_alive: bool) -> io::Result<()> {
             body: b"not found".to_vec(),
         },
         keep_alive,
-        CorsPolicy::Disabled,
+        cors_policy,
     )
 }
 
@@ -1829,13 +1839,7 @@ fn is_esplora_route(route: &HttpRoute<'_>) -> bool {
 }
 
 fn is_broadcast_route(route: &HttpRoute<'_>) -> bool {
-    matches!(
-        route,
-        HttpRoute::EsploraPost {
-            surface: HttpSurface::EsploraPublic,
-            ..
-        }
-    )
+    matches!(route, HttpRoute::EsploraPost { path: "/tx", .. })
 }
 
 fn write_response(
@@ -2402,6 +2406,33 @@ mod tests {
                 broadcast.starts_with("HTTP/1.1 404 Not Found"),
                 "{broadcast}"
             );
+            let guarded_policy = PublicPolicy {
+                broadcast_enabled: false,
+                allowed_origins: vec!["https://app.example".to_owned()],
+                ..PublicPolicy::default()
+            };
+            let guarded =
+                RunningServer::start_with_policy(&context, RpcSurface::Public, 8, guarded_policy)?;
+            let echoed = guarded.request(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n00",
+            )?;
+            assert!(echoed.starts_with("HTTP/1.1 404 Not Found"), "{echoed}");
+            assert!(
+                echoed.contains("Access-Control-Allow-Origin: https://app.example"),
+                "{echoed}"
+            );
+            let withheld = guarded.request(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n00",
+            )?;
+            assert!(withheld.starts_with("HTTP/1.1 404 Not Found"), "{withheld}");
+            assert!(
+                !withheld.contains("Access-Control-Allow-Origin:"),
+                "{withheld}"
+            );
+            let backend = public.request(
+                b"POST /esplora/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n00",
+            )?;
+            assert!(backend.starts_with("HTTP/1.1 404 Not Found"), "{backend}");
             let read = public.request(
                 b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             )?;
