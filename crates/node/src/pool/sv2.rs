@@ -1398,6 +1398,54 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn memory_refusal_withholds_success_and_retries_authoritative_state() -> TestResult {
+        let mut host = Host::new()?;
+        let channel = host.open_channel()?;
+        let job = Arc::clone(&host.job);
+        let winner = block_nonces(&job, &channel.prefix, 1)?
+            .pop()
+            .ok_or(FixtureError::NonceSpace(1))?;
+
+        *host.control.fail.lock() = Some(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+            compact_str::CompactString::from("block memory exhausted"),
+        ));
+        let pending = host.submit(&channel, 1, &job, winner)?;
+        assert!(
+            !has(&pending, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS),
+            "memory refusal must be withheld, not confirmed"
+        );
+        let hash = header_hash(&job, &channel.prefix, winner)?;
+        assert!(host.ledger.found_block_recorded(hash)?);
+        assert_eq!(host.deferred.len(), 1, "refused work is retained");
+        assert_eq!(host.node_submissions(), 1);
+
+        *host.control.fail.lock() = None;
+        let entry = host
+            .deferred
+            .pop()
+            .ok_or(FixtureError::Missing("retained waiter"))?;
+        let waiter = super::settle_one_deferred(
+            entry,
+            &host.ledger,
+            host.control.as_ref(),
+            &mut host.connection,
+            &host.core,
+        );
+        assert!(
+            waiter.is_none(),
+            "retry after memory refusal confirms and drops the waiter"
+        );
+        assert_eq!(
+            host.node_submissions(),
+            2,
+            "deferred retry re-queries node state"
+        );
+        let confirmed = host.miner.open(&host.connection.take_transmit())?;
+        assert!(has(&confirmed, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
+        Ok(())
+    }
+
     // POOL-09
     #[test]
     fn reaped_worker_panic_propagates_through_stop_join() {
