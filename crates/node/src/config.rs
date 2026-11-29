@@ -2231,6 +2231,29 @@ mod tests {
 
     // API-08
     #[test]
+    fn public_allowlist_blank_env_is_rejected() {
+        for (key, value) in [
+            ("BITCOIN_RS_PUBLIC_ALLOWED_HOSTS", "   "),
+            ("BITCOIN_RS_PUBLIC_ALLOWED_ORIGINS", " , "),
+        ] {
+            let mut upper = UserConfig::default();
+            let Err(error) = upper.apply_env(key, std::ffi::OsStr::new(value)) else {
+                panic!("blank allowlist env must fail: {key}={value:?}");
+            };
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::OptionParse(
+                        crate::options::OptionParseError::BlankPublicAllowlist
+                    )
+                ),
+                "{key}={value:?} gave the wrong error: {error:?}"
+            );
+        }
+    }
+
+    // API-08
+    #[test]
     fn public_allowlist_env_parses_comma_lists() {
         let mut upper = UserConfig::default();
         upper

@@ -86,6 +86,10 @@ pub enum OptionParseError {
     },
     #[error("unknown network label: {value}")]
     NetworkLabel { value: String },
+    #[error(
+        "blank public allowlist value clears the configured restriction; unset the variable instead"
+    )]
+    BlankPublicAllowlist,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
 }
@@ -179,16 +183,16 @@ fn parse_connect_list(value: &str) -> Result<Vec<String>, OptionParseError> {
         .map(|part| parse_connect_endpoint(part.trim()))
         .collect()
 }
-fn parse_string_list(value: &str) -> Result<Vec<String>, Infallible> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(value
+fn parse_string_list(value: &str) -> Result<Vec<String>, OptionParseError> {
+    let entries: Vec<String> = value
         .split(',')
         .map(|part| part.trim().to_owned())
         .filter(|part| !part.is_empty())
-        .collect())
+        .collect();
+    if entries.is_empty() {
+        return Err(OptionParseError::BlankPublicAllowlist);
+    }
+    Ok(entries)
 }
 
 pub fn parse_network_label(
