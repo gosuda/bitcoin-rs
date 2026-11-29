@@ -1001,7 +1001,12 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         )
 
     def provision(
-        self, runtime_version: str | None, probe_status: int = 0, isolated: bool = False
+        self,
+        runtime_version: str | None,
+        probe_status: int = 0,
+        isolated: bool = False,
+        python: str | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         java = self.java_home / "bin/java"
         body = '#!/bin/sh\nprintf \'%s\\n\' \'openjdk version "25.0.5"\' >&2\n'
@@ -1018,7 +1023,7 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
             "JAVA_HOME": str(self.java_home),
             "JAVA_HOME_25_X64": str(self.java_home),
             "DOWNLOAD_SENTINEL": str(self.sentinel),
-            "PYTHON": sys.executable,
+            "PYTHON": sys.executable if python is None else python,
         }
         if isolated:
             for tool in ("dirname", "mkdir", "sed"):
@@ -1035,6 +1040,7 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
                 "formal",
             ],
             env=environment,
+            cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
             timeout=20,
@@ -1079,6 +1085,16 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
                 result = self.provision(runtime)
                 self.assertEqual(result.returncode, 97, result.stderr)
                 self.assertTrue(self.sentinel.exists())
+
+    def test_provision_anchors_relative_python_to_calling_directory(self) -> None:
+        outside = Path(tempfile.mkdtemp(prefix="formal-python-caller-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        venv_python = outside / "venv" / "bin" / "python"
+        venv_python.parent.mkdir(parents=True)
+        venv_python.symlink_to(sys.executable)
+        result = self.provision("25.0.5+8", python="venv/bin/python", cwd=outside)
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertTrue(self.sentinel.exists())
 
     def test_provision_uses_calling_interpreter_without_path_python(self) -> None:
         for runtime in ("25.0.5+8", "25.0.5+8-LTS"):
