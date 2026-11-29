@@ -695,28 +695,6 @@ impl Read for RequestDeadlineStream {
     }
 }
 
-#[cfg(test)]
-fn serve_connection(
-    stream: TcpStream,
-    auth: &Auth,
-    handler: &Handler,
-    rest_enabled: bool,
-    idle_timeout: Duration,
-    surface: RpcSurface,
-    shutdown: bitcoin_rs_consensus::latch::LatchReader,
-) -> io::Result<()> {
-    serve_connection_with_policy(
-        stream,
-        auth,
-        handler,
-        rest_enabled,
-        idle_timeout,
-        surface,
-        PublicPolicy::default(),
-        shutdown,
-    )
-}
-
 fn serve_connection_with_policy(
     stream: TcpStream,
     auth: &Auth,
@@ -2575,6 +2553,27 @@ mod tests {
 
     use crate::context::Context;
     use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+
+    fn serve_connection(
+        stream: TcpStream,
+        auth: &Auth,
+        handler: &Handler,
+        rest_enabled: bool,
+        idle_timeout: Duration,
+        surface: RpcSurface,
+        shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    ) -> io::Result<()> {
+        serve_connection_with_policy(
+            stream,
+            auth,
+            handler,
+            rest_enabled,
+            idle_timeout,
+            surface,
+            PublicPolicy::default(),
+            shutdown,
+        )
+    }
 
     fn rest_wire_request(request: &[u8], enabled: bool) -> std::io::Result<Vec<u8>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
