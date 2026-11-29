@@ -347,6 +347,7 @@ wallet interoperability remain unverified.
 - `scantxoutset status` reports progress 0 during that walk because only a `scantxoutset` start advances progress, and `scantxoutset abort` stops it.
 - Request bodies, batch size, response assembly, scan rows, in-flight work, and long-poll clients are bounded.
 - A public explorer read cannot consume the CPU or memory quota needed to validate new blocks.
+- Proof: `server::tests::listeners::disabled_esplora_answers_public_reads_with_not_found` checks the read toggle. `server::tests::listeners::disabled_broadcast_answers_public_post_with_not_found` checks the broadcast toggle on public and backend posts and the CORS headers on the refusal. `server::tests::listeners::public_host_allowlist_refuses_unknown_hosts`, `server::tests::listeners::public_host_allowlist_matches_ipv6_literals_exactly`, and `server::tests::listeners::duplicate_host_headers_are_rejected` check the host allowlist. `server::tests::listeners::public_origin_allowlist_echoes_only_matches` and `server::tests::listeners::shared_listener_applies_origin_allowlist_to_public_routes` check the origin allowlist on split and shared listeners. `config::tests::public_allowlist_entries_must_not_be_blank` and `config::tests::public_allowlist_blank_env_is_rejected` check blank allowlist rejection.
 
 ### `API-09`: Esplora dialects
 
