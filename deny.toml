@@ -176,8 +176,8 @@ skip = [
     { crate = "toml@0.8.23", reason = "system-deps 6 build dep" },
     { crate = "toml_datetime@0.6.11", reason = "toml 0.8 via system-deps" },
     { crate = "winnow@0.7.15", reason = "toml_edit 0.22 via toml 0.8" },
-    # syn 3.0 pulled by bindgen via the rust-rocksdb build chain; workspace pins syn 2.0.
-    { crate = "syn@3.0.10", reason = "bindgen 0.73 via rust-rocksdb build chain" },
+    # syn 3.0 pulled by the proc-macro chain (serde_derive, clap_derive, tokio-macros); workspace pins syn 2.0.
+    { crate = "syn@3.0.10", reason = "proc-macro chain (serde_derive, clap_derive, tokio-macros)" },
     # windows-only metadata targets; multiple versions pinned by different win crates.
     { crate = "windows-sys@0.59.0", reason = "windows-only split" },
     { crate = "windows-sys@0.60.2", reason = "windows-only split" },
