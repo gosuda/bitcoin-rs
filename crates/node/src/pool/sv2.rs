@@ -1398,6 +1398,7 @@ mod tests {
         Ok(())
     }
 
+    // POOL-05
     #[test]
     fn memory_refusal_withholds_success_and_retries_authoritative_state() -> TestResult {
         let mut host = Host::new()?;
