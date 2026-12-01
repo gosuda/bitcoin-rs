@@ -153,6 +153,11 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
+  # The pool sv2 server is a feature-gated module, so its tests need this
+  # explicit profile; no other node profile enables pool-sv2.
+  profile "test: bitcoin-rs-node (pool-sv2)" \
+    cargo_test -p bitcoin-rs-node \
+      --no-default-features --features pool-sv2
   # Isolated so node's default zmq feature cannot unify this package on.
   profile "test: bitcoin-rs-wire (no default features)" \
     cargo_test -p bitcoin-rs-wire --no-default-features
