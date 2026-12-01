@@ -84,6 +84,38 @@ jobs:
           cargo test --locked --manifest-path "$m"
           cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings
 
+  template-provider-image:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image, start and probe
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/|crates/|Cargo\.(toml|lock)$)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          docker build -f tools/stratum-sv2/template-provider/Dockerfile -t bitcoin-rs-template-provider:ci .
+          cid=$(docker run -d --rm --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
+          trap 'docker stop "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
+            [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || { docker logs "$cid"; exit 1; }
+            sleep 2
+          done
+          [ "$ready" = "1" ]
+          [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
+          probed=0
+          for _ in $(seq 1 15); do
+            if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
+            sleep 2
+          done
+          [ "$probed" = "1" ]
+          docker stop "$cid"
+          trap - EXIT
+
   lane:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: depot-ubuntu-24.04-4
@@ -106,7 +138,7 @@ jobs:
           case "$L" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
 
   ci-gate:
-    needs: [lint, fuzz, template-provider, lane]
+    needs: [lint, fuzz, template-provider, template-provider-image, lane]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
@@ -114,9 +146,9 @@ jobs:
       - name: Require the gate jobs
         run: |
           set -euo pipefail
-          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} lane=${{ needs.lane.result }}"
+          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} lane=${{ needs.lane.result }}"
           [ "${{ needs.lint.result }}" = "success" ]
           [ "${{ needs.lane.result }}" = "success" ]
-          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}"; do
+          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}"; do
             [ "$result" = "success" ] || [ "$result" = "skipped" ] || exit 1
           done
