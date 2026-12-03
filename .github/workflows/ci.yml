@@ -90,11 +90,11 @@ jobs:
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           docker build -f tools/stratum-sv2/template-provider/Dockerfile -t bitcoin-rs-template-provider:ci .
           cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
-          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          trap 'rc=$?; [ "$rc" -eq 0 ] || docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 60); do
             if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
-            [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || { docker logs "$cid"; exit 1; }
+            [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || exit 1
             sleep 2
           done
           [ "$ready" = "1" ]
