@@ -34,6 +34,12 @@ impl PacketReader {
         self.body.is_some()
     }
 
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        self.memory.as_ref()
+    }
+
     pub const fn new(cipher: RecvCipher, aad: Vec<u8>) -> Self {
         Self {
             cipher,

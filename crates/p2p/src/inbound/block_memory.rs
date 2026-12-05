@@ -44,6 +44,19 @@ impl From<IngressRefusal> for std::io::Error {
     }
 }
 
+/// Longest single wait for receive capacity before the caller re-checks
+/// cancellation, deadlines, and the socket.
+pub(crate) const RECEIVE_PRESSURE_POLL: Duration = Duration::from_millis(100);
+
+/// Blocks until the receive lane may have capacity again, at most
+/// [`RECEIVE_PRESSURE_POLL`] and never past `deadline`.
+pub(crate) fn wait_receive_release(memory: &BlockMemory, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    memory
+        .ledger()
+        .wait_released(remaining.min(RECEIVE_PRESSURE_POLL));
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Allocation {
     Image,
@@ -1122,6 +1135,87 @@ mod tests {
             drop(peer);
             assert_eq!(ledger.used.lock().1, 0);
         }
+        Ok(())
+    }
+
+    fn saturated_receive_lane()
+    -> Result<(Arc<ReceiveProbe>, Arc<BlockMemory>, BlockMemoryCredit), TestError> {
+        let ledger = Arc::new(ReceiveProbe::new(crate::recv::RECEIVE_CHUNK * 2));
+        let memory = Arc::new(BlockMemory::new(ledger.clone()));
+        let held = memory.reserve_receive(crate::recv::RECEIVE_CHUNK * 2)?;
+        ledger.refusals.store(0, Ordering::Relaxed);
+        Ok((ledger, memory, held))
+    }
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn v1_handshake_waits_on_receive_pressure_instead_of_spinning() -> TestResult {
+        let (ledger, memory, held) = saturated_receive_lane()?;
+        let mut transport = crate::transport::Negotiated::v1(Magic::REGTEST);
+        transport.recv.bind_memory(&memory)?;
+        let block = BlockImage::from_local(Network::Regtest.genesis_block());
+        let mut peer = receive_peer(framed(block.bytes().to_vec())?, transport);
+        let lease = crate::PeerLease::new(crossbeam_channel::unbounded().0);
+        let deadline = Instant::now() + Duration::from_millis(350);
+
+        let result = crate::handshake::next_handshake_step(&mut peer, &lease, deadline);
+
+        assert!(
+            matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        let attempts = ledger.refusals.load(Ordering::Relaxed);
+        assert!(
+            (1..=8).contains(&attempts),
+            "receive pressure must pace retries on the ledger, saw {attempts} attempts"
+        );
+        drop(held);
+        drop(peer);
+        assert_eq!(ledger.used.lock().1, 0);
+        Ok(())
+    }
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn bip324_handshake_waits_on_receive_pressure_instead_of_spinning() -> TestResult {
+        use bitcoin::secp256k1::rand::SeedableRng as _;
+
+        let (ledger, memory, held) = saturated_receive_lane()?;
+        let mut rng = bitcoin::secp256k1::rand::rngs::StdRng::seed_from_u64(1897);
+        let mut initiator = crate::bip324::Handshake::initiator(Magic::REGTEST, &mut rng);
+        let mut responder = crate::bip324::Handshake::responder(Magic::REGTEST, &mut rng);
+        responder.bind_memory(&memory)?;
+        let outbound = initiator.take_outbound();
+        let mut stream = ReceiveFrame {
+            pause_at: outbound.len(),
+            bytes: Cursor::new(outbound),
+            terminal: None,
+            max_read: usize::MAX,
+        };
+        let lease = crate::PeerLease::new(crossbeam_channel::unbounded().0);
+        let deadline = Instant::now() + Duration::from_millis(350);
+
+        let result = crate::transport::establish(
+            &mut stream,
+            &mut responder,
+            Magic::REGTEST,
+            &lease,
+            deadline,
+        );
+
+        assert!(
+            matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "{:?}",
+            result.as_ref().err()
+        );
+        let attempts = ledger.refusals.load(Ordering::Relaxed);
+        assert!(
+            (1..=8).contains(&attempts),
+            "receive pressure must pace retries on the ledger, saw {attempts} attempts"
+        );
+        drop(held);
+        drop(responder);
+        assert_eq!(ledger.used.lock().1, 0);
         Ok(())
     }
 

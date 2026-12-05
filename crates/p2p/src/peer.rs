@@ -338,6 +338,14 @@ impl<S> Peer<S> {
         self.remote_features.get(id).map(Vec::as_slice)
     }
 
+    /// Waits briefly for the bound receive lane to release capacity, so a
+    /// caller retrying after receive pressure does not spin.
+    pub(crate) fn wait_receive_release(&self, deadline: std::time::Instant) {
+        if let Some(memory) = self.recv.memory() {
+            crate::inbound::block_memory::wait_receive_release(memory, deadline);
+        }
+    }
+
     #[must_use]
     pub(crate) fn has_parked_getdata(&self) -> bool {
         !self.pending_getdata.is_empty() || !self.pending_notfound.is_empty()

@@ -499,6 +499,12 @@ impl V1Receiver {
         self.body.is_some()
     }
 
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        self.memory.as_ref()
+    }
+
     pub(crate) fn bind_memory(
         &mut self,
         memory: &std::sync::Arc<crate::inbound::block_memory::BlockMemory>,

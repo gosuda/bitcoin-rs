@@ -71,6 +71,15 @@ impl RecvTransport {
         }
     }
 
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        match self {
+            Self::V1(receiver) => receiver.memory(),
+            Self::V2(reader) => reader.memory(),
+        }
+    }
+
     pub(crate) fn bind_memory(
         &mut self,
         memory: &std::sync::Arc<crate::inbound::block_memory::BlockMemory>,
@@ -201,6 +210,14 @@ pub(crate) fn establish<S: Read + Write>(
                     send: SendTransport::V2(Box::new(send)),
                     protocol: TransportProtocol::V2 { session_id },
                 });
+            }
+            Err(TransportError::Io(error))
+                if crate::inbound::block_memory::IngressRefusal::ReceivePressure
+                    .is_cause_of(&error) =>
+            {
+                if let Some(memory) = handshake.memory() {
+                    crate::inbound::block_memory::wait_receive_release(memory, deadline);
+                }
             }
             Err(error) if is_poll_timeout(&error) => {}
             Err(error) => return Err(transport_error(error)),
