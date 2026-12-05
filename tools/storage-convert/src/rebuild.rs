@@ -16,6 +16,7 @@ use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::pruning::ExecutedFrontier;
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, StorageBackend, block_undo_key};
 use bytes::Bytes;
@@ -211,8 +212,12 @@ pub(crate) fn run_rebuild_index(
         None
     };
     let head = load_durable_head(chainstate_store.as_deref())?;
+    let floor = match chainstate_store.as_deref() {
+        Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
+        None => 0,
+    };
     let archive = scan_archive(&datadir.join("blocks"))?;
-    let canonical = canonical_chain(&archive, head)?;
+    let canonical = canonical_chain(&archive, head, floor)?;
     for hash in &canonical {
         let _block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
     }
@@ -489,6 +494,7 @@ fn index_record(
 fn canonical_chain(
     archive: &BlockArchive,
     head: Option<DurableHead>,
+    floor: u32,
 ) -> Result<Vec<[u8; 32]>, ConvertError> {
     let Some(head) = head else {
         if archive.records.is_empty() {
@@ -510,14 +516,11 @@ fn canonical_chain(
                     hash: hex(&cursor),
                 });
             }
-            if archive.records.values().any(|other| other.height <= height) {
-                return Err(ConvertError::CanonicalChainBroken {
-                    height,
-                    hash: hex(&cursor),
-                    reason: "the archived parent is missing while earlier blocks remain",
-                });
-            }
-            break;
+            return Err(ConvertError::CanonicalChainBroken {
+                height,
+                hash: hex(&cursor),
+                reason: "the archived parent is missing at or above the executed prune frontier",
+            });
         };
         if record.height != height {
             return Err(ConvertError::BlockHeightMismatch {
@@ -543,6 +546,9 @@ fn canonical_chain(
                 hash: hex(&cursor),
                 reason: "the record claims a parent below height zero",
             });
+        }
+        if height == floor {
+            break;
         }
         height -= 1;
         cursor = record.parent;

@@ -5,6 +5,7 @@ use bitcoin::{
     Amount, BlockHash, CompactTarget, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
 };
 use bitcoin_rs_consensus::primitives::BlockImage;
+use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::runtime::{DEFAULT_BATCH_LIMITS, open_derived_index_store_with_scratch};
@@ -19,8 +20,9 @@ use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::pruning::{load_executed_frontier, prune_to_height};
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore, block_undo_key};
+use bitcoin_rs_storage::{ColumnFamily, KvStore, RetentionRegistry, RocksDbStore, block_undo_key};
 use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -249,6 +251,8 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
 }
 
 const BULK_GEN_ID: u64 = 1;
+
+const PRUNE_HEIGHT: u32 = 3;
 
 type CoinLedger = HashMap<([u8; 32], u32), (u64, Vec<u8>, u32, bool)>;
 
@@ -1026,22 +1030,66 @@ fn rebuild_index_generation_opens_on_the_node_path_without_writes() -> TestResul
     Ok(())
 }
 
-// PRJ-09
+fn prunable_chain() -> TestResult<Vec<FixtureBlock>> {
+    let mut blocks = crossing_chain();
+    let mut ledger = CoinLedger::new();
+    while let Some(parent) = blocks.last() {
+        let height = parent.height + 1;
+        if height > PRUNE_HEIGHT + CORE_REORG_SAFETY_MARGIN {
+            break;
+        }
+        let coinbase = coinbase_tx(
+            u8::try_from(height % 256)?,
+            &[(50_000 + u64::from(height), p2wpkh_script(0xA2))],
+        );
+        let block = assemble_block(
+            BlockSpec {
+                height,
+                parent: parent.hash,
+                nonce: height,
+                txs: vec![coinbase],
+            },
+            &mut ledger,
+        );
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+// IDX-05, PRJ-09
 #[test]
-fn pruned_rebuild_withholds_unanchored_compact_filters() -> TestResult {
+fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = prepare_datadir(root.path())?;
-    let blocks = creating_chain();
-    let retained = blocks[2..].iter().collect::<Vec<_>>();
+    let blocks = prunable_chain()?;
     let all = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &retained, retained.last().copied(), &all)?;
-    write_block_records(&datadir, &retained)?;
+    write_chainstate(&datadir, &all, all.last().copied(), &all)?;
+    write_block_records(&datadir, &all)?;
+    let tip = blocks.last().expect("fixture has a tip");
+    let chainstate = RocksDbStore::open(datadir.join("chainstate"))?;
+    let block_files = bitcoin_rs_storage::FlatFileBlockStore::open(&datadir)?;
+    prune_to_height(
+        &chainstate,
+        &block_files,
+        &Arc::new(RetentionRegistry::new()),
+        tip.height,
+        tip.height,
+        PRUNE_HEIGHT,
+        |_| Ok(()),
+    )?;
+    let frontier = load_executed_frontier(&chainstate)?
+        .expect("the pruner records its executed frontier")
+        .height();
+    drop((chainstate, block_files));
+    assert!(
+        frontier > 1,
+        "the spend at height 1 must lie below the frontier"
+    );
 
     parse_rebuild_report(&rebuild(&datadir)?)?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), BULK_GEN_ID)?;
     let (_, marks) = writer.fenced_watermarks()?;
-    let tip = blocks.last().expect("fixture has a tip");
     let expected = Some(IndexWatermark {
         height: tip.height,
         hash: tip.hash,
@@ -1061,7 +1109,15 @@ fn pruned_rebuild_withholds_unanchored_compact_filters() -> TestResult {
 
     let snapshot = writer.snapshot()?;
     assert!(!snapshot.capability_published(IndexCapability::CompactFilters)?);
-    for block in retained {
+    assert_eq!(
+        snapshot.capability_floor(IndexCapability::TxLookup)?,
+        frontier
+    );
+    assert_eq!(
+        snapshot.capability_floor(IndexCapability::ScriptHistory)?,
+        frontier
+    );
+    for block in &blocks {
         let txid = block.facts.txs[0].txid;
         let rows = snapshot.transaction_rows(
             &Txid::from(Hash256::from_le_bytes(&txid)),
@@ -1076,7 +1132,12 @@ fn pruned_rebuild_withholds_unanchored_compact_filters() -> TestResult {
             .iter()
             .map(|row| row.row.height())
             .collect::<Vec<_>>();
-        assert_eq!(heights, vec![block.height]);
+        let covered = if block.height >= frontier {
+            vec![block.height]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(heights, covered, "rows for block {}", block.height);
     }
     Ok(())
 }

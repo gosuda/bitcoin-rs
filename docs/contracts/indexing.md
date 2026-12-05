@@ -212,6 +212,10 @@ Owners:
 - The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full-capability claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
+- Offline `rebuild-index` MUST start `TxLookup` and `ScriptHistory` coverage at the executed prune frontier of `chainstate`. The published floor is then the floor that the worker uses for the same pruned history.
+- Offline `rebuild-index` MUST NOT index an archived block below that frontier. The node treats the block as pruned, and the pruner can delete its undo row.
+- Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`.
 - Format 9 spend rows omitted events when funding creation was outside retained coverage. An owner-local rebuild from retained canonical blocks and undo is required to recover those events; row conversion cannot recover missing events.
 - This cutover changes only the index durability marker, not `CURRENT_SCHEMA`. There is one current reader and writer, with no dual reader or in-place conversion.
 - Selective reset under `IDX-04` covers corrupt watermarks, not versions.

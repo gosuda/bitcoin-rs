@@ -65,7 +65,7 @@ fn load_u32_metadata<S: crate::KvStore + ?Sized>(
     Ok(Some(u32::from_be_bytes(encoded)))
 }
 
-fn load_prune_batch<S: crate::KvStore>(store: &S) -> Result<Option<u64>, StorageError> {
+fn load_prune_batch<S: crate::KvStore + ?Sized>(store: &S) -> Result<Option<u64>, StorageError> {
     let Some(bytes) = store.get(crate::ColumnFamily::UtxoMeta, PRUNE_BATCH_METADATA_KEY)? else {
         return Ok(None);
     };
@@ -117,7 +117,7 @@ impl ExecutedFrontier {
         if self.0 >= other.0 { self } else { other }
     }
 
-    pub fn reconstruct<S: crate::KvStore>(store: &S) -> Result<Self, StorageError> {
+    pub fn reconstruct(store: &dyn crate::KvStore) -> Result<Self, StorageError> {
         if let Some(frontier) = load_executed_frontier(store)? {
             return Ok(frontier);
         }
