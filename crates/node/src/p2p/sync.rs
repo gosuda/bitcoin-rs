@@ -9607,6 +9607,10 @@ mod tests {
                 }
                 sync.tick();
             }
+            assert!(
+                sync.inbound_headers_rx.is_empty(),
+                "the header queue must drain within the tick budget"
+            );
         }
 
         fn tree_hash_known(sync: &BlockSync, header: &Header) -> bool {
