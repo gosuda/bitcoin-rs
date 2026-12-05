@@ -34,10 +34,7 @@ impl Worker {
             }
             if quiet_armed {
                 quiet_armed = false;
-                if self
-                    .wait_for_revision_quiet(self.runtime.revision())
-                    .is_none()
-                {
+                if !self.wait_quiet_period() {
                     break;
                 }
             }

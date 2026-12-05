@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.8** (2026-11-16)
+**Contract version: 1.9** (2026-12-06)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -27,7 +27,7 @@ Owners:
 - A wake MUST increment the runtime revision.
 - Wake notifications are coalesced.
 - At most one wake notification can wait in the queue.
-- A quiet wait MUST observe the latest revision, not the notification count.
+- A quiet wait ends after one quiet period. A wake during the wait MUST NOT extend it.
 - A shutdown request takes precedence over a quiet wait or an expired batch deadline.
 - A shutdown request MUST return the stopped result without waiting for a wake.
 - An expired batch deadline MUST return the deadline result without waiting for a wake.
@@ -327,6 +327,7 @@ Owners:
     - `deferred_history_grant_does_not_run_a_higher_group`
     - `retained_prefix_commits_before_any_group_switch_and_never_outlives_a_fence_change`
     - `run_loop_commits_a_retained_prefix_and_retries_an_absent_body_without_a_wake`
+    - `quiet_wait_ends_after_one_period_while_wakes_continue`
   - undo anchors and admission order:
     - `script_live_undo_gap_pauses_the_group_and_resumes_to_bulk`
     - `anchor_failure_outranks_an_earlier_preparation_failure`
