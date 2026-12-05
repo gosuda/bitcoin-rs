@@ -267,6 +267,7 @@ pub(crate) struct DownloadWindow {
     request_tip: Option<(Hash256, u32)>,
     owner_downloading_since: HashMap<PeerSource, Instant>,
     owner_answered_order: HashMap<PeerSource, u64>,
+    completed_elsewhere: HashMap<Hash256, AnsweredRequest>,
     fanout_eligible_peers: usize,
     fanout_engaged: bool,
     stall: Option<StallEpisode>,
@@ -314,6 +315,7 @@ impl DownloadWindow {
             request_tip: None,
             owner_downloading_since: HashMap::with_capacity(budget.max_pending_blocks),
             owner_answered_order: HashMap::with_capacity(budget.max_pending_blocks),
+            completed_elsewhere: HashMap::new(),
             fanout_eligible_peers: 0,
             fanout_engaged: false,
             stall: None,
@@ -1012,6 +1014,17 @@ impl DownloadWindow {
             }
             Some(_) => {}
         }
+        if !self.completed_elsewhere.is_empty() {
+            let first_order = self
+                .pending
+                .values()
+                .filter(|pending| pending.owner == owner)
+                .map(|pending| pending.request_order)
+                .min();
+            self.completed_elsewhere.retain(|_, completed| {
+                completed.owner != owner || first_order.is_some_and(|first| completed.order > first)
+            });
+        }
     }
 
     pub(crate) fn retain_owned_by(&mut self, owns: impl Fn(&PeerSource) -> bool) {
@@ -1093,6 +1106,8 @@ impl DownloadWindow {
             .retain(|owner, _| retain_owner(owner));
         self.owner_answered_order
             .retain(|owner, _| retain_owner(owner));
+        self.completed_elsewhere
+            .retain(|_, completed| retain_owner(&completed.owner));
         self.next_request_height = retry_height;
     }
 
@@ -1613,14 +1628,19 @@ impl DownloadWindow {
         answered: Option<AnsweredRequest>,
         now: Instant,
     ) {
-        if let Some(answered) = answered
-            && answered.owner == source
-        {
-            let order = self
-                .owner_answered_order
-                .entry(source)
-                .or_insert(answered.order);
-            *order = (*order).max(answered.order);
+        self.credit_completed_elsewhere(hash, source);
+        match answered {
+            Some(answered) if answered.owner == source => {
+                self.note_answered_order(source, answered.order);
+            }
+            Some(answered)
+                if self.pending.values().any(|pending| {
+                    pending.owner == answered.owner && pending.request_order < answered.order
+                }) =>
+            {
+                self.completed_elsewhere.insert(hash, answered);
+            }
+            _ => {}
         }
         if self
             .pending_timeout_observation
@@ -1636,12 +1656,29 @@ impl DownloadWindow {
     }
 
     pub(crate) fn credit_duplicate_delivery(&mut self, hash: Hash256, source: PeerSource) {
+        self.credit_completed_elsewhere(hash, source);
         if self
             .pending_timeout_observation
             .is_some_and(|observation| observation.hash == hash && observation.owner == source)
         {
             self.pending_timeout_observation = None;
         }
+    }
+
+    fn credit_completed_elsewhere(&mut self, hash: Hash256, source: PeerSource) {
+        if let Some(completed) = self.completed_elsewhere.get(&hash).copied()
+            && completed.owner == source
+        {
+            self.completed_elsewhere.remove(&hash);
+            self.note_answered_order(source, completed.order);
+        }
+    }
+
+    fn note_answered_order(&mut self, owner: PeerSource, order: u64) {
+        self.owner_answered_order
+            .entry(owner)
+            .and_modify(|answered| *answered = (*answered).max(order))
+            .or_insert(order);
     }
 
     fn record_delivery_progress(
@@ -1754,10 +1791,11 @@ impl DownloadWindow {
             .collect();
         // INVARIANT: an item unanswered beyond the owner's backoff is
         // re-eligible only with proof the owner skipped it: the owner
-        // answered a request issued after this one. Peers answer getdata
-        // in request order, so a body for an earlier request proves
-        // nothing; a peer still working through its queue keeps the item,
-        // while a peer that answered past it gets the item re-queued.
+        // answered a request issued after this one, even one another peer
+        // completed first. Peers answer getdata in request order, so a body
+        // for an earlier request proves nothing; a peer still working
+        // through its queue keeps the item, while a peer that answered past
+        // it gets the item re-queued.
         let backoff = self.stall_timeout;
         let answered_order = &self.owner_answered_order;
         let skipped = |pending: &PendingBlock| {
@@ -5352,6 +5390,52 @@ mod tests {
                     .collect::<Vec<_>>()
             });
         assert_eq!(reissued, Some(vec![3]));
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_answer_to_a_block_another_peer_staged_releases_only_the_skipped_request() {
+        let mut window = DownloadWindow::new(test_budget());
+        let owner = test_source(staller_addr());
+        let racer = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=3)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        let staged_at = now + Duration::from_secs(1);
+        let answered = window.mark_received_from(hash(2), SMALL_BODY, None, staged_at);
+        window.credit_delivery_from(hash(2), racer, answered, staged_at);
+        window.credit_duplicate_delivery(hash(2), racer);
+        let past_backoff = now + Duration::from_secs(3);
+        assert!(
+            window.expire_pending(past_backoff).is_empty(),
+            "a body from the peer that staged the block proves nothing about the owner's queue"
+        );
+        window.credit_duplicate_delivery(hash(2), owner);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), past_backoff),
+            "the 30 s owner override must still hold the owner live"
+        );
+        let released = window
+            .expire_pending(past_backoff)
+            .into_iter()
+            .map(|entry| entry.height)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            released,
+            vec![1],
+            "the owner answered height 2, so it skipped height 1 and still queues height 3"
+        );
+        assert_eq!(window.pending_owner(&hash(3)), Some(owner));
     }
 
     #[test]
