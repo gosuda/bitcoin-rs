@@ -32,12 +32,12 @@ and the remaining hash assumptions need their own assessment.
 
 ## Evidence and scope
 
-Assessment date: **2026-11-13**.
+Assessment date: **2026-11-13**. Source re-check date: **2026-12-05**.
 
 | Input | Revision |
 | --- | --- |
-| Bitcoin-RS default branch `dev` | [`60b33f6be7c55eb27e6892cdb7770687a8e40276`][baseline] |
-| Bitcoin BIPs | [`b34d9f751791d4feb22feff4f2ed00bcac83961b`][bips-snapshot] |
+| Bitcoin-RS default branch `dev` | [`8ac057ac9935615080b028c166a4a38328b9cf91`][baseline] |
+| Bitcoin BIPs | [`c597d68e983096f623817c9feb1692d46722eb89`][bips-snapshot] |
 | ML-DSA specification | [NIST FIPS 204][fips204], final publication |
 | SLH-DSA specification | [NIST FIPS 205][fips205], final publication |
 
@@ -45,13 +45,17 @@ The review traced validation, activation, policy, and wallet ownership in source
 It also inspected existing tests and the pinned proposal texts.
 Searches covered `crates`, `bin`, `docs`, `Cargo.toml`, and `Cargo.lock`.
 No PQ verifier, BIP360 implementation, or BIP361 deployment was found in those
-surfaces. The broad `pqc` search matched only an address substring in a fixture.
+surfaces. At the assessment date, the broad `pqc` search matched only an
+address substring in a fixture.
 
-The review did not execute Rust tests. The review environment had neither
-`cargo` nor `rustc` on `PATH`.
+The re-check compared each row of the table below with the pinned revision.
+Each row still applies. Three linked files moved, and the links below show the
+new paths. The re-check also ran `./scripts/ci-pr.sh test-crates consensus-chain`
+at the pinned revision. All four profiles passed. That result is evidence for
+existing behavior only. That lane does not run the mempool standardness tests.
 No PQ transaction, activation run, interoperability result, or benchmark was
 produced. Existing test names below identify evidence to reuse; they are not
-new passing results.
+PQ results.
 
 ## What the repository already provides
 
@@ -138,6 +142,16 @@ Taproot key path. It does not define PQ signatures.
 Its current depth-zero tree rule succeeds without script authorization.
 A prototype must preserve that distinction and must not present that case as
 a protected single-leaf wallet construction.
+An open proposal, [bitcoin/bips#2388][bips-2388], removes the depth-zero rule.
+It is not merged.
+
+The pinned revision contains [spend-path test vectors][bip360-vectors]: three
+valid transactions and ten invalid spends. One invalid vector has a control
+byte with a zero low bit. The specification text says the bit must be 1 but
+states no failure for it. An open follow-up, [bitcoin/bips#2382][bips-2382],
+adds that failure. No BIP360 rule changed since revision
+`b34d9f751791d4feb22feff4f2ed00bcac83961b`. The text changes are a P2PK example,
+a BIP 350 citation, and typographical corrections.
 
 [BIP361][bip361] is **Draft** and **Informational**.
 It depends on a still unspecified PQ signature BIP.
@@ -146,9 +160,27 @@ legacy-spend conditions with a rescue protocol.
 The proposed timing is about three years for Phase A and two additional years
 for Phase B. Neither timing is an activated Bitcoin schedule.
 Rescue coverage remains an open research question.
+The BIP361 text did not change since that revision.
 
-Treat these documents as separate inputs: an output commitment and a migration
-policy. Neither supplies a complete, deployed PQ signature system.
+BIP362 (Output Public Key Exposure Classification) has an assigned number.
+Its text is an open pull request, [bitcoin/bips#2294][bips-2294], at revision
+`e6550b9fc0383959ad75ec54017d8ceda4a41b08`. It is **Draft** and
+**Informational**, and it changes no consensus rule.
+It classifies P2MR as exposed on spend until a confirmed spend reveals a leaf.
+It states that no deployed output type requires a PQ signature on every
+spending path, and that P2MR does not.
+
+No PQ signature specification has a BIP number at the pinned revision.
+BIP361 gives its signature dependency as "TBD Post Quantum Signature BIP".
+On 2026-12-03, nine developers, signing as individuals, published a
+[joint statement][pq-statement]. They intend to draft proposals by the end of
+January 2027 that include a PQ signature scheme, its integration into Bitcoin
+Script, and at least one new output type. The statement names no scheme and
+no output type.
+
+Treat these documents as separate inputs: an output commitment, a migration
+policy, and an exposure classification. None supplies a complete, deployed PQ
+signature system.
 
 ## Work required in Bitcoin-RS
 
@@ -548,29 +580,34 @@ No result in this list is established by this source review.
 The next implementation milestone is the isolated commitment and verifier
 experiment. Legacy sunsets and any hard fork require their own decisions.
 
-[baseline]: https://github.com/gosuda/bitcoin-rs/tree/60b33f6be7c55eb27e6892cdb7770687a8e40276
-[bips-snapshot]: https://github.com/bitcoin/bips/tree/b34d9f751791d4feb22feff4f2ed00bcac83961b
-[interpreter]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/script/interpreter.rs
-[eval]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/script/eval.rs
-[checker]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/script/checker.rs
-[bip9-code]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/bip9.rs
-[deployment]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/execution/src/chain/deployment.rs
-[standardness]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/mempool/src/standardness.rs
-[kernel]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/kernel.rs
-[wallet]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/docs/contracts/wallet-facing.md
-[adoption]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/docs/policies/bip-adoption.md
-[validation]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/docs/contracts/validation-default.md
-[verify-block]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/src/verify_block.rs
-[sync]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/docs/contracts/synchronization.md
-[taproot-tests]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/consensus/tests/script_taproot_spend_rules.rs
-[standardness-tests]: https://github.com/gosuda/bitcoin-rs/blob/60b33f6be7c55eb27e6892cdb7770687a8e40276/crates/mempool/tests/standardness_spend.rs
+[baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
+[bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89
+[interpreter]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/script/interpreter.rs
+[eval]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/script/eval.rs
+[checker]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/script/checker.rs
+[bip9-code]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/bip9.rs
+[deployment]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/chain/src/chain/deployment.rs
+[standardness]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/mempool/src/standardness.rs
+[kernel]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/kernel.rs
+[wallet]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/docs/contracts/wallet-facing.md
+[adoption]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/docs/policies/bip-adoption.md
+[validation]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/docs/contracts/validation-default.md
+[verify-block]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/verify_block.rs
+[sync]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/docs/contracts/synchronization.md
+[taproot-tests]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/tests.rs
+[standardness-tests]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/mempool/tests.rs
 [p2pk-issue]: https://github.com/gosuda/bitcoin-rs/issues/1625
-[bip141]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0141.mediawiki
-[bip341]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0341.mediawiki
-[bip342]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0342.mediawiki
-[bip360]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0360.mediawiki
-[bip361]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0361.mediawiki
-[bip9]: https://github.com/bitcoin/bips/blob/b34d9f751791d4feb22feff4f2ed00bcac83961b/bip-0009.mediawiki
+[bip141]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0141.mediawiki
+[bip341]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0341.mediawiki
+[bip342]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0342.mediawiki
+[bip360]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0360.mediawiki
+[bip361]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0361.mediawiki
+[bip9]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0009.mediawiki
+[bip360-vectors]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0360/ref-impl/common/tests/data/p2mr_spending.json
+[bips-2294]: https://github.com/bitcoin/bips/pull/2294
+[bips-2382]: https://github.com/bitcoin/bips/pull/2382
+[bips-2388]: https://github.com/bitcoin/bips/pull/2388
+[pq-statement]: https://delvingbitcoin.org/t/joint-statement-on-post-quantum-signature-prioritization/3166
 [fork-guide]: https://developer.bitcoin.org/devguide/block_chain.html#consensus-rule-changes
 [fips204]: https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf
 [fips205]: https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf
