@@ -34,6 +34,21 @@ impl PacketReader {
         self.body.is_some()
     }
 
+    /// Bytes of the current packet already read from the socket.
+    pub(crate) fn received_len(&self) -> usize {
+        self.field_filled
+            + self
+                .body
+                .as_ref()
+                .map_or(0, |body| LENGTH_FIELD_LEN + body.bytes.len())
+    }
+
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        self.memory.as_ref()
+    }
+
     pub const fn new(cipher: RecvCipher, aad: Vec<u8>) -> Self {
         Self {
             cipher,
@@ -372,6 +387,30 @@ mod tests {
             reader.read_contents(&mut stream2).is_err(),
             "no packet may be accepted after authentication tag failure"
         );
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn received_len_counts_encrypted_length_field_across_body_reads() -> TestResult {
+        let (mut sender, mut reader) = pair();
+        let packet = sender.seal(&[0xab; 64], &[], false)?;
+        let mut stream = Dribble(
+            packet[..super::LENGTH_FIELD_LEN - 1]
+                .iter()
+                .copied()
+                .collect(),
+        );
+        let stalled = reader.read_contents(&mut stream);
+        assert!(stalled.as_ref().is_err_and(is_poll_timeout), "{stalled:?}");
+        assert_eq!(reader.received_len(), super::LENGTH_FIELD_LEN - 1);
+
+        stream
+            .0
+            .extend(&packet[super::LENGTH_FIELD_LEN - 1..super::LENGTH_FIELD_LEN + 4]);
+        let stalled = reader.read_contents(&mut stream);
+        assert!(stalled.as_ref().is_err_and(is_poll_timeout), "{stalled:?}");
+        assert_eq!(reader.received_len(), super::LENGTH_FIELD_LEN + 4);
         Ok(())
     }
 }

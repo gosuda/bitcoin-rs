@@ -120,7 +120,10 @@ Queue accounting:
 - Before typed decoding on either transport, the connection loop reserves the parser bound.
 - The primitive layout conservative parser and materialization bound is reserved through the node's shared `BlockMemory` owner. Its configured receive/image partition and foreground reserve are defined by BUD-05.
 - This budget is shared by the connections of the service.
-- Reservation waits are cancellation-aware and hold no chain or scheduler lock.
+- Reservation waits check cancellation and hold no chain or scheduler lock.
+- On receive pressure, v1 and v2 retain the partial frame and stop reading its socket. The message loop and both handshake readers wait for budget release and retry. Five seconds of refusal with no new frame bytes ends the connection and frees its receive allocation; any received byte restarts that clock.
+- On decoder pressure, the connection waits for up to 250 ms before it drops the completed frame and continues reading. A dropped `block` frame releases its body request to block sync, like `notfound`. A request larger than its budget receives an immediate local error.
+- The `p2p.ingress_dropped_frames` counter distinguishes image transfer refusal from decoder wait expiry.
 - Full-block decoding keeps the raw backing receipt with the bytes and shrinks the separate decoder reservation to attributed metadata. Compact completion splits its existing materialization receipt into full raw capacity and distinct metadata.
 - Raw byte clones and slices retain their receipt after `InboundBlock` or staging is dropped. The separate metadata receipt travels with `InboundBlock` through the inbound queue and binding checks until staging or drop.
 - Parser errors return the reservation by RAII.
@@ -131,13 +134,14 @@ Queue accounting:
 - A decoded charge exceeding its peak reservation returns a local I/O error.
 - This error preserves the original credit until disposal instead of panicking or silently undercounting.
 - This local allocation failure does not punish the peer.
-- `BlockStager` separately enforces `SyncBudget::max_retained_bytes` (512 MiB by default) over wire bytes plus attributed decoded heap.
+- `BlockStager` separately enforces `SyncBudget::max_retained_bytes` over wire bytes plus attributed decoded heap. The node limits this ceiling to the image ingress allowance.
 - An individually oversized body or a non-frontier body without room is dropped for retry.
 - The expected frontier may evict unprotected bodies to fit, using the existing requeue path.
 - The live and historical stagers each own their budget.
 - Window failure restoration transfers owned decoded bodies back into staging without duplicating their heap.
 - `check_body_binding`, consensus validation, and durable commit remain with their existing owners.
 - A memory refusal never marks a header consensus-invalid.
+- Proof: `crates/p2p/src/inbound/block_memory.rs` (`message_loop_retries_receive_pressure_and_releases_backing_on_cancellation`, `v1_handshake_waits_on_receive_pressure_instead_of_spinning`, `bip324_handshake_waits_on_receive_pressure_instead_of_spinning`, `raw_admission_pauses_before_reading_body_and_resumes_same_frame`) covers receive-pressure retry and cancellation release across v1 and BIP324; `crates/p2p/src/bip324/reader.rs` (`received_len_counts_encrypted_length_field_across_body_reads`) and `crates/p2p/src/listener.rs` (`receive_stall_clock_restarts_on_progress_and_fires_without_it`, `receive_stall_clock_preserves_deadline_across_empty_socket_polls`) cover byte-progress tracking and the 5-second receive-pressure stall clock; `crates/p2p/src/inbound/block_memory.rs` (`decode_admission_resumes_after_image_credit_is_released`, `decode_admission_yields_after_bounded_wait_on_retained_raw_memory`, `raw_image_transfer_refusal_drops_block_with_inventory_and_keeps_connection`, `ingress_dropped_frames_metric_distinguishes_raw_transfer_from_decode`) and `crates/p2p/src/transport.rs` (`a_v2_block_refused_for_image_budget_is_observed_then_dropped`) cover decoder wait expiry, raw image-transfer block drop release, and the labeled `p2p.ingress_dropped_frames` metric; `crates/node/src/p2p/block_stager.rs` (`estimate_sized_blocks_stop_at_the_retained_budget_without_eviction`, `decoded_heap_limits_staging_and_expected_frontier_can_evict_a_fat_tail`, `decoded_attribution_follows_insert_drain_and_restore_apart_from_serialized_bytes`) covers `BlockStager`'s retained-byte ceiling.
 - Handshake boundary: BIP434 send window is keyed on remote version plus local verack.
 - BIP434 features never enter the post-handshake queue.
 - Version reply sends offered sendpackages once pre-verack.
@@ -238,6 +242,8 @@ Queue accounting:
 - The download cursor is a scan hint.
 - An unowned frontier behind the hint becomes requestable again, including applied rollback with unchanged headers.
 - Pending and staged bodies keep ownership.
+- A pending frontier with a staged successor can start stall detection at half the staged count limit or half the retained byte limit.
+- The body owner timeout scales with active downloaders up to the greater of 20 minutes and one target block interval.
 - Past handshake credit (P2P-03), only a subsequent accepted active-branch announcement grants body capability.
 - Losing the last credited peer MUST NOT require restart or an unsolicited announcement from a survivor.
 - Header request plus timeout pace discovery.

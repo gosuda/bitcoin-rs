@@ -66,9 +66,9 @@ impl HistoricalDownload {
 }
 
 impl BlockSync {
-    pub(super) fn advance_historical(&self) {
+    pub(super) fn advance_historical(&self, max_staged_blocks: usize) {
         let _work = self.historical_work.lock();
-        for connected in 0..=8 {
+        for connected in 0..=max_staged_blocks {
             let required = match self.chain.advance_historical() {
                 Ok(required) => required,
                 Err(error) => {
@@ -91,7 +91,7 @@ impl BlockSync {
                 historical.next_expected = Some(hash);
                 let HistoricalDownload { window, stager, .. } = &mut *historical;
                 window.retire_before(stager, height, &tree, Instant::now());
-                if connected == 8 {
+                if connected == max_staged_blocks {
                     None
                 } else {
                     stager.drain_expected_prefix(&[hash]).pop()

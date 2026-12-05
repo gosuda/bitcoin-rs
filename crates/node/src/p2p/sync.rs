@@ -424,9 +424,7 @@ impl BlockSync {
         self.drain_inbound_headers();
         self.chain.bootstrap_genesis();
         self.reconcile_peer_sessions();
-        self.advance_historical();
         self.drain_inbound_blocks();
-        self.advance_historical();
 
         let now = Instant::now();
         let chain = self.observe_chain_frontier();
@@ -489,6 +487,12 @@ impl BlockSync {
         }
         if let Some(reason) = plan.no_progress {
             Self::note_no_progress(&frontier, reason);
+        }
+        if frontier.chain.next_required.is_some() {
+            self.advance_historical(1);
+        } else {
+            self.advance_historical(8);
+            self.advance_historical(8);
         }
     }
 
@@ -759,14 +763,14 @@ mod tests {
             let rx = connect_peer(&harness.peers, synthetic_peer(addr, 3));
             *chain.historical_replay_pending.lock() = true;
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(
                 rx.try_recv().is_err(),
                 "local replay must not trigger getdata"
             );
             assert_eq!(harness.sync.historical.lock().window.pending_len(), 0);
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(matches!(rx.try_recv()?, Message::GetData(_)));
             Ok(())
         }
@@ -778,17 +782,56 @@ mod tests {
             let rx = connect_anonymous_peer(&harness.peers, synthetic_peer(addr, 3));
             *chain.historical_replay_pending.lock() = true;
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(
                 rx.try_recv().is_err(),
                 "local replay must not trigger getdata"
             );
             assert_eq!(harness.sync.historical.lock().window.pending_len(), 0);
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(
                 matches!(rx.try_recv()?, Message::GetData(_)),
                 "an endpoint-less session must serve historical bodies like any peer"
+            );
+            Ok(())
+        }
+
+        // SYNC-03, SYNC-06
+        #[test]
+        fn tick_limits_staged_historical_work_while_foreground_has_a_gap() -> TestResult {
+            let (harness, chain, blocks) = fixture(4)?;
+            chain.bootstrap_genesis();
+            let addr = test_addr(28212, 0)?;
+            let _rx = connect_peer(&harness.peers, synthetic_peer(addr, 4));
+            assert!(
+                harness
+                    .sync
+                    .observe_chain_frontier()
+                    .next_required
+                    .is_some()
+            );
+            harness.sync.advance_historical(8);
+            for block in &blocks {
+                let source = harness
+                    .sync
+                    .historical
+                    .lock()
+                    .window
+                    .pending_owner(&block.block_hash().0)
+                    .ok_or("missing historical owner")?;
+                deliver(&harness.sync, block, source);
+            }
+
+            harness.sync.tick();
+            assert_eq!(
+                *chain.historical_connected.lock(),
+                [blocks[0].block_hash().0]
+            );
+            harness.sync.tick();
+            assert_eq!(
+                *chain.historical_connected.lock(),
+                [blocks[0].block_hash().0, blocks[1].block_hash().0]
             );
             Ok(())
         }
@@ -802,7 +845,7 @@ mod tests {
                 connect_peer(&harness.peers, synthetic_peer(first, 40)),
                 connect_peer(&harness.peers, synthetic_peer(second, 40)),
             ];
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             for rx in &receivers {
                 let Message::GetData(items) = rx.try_recv()? else {
                     panic!("expected batch")
@@ -821,7 +864,7 @@ mod tests {
                     .ok_or("missing owner")?;
                 deliver(&harness.sync, block, source);
             }
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(chain.historical_connected.lock().is_empty());
             {
                 let historical = harness.sync.historical.lock();
@@ -836,7 +879,7 @@ mod tests {
                 .pending_owner(&blocks[0].block_hash().0)
                 .ok_or("missing front")?;
             deliver(&harness.sync, &blocks[0], source);
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             {
                 let historical = harness.sync.historical.lock();
                 assert_eq!(
@@ -847,7 +890,7 @@ mod tests {
                 assert_eq!(historical.stager.received_len(), 24);
             }
             for _ in 0..4 {
-                harness.sync.advance_historical();
+                harness.sync.advance_historical(8);
             }
             assert_eq!(
                 *chain.historical_connected.lock(),
@@ -866,8 +909,8 @@ mod tests {
                     .ok_or("missing tail")?;
                 deliver(&harness.sync, block, source);
             }
-            harness.sync.advance_historical();
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
+            harness.sync.advance_historical(8);
             assert_eq!(
                 *chain.historical_connected.lock(),
                 blocks
@@ -886,13 +929,13 @@ mod tests {
             let (harness, chain, blocks) = fixture(6)?;
             let addr = test_addr(28204, 0)?;
             let _rx = connect_peer(&harness.peers, synthetic_peer(addr, 6));
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let source = current_source(&harness.peers, addr);
             deliver(&harness.sync, &blocks[1], source);
             for _ in 0..3 {
                 chain.historical.lock().pop_front();
             }
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let historical = harness.sync.historical.lock();
             assert_eq!(historical.window.pending_len(), 3);
             assert_eq!(historical.stager.received_len(), 0);
@@ -919,10 +962,10 @@ mod tests {
                 .map_err(|error| crate::test_support::TestError::Commit(format!("{error:?}")))?;
             let addr = test_addr(28205, 0)?;
             let _rx = connect_peer(&harness.peers, synthetic_peer(addr, 7));
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let source = current_source(&harness.peers, addr);
             chain.historical.lock().pop_front();
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(
                 !harness
                     .sync
@@ -985,7 +1028,7 @@ mod tests {
             );
             let old_addr = test_addr(28201, 0)?;
             let old_rx = connect_peer(&harness.peers, synthetic_peer(old_addr, 4));
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(matches!(old_rx.try_recv()?, Message::GetData(_)));
             let new_addr = test_addr(28201, 1)?;
             let new_rx = connect_peer(&harness.peers, synthetic_peer(new_addr, 4));
@@ -1014,7 +1057,7 @@ mod tests {
             harness.sync.install_budget(budget);
             let addr = test_addr(28202, 0)?;
             let _rx = connect_peer(&harness.peers, synthetic_peer(addr, 6));
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let source = current_source(&harness.peers, addr);
             for block in blocks[1..].iter().rev() {
                 deliver(&harness.sync, block, source);
@@ -1027,7 +1070,7 @@ mod tests {
                 harness.sync.historical.lock().stager.received_bytes()
                     <= budget.max_received_bytes + body_bytes
             );
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert_eq!(
                 chain.historical_connected.lock().first(),
                 Some(&blocks[0].block_hash().0)
@@ -1063,7 +1106,7 @@ mod tests {
             ];
             let first = witness_inventory(&blocks[0]);
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let owner_source = historical_owner(&harness.sync, &blocks[0])
                 .ok_or("the first body must be requested")?;
             let owner = usize::from(owner_source != sources[0]);
@@ -1098,7 +1141,7 @@ mod tests {
             );
             assert_eq!(historical_owner(&harness.sync, &blocks[0]), None);
             for _ in 0..3 {
-                harness.sync.advance_historical();
+                harness.sync.advance_historical(8);
             }
             assert!(
                 !drain_getdata_items(&receivers[owner]).contains(&first),
@@ -1127,7 +1170,7 @@ mod tests {
                 deliver(&harness.sync, block, source);
             }
             for _ in 0..4 {
-                harness.sync.advance_historical();
+                harness.sync.advance_historical(8);
             }
             assert_eq!(
                 *chain.historical_connected.lock(),
@@ -1148,7 +1191,7 @@ mod tests {
             let source = current_source(&harness.peers, addr);
             let first = witness_inventory(&blocks[0]);
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert!(drain_getdata_items(&rx).contains(&first));
             assert!(
                 harness
@@ -1158,7 +1201,7 @@ mod tests {
             assert_eq!(historical_owner(&harness.sync, &blocks[0]), None);
 
             for _ in 0..4 {
-                harness.sync.advance_historical();
+                harness.sync.advance_historical(8);
             }
             assert!(
                 drain_getdata_items(&rx).is_empty(),
@@ -1174,7 +1217,7 @@ mod tests {
                 blocks[0].block_hash().0,
                 aged,
             );
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert_eq!(
                 drain_getdata_items(&rx)
                     .iter()
@@ -1182,7 +1225,7 @@ mod tests {
                     .count(),
                 1
             );
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert_eq!(drain_getdata_items(&rx), Vec::<Inventory>::new());
 
             assert!(
@@ -1213,7 +1256,7 @@ mod tests {
             let source = current_source(&harness.peers, addr);
             let hash = blocks[0].block_hash().0;
 
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert_eq!(historical_owner(&harness.sync, &blocks[0]), Some(source));
             harness
                 .sync
@@ -1267,7 +1310,7 @@ mod tests {
                 .collect();
             let addr = test_addr(28203, 0)?;
             let rx = connect_peer(&harness.peers, synthetic_peer(addr, 5));
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             let Message::GetData(items) = rx.try_recv()? else {
                 panic!("expected batch")
             };
@@ -1286,7 +1329,7 @@ mod tests {
             for block in pinned.iter().rev() {
                 deliver(&harness.sync, block, source);
             }
-            harness.sync.advance_historical();
+            harness.sync.advance_historical(8);
             assert_eq!(
                 *chain.historical_connected.lock(),
                 pinned
@@ -2790,7 +2833,7 @@ mod tests {
         );
         let retry_addr = test_addr(28001, 0)?;
         let retry_rx = connect_peer(&harness.peers, synthetic_peer(retry_addr, 3));
-        harness.sync.advance_historical();
+        harness.sync.advance_historical(8);
         let retry_source = current_source(&harness.peers, retry_addr);
         assert!(
             harness
@@ -2842,22 +2885,22 @@ mod tests {
             | bitcoin::p2p::ServiceFlags::WITNESS)
             .to_u64();
         let limited_rx = connect_peer(&harness.peers, limited);
-        harness.sync.advance_historical();
+        harness.sync.advance_historical(8);
         assert!(limited_rx.try_recv().is_err());
         assert_eq!(harness.sync.historical.lock().window.pending_len(), 0);
         let addr = test_addr(28100, 1)?;
         let old_rx = connect_peer(&harness.peers, synthetic_peer(addr, 1000));
-        harness.sync.advance_historical();
+        harness.sync.advance_historical(8);
         let old = current_source(&harness.peers, addr);
         assert!(harness.sync.owns_body_fetch(old, blocks[0].block_hash().0));
         assert!(matches!(old_rx.try_recv()?, Message::GetData(_)));
-        harness.sync.advance_historical();
+        harness.sync.advance_historical(8);
         assert!(
             old_rx.try_recv().is_err(),
             "one outstanding historical request"
         );
         let replacement_rx = connect_peer(&harness.peers, synthetic_peer(addr, 1000));
-        harness.sync.advance_historical();
+        harness.sync.advance_historical(8);
         let replacement = current_source(&harness.peers, addr);
         assert!(!harness.sync.owns_body_fetch(old, blocks[0].block_hash().0));
         assert!(
