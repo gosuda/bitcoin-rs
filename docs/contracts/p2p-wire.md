@@ -122,7 +122,7 @@ Queue accounting:
 - This budget is shared by the connections of the service.
 - Reservation waits check cancellation and hold no chain or scheduler lock.
 - On receive pressure, v1 and v2 retain the partial frame and stop reading its socket. The message loop waits for budget release and retries. Five seconds of continuous refusal ends the connection and frees its receive allocation.
-- On decoder pressure, the connection waits for up to 250 ms before it drops the completed frame and continues reading. A request larger than its budget receives an immediate local error.
+- On decoder pressure, the connection waits for up to 250 ms before it drops the completed frame and continues reading. A dropped `block` frame releases its body request to block sync, like `notfound`. A request larger than its budget receives an immediate local error.
 - The `p2p.ingress_dropped_frames` counter distinguishes image transfer refusal from decoder wait expiry.
 - Full-block decoding keeps the raw backing receipt with the bytes and shrinks the separate decoder reservation to attributed metadata. Compact completion splits its existing materialization receipt into full raw capacity and distinct metadata.
 - Raw byte clones and slices retain their receipt after `InboundBlock` or staging is dropped. The separate metadata receipt travels with `InboundBlock` through the inbound queue and binding checks until staging or drop.

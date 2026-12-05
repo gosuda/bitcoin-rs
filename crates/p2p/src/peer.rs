@@ -223,6 +223,10 @@ pub struct Peer<S> {
     pub(crate) deferred_inbound: Option<Message>,
     pub(crate) pending_getdata: Vec<Inventory>,
     pub(crate) pending_notfound: Vec<Inventory>,
+    /// A completed `block` frame dropped after the decoder wait expired.
+    /// The message loop reports it to block sync so the request is
+    /// released for another peer instead of waiting for a timeout.
+    pub(crate) dropped_block: Option<Inventory>,
     pub(crate) net_trace: Option<crate::net_trace::NetTrace>,
     /// Per-message byte accounting for this connection, when the connection
     /// has any: the same [`PeerCounters`] the `CountingStream` counts
@@ -264,6 +268,7 @@ impl<S> Peer<S> {
             deferred_inbound: None,
             pending_getdata: Vec::new(),
             pending_notfound: Vec::new(),
+            dropped_block: None,
             net_trace: None,
             counters: None,
             recv: negotiated.recv,
@@ -446,6 +451,7 @@ impl<S: Read> Peer<S> {
             );
         }
         let mut credit = None;
+        let mut dropped_block = None;
         let result = self.read_message_admitted(
             |_, _| Ok(()),
             |command, payload| {
@@ -457,7 +463,15 @@ impl<S: Read> Peer<S> {
                     } else {
                         bound
                     };
-                    credit = Some(memory.reserve_peer_decode(distinct, &cancelled)?);
+                    credit = Some(
+                        memory
+                            .reserve_peer_decode(distinct, &cancelled)
+                            .inspect_err(|_| {
+                                if command == "block" {
+                                    dropped_block = block_inventory(payload);
+                                }
+                            })?,
+                    );
                 }
                 Ok(())
             },
@@ -469,6 +483,7 @@ impl<S: Read> Peer<S> {
                 if crate::inbound::block_memory::IngressRefusal::DecodePressure
                     .is_cause_of(&error) =>
             {
+                self.dropped_block = dropped_block;
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -484,6 +499,17 @@ impl<S: Read> Peer<S> {
         }
         Ok(Some((message, raw, credit)))
     }
+}
+
+fn block_inventory(payload: &[u8]) -> Option<Inventory> {
+    use bitcoin::hashes::Hash as _;
+
+    let header = payload.get(..80)?;
+    Some(Inventory::WitnessBlock(
+        bitcoin::BlockHash::from_byte_array(
+            bitcoin::hashes::sha256d::Hash::hash(header).to_byte_array(),
+        ),
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1404,14 +1404,25 @@ mod tests {
                 let worker = scope.spawn(move || {
                     let mut peer = peer;
                     let result = peer.read_message_bounded(&memory, || false);
-                    let _ = sender.send(result);
+                    let dropped = peer.dropped_block.take();
+                    let _ = sender.send((result, dropped));
                 });
                 let result = receiver.recv_timeout(Duration::from_secs(5));
                 drop(held);
                 worker
                     .join()
                     .map_err(|_| TestError::Panicked("decoder waiter"))?;
-                assert!(result??.is_none());
+                let (result, dropped) = result?;
+                assert!(result?.is_none());
+                use bitcoin::hashes::Hash as _;
+                let genesis = Network::Regtest.genesis_block().block_hash();
+                assert_eq!(
+                    dropped,
+                    Some(bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
+                        bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+                    )),
+                    "the dropped block names its hash so block sync can release the request"
+                );
                 Ok(())
             })?;
             assert_eq!(*memory.used.lock(), 0);

@@ -2420,6 +2420,9 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 continue;
             }
             receive_pressure_since = None;
+            if let Some(dropped) = peer.dropped_block.take() {
+                shared.block_not_found(lease.source(endpoint), &[dropped]);
+            }
             match read_result {
                 Ok(None) => continue,
                 Ok(Some(received)) => {
