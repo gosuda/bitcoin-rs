@@ -404,6 +404,16 @@ pub(super) fn apply_window_admitted(
             Ok(_) => {}
             Err(source) => {
                 let disposition = classify_apply_error(&source);
+                handles.record_block_rejection(
+                    block_hash,
+                    Some(payload.header().prev_blockhash.into()),
+                    if disposition == WindowApplyDisposition::Permanent {
+                        crate::quarantine::RejectionCategory::ConsensusInvalid
+                    } else {
+                        crate::quarantine::RejectionCategory::OperationalFailure
+                    },
+                    source.to_string(),
+                );
                 if disposition == WindowApplyDisposition::Fatal {
                     restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
                     group.abandon();

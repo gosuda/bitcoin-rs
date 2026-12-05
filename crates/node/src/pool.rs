@@ -7,8 +7,8 @@ use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
 use bitcoin_rs_wire::mining::pool::stratum::sv1::{
     ConnectionLimiter, DifficultyPolicy, Server, ServerConfig, ServerDeps,
 };
-use bitcoin_rs_wire::mining::pool::{ExtranonceLayout, JobBookConfig, PoolCore};
-use bitcoin_rs_wire::mining::{CoinbaseBudget, MiningControl};
+use bitcoin_rs_wire::mining::pool::{ExtranonceLayout, JobBookConfig, PoolCore, RefreshError};
+use bitcoin_rs_wire::mining::{CoinbaseBudget, MiningControl, MiningControlError};
 
 use crate::run::RunError;
 
@@ -677,15 +677,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let pool_datadir = directory.path().join("pool");
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
+    fn enabled_pool_config(
+        node_datadir: std::path::PathBuf,
+        pool_datadir: &Path,
+        port: u16,
+    ) -> Result<crate::config::NodeConfig, TestError> {
         let mut config = crate::config::NodeConfig::default_for_network(crate::Network::Regtest);
-        config.data_dir = directory.path().join("node");
+        config.data_dir = node_datadir;
         config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         config.rpc.auth = crate::Auth::basic("user", "password");
         config.indexes.txindex = false;
@@ -695,7 +693,7 @@ mod tests {
         config.storage.backend = bitcoin_rs_storage::StorageBackend::RocksDb;
         config.mining.payout_script = vec![0x51];
         config.pool = Some(crate::config::PoolConfig {
-            datadir: pool_datadir.clone(),
+            datadir: pool_datadir.to_path_buf(),
             v1_bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
             sv2_bind: None,
             sv2_authority_key: None,
@@ -715,6 +713,134 @@ mod tests {
             min_payout_sat: 1_000,
             max_payout_outputs: 10,
         });
+        Ok(config)
+    }
+
+    // POOL-10
+    #[test]
+    fn reconciliation_credits_no_round_while_a_consensus_quarantine_is_set() -> TestResult {
+        use bitcoin_rs_chain::chain::regtest_fixture;
+        use bitcoin_rs_consensus::primitives::{BlockImage, Network, Script};
+        use bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence;
+
+        let directory = tempfile::tempdir()?;
+        let mut node_config =
+            crate::config::NodeConfig::default_for_network(crate::Network::Regtest);
+        node_config.data_dir = directory.path().join("node");
+        node_config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        node_config.rpc.auth = crate::Auth::basic("user", "password");
+        node_config.indexes.txindex = false;
+        node_config.indexes.script_index = crate::config::ScriptIndexMode::Disabled;
+        node_config.p2p.listen.clear();
+        node_config.observability.metrics_bind = None;
+        let state = crate::state::NodeState::open(node_config, None)?;
+        let genesis = Network::Regtest.genesis_block();
+        state.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        let mut coinbase = regtest_fixture::coinbase(1);
+        coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0x51]);
+        let reward = coinbase.outputs[0].value.to_sat();
+        let block =
+            regtest_fixture::mined_block_with_prev_hash(genesis.block_hash(), 1, vec![coinbase])?;
+        state.apply_block(&BlockImage::from_local(block.clone()))?;
+
+        let mut ledger_config = config();
+        ledger_config.coinbase_maturity = 1;
+        let store: Arc<dyn KvStore> = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+            directory.path().join("ledger"),
+            0,
+        )?);
+        let ledger = Arc::new(Ledger::create(store, ledger_config)?);
+        ledger.set_payout_script(MinerId(42), &[0x51])?;
+        let host = LedgerHost::new(Arc::clone(&ledger), EPOCH, payout_policy());
+        let mut found = found_block()?;
+        found.share.header = block.header;
+        found.share.hash = block.block_hash();
+        found.share.height = 1;
+        found.share.previous_block_hash = genesis.block_hash();
+        found.coinbase_txid = block.txs[0].txid();
+        found.coinbase_value = reward;
+        found.block = block.clone();
+        host.record_found_block(MinerId(42), &found)?;
+        let view = super::ledger::NodeChainView::new(
+            state.chainstate(),
+            state.stable_read(),
+            state.mempool_reader(),
+            state.derived_index_query(),
+            state.script_index_query(),
+        )?;
+        let hash = Hash256::from(block.block_hash()).to_le_bytes();
+        let round_state = || -> Result<RoundState, TestError> {
+            Ok(ledger
+                .round_for_block(&hash)?
+                .ok_or(TestError::Missing("recorded round"))?
+                .state)
+        };
+
+        let tip = state.chainstate().applied_tip_snapshot();
+        assert!(
+            !view.pass_aborted(tip.as_ref()),
+            "a pass over an unmoved tip runs while the quarantine is clear"
+        );
+        state
+            .chainstate()
+            .set_consensus_quarantine(ConsensusQuarantineEvidence {
+                source: "operator".to_owned(),
+                reason: "suspected split".to_owned(),
+                block_hash: None,
+                block_height: None,
+                detail: String::new(),
+            })
+            .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
+        assert!(
+            view.pass_aborted(tip.as_ref()),
+            "a set that lands during a pass aborts it, although the tip did not move"
+        );
+        host.reconcile(&view)?;
+        assert_eq!(round_state()?, RoundState::Pending);
+        assert_eq!(ledger.balance(MinerId(42))?, Balance::default());
+
+        state
+            .chainstate()
+            .clear_consensus_quarantine("verified")
+            .map_err(|_| TestError::ExpectationFailed("quarantine clear"))?;
+        host.reconcile(&view)?;
+        assert_eq!(round_state()?, RoundState::Matured);
+        assert_eq!(ledger.balance(MinerId(42))?.available_sat, reward);
+        Ok(())
+    }
+
+    // POOL-09, POOL-10
+    #[test]
+    fn pool_start_under_consensus_quarantine_binds_listeners_without_a_job() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, port)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let fake = Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        *fake.fail.lock() = Some(MiningControlError::Quarantined);
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> = fake;
+        let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
+            panic!("enabled pool must prepare a service");
+        };
+        service.start()?;
+        assert!(service.core.current_job().is_none());
+        assert!(service.core.is_quarantined());
+        std::net::TcpStream::connect(("127.0.0.1", port))?;
+        service.shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    #[test]
+    fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, port)?;
         let state = crate::state::NodeState::open(config, None)?;
         let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
             Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
@@ -863,9 +989,17 @@ impl PoolService {
     }
 
     pub(crate) fn start(&mut self) -> Result<(), RunError> {
-        self.core
-            .refresh(None, Vec::new())
-            .map_err(|source| RunError::PoolInitialTemplate { source })?;
+        let mut refused_by_quarantine = false;
+        match self.core.refresh(None, Vec::new()) {
+            Ok(_) => {}
+            Err(RefreshError::Template(MiningControlError::Quarantined)) => {
+                refused_by_quarantine = true;
+                log::warn!(
+                    "pool listeners start with no job because a consensus quarantine is set"
+                );
+            }
+            Err(source) => return Err(RunError::PoolInitialTemplate { source }),
+        }
         let limiter = Arc::new(ConnectionLimiter::new(
             usize::try_from(self.config.max_connections)?,
             usize::try_from(self.config.max_connections_per_ip)?,
@@ -916,9 +1050,21 @@ impl PoolService {
                     let current = std::thread::current();
                     let _guard = cancel.on_cancel(move || current.unpark());
                     while !cancel.is_triggered() {
-                        if let Err(error) = core.refresh(None, Vec::new()) {
-                            core.invalidate_active();
-                            tracing::warn!(%error, "pool template refresh unavailable");
+                        match core.refresh(None, Vec::new()) {
+                            Ok(_) => {
+                                if std::mem::take(&mut refused_by_quarantine) {
+                                    log::info!("pool template refresh resumed after the consensus quarantine cleared");
+                                }
+                            }
+                            Err(RefreshError::Template(MiningControlError::Quarantined)) => {
+                                if !std::mem::replace(&mut refused_by_quarantine, true) {
+                                    log::warn!("pool template refresh refused while a consensus quarantine is set");
+                                }
+                            }
+                            Err(error) => {
+                                core.invalidate_active();
+                                log::warn!("pool template refresh unavailable: {error}");
+                            }
                         }
                         if let Err(error) = host.reconcile(&chain) {
                             tracing::error!(%error, "pool chain reconciliation failed");

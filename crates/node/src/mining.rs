@@ -66,6 +66,7 @@ pub struct MiningCoordinator {
     block_tree: BlockTreeReader,
     followers: ChainFollowers,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantineReader,
     service: MiningService,
 }
 
@@ -105,14 +106,23 @@ impl MiningCoordinator {
             shutdown.clone(),
         );
         let block_tree = chainstate.block_tree_reader();
+        let quarantine = chainstate.consensus_quarantine_reader();
         Self {
             chainstate,
             block_memory,
             block_tree,
             followers,
             shutdown,
+            quarantine,
             service,
         }
+    }
+
+    fn refuse_while_quarantined(&self) -> Result<(), MiningControlError> {
+        if self.quarantine.is_quarantined() {
+            return Err(MiningControlError::Quarantined);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "test-seam")]
@@ -505,10 +515,14 @@ impl MiningControl for MiningCoordinator {
                 let payload = BlockImage::from_local(block);
                 Ok(BlockTemplateResult::Proposal(self.propose(&payload)?))
             }
-            BlockTemplateMode::Template => Ok(BlockTemplateResult::Template(
-                self.service
-                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)?,
-            )),
+            BlockTemplateMode::Template => {
+                self.refuse_while_quarantined()?;
+                let template = self
+                    .service
+                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)?;
+                self.refuse_while_quarantined()?;
+                Ok(BlockTemplateResult::Template(template))
+            }
         }
     }
 
@@ -603,6 +617,14 @@ impl MiningControl for MiningCoordinator {
         self.submit(&payload, None)
     }
 
+    fn submit_pool_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError> {
+        self.refuse_while_quarantined()?;
+        self.submit_block(payload)
+    }
+
     fn submit_header(&self, header: Header) -> Result<(), MiningControlError> {
         {
             let tree = self.block_tree.read();
@@ -659,6 +681,7 @@ impl MiningControl for MiningCoordinator {
                         "node is shutting down",
                     )));
                 }
+                self.refuse_while_quarantined()?;
                 let generation = matches!(request.selection, GenerateSelection::Mempool)
                     .then(|| self.service.live_generation_key());
                 let assembled = match generation {
@@ -713,6 +736,7 @@ impl MiningControl for MiningCoordinator {
                     continue;
                 }
                 if request.submit {
+                    self.refuse_while_quarantined()?;
                     match self.submit(&payload, generation) {
                         Ok(BlockValidationResult::Accepted) => {}
                         Err(error)
@@ -738,6 +762,7 @@ impl MiningControl for MiningCoordinator {
                             "generated block failed validation: {validation:?}"
                         ))));
                     }
+                    self.refuse_while_quarantined()?;
                 }
                 generated.push(GeneratedBlock { hash, hex });
                 continue 'blocks;
@@ -893,6 +918,96 @@ mod tests {
             bitcoin_rs_wire::mining::CoinbaseReserve::default(),
         );
         Ok((directory, state, mining))
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn consensus_quarantine_refuses_local_production_but_applies_an_operator_block()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin::hex::FromHex as _;
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::{
+            BlockTemplateMode, BlockTemplateRequest, BlockTemplateResult, GenerateRequest,
+            GenerateSelection, MiningControl,
+        };
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let template_request = || BlockTemplateRequest {
+            mode: BlockTemplateMode::Template,
+            capabilities: Vec::new(),
+            rules: Vec::new(),
+            long_poll_id: None,
+            coinbase_budget: None,
+        };
+        let generate_request = |submit| GenerateRequest {
+            payout: vec![0x51],
+            count: 1,
+            max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+            selection: GenerateSelection::Mempool,
+            submit,
+        };
+        assert!(matches!(
+            mining.get_block_template(template_request())?,
+            BlockTemplateResult::Template(_)
+        ));
+        let prepared = mining.generate(generate_request(false))?;
+        let raw = Vec::<u8>::from_hex(&prepared[0].hex)
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated hex"))?;
+        let image = || {
+            BlockImage::from_raw(raw.clone().into())
+                .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated block"))
+        };
+
+        state
+            .chainstate()
+            .set_consensus_quarantine(
+                bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                },
+            )
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("quarantine set"))?;
+        let genesis_tip = state
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash);
+
+        assert_eq!(
+            mining.get_block_template(template_request()).err(),
+            Some(MiningControlError::Quarantined)
+        );
+        assert_eq!(
+            mining.generate(generate_request(true)).err(),
+            Some(MiningControlError::Quarantined)
+        );
+        assert_eq!(
+            mining.submit_pool_block(image()?).err(),
+            Some(MiningControlError::Quarantined),
+            "a block prepared before the quarantine is not accepted for local production after it"
+        );
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            genesis_tip
+        );
+
+        assert_eq!(
+            mining.submit_block(image()?)?,
+            BlockValidationResult::Accepted
+        );
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            Some(Hash256::from(prepared[0].hash))
+        );
+        Ok(())
     }
 
     // API-30, BUD-01, BUD-02, BUD-06

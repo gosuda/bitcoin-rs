@@ -77,6 +77,10 @@ pub(crate) fn getblockchaininfo(ctx: &Arc<Context>, params: &Value) -> Result<Va
     if let Some(object) = response.as_object_mut() {
         object.insert("is_closed_for_recovery", json!(closed_for_recovery));
         object.insert("is_apply_halted", json!(closed_for_recovery));
+        object.insert(
+            "is_consensus_quarantined",
+            json!(ctx.chain.consensus_quarantine.is_quarantined()),
+        );
     }
     Ok(response)
 }
@@ -210,17 +214,25 @@ pub(crate) fn getchaintips(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
             });
             continue;
         };
-        let status = match node.status {
-            NodeStatus::Invalid => ChainTipsStatus::Invalid,
-            _ if is_active => ChainTipsStatus::Active,
-            NodeStatus::Stale | NodeStatus::Active | NodeStatus::HeaderValid => {
-                ChainTipsStatus::HeadersOnly
-            }
-        };
         let branchlen = if is_active {
             0
         } else {
             compute_branchlen(&tree, leaf_id, node.height, active_tip_id)
+        };
+        let forks_below_applied_tip = active_tip
+            .as_ref()
+            .is_some_and(|tip| node.height.saturating_sub(branchlen) < tip.height);
+        let status = match node.status {
+            NodeStatus::Invalid => ChainTipsStatus::Invalid,
+            _ if is_active => ChainTipsStatus::Active,
+            NodeStatus::Stale | NodeStatus::Active | NodeStatus::HeaderValid
+                if node.chain_tx_count.get().is_some() && forks_below_applied_tip =>
+            {
+                ChainTipsStatus::ValidFork
+            }
+            NodeStatus::Stale | NodeStatus::Active | NodeStatus::HeaderValid => {
+                ChainTipsStatus::HeadersOnly
+            }
         };
         tips.push(ChainTips {
             height: i64::from(node.height),
@@ -960,6 +972,7 @@ pub(crate) fn invalidateblock(ctx: &Arc<Context>, params: &Value) -> Result<Valu
             "Chainstate is unavailable for verification".to_owned(),
         )),
         Err(ChainControlError::Failed(message)) => Err(RpcError::Internal(message)),
+        Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
     }
 }
 
@@ -1021,6 +1034,7 @@ pub(crate) fn verifychain(
                 RpcError::InvalidParams("cannot invalidate the genesis block")
             }
             ChainControlError::Failed(message) => RpcError::Internal(message),
+            ChainControlError::InvalidRequest(message) => RpcError::InvalidParameter(message),
         })?;
     typed_to_sonic(&v31::VerifyChain(verified))
 }
@@ -4186,6 +4200,111 @@ mod getchaintips_tests {
         );
         Ok(())
     }
+    // API-40
+    #[test]
+    fn getchaintips_reports_a_connected_side_branch_as_valid_fork_and_an_unconnected_one_as_headers_only()
+    -> Result<(), crate::test_error::TestError> {
+        let ctx = Arc::new(Context::new());
+        let (tip, connected_hash, header_hash) = {
+            let mut tree = ctx.chain.block_tree.write();
+            let genesis = synthetic_header(BlockHash::default(), 1_000_000);
+            let genesis_hash = genesis.compute_hash();
+            let genesis_id = tree.insert_node(None, genesis, NodeStatus::Active)?;
+            tree.record_applied_tx_count(genesis_id, 1)?;
+            let active = synthetic_header(genesis_hash, 1_000_900);
+            let active_id = tree.insert_node(Some(genesis_id), active, NodeStatus::Active)?;
+            tree.record_applied_tx_count(active_id, 1)?;
+            let mut connected = synthetic_header(genesis_hash, 1_000_600);
+            connected.nonce = 1;
+            let connected_id =
+                tree.insert_node(Some(genesis_id), connected, NodeStatus::HeaderValid)?;
+            tree.record_applied_tx_count(connected_id, 1)?;
+            let mut header_only = synthetic_header(genesis_hash, 1_000_300);
+            header_only.nonce = 2;
+            let header_id =
+                tree.insert_node(Some(genesis_id), header_only, NodeStatus::HeaderValid)?;
+            let active_node = tree.node(active_id)?;
+            (
+                TipSnapshot {
+                    tip_id: active_id,
+                    height: 1,
+                    chainwork: active_node.chainwork,
+                    hash: active_node.hash,
+                    chain_tx_count: active_node.chain_tx_count,
+                },
+                tree.node(connected_id)?.hash,
+                tree.node(header_id)?.hash,
+            )
+        };
+        ctx.chain.chain_tip.store(Some(Arc::new(tip.clone())));
+        ctx.chain.applied_tip.store(Some(Arc::new(tip)));
+
+        let result = getchaintips(&ctx, &json!([]))?;
+        let status_of = |hash: Hash256| {
+            result
+                .as_array()
+                .and_then(|tips| {
+                    tips.iter().find(|entry| {
+                        entry.get("hash").and_then(JsonValueTrait::as_str)
+                            == Some(hash.to_string_be().as_str())
+                    })
+                })
+                .and_then(|entry| entry.get("status").and_then(JsonValueTrait::as_str))
+                .map(str::to_owned)
+        };
+        assert_eq!(status_of(connected_hash).as_deref(), Some("valid-fork"));
+        assert_eq!(status_of(header_hash).as_deref(), Some("headers-only"));
+        Ok(())
+    }
+
+    // API-40
+    #[test]
+    fn a_validated_block_staged_above_the_applied_tip_is_headers_only()
+    -> Result<(), crate::test_error::TestError> {
+        let ctx = Arc::new(Context::new());
+        let (tip, staged_hash) = {
+            let mut tree = ctx.chain.block_tree.write();
+            let genesis = synthetic_header(BlockHash::default(), 1_000_000);
+            let genesis_hash = genesis.compute_hash();
+            let genesis_id = tree.insert_node(None, genesis, NodeStatus::Active)?;
+            tree.record_applied_tx_count(genesis_id, 1)?;
+            let applied = synthetic_header(genesis_hash, 1_000_600);
+            let applied_hash = applied.compute_hash();
+            let applied_id = tree.insert_node(Some(genesis_id), applied, NodeStatus::Active)?;
+            tree.record_applied_tx_count(applied_id, 1)?;
+            let staged = synthetic_header(applied_hash, 1_001_200);
+            let staged_id = tree.insert_node(Some(applied_id), staged, NodeStatus::HeaderValid)?;
+            tree.record_applied_tx_count(staged_id, 1)?;
+            let applied_node = tree.node(applied_id)?;
+            (
+                TipSnapshot {
+                    tip_id: applied_id,
+                    height: 1,
+                    chainwork: applied_node.chainwork,
+                    hash: applied_node.hash,
+                    chain_tx_count: applied_node.chain_tx_count,
+                },
+                tree.node(staged_id)?.hash,
+            )
+        };
+        ctx.chain.applied_tip.store(Some(Arc::new(tip)));
+
+        let tips = tips_of(&ctx);
+        let Some(staged) = tips
+            .iter()
+            .find(|tip| field(tip, "hash") == staged_hash.to_string_be())
+        else {
+            panic!("the staged block is a leaf and must be listed: {tips:?}");
+        };
+
+        assert_eq!(
+            field(staged, "status"),
+            "headers-only",
+            "a block that extends the applied tip forks nothing"
+        );
+        Ok(())
+    }
+
     #[test]
     fn getchaintips_emits_branchlen_one_for_non_active_sibling_of_active_tip()
     -> Result<(), crate::test_error::TestError> {
@@ -4364,8 +4483,9 @@ mod getchaintips_tests {
         Ok(())
     }
 
+    // API-40
     #[test]
-    fn a_branch_left_behind_by_a_reorg_is_reported_as_headers_only()
+    fn a_branch_left_behind_by_a_reorg_is_reported_as_a_valid_fork()
     -> Result<(), crate::test_error::TestError> {
         let ctx = Arc::new(Context::new());
         let (abandoned_height, new_tip) = {
@@ -4373,12 +4493,15 @@ mod getchaintips_tests {
             let genesis = synthetic_header(BlockHash::default(), 1_000_000);
             let genesis_hash = genesis.compute_hash();
             let genesis_id = tree.insert_node(None, genesis, NodeStatus::Active)?;
+            tree.record_applied_tx_count(genesis_id, 1)?;
 
             let a1 = synthetic_header(genesis_hash, 1_000_600);
             let a1_hash = a1.compute_hash();
             let a1_id = tree.insert_node(Some(genesis_id), a1, NodeStatus::Active)?;
+            tree.record_applied_tx_count(a1_id, 1)?;
             let a2 = synthetic_header(a1_hash, 1_001_200);
             let a2_id = tree.insert_node(Some(a1_id), a2, NodeStatus::Active)?;
+            tree.record_applied_tx_count(a2_id, 1)?;
             let abandoned_height = tree.node(a2_id)?.height;
 
             let mut b2 = synthetic_header(a1_hash, 1_001_100);
@@ -4414,7 +4537,7 @@ mod getchaintips_tests {
             panic!("the abandoned tip is missing: {tips:?}");
         };
 
-        assert_eq!(field(abandoned, "status"), "headers-only");
+        assert_eq!(field(abandoned, "status"), "valid-fork");
         assert_eq!(
             abandoned.get("branchlen").and_then(JsonValueTrait::as_u64),
             Some(1),

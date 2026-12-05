@@ -16,6 +16,17 @@ fn ledger(ctx: &Context) -> Result<&dyn PoolLedgerStore, RpcError> {
         .ok_or(RpcError::MethodDisabled("Pool service is disabled"))
 }
 
+fn payout_ledger(ctx: &Context) -> Result<&dyn PoolLedgerStore, RpcError> {
+    let ledger = ledger(ctx)?;
+    if ctx.chain.consensus_quarantine.is_quarantined() {
+        return Err(RpcError::Internal(
+            "consensus quarantine is set; this node refuses payout batch preparation, export, receipts, and cancellation until an operator clears it"
+                .to_owned(),
+        ));
+    }
+    Ok(ledger)
+}
+
 fn params(params: &Value, min: usize, max: usize) -> Result<&sonic_rs::Array, RpcError> {
     let values = params.as_array().ok_or(RpcError::InvalidParams(
         "Expected positional parameter array",
@@ -126,7 +137,7 @@ pub(crate) fn registerpoolaccount(ctx: &Arc<Context>, input: &Value) -> Result<V
 }
 
 pub(crate) fn preparepayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let ledger = payout_ledger(ctx)?;
     let p = params(input, 3, 3)?;
     let policy = PayoutPolicy {
         min_payout_sat: number(&p[1])?,
@@ -161,7 +172,7 @@ pub(crate) fn preparepayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Va
 }
 
 pub(crate) fn getpayoutrequest(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let ledger = payout_ledger(ctx)?;
     let p = params(input, 1, 1)?;
     let request = ledger
         .request_for(&hash(&p[0])?)
@@ -173,7 +184,7 @@ pub(crate) fn getpayoutrequest(ctx: &Arc<Context>, input: &Value) -> Result<Valu
 }
 
 pub(crate) fn recordpayoutreceipt(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let ledger = payout_ledger(ctx)?;
     let p = params(input, 1, 1)?;
     let receipt = PayoutReceipt::decode(&bytes(&p[0], pool_ledger::MAX_RAW_TX_BYTES + 128)?)
         .map_err(|error| failure(&error))?;
@@ -195,7 +206,7 @@ pub(crate) fn getpayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value,
 }
 
 pub(crate) fn cancelpayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let ledger = payout_ledger(ctx)?;
     let p = params(input, 2, 2)?;
     let basis = match p[1].as_str() {
         Some("never_handed_to_signer") => CancelBasis::NeverHandedToSigner,
@@ -671,10 +682,7 @@ mod tests {
         raw
     }
 
-    // POOL-08
-    #[test]
-    fn funded_external_payout_round_trip_preserves_reservations_on_rejection()
-    -> Result<(), crate::test_error::TestError> {
+    fn funded_ledger() -> Result<Arc<MockLedger>, crate::test_error::TestError> {
         let ledger = Arc::new(MockLedger::new(pool_ledger::PoolConfig::new(
             100,
             vec![0x51],
@@ -695,6 +703,14 @@ mod tests {
             claimed_coinbase_value_sat: 10_000,
         })?;
         ledger.reconcile_rounds(&FundedChain)?;
+        Ok(ledger)
+    }
+
+    // POOL-08
+    #[test]
+    fn funded_external_payout_round_trip_preserves_reservations_on_rejection()
+    -> Result<(), crate::test_error::TestError> {
+        let ledger = funded_ledger()?;
         let context = Arc::new(Context::from_handles(crate::context::ContextHandles {
             pool: crate::context::PoolHandles {
                 operator: Some(Arc::new(TestOperator(ledger))),
@@ -783,6 +799,118 @@ mod tests {
                 )])
             )?,
             accepted
+        );
+        Ok(())
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn the_payout_flow_is_refused_while_a_consensus_quarantine_is_set()
+    -> Result<(), crate::test_error::TestError> {
+        use bitcoin_rs_chain::quarantine::ConsensusQuarantine;
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence;
+
+        let quarantine = ConsensusQuarantine::detached(Network::Regtest);
+        let context = Arc::new(Context::from_handles(crate::context::ContextHandles {
+            chain: crate::context::ChainHandles {
+                consensus_quarantine: quarantine.reader(),
+                ..crate::context::ChainHandles::default()
+            },
+            pool: crate::context::PoolHandles {
+                operator: Some(Arc::new(TestOperator(funded_ledger()?))),
+            },
+            ..crate::context::ContextHandles::default()
+        }));
+        let hex = |label: u8| bitcoin_rs_consensus::primitives::hex::hex_encode(&[label; 32]);
+        let refusal =
+            |result: Result<Value, RpcError>| -> Result<i64, crate::test_error::TestError> {
+                Ok(result.err().ok_or("a refused payout call")?.code())
+            };
+        let set = |at: u64| {
+            quarantine
+                .set(
+                    ConsensusQuarantineEvidence {
+                        source: "operator".to_owned(),
+                        reason: "suspected split".to_owned(),
+                        block_hash: None,
+                        block_height: None,
+                        detail: String::new(),
+                    },
+                    at,
+                )
+                .map_err(|error| error.to_string())
+        };
+        registerpoolaccount(&context, &json!([7, "51"]))?;
+
+        set(1)?;
+        assert_eq!(
+            refusal(preparepayoutbatch(&context, &json!([hex(8), 546, 10])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        let balance = getpoolbalances(&context, &json!([7]))?;
+        assert_eq!(
+            (
+                balance["available_sat"].as_u64(),
+                balance["reserved_sat"].as_u64()
+            ),
+            (Some(10_000), Some(0)),
+            "a refused preparation reserves nothing"
+        );
+        assert!(getpayoutbatch(&context, &json!([hex(8)]))?.is_null());
+        getpoolinfo(&context, &json!([]))?;
+        getpoolrounds(&context, &json!([1, 10]))?;
+
+        quarantine
+            .clear("verified")
+            .map_err(|error| error.to_string())?;
+        let prepared = preparepayoutbatch(&context, &json!([hex(8), 546, 10]))?;
+        let batch_id = prepared["batch"]["batch_id"]
+            .as_str()
+            .ok_or("the prepared batch id")?
+            .to_owned();
+        let raw = legacy_payout_raw_tx();
+        let receipt = PayoutReceipt {
+            batch_id: hash(&json!(batch_id))?,
+            txid: pool_ledger::sha256d(&raw),
+            raw_tx: raw,
+        };
+        let receipt_hex = bitcoin_rs_consensus::primitives::hex::hex_encode(&receipt.encode()?);
+        let before = getpayoutbatch(&context, &json!([batch_id]))?;
+
+        set(2)?;
+        assert_eq!(
+            refusal(getpayoutrequest(&context, &json!([batch_id])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            refusal(recordpayoutreceipt(&context, &json!([receipt_hex])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            refusal(cancelpayoutbatch(
+                &context,
+                &json!([batch_id, "never_handed_to_signer"])
+            ))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            getpayoutbatch(&context, &json!([batch_id]))?,
+            before,
+            "a refused call changes no batch"
+        );
+        assert_eq!(
+            getpoolbalances(&context, &json!([7]))?["reserved_sat"].as_u64(),
+            Some(10_000)
+        );
+
+        quarantine
+            .clear("verified")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            recordpayoutreceipt(&context, &json!([receipt_hex]))?["state"].as_str(),
+            Some("externally_signed"),
+            "the refused receipt is recorded once the quarantine is clear"
         );
         Ok(())
     }

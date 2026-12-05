@@ -410,6 +410,10 @@ impl NodeState {
             window_limits: window_limits_source,
             history: storage.bounded_history(),
             role: bitcoin_rs_chain::ChainstateRole::Ordinary,
+            consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::open(
+                &config.data_dir,
+                config.network,
+            ),
         });
         chainstate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
             budget.clone(),

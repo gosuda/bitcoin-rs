@@ -436,6 +436,7 @@ mod error;
 pub mod events;
 mod maintenance;
 pub use maintenance::MaintenanceError;
+pub mod quarantine;
 pub mod recovery;
 pub mod reorg;
 pub mod verify;
@@ -783,6 +784,7 @@ pub struct Chainstate {
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
     pub(crate) role: Arc<RwLock<ChainstateRole>>,
+    pub(crate) consensus_quarantine: Arc<quarantine::ConsensusQuarantine>,
 }
 
 #[derive(Debug, Default)]
@@ -815,6 +817,7 @@ pub struct ChainstateParts {
     pub window_limits: crate::window_limits::WindowLimitsSource,
     pub history: bitcoin_rs_storage::pruning::HistoryAccess,
     pub role: ChainstateRole,
+    pub consensus_quarantine: quarantine::ConsensusQuarantine,
 }
 
 pub struct AdmissionGuard<'a> {
@@ -931,6 +934,7 @@ impl Chainstate {
             history: parts.history,
             ibd,
             role: Arc::new(RwLock::new(parts.role)),
+            consensus_quarantine: Arc::new(parts.consensus_quarantine),
         }
     }
 
@@ -1239,6 +1243,7 @@ impl Chainstate {
                 base_height,
                 base_hash,
             })),
+            consensus_quarantine: Arc::clone(&self.consensus_quarantine),
         };
         Ok(Arc::new(historical))
     }
@@ -1252,6 +1257,68 @@ impl Chainstate {
         self.shutdown.trigger();
         let _gate = self.tip_notification.gate.lock();
         self.tip_notification.changed.notify_all();
+    }
+
+    #[must_use]
+    pub fn consensus_quarantine_reader(&self) -> quarantine::ConsensusQuarantineReader {
+        self.consensus_quarantine.reader()
+    }
+
+    pub fn set_consensus_quarantine(
+        &self,
+        evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> core::result::Result<quarantine::QuarantineTransition, quarantine::QuarantineError> {
+        self.consensus_quarantine
+            .set(evidence, bitcoin_rs_consensus::primitives::unix_time_secs())
+    }
+
+    pub fn clear_consensus_quarantine(
+        &self,
+        reason: &str,
+    ) -> core::result::Result<quarantine::QuarantineTransition, quarantine::QuarantineError> {
+        self.consensus_quarantine.clear(reason)
+    }
+
+    pub fn settle_consensus_quarantine_at_shutdown(&self) {
+        self.consensus_quarantine.settle_at_shutdown();
+    }
+
+    pub(crate) fn record_block_rejection(
+        &self,
+        hash: Hash256,
+        parent: Option<Hash256>,
+        category: quarantine::RejectionCategory,
+        reason: String,
+    ) {
+        let (height, parent) = {
+            let tree = self.block_tree.read();
+            match tree.lookup(hash).and_then(|id| tree.node(id).ok()) {
+                Some(node) => (
+                    Some(node.height),
+                    parent.or_else(|| {
+                        node.parent
+                            .and_then(|id| tree.node(id).ok())
+                            .map(|parent| parent.hash)
+                    }),
+                ),
+                None => (
+                    parent
+                        .and_then(|parent| tree.lookup(parent))
+                        .and_then(|id| tree.node(id).ok())
+                        .map(|node| node.height.saturating_add(1)),
+                    parent,
+                ),
+            }
+        };
+        self.consensus_quarantine
+            .record_rejection(quarantine::BlockRejection {
+                hash,
+                height,
+                parent,
+                category,
+                reason,
+                time: bitcoin_rs_consensus::primitives::unix_time_secs(),
+            });
     }
 
     pub fn fail_closed_for_recovery(&self) {
@@ -1624,6 +1691,7 @@ impl Chainstate {
             ),
             role: Arc::new(RwLock::new(ChainstateRole::Ordinary)),
             ibd,
+            consensus_quarantine: Arc::new(quarantine::ConsensusQuarantine::detached(network)),
         }
     }
 
@@ -2368,6 +2436,7 @@ mod test_fixtures {
             ),
             role: crate::ChainstateRole::Ordinary,
             window_limits: crate::window_limits::default_window_limits_source(),
+            consensus_quarantine: crate::quarantine::ConsensusQuarantine::detached(network),
         })
     }
 
@@ -8711,6 +8780,154 @@ mod tests {
                     "the published tip after a crash on commit {fail_on_commit} agrees with the durable head"
                 );
             }
+            Ok(())
+        }
+
+        fn quarantine_evidence()
+        -> bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                source: "operator".to_owned(),
+                reason: "suspected consensus split".to_owned(),
+                block_hash: None,
+                block_height: None,
+                detail: String::new(),
+            }
+        }
+
+        type ChainPosition = (Option<(u32, Hash256)>, Option<(u32, Hash256)>, usize);
+
+        fn chain_position(chain: &Chainstate) -> TestResult<ChainPosition> {
+            let header = chain
+                .chain_tip
+                .load_full()
+                .map(|tip| (tip.height, tip.hash));
+            let applied = chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash));
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("a durable head"))?;
+            assert_eq!(
+                applied,
+                Some((head.height, head.tip)),
+                "the published tip agrees with the durable head"
+            );
+            Ok((
+                header,
+                applied,
+                chain.block_tree.read().leaf_node_ids().len(),
+            ))
+        }
+
+        // ARCH-09
+        #[test]
+        fn a_block_connects_while_consensus_quarantine_is_set_and_set_or_clear_moves_no_tip()
+        -> TestResult {
+            let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            let first = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
+            apply_headers(&chain, &[&first])?;
+            let before = chain_position(&chain)?;
+
+            let set = chain
+                .set_consensus_quarantine(quarantine_evidence())
+                .map_err(|_| TestError::Missing("set must succeed"))?;
+            assert!(set.changed);
+            assert_eq!(chain_position(&chain)?, before, "setting moves no tip");
+            assert!(!chain.is_closed_for_recovery());
+            assert!(!chain.shutdown_reader().is_triggered());
+
+            let payloads = dump_payloads(std::slice::from_ref(&first));
+            let window: Vec<&BlockImage> = payloads.iter().collect();
+            chain.apply_window(&window)?;
+            let connected = chain_position(&chain)?;
+            assert_eq!(
+                connected.1,
+                Some((1, Hash256::from(first.block_hash()))),
+                "a valid block still connects while the quarantine is set"
+            );
+            assert!(chain.consensus_quarantine_reader().is_quarantined());
+
+            let cleared = chain
+                .clear_consensus_quarantine("verified")
+                .map_err(|_| TestError::Missing("clear must succeed"))?;
+            assert!(cleared.changed);
+            assert_eq!(chain_position(&chain)?, connected, "clearing moves no tip");
+            Ok(())
+        }
+
+        // ARCH-09
+        #[test]
+        fn rejections_name_the_failing_block_and_keep_verdicts_apart_from_operational_failures()
+        -> TestResult {
+            use crate::quarantine::RejectionCategory;
+
+            let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            let first = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
+            let second = mined_child(first.block_hash(), 2)?;
+            let invalid = coinbase_less_block(second.block_hash(), 3, 0)?;
+            let trailing = mined_child(invalid.block_hash(), 4)?;
+            let mutated = coinbase_less_block(second.block_hash(), 3, 4)?;
+            let blocks = [first.clone(), second.clone(), invalid.clone(), trailing];
+            let refs: Vec<&Block> = blocks.iter().chain([&mutated]).collect();
+            apply_headers(&chain, &refs)?;
+
+            let payloads = dump_payloads(&blocks);
+            let window: Vec<&BlockImage> = payloads.iter().collect();
+            assert!(chain.apply_window(&window).is_err());
+            let mutated_payloads = dump_payloads(std::slice::from_ref(&mutated));
+            let mutated_window: Vec<&BlockImage> = mutated_payloads.iter().collect();
+            assert!(chain.apply_window(&mutated_window).is_err());
+
+            let summary = |chain: &Chainstate| {
+                chain
+                    .consensus_quarantine_reader()
+                    .rejections()
+                    .into_iter()
+                    .map(|entry| (entry.hash, entry.height, entry.parent, entry.category))
+                    .collect::<Vec<_>>()
+            };
+            let second_hash = Hash256::from(second.block_hash());
+            assert_eq!(
+                summary(&chain),
+                vec![
+                    (
+                        Hash256::from(invalid.block_hash()),
+                        Some(3),
+                        Some(second_hash),
+                        RejectionCategory::ConsensusInvalid,
+                    ),
+                    (
+                        Hash256::from(mutated.block_hash()),
+                        Some(3),
+                        Some(second_hash),
+                        RejectionCategory::OperationalFailure,
+                    ),
+                ],
+                "only the failing block is consensus-invalid; a mutated body is no verdict on its header"
+            );
+
+            let mutated_hash = Hash256::from(mutated.block_hash());
+            crate::reorg::invalidate_block(
+                &chain,
+                &mut NoopObserver,
+                mutated_hash,
+                |_, outcome| outcome,
+            )?;
+            assert_eq!(
+                summary(&chain).first(),
+                Some(&(
+                    mutated_hash,
+                    Some(3),
+                    Some(second_hash),
+                    RejectionCategory::OperatorInvalidated,
+                )),
+                "an operator invalidation is its own category"
+            );
             Ok(())
         }
     }

@@ -178,6 +178,20 @@ pub trait ChainControl: Send + Sync {
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<(), ChainControlError>;
 
+    fn set_consensus_quarantine(
+        &self,
+        _evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
+    fn clear_consensus_quarantine(
+        &self,
+        _reason: &str,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
     /// `check_level` is Core's `0..=4` level and `nblocks` counts back from the applied
     /// tip, zero meaning the whole chain.
     ///
@@ -255,6 +269,8 @@ pub enum ChainControlError {
     Interrupted,
     #[error("chainstate is unavailable for verification")]
     Unavailable,
+    #[error("{0}")]
+    InvalidRequest(String),
 }
 
 pub use bitcoin_rs_index::{
@@ -282,6 +298,7 @@ pub struct ChainHandles {
     pub active_tip_wait: Option<Arc<dyn bitcoin_rs_chain::chain::ActiveTipWait>>,
     pub progress: bitcoin_rs_chain::chain::ChainProgressReader,
     pub closed_for_recovery: LatchReader,
+    pub consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantineReader,
     pub blocks: BlockLogReader,
     pub utxo: bitcoin_rs_storage::utxo::UtxoReader,
     pub coin_stats: Arc<bitcoin_rs_storage::utxo::stats::CoinStatsListener>,
@@ -558,6 +575,10 @@ impl ChainHandles {
             active_tip_wait: None,
             progress,
             closed_for_recovery: LatchWriter::new().reader(),
+            consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                Network::Mainnet,
+            )
+            .reader(),
             blocks: BlockLogReader::fixture_empty(),
             utxo,
             coin_stats: Arc::new(coin_stats_listener),
@@ -2145,6 +2166,10 @@ mod tests {
                 block_body_source: None,
                 block_undo_source: None,
                 closed_for_recovery: LatchWriter::new().reader(),
+                consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                    Network::Mainnet,
+                )
+                .reader(),
                 rollback_warnings: None,
             },
             mempool: MempoolHandles {
