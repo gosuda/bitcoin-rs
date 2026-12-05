@@ -496,24 +496,22 @@ impl Worker {
         Ok((bodies, PrefixStop::Complete))
     }
 
-    pub(super) fn wait_for_revision_quiet(&self, mut seen_revision: u64) -> Option<u64> {
+    pub(super) fn wait_quiet_period(&self) -> bool {
+        let deadline = Instant::now() + self.quiet_period;
         loop {
             if self.shutdown.is_triggered() || self.runtime.should_stop() {
-                return None;
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
             }
             crossbeam_channel::select! {
-                recv(self.shutdown.closed()) -> _ => return None,
-                recv(self.wake_rx) -> msg => match msg {
-                    Ok(()) => seen_revision = self.runtime.revision(),
-                    Err(_) => return None,
+                recv(self.shutdown.closed()) -> _ => return false,
+                recv(self.wake_rx) -> msg => if msg.is_err() {
+                    return false;
                 },
-                recv(crossbeam_channel::after(self.quiet_period)) -> _ => {
-                    let current = self.runtime.revision();
-                    if current == seen_revision {
-                        return Some(current);
-                    }
-                    seen_revision = current;
-                }
+                recv(crossbeam_channel::after(remaining)) -> _ => {}
             }
         }
     }
