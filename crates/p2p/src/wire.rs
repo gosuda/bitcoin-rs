@@ -499,6 +499,15 @@ impl V1Receiver {
         self.body.is_some()
     }
 
+    /// Bytes of the current frame already read from the socket.
+    pub(crate) fn received_len(&self) -> usize {
+        self.header_filled
+            + self
+                .body
+                .as_ref()
+                .map_or(0, |body| HEADER_LEN + body.payload.len())
+    }
+
     pub(crate) fn memory(
         &self,
     ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {

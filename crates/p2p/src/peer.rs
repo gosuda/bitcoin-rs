@@ -343,6 +343,11 @@ impl<S> Peer<S> {
         self.remote_features.get(id).map(Vec::as_slice)
     }
 
+    /// Bytes of the frame in progress already read from the socket.
+    pub(crate) fn received_len(&self) -> usize {
+        self.recv.received_len()
+    }
+
     /// Waits briefly for the bound receive lane to release capacity, so a
     /// caller retrying after receive pressure does not spin.
     pub(crate) fn wait_receive_release(&self, deadline: std::time::Instant) {

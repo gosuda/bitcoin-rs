@@ -34,6 +34,11 @@ impl PacketReader {
         self.body.is_some()
     }
 
+    /// Bytes of the current packet already read from the socket.
+    pub(crate) fn received_len(&self) -> usize {
+        self.field_filled + self.body.as_ref().map_or(0, |body| body.bytes.len())
+    }
+
     pub(crate) fn memory(
         &self,
     ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {

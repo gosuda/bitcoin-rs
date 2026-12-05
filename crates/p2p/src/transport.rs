@@ -71,6 +71,13 @@ impl RecvTransport {
         }
     }
 
+    pub(crate) fn received_len(&self) -> usize {
+        match self {
+            Self::V1(receiver) => receiver.received_len(),
+            Self::V2(reader) => reader.received_len(),
+        }
+    }
+
     pub(crate) fn memory(
         &self,
     ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {

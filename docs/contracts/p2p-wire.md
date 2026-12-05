@@ -121,7 +121,7 @@ Queue accounting:
 - The primitive layout conservative parser and materialization bound is reserved through the node's shared `BlockMemory` owner. Its configured receive/image partition and foreground reserve are defined by BUD-05.
 - This budget is shared by the connections of the service.
 - Reservation waits check cancellation and hold no chain or scheduler lock.
-- On receive pressure, v1 and v2 retain the partial frame and stop reading its socket. The message loop waits for budget release and retries. Five seconds of continuous refusal ends the connection and frees its receive allocation.
+- On receive pressure, v1 and v2 retain the partial frame and stop reading its socket. The message loop and both handshake readers wait for budget release and retry. Five seconds of refusal with no new frame bytes ends the connection and frees its receive allocation; any received byte restarts that clock.
 - On decoder pressure, the connection waits for up to 250 ms before it drops the completed frame and continues reading. A dropped `block` frame releases its body request to block sync, like `notfound`. A request larger than its budget receives an immediate local error.
 - The `p2p.ingress_dropped_frames` counter distinguishes image transfer refusal from decoder wait expiry.
 - Full-block decoding keeps the raw backing receipt with the bytes and shrinks the separate decoder reservation to attributed metadata. Compact completion splits its existing materialization receipt into full raw capacity and distinct metadata.

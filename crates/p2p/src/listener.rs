@@ -1795,6 +1795,57 @@ impl Keepalive {
     }
 }
 
+/// Continuous receive refusal that ends a connection.
+const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Measures receive pressure that makes no progress. Each refusal reports
+/// how many bytes of the current frame are buffered; any growth restarts
+/// the clock, so a slow peer that still delivers bytes keeps its lane.
+#[derive(Debug, Default)]
+struct ReceivePressureClock {
+    since: Option<(Instant, usize)>,
+}
+
+impl ReceivePressureClock {
+    fn stalled(&mut self, received: usize, now: Instant) -> bool {
+        match self.since {
+            Some((since, seen)) if received <= seen => {
+                now.saturating_duration_since(since) >= RECEIVE_STALL_TIMEOUT
+            }
+            _ => {
+                self.since = Some((now, received));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod receive_pressure_tests {
+    use super::{RECEIVE_STALL_TIMEOUT, ReceivePressureClock};
+    use std::time::{Duration, Instant};
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn receive_stall_clock_restarts_on_progress_and_fires_without_it() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        let step = Duration::from_secs(1);
+        let mut now = start;
+        for received in (200..=1_000).step_by(100) {
+            now += step;
+            assert!(
+                !clock.stalled(received, now),
+                "a peer whose frame keeps growing is not stalled at {received} bytes"
+            );
+        }
+        assert!(now.saturating_duration_since(start) > RECEIVE_STALL_TIMEOUT);
+        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT - step));
+        assert!(clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT));
+    }
+}
+
 #[cfg(test)]
 mod keepalive_tests {
     use super::{Keepalive, KeepaliveAction, PING_INTERVAL, TIMEOUT_INTERVAL};
@@ -2235,7 +2286,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     }
     let budget = lease.budget_handle();
     let mut parked_since: Option<Instant> = None;
-    let mut receive_pressure_since = None;
+    let mut receive_pressure = ReceivePressureClock::default();
     let mut compact_reconstruction = crate::compact_blocks::Reconstruction::new();
     let mut address_budget = 32_u64;
     let mut last_address_refill = crate::addrman::now();
@@ -2403,11 +2454,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
             if let Err(crate::wire::PeerError::Io(error)) = &read_result
                 && crate::inbound::block_memory::IngressRefusal::ReceivePressure.is_cause_of(error)
             {
-                if receive_pressure_since
-                    .get_or_insert_with(Instant::now)
-                    .elapsed()
-                    >= Duration::from_secs(5)
-                {
+                if receive_pressure.stalled(peer.received_len(), Instant::now()) {
                     return Err(std::io::Error::from(
                         crate::inbound::block_memory::IngressRefusal::ReceiveStalled,
                     )
@@ -2416,10 +2463,10 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 shared
                     .block_memory
                     .ledger()
-                    .wait_released(Duration::from_millis(100));
+                    .wait_released(crate::inbound::block_memory::RECEIVE_PRESSURE_POLL);
                 continue;
             }
-            receive_pressure_since = None;
+            receive_pressure = ReceivePressureClock::default();
             if let Some(dropped) = peer.dropped_block.take() {
                 shared.block_not_found(lease.source(endpoint), &[dropped]);
             }
