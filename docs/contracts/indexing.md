@@ -34,6 +34,7 @@ Owners:
 - A queued wake MUST interrupt an unexpired wait and return the woken result without changing the deadline.
 - These rules are behavioral requirements, not timing guarantees.
 - Test durations are only scheduling mechanics.
+- Proof: `crates/index/src/runtime.rs` (`quiet_wait_ends_after_one_period_while_wakes_continue`).
 
 ### `IDX-01`: Capability configuration and internal enablement
 
@@ -297,7 +298,7 @@ Owners:
   - a pruned-history answer
   - an undo-anchor failure
 - When every group that still needs rows waits on an absent body, the pass reports `Stalled`.
-- The worker retries after one quiet period without needing a wake.
+- The worker retries after one quiet period (`IDX-08`) without needing a wake.
 - It MUST never report caught-up or publish the cursor, and does not loop on progress.
 - A group that reaches the tip while a lower group is owed rows keeps its rows and watermark.
 - Each capability query gates on its own watermark (`IDX-03`).
@@ -329,7 +330,6 @@ Owners:
     - `deferred_history_grant_does_not_run_a_higher_group`
     - `retained_prefix_commits_before_any_group_switch_and_never_outlives_a_fence_change`
     - `run_loop_commits_a_retained_prefix_and_retries_an_absent_body_without_a_wake`
-    - `quiet_wait_ends_after_one_period_while_wakes_continue`
   - undo anchors and admission order:
     - `script_live_undo_gap_pauses_the_group_and_resumes_to_bulk`
     - `anchor_failure_outranks_an_earlier_preparation_failure`
