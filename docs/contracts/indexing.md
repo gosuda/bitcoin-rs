@@ -281,6 +281,7 @@ Owners:
 - Enabled capabilities whose next height is equal form one forward group.
 - Groups MUST never mix capabilities with different next heights.
 - The lowest group runs first.
+- A height that waits for historical facts (`SNP-08`) has an absent body.
 - A body can be absent from the next window (up to 256 bodies) of the group with no rows retained by that leg.
 - In that case, the same pass tries the next higher start height, at most once per distinct start.
 - The skipped leg wrote nothing, so the pass keeps the fence and captured watermarks.
@@ -323,6 +324,7 @@ Owners:
 - Proof (all in `crates/index/src/runtime.rs`):
   - forward-group scheduling:
     - `absent_prefix_body_holds_back_only_its_own_group`
+    - `awaited_historical_facts_hold_back_only_their_own_group`
     - `shutdown_after_an_absent_body_does_not_run_a_higher_group`
     - `deferred_history_grant_does_not_run_a_higher_group`
     - `retained_prefix_commits_before_any_group_switch_and_never_outlives_a_fence_change`
