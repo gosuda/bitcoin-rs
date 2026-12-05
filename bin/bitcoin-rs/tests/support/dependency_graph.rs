@@ -46,6 +46,7 @@ pub(crate) fn approved_layer(crate_name: &str) -> u8 {
         | "bitcoin-rs-storage-footprint"
         | "bitcoin-rs-snapshot"
         | "bitcoin-rs-p2pk-scan"
+        | "bitcoin-rs-exposure-census"
         | CONVERTER_CRATE
         | "contract-index" => 4,
         other => panic!("unclassified workspace crate `{other}`: add it to the layer table"),
