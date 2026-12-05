@@ -3,6 +3,7 @@ use super::chain::HeaderAdmission;
 use super::chain::SyncChainError;
 use super::peers::is_peer_fault;
 use crate::p2p::block_stager::StagedBlock;
+use crate::p2p::download_window::AnsweredRequest;
 use crate::p2p::download_window::INBOUND_BLOCK_STAGE_CHUNK;
 use crate::p2p::download_window::RejectDelivery;
 use bitcoin_rs_chain::chain::BlockTree;
@@ -23,7 +24,7 @@ use std::vec::Vec;
 #[derive(Clone, Copy)]
 enum DeliveryCredit {
     Duplicate,
-    Delivery(Option<u32>),
+    Delivery(Option<AnsweredRequest>),
 }
 
 type StagedDelivery = (Hash256, Option<PeerSource>, StagedBlock);
@@ -571,12 +572,12 @@ impl BlockSync {
                     }
                 }
                 StagedBlock::Memory { bytes, dropped } => {
-                    let pending_height = window.mark_received_from(hash, bytes, None, now);
+                    let answered = window.mark_received_from(hash, bytes, None, now);
                     if let Some(source_peer) = source_peer {
                         delivery_credits.push((
                             hash,
                             source_peer,
-                            DeliveryCredit::Delivery(pending_height),
+                            DeliveryCredit::Delivery(answered),
                         ));
                     }
                     for (dropped_hash, height) in dropped.into_iter().zip(dropped_heights) {
@@ -618,11 +619,11 @@ impl BlockSync {
                                 .window
                                 .credit_duplicate_delivery(*hash, source_peer);
                         }
-                        DeliveryCredit::Delivery(pending_height) => {
+                        DeliveryCredit::Delivery(answered) => {
                             scheduler.window.credit_delivery_from(
                                 *hash,
                                 source_peer,
-                                pending_height,
+                                answered,
                                 now,
                             );
                         }
