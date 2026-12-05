@@ -1065,6 +1065,44 @@ mod tests {
         Ok(())
     }
 
+    fn accept_node_peer(
+        listener: &std::net::TcpListener,
+        magic: bitcoin::p2p::Magic,
+        lease: &bitcoin_rs_p2p::PeerLease,
+        deadline: std::time::Instant,
+    ) -> Result<bitcoin_rs_p2p::Peer<TcpStream>, TestError> {
+        let mut last_refusal = None;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_read_timeout(Some(WITNESS_BOUND))?;
+                    stream.set_write_timeout(Some(WITNESS_BOUND))?;
+                    let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
+                    match bitcoin_rs_p2p::handshake::run_inbound_handshake(
+                        &mut peer,
+                        1,
+                        0,
+                        bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+                        bitcoin_rs_consensus::primitives::USER_AGENT,
+                        lease,
+                        std::time::Instant::now() + WITNESS_BOUND,
+                    ) {
+                        Ok(()) => return Ok(peer),
+                        Err(error) => last_refusal = Some(error),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(last_refusal
+                    .map_or(TestError::Timeout("startup outbound peer"), TestError::Peer));
+            }
+        }
+    }
+
     // BUD-02, P2P-01
     #[test]
     fn startup_shares_recent_block_serving_and_ingress_memory() -> Result<(), TestError> {
@@ -1072,7 +1110,6 @@ mod tests {
         use bitcoin::p2p::message_blockdata::Inventory;
         use bitcoin_rs_chain::chain::regtest_fixture;
         use bitcoin_rs_consensus::primitives::{Amount, Network, Script, TxOut, unix_time_secs};
-        use bitcoin_rs_p2p::handshake::run_inbound_handshake;
         use bitcoin_rs_p2p::test_support::message_channel;
         use bitcoin_rs_p2p::wire::{read_message, write_message};
         use bitcoin_rs_p2p::{Message, Peer, PeerLease};
@@ -1118,32 +1155,9 @@ mod tests {
         let magic = bitcoin::p2p::Magic::from_bytes(config.p2p.magic);
         let node = start_node(config, RuntimeInputs::default(), false)?;
         let deadline = std::time::Instant::now() + WITNESS_BOUND;
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(TestError::Timeout("startup outbound peer"));
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        stream.set_read_timeout(Some(WITNESS_BOUND))?;
-        stream.set_write_timeout(Some(WITNESS_BOUND))?;
-        let mut peer = Peer::new(stream, magic);
         let (outbound, _outbound_rx) = message_channel();
         let lease = PeerLease::new_inbound(outbound);
-        run_inbound_handshake(
-            &mut peer,
-            1,
-            0,
-            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
-            bitcoin_rs_consensus::primitives::USER_AGENT,
-            &lease,
-            std::time::Instant::now() + WITNESS_BOUND,
-        )?;
+        let mut peer = accept_node_peer(&listener, magic, &lease, deadline)?;
 
         let now = u32::try_from(unix_time_secs())?;
         let first = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
