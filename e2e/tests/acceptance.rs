@@ -3,7 +3,7 @@ use std::fs;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::{Amount, Block, ScriptBuf, Sequence, Transaction, TxMerkleNode, Txid};
-use bitcoin_rs_e2e::differential::{CommonFunds, compare_reply, mine_common_chain};
+use bitcoin_rs_e2e::differential::{CommonFunds, block_verdict, compare_reply, mine_common_chain};
 use bitcoin_rs_e2e::helpers::{
     bip34_coinbase_script_sig, funding_address, grind_pow, sign_p2pkh_inputs, signed_spend,
 };
@@ -44,27 +44,6 @@ impl Input<'_> {
             Self::Transaction(tx) => transaction_verdict(reply, tx),
         }
     }
-}
-
-fn block_verdict(reply: &Value) -> Result<bool> {
-    if reply.is_null() {
-        return Ok(true);
-    }
-    let Some(reason) = reply.as_str().filter(|reason| !reason.is_empty()) else {
-        return Err(Error::Protocol(format!(
-            "malformed submitblock result: {reply}"
-        )));
-    };
-    if reason == "bad-prevblk"
-        || reason == "prev-blk-not-found"
-        || reason.starts_with("duplicate")
-        || reason.starts_with("inconclusive")
-    {
-        return Err(Error::Protocol(format!(
-            "block comparison lost shared state: {reason}"
-        )));
-    }
-    Ok(false)
 }
 
 fn transaction_verdict(reply: &Value, tx: &Transaction) -> Result<bool> {
@@ -470,25 +449,6 @@ fn curated_live_acceptance() -> Result<()> {
     )?;
     core.stop()?;
     node.stop()
-}
-
-#[test]
-fn state_and_malformed_results_are_never_consensus_rejections() {
-    for reply in [
-        json!("bad-prevblk"),
-        json!("prev-blk-not-found"),
-        json!("duplicate"),
-        json!("duplicate-invalid"),
-        json!("duplicate-inconclusive"),
-        json!("inconclusive"),
-        json!(""),
-        json!(false),
-        json!({"error": "offline"}),
-    ] {
-        assert!(block_verdict(&reply).is_err(), "{reply}");
-    }
-    assert!(matches!(block_verdict(&Value::new()), Ok(true)));
-    assert!(matches!(block_verdict(&json!("bad-cb-amount")), Ok(false)));
 }
 
 #[test]

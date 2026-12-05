@@ -25,6 +25,27 @@ pub fn verify_reference_binary(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn block_verdict(reply: &Value) -> Result<bool> {
+    if reply.is_null() {
+        return Ok(true);
+    }
+    let Some(reason) = reply.as_str().filter(|reason| !reason.is_empty()) else {
+        return Err(Error::Protocol(format!(
+            "malformed submitblock result: {reply}"
+        )));
+    };
+    if reason == "bad-prevblk"
+        || reason == "prev-blk-not-found"
+        || reason.starts_with("duplicate")
+        || reason.starts_with("inconclusive")
+    {
+        return Err(Error::Protocol(format!(
+            "block comparison lost shared state: {reason}"
+        )));
+    }
+    Ok(false)
+}
+
 pub fn compare_reply(observation: &str, reference: &Value, candidate: &Value) -> Result<()> {
     if equivalent(reference, candidate) {
         Ok(())
@@ -214,8 +235,8 @@ impl CommonFunds {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test assertions")]
 mod tests {
-    use super::equivalent;
-    use sonic_rs::{json, to_value};
+    use super::{block_verdict, equivalent};
+    use sonic_rs::{Value, json, to_value};
 
     #[test]
     fn integers_beyond_f64_precision_compare_exactly() {
@@ -251,5 +272,24 @@ mod tests {
         assert!(equivalent(&reference, &candidate));
         candidate["tx"][0]["weight"] = json!(3_013_u64);
         assert!(!equivalent(&reference, &candidate));
+    }
+
+    #[test]
+    fn state_and_malformed_results_are_never_consensus_rejections() {
+        for reply in [
+            json!("bad-prevblk"),
+            json!("prev-blk-not-found"),
+            json!("duplicate"),
+            json!("duplicate-invalid"),
+            json!("duplicate-inconclusive"),
+            json!("inconclusive"),
+            json!(""),
+            json!(false),
+            json!({"error": "offline"}),
+        ] {
+            assert!(block_verdict(&reply).is_err(), "{reply}");
+        }
+        assert!(matches!(block_verdict(&Value::new()), Ok(true)));
+        assert!(matches!(block_verdict(&json!("bad-cb-amount")), Ok(false)));
     }
 }
