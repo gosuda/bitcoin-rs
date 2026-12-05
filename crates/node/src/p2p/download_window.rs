@@ -1150,7 +1150,7 @@ impl DownloadWindow {
             stager,
             expired,
             batch_limit,
-            servable_floor,
+            servable_floor.max(request_start_height),
             &mut byte_capacity,
             refusals,
         );
@@ -1375,7 +1375,7 @@ impl DownloadWindow {
         stager: &BlockStager,
         expired: Vec<PeerRequestEntry>,
         batch_limit: usize,
-        servable_floor: u32,
+        request_floor: u32,
         byte_capacity: &mut usize,
         refusals: &mut RefusalFilter,
     ) -> Vec<PeerRequestEntry> {
@@ -1387,7 +1387,7 @@ impl DownloadWindow {
             if !refusals.keep(entry.hash, entry.height) {
                 continue;
             }
-            if entry.height < servable_floor
+            if entry.height < request_floor
                 || stager.contains(&entry.hash)
                 || self.pending.contains_key(&entry.hash)
             {
@@ -5307,6 +5307,51 @@ mod tests {
             repeated.is_empty(),
             "heights requested more than once: {repeated:?}"
         );
+    }
+
+    // SYNC-04
+    #[test]
+    fn timed_out_request_below_the_request_start_is_not_reissued() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 3);
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=3)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&stager, &request, owner, now);
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let reissued = window
+            .next_peer_request(
+                &mut stager,
+                alternate,
+                &tip,
+                3,
+                3,
+                0,
+                &tree,
+                now + Duration::from_secs(31),
+                &mut refusals,
+            )
+            .map(|request| {
+                request
+                    .entries()
+                    .map(|(height, _)| height)
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(reissued, Some(vec![3]));
     }
 
     #[test]
