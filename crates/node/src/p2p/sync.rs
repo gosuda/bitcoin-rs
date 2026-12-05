@@ -9328,6 +9328,15 @@ mod tests {
         fn with_failed_pow(mut header: Header) -> Header {
             header.bits =
                 bitcoin_rs_consensus::primitives::CompactTarget::from_consensus(0x1d00_ffff);
+            while bitcoin_rs_chain::chain::validate_pow(
+                &header,
+                Hash256::from(header.compute_hash()),
+                Network::Regtest,
+            )
+            .is_ok()
+            {
+                header.nonce = header.nonce.wrapping_add(1);
+            }
             header
         }
 
