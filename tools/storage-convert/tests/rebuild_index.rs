@@ -1056,11 +1056,14 @@ fn prunable_chain() -> TestResult<Vec<FixtureBlock>> {
     Ok(blocks)
 }
 
-// IDX-05, PRJ-09
-#[test]
-fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
+struct PrunedDatadir {
+    datadir: PathBuf,
+    blocks: Vec<FixtureBlock>,
+    frontier: u32,
+}
+
+fn pruned_datadir(root: &Path) -> TestResult<PrunedDatadir> {
+    let datadir = prepare_datadir(root)?;
     let blocks = prunable_chain()?;
     let all = blocks.iter().collect::<Vec<_>>();
     write_chainstate(&datadir, &all, all.last().copied(), &all)?;
@@ -1085,6 +1088,33 @@ fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
         frontier > 1,
         "the spend at height 1 must lie below the frontier"
     );
+    Ok(PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    })
+}
+
+// IDX-05, PRJ-09
+#[test]
+fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let tip = blocks.last().expect("fixture has a tip");
+    let archive = fs::read(datadir.join("blocks").join("blk00000.dat"))?;
+    for block in blocks.iter().filter(|block| block.height < frontier) {
+        assert!(
+            archive
+                .windows(block.body.len())
+                .any(|record| record == block.body.as_slice()),
+            "pruned block {} must stay in the archive",
+            block.height
+        );
+    }
 
     parse_rebuild_report(&rebuild(&datadir)?)?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
@@ -1139,6 +1169,45 @@ fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
         };
         assert_eq!(heights, covered, "rows for block {}", block.height);
     }
+    Ok(())
+}
+
+// IDX-05
+#[test]
+fn pruned_rebuild_refuses_a_missing_block_at_the_frontier() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let blocks_dir = datadir.join("blocks");
+    fs::remove_dir_all(&blocks_dir)?;
+    fs::create_dir(&blocks_dir)?;
+    let above = blocks
+        .iter()
+        .filter(|block| block.height > frontier)
+        .collect::<Vec<_>>();
+    write_block_records(&datadir, &above)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(
+        !output.status.success(),
+        "a missing canonical block at the frontier must abort the rebuild"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert!(
+        bulk_owned_row_counts(&store)?.iter().all(|rows| *rows == 0),
+        "the refused rebuild must publish no index rows"
+    );
+    drop(store);
+
+    let at_frontier = blocks
+        .iter()
+        .find(|block| block.height == frontier)
+        .expect("the frontier lies inside the fixture chain");
+    write_block_records(&datadir, &[at_frontier])?;
+    parse_rebuild_report(&rebuild(&datadir)?)?;
     Ok(())
 }
 
