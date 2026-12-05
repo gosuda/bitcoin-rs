@@ -16,6 +16,7 @@ members = [
     "tools/snapshot",
     "tools/contract-index",
     "tools/p2pk-scan",
+    "tools/exposure-census",
     "tools/storage-convert",
 ]
 

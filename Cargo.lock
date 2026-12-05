@@ -419,6 +419,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitcoin-rs-exposure-census"
+version = "0.15.0"
+dependencies = [
+ "bitcoin-rs-consensus",
+ "bitcoin-rs-storage",
+ "bitcoin_hashes 1.2.0",
+ "clap",
+ "hashbrown 0.17.1",
+ "secp256k1 0.33.1",
+ "serde",
+ "sha2",
+ "sonic-rs",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "bitcoin-rs-index"
 version = "0.15.0"
 dependencies = [
