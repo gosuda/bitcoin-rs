@@ -9317,6 +9317,226 @@ mod tests {
             Ok(())
         }
 
+        fn sibling_of(parent: &Header, height: u32, salt: u32) -> Header {
+            let mut header = mine_header(parent.compute_hash(), height);
+            header.time = header.time.saturating_add(1).saturating_add(salt);
+            regtest_fixture::mine_header_to_declared_target(&mut header)
+                .or_fail("regtest fixture sibling header");
+            header
+        }
+
+        fn with_failed_pow(mut header: Header) -> Header {
+            header.bits =
+                bitcoin_rs_consensus::primitives::CompactTarget::from_consensus(0x1d00_ffff);
+            header
+        }
+
+        fn applied_main_chain_harness(
+            main_len: usize,
+        ) -> Result<(SyncHarness, Vec<Header>), TestError> {
+            let genesis = genesis_header();
+            let main = chain_on(&genesis, 0, main_len);
+            let mut tree = BlockTree::new();
+            let mut parent = tree.insert_node(None, genesis, NodeStatus::HeaderValid)?;
+            for header in &main {
+                parent = tree.insert_node(Some(parent), *header, NodeStatus::HeaderValid)?;
+            }
+            let best = tree.tip().ok_or("the fixture must publish a best header")?;
+            let harness = SyncHarness::with_chain_work(
+                tree,
+                crate::p2p::sync::syncing_ibd_latch(),
+                ChainWork::ZERO,
+            );
+            harness.applied_tip.store(Some(best));
+            install_budget(
+                &harness.sync,
+                SyncBudget {
+                    max_pending_blocks: 0,
+                    ..default_sync_budget(Network::Regtest)
+                },
+            );
+            Ok((harness, main))
+        }
+
+        fn low_work_fork(len: usize) -> Vec<Header> {
+            let fork_root = sibling_of(&genesis_header(), 1, 0);
+            let mut fork = vec![fork_root];
+            fork.extend(chain_on(&fork_root, 2, len - 1));
+            fork
+        }
+
+        fn send_page(
+            harness: &SyncHarness,
+            page: &[Header],
+            source: PeerSource,
+            wire_response: bool,
+        ) -> TestResult {
+            harness.inbound_headers_tx.send(InboundHeaders {
+                headers: page.to_vec(),
+                source: Some(source),
+                wire_response,
+            })?;
+            for _ in 0..64 {
+                if harness.sync.inbound_headers_rx.is_empty() {
+                    break;
+                }
+                harness.sync.tick();
+            }
+            Ok(())
+        }
+
+        fn none_stored(sync: &BlockSync, page: &[Header]) -> bool {
+            let tree = sync.chain.block_tree();
+            page.iter()
+                .all(|header| tree.lookup(Hash256::from(header.compute_hash())).is_none())
+        }
+
+        fn assert_below_the_work_gate(main: &[Header], valid_prefix: &[Header]) {
+            let genesis_work = bitcoin_rs_chain::chain::block_work(&genesis_header());
+            assert!(
+                genesis_work + chain_work(valid_prefix) < chain_work(&main[..main.len() - 144]),
+                "the valid prefix must sit below the 144-block work gate"
+            );
+        }
+
+        // P2P-06, P2P-10
+        #[test]
+        fn a_failed_pow_keeps_a_low_work_embedded_page_out_of_the_tree() -> TestResult {
+            let (harness, main) = applied_main_chain_harness(150)?;
+            let before = tree_node_count(&harness.sync);
+            let (addr, lease, _rx) = connect(&harness.peers, 9801, 150);
+            let source = current_source(&harness.peers, addr);
+            harness.sync.tick();
+            let mut page = low_work_fork(3);
+            assert_below_the_work_gate(&main, &page);
+            page.push(with_failed_pow(mine_header(page[2].compute_hash(), 5)));
+            send_page(&harness, &page, source, false)?;
+            assert!(
+                lease.is_cancelled() && !harness.peers.is_connected(addr),
+                "a page with a failed proof of work blames its peer"
+            );
+            assert!(
+                none_stored(&harness.sync, &page),
+                "no header of a page that is not self-valid reaches the tree"
+            );
+            assert_eq!(tree_node_count(&harness.sync), before);
+            Ok(())
+        }
+
+        // P2P-06, P2P-10
+        #[test]
+        fn a_non_continuous_last_header_keeps_a_longer_embedded_page_out() -> TestResult {
+            let (harness, main) = applied_main_chain_harness(200)?;
+            let before = tree_node_count(&harness.sync);
+            let (addr, lease, _rx) = connect(&harness.peers, 9802, 200);
+            let source = current_source(&harness.peers, addr);
+            harness.sync.tick();
+            let mut page = low_work_fork(10);
+            assert_below_the_work_gate(&main, &page);
+            page.push(sibling_of(&main[3], 5, 7));
+            send_page(&harness, &page, source, false)?;
+            assert!(
+                none_stored(&harness.sync, &page),
+                "a page that breaks continuity stores none of its headers"
+            );
+            assert_eq!(tree_node_count(&harness.sync), before);
+            assert!(
+                lease.is_cancelled() && !harness.peers.is_connected(addr),
+                "a non-continuous page is a peer fault"
+            );
+            Ok(())
+        }
+
+        fn genesis_first_forks(salts: std::ops::Range<u32>) -> Vec<Header> {
+            let genesis = genesis_header();
+            let mut page = vec![genesis];
+            page.extend(salts.map(|salt| sibling_of(&genesis, 1, salt)));
+            page
+        }
+
+        fn assert_genesis_first_page_is_refused(wire_response: bool, port: u16) -> TestResult {
+            let (harness, main) = applied_main_chain_harness(150)?;
+            let before = tree_node_count(&harness.sync);
+            let (addr, lease, rx) = connect(&harness.peers, port, 150);
+            let source = current_source(&harness.peers, addr);
+            harness.sync.tick();
+            let _ = rx.try_iter().count();
+            let page = genesis_first_forks(1..5);
+            assert_below_the_work_gate(&main, &page[1..2]);
+            send_page(&harness, &page, source, wire_response)?;
+            assert!(
+                none_stored(&harness.sync, &page[1..]),
+                "a page whose first parent is unknown stores none of its headers"
+            );
+            assert_eq!(tree_node_count(&harness.sync), before);
+            assert!(
+                !lease.is_cancelled() && harness.peers.is_connected(addr),
+                "an unconnected page is not a peer fault"
+            );
+            assert!(
+                rx.try_iter()
+                    .any(|message| matches!(message, Message::GetHeaders(_))),
+                "an unconnected page requests ancestry"
+            );
+            Ok(())
+        }
+
+        // P2P-10
+        #[test]
+        fn a_genesis_first_wire_page_stores_no_fork() -> TestResult {
+            assert_genesis_first_page_is_refused(true, 9804)
+        }
+
+        // P2P-06, P2P-10
+        #[test]
+        fn a_genesis_first_embedded_page_stores_no_fork() -> TestResult {
+            assert_genesis_first_page_is_refused(false, 9805)
+        }
+
+        // P2P-10
+        #[test]
+        fn an_unconnected_page_with_a_failed_first_pow_blames_its_peer() -> TestResult {
+            let (harness, _main) = applied_main_chain_harness(150)?;
+            let before = tree_node_count(&harness.sync);
+            let (addr, lease, _rx) = connect(&harness.peers, 9806, 150);
+            let source = current_source(&harness.peers, addr);
+            harness.sync.tick();
+            let orphan = mine_header(BlockHash(Hash256::from_le_bytes(&[0x11; 32])), 1);
+            let page = vec![with_failed_pow(orphan)];
+            send_page(&harness, &page, source, true)?;
+            assert_eq!(tree_node_count(&harness.sync), before);
+            assert!(
+                lease.is_cancelled() && !harness.peers.is_connected(addr),
+                "the first header's proof of work is judged before its missing parent"
+            );
+            Ok(())
+        }
+
+        // P2P-10
+        #[test]
+        fn a_non_continuous_wire_page_is_refused_before_presync() -> TestResult {
+            let (harness, main) = applied_main_chain_harness(150)?;
+            let before = tree_node_count(&harness.sync);
+            let (addr, lease, _rx) = connect(&harness.peers, 9803, 150);
+            let source = current_source(&harness.peers, addr);
+            harness.sync.tick();
+            let mut page = low_work_fork(3);
+            page.push(sibling_of(&main[3], 5, 7));
+            send_page(&harness, &page, source, true)?;
+            assert!(none_stored(&harness.sync, &page));
+            assert_eq!(tree_node_count(&harness.sync), before);
+            assert_eq!(
+                sync_phase(&harness.sync, source),
+                None,
+                "no presync state starts"
+            );
+            assert!(
+                lease.is_cancelled() && !harness.peers.is_connected(addr),
+                "a non-continuous page is a peer fault on the wire route too"
+            );
+            Ok(())
+        }
+
         // P2P-10
         #[test]
         fn a_substituted_redownload_header_disconnects_the_connection() -> TestResult {
@@ -9846,6 +10066,39 @@ mod tests {
                 },
             );
             Ok((genesis, sync, inbound_headers_tx, peers))
+        }
+
+        // P2P-10
+        #[test]
+        fn a_contextually_invalid_low_work_embedded_page_is_refused_without_admission() -> TestResult
+        {
+            let (genesis, sync, _inbound_headers_tx, peers) =
+                presync_fixture_refusing(ChainWork::from(u64::MAX))?;
+            let (addr, _lease, _rx) = connect(&peers, 9807, 100_000);
+            let source = current_source(&peers, addr);
+            let mut first = mine_header(genesis.compute_hash(), 1);
+            first.bits =
+                bitcoin_rs_consensus::primitives::CompactTarget::from_consensus(0x207f_fffe);
+            regtest_fixture::mine_header_to_declared_target(&mut first)
+                .or_fail("regtest fixture header");
+            let page = vec![first, mine_header(first.compute_hash(), 2)];
+            let admission = sync.route_headers_batch(&page, Some(source), false, page.len());
+            let admit_headers_called = matches!(
+                admission,
+                Some(super::super::chain::HeaderAdmission::Refused(_))
+            );
+            assert!(
+                matches!(
+                    admission,
+                    Some(super::super::chain::HeaderAdmission::Rejected(
+                        bitcoin_rs_chain::chain::ChainError::NbitsMismatch { .. }
+                    ))
+                ),
+                "a below-threshold page whose first header fails a contextual rule is refused \
+                 with that error (admit_headers called: {admit_headers_called})"
+            );
+            assert_eq!(tree_node_count(&sync), 1);
+            Ok(())
         }
 
         #[test]
