@@ -1,0 +1,105 @@
+# Offline public-key exposure census
+
+`exposure-census` counts unspent outputs and integer satoshis by output type,
+exposure level and source at one block height and hash. It implements the
+informational BIP 362 v0.8.0 draft. [Research issue #1894](https://github.com/gosuda/bitcoin-rs/issues/1894)
+
+## Run the regtest reference
+
+Run from the repository root. The Linux measurement command prepares the
+genesis-to-200 block export, runs the CLI against it and the original Core v2
+snapshot, writes the deterministic census to stdout and writes resource measurements
+to stderr.
+
+```sh
+cargo test --locked -p bitcoin-rs-exposure-census
+cargo build --locked -p bitcoin-rs-exposure-census
+python3 tools/exposure-census/measure-regtest.py \
+  > target/exposure-census-regtest200.json \
+  2> target/exposure-census-regtest200.metrics.json
+```
+
+Compare the report's `hash_serialized_3` with the commitment recorded by
+Bitcoin Core v31.1. Run the same fixture with only the snapshot to see how the
+available history affects classification. [Core fixture and provenance](../../testdata/storage/fixtures/core-v2/README.md)
+
+```sh
+target/debug/exposure-census --network regtest --height 200 \
+  --block-hash 385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9 \
+  --snapshot testdata/storage/fixtures/core-v2/core200.dat --snapshot-format core-v2
+```
+
+## Supply a chain and a snapshot
+
+- Supply a read-only export from a previously validated active chain. Put one
+  raw block in hex per line, starting with the network genesis and ending at
+  the requested anchor, inclusive. `--blocks -` reads stdin. An archival node
+  can export each height with `getblockhash` and `getblock <hash> 0`. Obtain the
+  height and expected hash independently. The CLI checks genesis, parent links,
+  transaction Merkle roots, witness commitments and the final hash. The source
+  node supplies historical consensus validation, including scripts and proof of work.
+- During replay the tool uses the storage crate's block-change, spent-output and
+  coin contracts in a fresh temporary database. This preserves prevouts spent
+  earlier in the same block and excludes the genesis reward from the UTXO set.
+  Disclosure extraction includes genesis and spendable and unspendable output
+  scripts. Each surviving outpoint contributes to one final row.
+- Replay computes `hash_serialized_3`. Pass `--utxo-hash <hash>` to check it
+  against the validated node at the same block. With `--snapshot <file>` the
+  aggregate comes from the supplied snapshot after its commitment is matched
+  to the reconstructed state. A wrong anchor, commitment, missing block, missing
+  prevout or extra block stops the run before it emits a report.
+- The default snapshot format is bitcoin-rs native v4. For a native snapshot
+  without blocks, supply its independently obtained `--utxo-hash`, network,
+  height and block hash. Native v4 does not encode the network. Core portable
+  v2 uses the [existing compiled network anchors](../snapshot/README.md).
+  For height 975,019 use block replay or a matching native v4 snapshot from
+  an isolated validated node. Leave production nodes at their current tip.
+- Snapshot-only mode first records keys visible in the surviving outputs. It
+  then reads the same committed state again to classify them. Positive evidence
+  can establish direct or historical exposure. Missing history leaves other
+  hash-committed outputs undetermined.
+- Put `--scratch-dir` on a filesystem with space for reconstructed coins and
+  derived matches. Each invocation creates a unique child directory. A new run
+  starts from its inputs. All input checks finish before the CLI writes JSON.
+  After a hard kill, the temporary child directory can remain.
+
+## Pinned rules and verification
+
+The [draft](https://github.com/duncan0k/bips/blob/e6550b9fc0383959ad75ec54017d8ceda4a41b08/bip-0362.md)
+owns the four levels. The [reference implementation](https://github.com/duncan0k/pubkey-exposure-classification/tree/9e27fc7fecc0cd3fa0240a256e83901297d18f7a)
+specifies parsing conventions where the draft leaves a choice. The Rust test
+reads the unmodified CC0 [reference vectors](../../testdata/exposure-census/bip362-v0.8.0.json),
+SHA-256 `c9966ddf631f66039f925f6a858a0bd71373739c78b3bb8f640135e4df4883ca`.
+It checks all 14 script, 20 history, 75 classification and 36 extraction
+vectors, including raw evidence, follow-on classifications and pre-activation flags.
+For the Python comparison, run `python3 -I -B exposure_classification.py` in a
+checkout of the reference revision with `bip-0362.md` from the pinned draft
+beside the program.
+
+The classifier checks curve points, six SEC encodings for each published
+x-coordinate, P2SH/P2WSH commitments and P2MR leaf and intermediate branch
+hashes. A confirmed spend of the exact hash-committed script also supplies
+evidence for P2PKH, P2WPKH, P2SH and P2WSH. P2MR needs a revealed path. The
+supported networks use the draft's pre-BIP-360 rules and set the P2MR flag.
+No deployed type qualifies for `NOT_EXPOSED` in this revision. Mempool,
+stale-chain and off-chain disclosures are outside the census. A change of
+active chain can change the result even when an observer retains an old key.
+
+## Compare height 975,019
+
+```sh
+target/debug/exposure-census --network mainnet --height 975019 \
+  --block-hash 0000000000000000000158c9898f947463d71d98c97f1dad1639e25114a1dae6 \
+  --blocks /archive/mainnet-through-975019.hex --scratch-dir /research/work \
+  --legacy-tables /research/btc-exposure-index/tables > census-975019.json
+```
+
+The draft result derives its own history. The optional `legacy` section applies
+the earlier census rules and identifies its reused upstream disclosure evidence.
+It verifies the byte length and SHA-256 of the three immutable, sorted
+membership tables before using them. Supply the tables from the published
+archive or reproduce them with the pinned upstream scanner. Keep them
+immutable throughout the run. The older result includes structural exposure
+by shape, restricted bare multisig, and the union of two tables for P2SH.
+The delta is against the upstream binary exposed count and amount. The draft
+result has its own four-level distribution. [Extraction rules §§5.5 and 10](https://github.com/duncan0k/btc-exposure-index/blob/2a0f4b053cad2ae3dc101a4e4c154ac2b4706f25/docs/extraction-rules.md) · [Published comparison data](https://github.com/duncan0k/btc-exposure-index/blob/2a0f4b053cad2ae3dc101a4e4c154ac2b4706f25/results/975019/utxo-census-stats.json)
