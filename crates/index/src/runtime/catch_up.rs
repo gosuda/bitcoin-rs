@@ -33,7 +33,6 @@ type AnchoredPreparation = Result<Result<PreparedBlock, IndexError>, DerivedInde
 enum PrefixStop {
     Complete,
     MissingBody,
-    AwaitingFacts,
 }
 
 impl PrefixStop {
@@ -41,7 +40,6 @@ impl PrefixStop {
         match self {
             Self::Complete => None,
             Self::MissingBody => Some(ChunkAction::MissingBody),
-            Self::AwaitingFacts => Some(ChunkAction::AwaitingFacts),
         }
     }
 }
@@ -481,7 +479,7 @@ impl Worker {
                 break;
             }
             if self.runtime.awaits_historical_facts(identity.height) {
-                return Ok((bodies, PrefixStop::AwaitingFacts));
+                return Ok((bodies, PrefixStop::MissingBody));
             }
             let hash = Hash256::from_le_bytes(&identity.hash);
             let Some(body) = reader.load_block_body(identity.height, hash)? else {
@@ -496,24 +494,22 @@ impl Worker {
         Ok((bodies, PrefixStop::Complete))
     }
 
-    pub(super) fn wait_for_revision_quiet(&self, mut seen_revision: u64) -> Option<u64> {
+    pub(super) fn wait_quiet_period(&self) -> bool {
+        let deadline = Instant::now() + self.quiet_period;
         loop {
             if self.shutdown.is_triggered() || self.runtime.should_stop() {
-                return None;
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
             }
             crossbeam_channel::select! {
-                recv(self.shutdown.closed()) -> _ => return None,
-                recv(self.wake_rx) -> msg => match msg {
-                    Ok(()) => seen_revision = self.runtime.revision(),
-                    Err(_) => return None,
+                recv(self.shutdown.closed()) -> _ => return false,
+                recv(self.wake_rx) -> msg => if msg.is_err() {
+                    return false;
                 },
-                recv(crossbeam_channel::after(self.quiet_period)) -> _ => {
-                    let current = self.runtime.revision();
-                    if current == seen_revision {
-                        return Some(current);
-                    }
-                    seen_revision = current;
-                }
+                recv(crossbeam_channel::after(remaining)) -> _ => {}
             }
         }
     }
@@ -645,19 +641,6 @@ impl Worker {
                         );
                         return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
                             ReconcileAction::Buffered,
-                        )));
-                    }
-                    ChunkAction::AwaitingFacts => {
-                        Self::park_unused_seed_lease(
-                            scope.seed_lease,
-                            scope.from_seed,
-                            scope.pass_history,
-                        );
-                        if !state.batch.is_empty() {
-                            *pending = Some(state);
-                        }
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                            ReconcileAction::Stalled,
                         )));
                     }
                 }

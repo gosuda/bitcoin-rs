@@ -785,7 +785,6 @@ enum ChunkAction {
     Stalled,
     Progressed,
     MissingBody,
-    AwaitingFacts,
 }
 
 enum ForwardLeg {
@@ -6117,7 +6116,7 @@ mod supervisor_tests {
 
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let join_thread = std::thread::spawn(move || {
-            let result = worker.wait_for_revision_quiet(0);
+            let result = worker.wait_quiet_period();
             let _ = done_tx.send(result);
         });
 
@@ -6127,7 +6126,7 @@ mod supervisor_tests {
         let result = done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("must exit within 5 s deadline");
-        assert_eq!(result, None);
+        assert!(!result, "shutdown ends the quiet wait without a retry");
         assert!(join_thread.join().is_ok());
     }
 
@@ -7256,6 +7255,71 @@ mod recovery_tests {
         h.settle(&mut pending);
         h.assert_at(&a4);
         assert_eq!(h.watermarks().script_live, Some(at(&a4)));
+    }
+
+    // IDX-06, SNP-09
+    #[test]
+    fn awaited_historical_facts_hold_back_only_their_own_group() {
+        let f = ForkFixture::new(4);
+        f.persist_undo();
+        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+        let base = f.tip(f.a[1]);
+        h.runtime.set_historical_window(base.height, 0);
+        h.stage_seed_rows(&base, 32);
+        h.set_tip(&base);
+        h.settle_stalled(&mut None);
+        let a4 = f.tip(f.a[3]);
+        h.set_tip(&a4);
+        let mut pending = None;
+
+        h.settle_stalled(&mut pending);
+        let held = h.watermarks();
+        assert_eq!(
+            held.script_live,
+            Some(at(&a4)),
+            "the snapshot-seeded group follows the tip while history is unvalidated"
+        );
+        assert_eq!(held.tx_lookup, None);
+        assert_eq!(held.script_history, None);
+
+        h.runtime.note_historical_facts(base.height);
+        h.settle(&mut pending);
+        h.assert_at(&a4);
+        assert_eq!(h.watermarks().script_live, Some(at(&a4)));
+    }
+
+    // IDX-08
+    #[test]
+    fn quiet_wait_ends_after_one_period_while_wakes_continue() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let f = ForkFixture::new(1);
+        let mut h = SeedCellHarness::new(&f, IndexCapabilities::TX_LOOKUP);
+        h.worker.quiet_period = Duration::from_millis(50);
+        let stop = Arc::new(AtomicBool::new(false));
+        let waking = Arc::new(AtomicBool::new(true));
+        let waker = {
+            let runtime = Arc::clone(&h.runtime);
+            let stop = Arc::clone(&stop);
+            let waking = Arc::clone(&waking);
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                    runtime.wake();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                waking.store(false, Ordering::SeqCst);
+            })
+        };
+
+        let retried = h.worker.wait_quiet_period();
+        let wakes_continued = waking.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        waker.join().expect("waker thread");
+        assert!(retried, "no shutdown was requested");
+        assert!(
+            wakes_continued,
+            "a stalled worker retries after one quiet period, not after the wakes stop"
+        );
     }
 
     #[test]

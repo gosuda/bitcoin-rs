@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::primitives::{
-    OutPoint, Script, SighashCache, TransactionView, Tx, TxOut, TxView, Witness,
+    Hash256, OutPoint, Script, SighashCache, TransactionView, Tx, TxOut, TxView, Witness,
     varint::encoded_len,
 };
 use sha2::{Digest as _, Sha256};
@@ -41,6 +41,7 @@ impl VerifyFlags {
     pub const DISCOURAGE_UPGRADABLE_TAPROOT_VERSION: Self = Self(1 << 18);
     pub const DISCOURAGE_OP_SUCCESS: Self = Self(1 << 19);
     pub const DISCOURAGE_UPGRADABLE_PUBKEYTYPE: Self = Self(1 << 20);
+    pub const P2MR: Self = Self(1 << 21);
     pub const MANDATORY: Self = Self(
         Self::P2SH.0
             | Self::DERSIG.0
@@ -237,6 +238,12 @@ pub enum ScriptError {
     TaprootPrevoutsUnavailable,
     #[error("script failed: {code}")]
     Invalid { code: ScriptErrCode },
+    #[error("P2MR witness has fewer than two elements after the annex")]
+    P2mrWitnessTooShort,
+    #[error("P2MR control block size is not 1 + 32 * m with m at most 128")]
+    P2mrWrongControlSize,
+    #[error("P2MR control byte has its low bit clear")]
+    P2mrControlByteLowBit,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -490,16 +497,18 @@ fn verify_script<'a>(
             if !script_sig.is_empty() {
                 return Err(invalid(ScriptErrCode::WitnessMalleated));
             }
-            if version == 1 && program.len() == 32 {
-                if flags.contains(VerifyFlags::TAPROOT) {
-                    verify_taproot(program, witness, flags, checker)?;
+            match (version, <&[u8; 32]>::try_from(program)) {
+                (1, Ok(program)) => {
+                    if flags.contains(VerifyFlags::TAPROOT) {
+                        verify_taproot(program, witness, flags, checker)?;
+                    }
+                    succeed_witness_program(&mut stack)?;
                 }
-                stack.clear();
-                stack
-                    .push(ScriptItem::Num(1))
-                    .map_err(|_| invalid(ScriptErrCode::StackSize))?;
-            } else {
-                verify_witness_program(witness, version, program, flags, checker, &mut stack)?;
+                (2, Ok(program)) if flags.contains(VerifyFlags::P2MR) => {
+                    verify_p2mr(program, witness, flags, checker)?;
+                    succeed_witness_program(&mut stack)?;
+                }
+                _ => verify_witness_program(witness, version, program, flags, checker, &mut stack)?,
             }
             witness_used = true;
         }
@@ -563,11 +572,7 @@ fn verify_witness_program<'a>(
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return Err(invalid(ScriptErrCode::DiscourageUpgradableWitnessProgram));
         }
-        stack.clear();
-        stack
-            .push(ScriptItem::Num(1))
-            .map_err(|_| invalid(ScriptErrCode::StackSize))?;
-        return Ok(());
+        return succeed_witness_program(stack);
     }
 
     let mut witness_stack = Stack::new();
@@ -618,6 +623,13 @@ fn verify_witness_program<'a>(
     require_true_top(&witness_stack)?;
     *stack = witness_stack;
     Ok(())
+}
+
+fn succeed_witness_program(stack: &mut Stack<'_>) -> Result<(), ScriptError> {
+    stack.clear();
+    stack
+        .push(ScriptItem::Num(1))
+        .map_err(|_| invalid(ScriptErrCode::StackSize))
 }
 
 fn p2wpkh_script_code(program: &[u8]) -> [u8; 25] {
@@ -740,23 +752,13 @@ fn verify_taproot<'a>(
             return Err(invalid(ScriptErrCode::SchnorrSigSize));
         }
         checker.set_annex(view.annex());
-        if checker.check_schnorr_signature(signature, program, None, u32::MAX)? {
+        return if checker.check_schnorr_signature(signature, program, None, u32::MAX)? {
             Ok(())
         } else {
             Err(invalid(ScriptErrCode::SchnorrSig))
-        }
-    } else {
-        verify_taproot_scriptpath(checker, program, &view, flags)
+        };
     }
-}
 
-// SCR-04, SCR-05
-fn verify_taproot_scriptpath<'a>(
-    checker: &mut TxSignatureChecker<'a>,
-    program: &[u8],
-    view: &TaprootWitnessView<'a>,
-    flags: VerifyFlags,
-) -> Result<(), ScriptError> {
     let control = view
         .control()
         .ok_or_else(|| invalid(ScriptErrCode::WitnessProgramWitnessEmpty))?;
@@ -764,11 +766,7 @@ fn verify_taproot_scriptpath<'a>(
         .script()
         .ok_or_else(|| invalid(ScriptErrCode::WitnessProgramWitnessEmpty))?;
 
-    if control.len() < taproot::TAPROOT_CONTROL_BASE_SIZE
-        || control.len() > taproot::TAPROOT_CONTROL_MAX_SIZE
-        || !(control.len() - taproot::TAPROOT_CONTROL_BASE_SIZE)
-            .is_multiple_of(taproot::TAPROOT_CONTROL_NODE_SIZE)
-    {
+    if !taproot::control_size_is_valid(control.len(), taproot::TAPROOT_CONTROL_BASE_SIZE) {
         return Err(invalid(ScriptErrCode::TaprootWrongControlSize));
     }
 
@@ -779,6 +777,57 @@ fn verify_taproot_scriptpath<'a>(
         return Err(invalid(ScriptErrCode::WitnessProgramMismatch));
     }
 
+    verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags)
+}
+
+fn verify_p2mr<'a>(
+    program: &[u8; 32],
+    witness: &'a Witness,
+    flags: VerifyFlags,
+    checker: &mut TxSignatureChecker<'a>,
+) -> Result<(), ScriptError> {
+    if witness.is_empty() {
+        return Err(invalid(ScriptErrCode::WitnessProgramWitnessEmpty));
+    }
+
+    let view = TaprootWitnessView::from_witness(witness);
+    let (Some(script), Some(control)) = (view.script(), view.control()) else {
+        return Err(ScriptError::P2mrWitnessTooShort);
+    };
+
+    if !taproot::control_size_is_valid(control.len(), taproot::P2MR_CONTROL_BASE_SIZE) {
+        return Err(ScriptError::P2mrWrongControlSize);
+    }
+    if control[0] & !taproot::TAPROOT_LEAF_MASK == 0 {
+        return Err(ScriptError::P2mrControlByteLowBit);
+    }
+
+    let leaf_version = control[0] & taproot::TAPROOT_LEAF_MASK;
+    let tapleaf = crate::primitives::tapleaf_hash(leaf_version, script);
+
+    let root =
+        taproot::compute_script_tree_root(control, taproot::P2MR_CONTROL_BASE_SIZE, &tapleaf);
+    if root.as_byte_array() != program {
+        return Err(invalid(ScriptErrCode::WitnessProgramMismatch));
+    }
+
+    if control.len() == taproot::P2MR_CONTROL_BASE_SIZE {
+        return Ok(());
+    }
+
+    verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags)
+}
+
+/// Runs the leaf after its caller has proven that `tapleaf` commits to the witness program.
+// SCR-04, SCR-05
+fn verify_taproot_scriptpath<'a>(
+    checker: &mut TxSignatureChecker<'a>,
+    view: &TaprootWitnessView<'a>,
+    script: &'a [u8],
+    leaf_version: u8,
+    tapleaf: &Hash256,
+    flags: VerifyFlags,
+) -> Result<(), ScriptError> {
     if leaf_version != taproot::TAPROOT_LEAF_TAPSCRIPT {
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
             return Err(invalid(ScriptErrCode::DiscourageUpgradableTaprootVersion));
@@ -824,7 +873,7 @@ fn verify_taproot_scriptpath<'a>(
         checker,
         SigVersion::Tapscript,
         &mut validation_weight_left,
-        Some(&tapleaf),
+        Some(tapleaf),
     )?;
 
     if witness_stack.len() != 1 {

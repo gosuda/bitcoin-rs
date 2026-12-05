@@ -12,7 +12,7 @@ Owners:
 
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
-| 4: Compose | `node`, `bitcoin-rs`, `e2e`, `storage-footprint`, `snapshot`, `storage-convert`, `p2pk-scan`, `contract-index` | Runtime assembly, lifecycle, and offline tooling |
+| 4: Compose | `node`, `bitcoin-rs`, `e2e`, `storage-footprint`, `snapshot`, `storage-convert`, `p2pk-scan`, `exposure-census`, `contract-index` | Runtime assembly, lifecycle, and offline tooling |
 | 3: Surface | `wire` | External protocol boundaries |
 | 2: Services | `chain`, `p2p`, `mempool`, `index` | Domain state and services |
 | 1: Storage | `storage` | Storage contracts and engine drivers |
