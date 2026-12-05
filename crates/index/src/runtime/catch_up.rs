@@ -33,7 +33,6 @@ type AnchoredPreparation = Result<Result<PreparedBlock, IndexError>, DerivedInde
 enum PrefixStop {
     Complete,
     MissingBody,
-    AwaitingFacts,
 }
 
 impl PrefixStop {
@@ -41,7 +40,6 @@ impl PrefixStop {
         match self {
             Self::Complete => None,
             Self::MissingBody => Some(ChunkAction::MissingBody),
-            Self::AwaitingFacts => Some(ChunkAction::AwaitingFacts),
         }
     }
 }
@@ -481,7 +479,7 @@ impl Worker {
                 break;
             }
             if self.runtime.awaits_historical_facts(identity.height) {
-                return Ok((bodies, PrefixStop::AwaitingFacts));
+                return Ok((bodies, PrefixStop::MissingBody));
             }
             let hash = Hash256::from_le_bytes(&identity.hash);
             let Some(body) = reader.load_block_body(identity.height, hash)? else {
@@ -643,19 +641,6 @@ impl Worker {
                         );
                         return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
                             ReconcileAction::Buffered,
-                        )));
-                    }
-                    ChunkAction::AwaitingFacts => {
-                        Self::park_unused_seed_lease(
-                            scope.seed_lease,
-                            scope.from_seed,
-                            scope.pass_history,
-                        );
-                        if !state.batch.is_empty() {
-                            *pending = Some(state);
-                        }
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                            ReconcileAction::Stalled,
                         )));
                     }
                 }

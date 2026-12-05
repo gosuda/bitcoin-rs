@@ -785,7 +785,6 @@ enum ChunkAction {
     Stalled,
     Progressed,
     MissingBody,
-    AwaitingFacts,
 }
 
 enum ForwardLeg {
@@ -7253,6 +7252,37 @@ mod recovery_tests {
         }
 
         f.restore_bodies(lost);
+        h.settle(&mut pending);
+        h.assert_at(&a4);
+        assert_eq!(h.watermarks().script_live, Some(at(&a4)));
+    }
+
+    // IDX-06, SNP-09
+    #[test]
+    fn awaited_historical_facts_hold_back_only_their_own_group() {
+        let f = ForkFixture::new(4);
+        f.persist_undo();
+        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+        let base = f.tip(f.a[1]);
+        h.runtime.set_historical_window(base.height, 0);
+        h.stage_seed_rows(&base, 32);
+        h.set_tip(&base);
+        h.settle_stalled(&mut None);
+        let a4 = f.tip(f.a[3]);
+        h.set_tip(&a4);
+        let mut pending = None;
+
+        h.settle_stalled(&mut pending);
+        let held = h.watermarks();
+        assert_eq!(
+            held.script_live,
+            Some(at(&a4)),
+            "the snapshot-seeded group follows the tip while history is unvalidated"
+        );
+        assert_eq!(held.tx_lookup, None);
+        assert_eq!(held.script_history, None);
+
+        h.runtime.note_historical_facts(base.height);
         h.settle(&mut pending);
         h.assert_at(&a4);
         assert_eq!(h.watermarks().script_live, Some(at(&a4)));
