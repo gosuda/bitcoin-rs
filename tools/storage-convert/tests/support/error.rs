@@ -9,6 +9,9 @@ pub(crate) enum TestError {
     #[error("storage error: {0}")]
     Storage(#[from] bitcoin_rs_storage::StorageError),
 
+    #[error("prune error: {0}")]
+    Prune(#[from] bitcoin_rs_storage::pruning::PruneError),
+
     #[error("index error: {0}")]
     Index(#[from] bitcoin_rs_index::IndexError),
 

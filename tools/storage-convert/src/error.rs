@@ -127,6 +127,9 @@ pub(crate) enum ConvertError {
     #[error("chainstate holds no durable head, but the block archive holds records")]
     MissingDurableHead,
 
+    #[error("the executed prune frontier {frontier} is above the durable head at height {height}")]
+    PruneFrontierAboveHead { frontier: u32, height: u32 },
+
     #[error("the durable head block {hash} at height {height} is not in the block archive")]
     MissingTipRecord { height: u32, hash: String },
 
