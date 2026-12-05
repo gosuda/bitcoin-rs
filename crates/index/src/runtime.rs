@@ -7288,7 +7288,7 @@ mod recovery_tests {
         assert_eq!(h.watermarks().script_live, Some(at(&a4)));
     }
 
-    // IDX-06, IDX-08
+    // IDX-08
     #[test]
     fn quiet_wait_ends_after_one_period_while_wakes_continue() {
         use std::sync::atomic::{AtomicBool, Ordering};
