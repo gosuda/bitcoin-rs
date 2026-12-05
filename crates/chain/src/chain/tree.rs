@@ -680,6 +680,17 @@ impl BlockTree {
 
         Ok((invalid, best))
     }
+    /// Nodes are never removed, every root is at height 0, and every child
+    /// is one height above its parent, so the published tip's ancestry holds
+    /// exactly `height + 1` nodes.
+    #[must_use]
+    pub fn off_best_node_count(&self) -> usize {
+        let on_best = self.tip().map_or(0, |tip| {
+            usize::try_from(tip.height).map_or(usize::MAX, |height| height.saturating_add(1))
+        });
+        self.len().saturating_sub(on_best)
+    }
+
     pub fn ancestor_chain(&self, start: NodeId) -> Result<Vec<NodeId>, ChainError> {
         let mut out = Vec::new();
         let mut cursor = Some(start);
@@ -1701,6 +1712,57 @@ mod tests {
             tree.tip().map(|tip| tip.chain_tx_count),
             Some(ChainTxCount::established(5))
         );
+        Ok(())
+    }
+
+    fn off_best_by_ancestry_walk(tree: &BlockTree) -> Result<usize, ChainError> {
+        let ancestry = match tree.tip_id() {
+            Some(tip) => tree.ancestor_chain(tip)?,
+            None => Vec::new(),
+        };
+        Ok(tree
+            .nodes
+            .iter()
+            .filter(|(index, _)| !ancestry.iter().any(|id| id.index() == Some(*index)))
+            .count())
+    }
+
+    fn assert_off_best(tree: &BlockTree, expected: usize, shape: &str) -> Result<(), ChainError> {
+        assert_eq!(tree.off_best_node_count(), expected, "{shape}");
+        assert_eq!(
+            off_best_by_ancestry_walk(tree)?,
+            expected,
+            "{shape} (ancestry walk)"
+        );
+        Ok(())
+    }
+
+    // P2P-10
+    #[test]
+    fn off_best_node_count_matches_an_ancestry_walk_on_every_tree_shape() -> Result<(), TestError> {
+        assert_off_best(&BlockTree::new(), 0, "empty tree")?;
+        let (mut tree, main) = linear_chain(4)?;
+        assert_off_best(&tree, 0, "linear chain")?;
+        extend(&mut tree, main[3], 201)?;
+        assert_off_best(&tree, 1, "an equal-work sibling of the tip")?;
+        extend_branch(&mut tree, main[1], 301..=302)?;
+        assert_off_best(&tree, 3, "a shorter side branch")?;
+        let heavier = extend_branch(&mut tree, main[1], 401..=405)?;
+        assert_eq!(tree.tip_id(), heavier.last().copied());
+        assert_off_best(&tree, 6, "a heavier branch demotes the old tail")?;
+        tree.invalidate_subtree(heavier[0])?;
+        assert_eq!(tree.tip_id(), Some(main[4]));
+        assert_off_best(
+            &tree,
+            8,
+            "invalid nodes stay retained off the best ancestry",
+        )?;
+        tree.insert_node(
+            None,
+            test_header(BlockHash::default(), 999),
+            NodeStatus::HeaderValid,
+        )?;
+        assert_off_best(&tree, 9, "a second root is off the best ancestry")?;
         Ok(())
     }
 }

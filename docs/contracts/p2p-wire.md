@@ -450,6 +450,22 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - `SyncChain::admit_headers` is reached directly (at-assumed-work fork, released chain) or with committed headers, never a collected-but-unverified batch.
 - Authority: Core `HeadersSync` (`headerssync.h`, `headerssync.cpp`, wired at `net_processing.cpp`).
 - Chains below the anti-DoS work threshold are collected first. The threshold is `max(minimum_chain_work, applied-tip work - 144 blocks of the tip's work)` (Core `GetAntiDoSWorkThreshold`; `BlockSync::anti_dos_work_threshold`), so a low-work fork off an old block is never stored. The decision and the presync state use one computed value. If the applied tip is missing from the block tree, the threshold is the larger of `minimum_chain_work` and the full tip work.
+- Side-branch bound: `BlockTree::off_best_node_count` gives the number of retained tree nodes that are not on the ancestry of the best header tip.
+- The cap is `MAX_OFF_BEST_HEADERS` (2,000 nodes, the same as `MAX_HEADERS_MESSAGE_COUNT`, one full `headers` page), beside `BlockSync::anti_dos_work_threshold`.
+- When the count is at or above the cap, the threshold is the larger of the value above and the best header tip work plus one.
+- In this mode, a page goes directly to the block tree only when its claimed work is more than the work of the best header tip. A page with less work or equal work goes to presync with this threshold.
+- This mode is the only difference from Core `GetAntiDoSWorkThreshold`. Below the cap, the threshold does not change.
+- A page that extends the best header tip has more work than the tip, so the node admits it directly.
+- A batch whose headers are all known and not `Invalid` does not go to this gate when the source has no live presync state (`BlockSync::known_batch_outcome`). It adds no node.
+- The node does not remove tree nodes. Therefore, in one process, the mode stays on after the count reaches the cap.
+- A restart restores valid side nodes from the checkpoint header artifact but not `Invalid` nodes. Therefore the count can decrease after a restart.
+- The bound is a work price, not a hard limit on the node count:
+  - The gate prices the proof of work of the full page, not only of the nodes that the tree keeps. `accept_headers` keeps the valid prefix when a later header fails, and the peer fault then disconnects the source. Therefore a page with more work than the best tip can add off-best nodes.
+  - A non-wire batch with more than one header and a header that fails proof of work or continuity goes to `admit_headers` without this gate (`BlockSync::stale_tip_page_needs_admission`). The tree keeps its valid prefix. BIP332 stale-tip relay (off by default) can send such a batch.
+  - A presync state keeps the threshold from the time it starts. A state that starts below the cap can admit its chain after the count reaches the cap.
+  - The page that reaches the cap can add up to 1,999 nodes above the cap.
+  - A branch that becomes the best header tip moves the old best ancestry off the best ancestry. This growth costs more work than the old best tip.
+- Local operator header submission (`submitheader`, through `MiningControl::submit_header`) does not go through this gate. The node trusts this input.
 - Checks include per-header continuity, own proof of work, and permitted difficulty transition.
 - The chain reduces to one salted commitment bit per `commitment_period` heights.
 - Header presync stores one-bit verification commitments in packed sixty-four-bit words.

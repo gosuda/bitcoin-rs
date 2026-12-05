@@ -34,6 +34,8 @@ const MAX_UNRESOLVED_DEMONSTRATED_TIPS: usize = 8;
 
 const NEAR_TIP_WORK_BLOCKS: u64 = 144;
 
+const MAX_OFF_BEST_HEADERS: usize = bitcoin_rs_p2p::wire::MAX_HEADERS_MESSAGE_COUNT;
+
 pub(super) const MAX_HEADER_BATCHES_PER_TICK: usize = 32;
 /// Stop between whole batches, never in a download-twice response page.
 /// A final protocol-bounded batch can exceed this by at most 1,999 headers.
@@ -1085,6 +1087,15 @@ impl BlockSync {
     }
 
     fn anti_dos_work_threshold(&self, tree: &BlockTree) -> ChainWork {
+        let near_tip = self.near_tip_work_threshold(tree);
+        if tree.off_best_node_count() < MAX_OFF_BEST_HEADERS {
+            return near_tip;
+        }
+        let best = tree.tip().map_or(ChainWork::ZERO, |tip| tip.chainwork);
+        near_tip.max(best.saturating_add(ChainWork::from(1_u64)))
+    }
+
+    fn near_tip_work_threshold(&self, tree: &BlockTree) -> ChainWork {
         let minimum_work = self.chain.minimum_chain_work();
         let Some(tip) = self.chain.applied_tip() else {
             return minimum_work;
