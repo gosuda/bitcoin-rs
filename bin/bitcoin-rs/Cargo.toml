@@ -44,6 +44,7 @@ usdt = ["bitcoin-rs-consensus/usdt"]
 
 default = ["zmq"]
 kernel = ["bitcoin-rs-node/kernel"]
+p2mr-pqsig = ["bitcoin-rs-node/p2mr-pqsig"]
 zmq = ["bitcoin-rs-node/zmq"]
 silent-payments = ["bitcoin-rs-node/silent-payments"]
 pool = ["bitcoin-rs-node/pool"]

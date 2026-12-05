@@ -1,3 +1,6 @@
+#[cfg(feature = "p2mr-pqsig")]
+mod pq_signing;
+
 mod adversarial_consensus {
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::bip34::check_bip34;
@@ -7217,6 +7220,869 @@ mod script_p2mr_spend_rules {
             "BIP360 construction mismatches:\n{}",
             mismatches.join("\n")
         );
+    }
+
+    struct DraftVector {
+        id: String,
+        spend: Spend,
+        flags: VerifyFlags,
+        expected: Result<bool, ScriptError>,
+        scheme: Option<String>,
+    }
+
+    fn draft_flags(names: &str) -> VerifyFlags {
+        names.split(',').fold(VerifyFlags::NONE, |flags, name| {
+            flags.union(match name {
+                "P2MR" => VerifyFlags::P2MR,
+                "P2MR_PQSIG" => VerifyFlags::P2MR_PQSIG,
+                core => VerifyFlags::from_core_names(core).expect("Core flag name"),
+            })
+        })
+    }
+
+    fn draft_outcome(name: &str) -> Result<bool, ScriptError> {
+        match name {
+            "OK" => Ok(true),
+            "P2MR_CONTROL_PARITY" => Err(ScriptError::P2mrControlByteLowBit),
+            "P2MR_WRONG_CONTROL_SIZE" => Err(ScriptError::P2mrWrongControlSize),
+            "P2MR_STACK_SIZE" => Err(ScriptError::P2mrWitnessTooShort),
+            "PQ_SIG" => Err(script_error(ScriptErrCode::PqSig)),
+            "PQ_SIG_SIZE" => Err(script_error(ScriptErrCode::PqSigSize)),
+            "PQ_LARGE_ELEMENT" => Err(script_error(ScriptErrCode::PqLargeElement)),
+            "PUSH_SIZE" => Err(script_error(ScriptErrCode::PushSize)),
+            "WITNESS_PROGRAM_MISMATCH" => Err(script_error(ScriptErrCode::WitnessProgramMismatch)),
+            other => panic!("unmapped draft outcome {other}"),
+        }
+    }
+
+    fn draft_vectors() -> &'static [DraftVector] {
+        static VECTORS: std::sync::LazyLock<Vec<DraftVector>> =
+            std::sync::LazyLock::new(parse_draft_vectors);
+        &VECTORS
+    }
+
+    fn parse_draft_vectors() -> Vec<DraftVector> {
+        let vectors = load("p2mr-pq-draft-vectors.json");
+        let vectors: Vec<DraftVector> = vectors["vectors"]
+            .as_array()
+            .expect("vectors")
+            .iter()
+            .map(|case| {
+                let tx: Tx = deserialize(&bytes(&case["tx"])).expect("draft transaction decodes");
+                assert_eq!(tx.inputs.len(), 1, "every draft vector spends one input");
+                let spent = TxOut {
+                    value: Amount::from_sat(case["spent_amount"].as_u64().expect("spent_amount")),
+                    script_pubkey: Script::from_bytes(bytes(&case["scriptPubKey"])),
+                };
+                DraftVector {
+                    id: case["id"].as_str().expect("id").to_owned(),
+                    spend: Spend {
+                        prevouts: vec![(tx.inputs[0].previous_output, spent)],
+                        tx,
+                        input: 0,
+                    },
+                    flags: draft_flags(case["flags"].as_str().expect("flags")),
+                    expected: draft_outcome(case["expected"].as_str().expect("expected")),
+                    scheme: case["scheme"].as_str().map(str::to_owned),
+                }
+            })
+            .collect();
+        assert_eq!(vectors.len(), 41, "the pinned draft file holds 41 vectors");
+        vectors
+    }
+
+    // SCR-07
+    #[cfg(not(feature = "p2mr-pqsig"))]
+    #[test]
+    fn a_post_quantum_leaf_fails_closed_without_the_verifiers() {
+        for vector in draft_vectors() {
+            let result = vector.spend.verify(vector.flags);
+            if vector
+                .flags
+                .contains(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG))
+                && vector.scheme.is_some()
+            {
+                assert_eq!(
+                    result,
+                    Err(ScriptError::PqVerifiersNotBuilt),
+                    "{}",
+                    vector.id
+                );
+            } else if vector.scheme.is_some() {
+                assert_eq!(result, vector.expected, "{}", vector.id);
+            }
+        }
+    }
+
+    // SCR-07
+    #[test]
+    fn the_post_quantum_flag_changes_nothing_outside_p2mr_leaves() {
+        let mut mismatches = Vec::new();
+        for vector in draft_vectors() {
+            let mut cases = vec![("P2MR inactive", VerifyFlags::MANDATORY)];
+            if vector.id.starts_with("p2tr_") {
+                cases.push(("Taproot leaf with P2MR active", P2MR_ACTIVE));
+            }
+            for (label, base) in cases {
+                let without = vector.spend.verify(base);
+                let with = vector.spend.verify(base.union(VerifyFlags::P2MR_PQSIG));
+                if with != without {
+                    mismatches.push(format!(
+                        "{} {label}: {with:?} with the flag, {without:?} without",
+                        vector.id
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "flag leaked:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[cfg(feature = "p2mr-pqsig")]
+    mod post_quantum_leaves {
+        use super::*;
+
+        const P2MR_PQ_ACTIVE: VerifyFlags = P2MR_ACTIVE.union(VerifyFlags::P2MR_PQSIG);
+
+        fn valid_signed(vectors: &[DraftVector]) -> Vec<&DraftVector> {
+            let valid: Vec<&DraftVector> = vectors
+                .iter()
+                .filter(|vector| {
+                    vector.scheme.is_some()
+                        && vector.flags == draft_flags("P2SH,WITNESS,TAPROOT,P2MR,P2MR_PQSIG")
+                        && vector.expected == Ok(true)
+                })
+                .collect();
+            assert_eq!(valid.len(), 6, "two valid signed spends per scheme");
+            valid
+        }
+
+        // SCR-07
+        #[test]
+        fn draft_vectors_reach_their_expected_outcomes() {
+            let mismatches: Vec<String> = draft_vectors()
+                .iter()
+                .filter_map(|vector| {
+                    let result = vector.spend.verify(vector.flags);
+                    (result != vector.expected)
+                        .then(|| format!("{}: {result:?}, want {:?}", vector.id, vector.expected))
+                })
+                .collect();
+            assert!(
+                mismatches.is_empty(),
+                "draft mismatches:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        fn with_signature(vector: &DraftVector, edit: impl Fn(&mut Vec<u8>)) -> Spend {
+            let mut stack = vector.spend.witness();
+            edit(&mut stack[0]);
+            vector.spend.with_witness(stack)
+        }
+
+        // SCR-07
+        #[test]
+        fn planted_signature_faults_fail_each_valid_spend_with_their_own_error() {
+            let mut mismatches = Vec::new();
+            for vector in valid_signed(draft_vectors()) {
+                let slh = vector.scheme.as_deref() == Some("SLH-DSA-SHA2-128s");
+                let len = match vector.scheme.as_deref() {
+                    Some("ML-DSA-44") => 2_420,
+                    Some("SLH-DSA-SHA2-128s") => 7_856,
+                    _ => 666,
+                };
+                let cases: Vec<(&str, Spend, ScriptErrCode)> = vec![
+                    (
+                        "signature byte flipped",
+                        with_signature(vector, |sig| {
+                            let middle = sig.len() / 2;
+                            sig[middle] ^= 0x01;
+                        }),
+                        ScriptErrCode::PqSig,
+                    ),
+                    (
+                        "explicit SIGHASH_DEFAULT byte",
+                        with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(0x00);
+                        }),
+                        ScriptErrCode::SchnorrSigHashtype,
+                    ),
+                    (
+                        "undefined sighash type byte",
+                        with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(0x04);
+                        }),
+                        ScriptErrCode::SchnorrSigHashtype,
+                    ),
+                    (
+                        "two trailing bytes",
+                        with_signature(vector, |sig| sig.extend([0x01, 0x01])),
+                        ScriptErrCode::PqSigSize,
+                    ),
+                    (
+                        "signature cut to one byte",
+                        with_signature(vector, |sig| sig.truncate(1)),
+                        if slh {
+                            ScriptErrCode::TapscriptValidationWeight
+                        } else {
+                            ScriptErrCode::PqSigSize
+                        },
+                    ),
+                ];
+                for (label, spend, code) in cases {
+                    let result = spend.verify(P2MR_PQ_ACTIVE);
+                    if result != Err(script_error(code)) {
+                        mismatches.push(format!("{} {label}: {result:?}, want {code}", vector.id));
+                    }
+                }
+                let without_flag = vector.spend.verify(P2MR_ACTIVE);
+                if without_flag != Ok(true) {
+                    mismatches.push(format!("{} as OP_SUCCESS: {without_flag:?}", vector.id));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "planted faults:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        const OP_0: u8 = 0x00;
+        const OP_1: u8 = 0x51;
+        const OP_5: u8 = 0x55;
+        const OP_IF: u8 = 0x63;
+        const OP_ENDIF: u8 = 0x68;
+        const OP_DROP: u8 = 0x75;
+        const OP_EQUAL: u8 = 0x87;
+        const OP_NOT: u8 = 0x91;
+        const OP_CHECKMLSIG: u8 = 0xd0;
+        const OP_CHECKMLSIGVERIFY: u8 = 0xd1;
+        const OP_CHECKMLSIGADD: u8 = 0xd2;
+        const OP_CHECKSLHSIG: u8 = 0xd3;
+        const OP_CHECKFALCONSIG: u8 = 0xd6;
+
+        fn push(data: &[u8]) -> Vec<u8> {
+            let mut script = match data.len() {
+                len @ 0..=75 => vec![u8::try_from(len).expect("direct push")],
+                len @ 76..=255 => vec![0x4c, u8::try_from(len).expect("one-byte length")],
+                len => {
+                    let len = u16::try_from(len).expect("two-byte length");
+                    vec![0x4d, len.to_le_bytes()[0], len.to_le_bytes()[1]]
+                }
+            };
+            script.extend_from_slice(data);
+            script
+        }
+
+        fn p2mr_leaf(leaf: &[u8], mut stack: Vec<Vec<u8>>) -> Spend {
+            use bitcoin::hashes::Hash as _;
+            use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+
+            let sibling = [0x5a; 32];
+            let leaf_hash =
+                TapLeafHash::from_script(bitcoin::Script::from_bytes(leaf), LeafVersion::TapScript);
+            let root = TapNodeHash::from_node_hashes(
+                leaf_hash.into(),
+                TapNodeHash::from_byte_array(sibling),
+            );
+            let mut script_pubkey = vec![0x52, 0x20];
+            script_pubkey.extend_from_slice(&root.to_byte_array());
+            let mut control = vec![0xc1];
+            control.extend_from_slice(&sibling);
+            stack.push(leaf.to_vec());
+            stack.push(control);
+            Spend::single(script_pubkey, stack)
+        }
+
+        fn compact_size_len(len: usize) -> usize {
+            match len {
+                0..=0xfc => 1,
+                0xfd..=0xffff => 3,
+                _ => 5,
+            }
+        }
+
+        fn witness_weight(stack: &[Vec<u8>]) -> usize {
+            compact_size_len(stack.len())
+                + stack
+                    .iter()
+                    .map(|item| compact_size_len(item.len()) + item.len())
+                    .sum::<usize>()
+        }
+
+        // SCR-07
+        #[test]
+        fn each_scheme_charges_its_draft_validation_weight_before_any_size_check() {
+            for (opcode, weight) in [
+                (OP_CHECKMLSIG, 150_usize),
+                (OP_CHECKSLHSIG, 1_100),
+                (OP_CHECKFALCONSIG, 100),
+            ] {
+                let leaf = [opcode];
+                let control_and_leaf = vec![leaf.to_vec(), vec![0; 33]];
+                for (budget, want) in [
+                    (weight - 1, ScriptErrCode::TapscriptValidationWeight),
+                    (weight, ScriptErrCode::PqPubkeySize),
+                ] {
+                    let mut pad_len = 0;
+                    let stack = loop {
+                        let stack = vec![vec![0x01; pad_len], vec![0x01], vec![0x01]];
+                        let all: Vec<Vec<u8>> =
+                            stack.iter().chain(&control_and_leaf).cloned().collect();
+                        if witness_weight(&all) + 50 >= budget {
+                            assert_eq!(
+                                witness_weight(&all) + 50,
+                                budget,
+                                "padding hits the budget"
+                            );
+                            break stack;
+                        }
+                        pad_len += 1;
+                    };
+                    let result = p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE);
+                    assert_eq!(
+                        result,
+                        Err(script_error(want)),
+                        "opcode {opcode:#04x} with a budget of {budget}"
+                    );
+                }
+            }
+        }
+
+        type StackWith = fn(Vec<u8>) -> Vec<Vec<u8>>;
+
+        fn pq_enabled(prefix: &[u8]) -> Vec<u8> {
+            [prefix, &[OP_0, OP_IF, OP_CHECKMLSIG, OP_ENDIF, OP_1]].concat()
+        }
+
+        // SCR-07
+        #[test]
+        fn element_size_limit_is_8000_only_in_post_quantum_leaves() {
+            for (size, want) in [
+                (8_000, Ok(true)),
+                (8_001, Err(script_error(ScriptErrCode::PushSize))),
+            ] {
+                let witness = p2mr_leaf(&pq_enabled(&[OP_DROP]), vec![vec![0x01; size]]);
+                assert_eq!(
+                    witness.verify(P2MR_PQ_ACTIVE),
+                    want,
+                    "witness element of {size} bytes"
+                );
+                let pushed = p2mr_leaf(
+                    &pq_enabled(&[push(&vec![0x01; size]), vec![OP_DROP]].concat()),
+                    Vec::new(),
+                );
+                assert_eq!(pushed.verify(P2MR_PQ_ACTIVE), want, "push of {size} bytes");
+            }
+            for (leaf, stack) in [
+                (vec![OP_DROP, OP_1], vec![vec![0x01; 521]]),
+                (
+                    [push(&[0x01; 521]), vec![OP_DROP, OP_1]].concat(),
+                    Vec::new(),
+                ),
+            ] {
+                assert_eq!(
+                    p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE),
+                    Err(script_error(ScriptErrCode::PushSize)),
+                    "a leaf without a post-quantum opcode keeps 520 bytes"
+                );
+            }
+        }
+
+        fn stack_with_big_at(depth: usize, len: usize, big: Vec<u8>) -> Vec<Vec<u8>> {
+            let mut stack = vec![vec![0x02]; len];
+            stack[len - depth] = big;
+            stack
+        }
+
+        // SCR-07
+        #[test]
+        fn post_quantum_leaves_never_copy_or_hash_an_element_over_520_bytes() {
+            const OP_2: u8 = 0x52;
+            const OP_PICK: u8 = 0x79;
+            let reads: [(&[u8], usize, &[usize]); 15] = [
+                (&[0x76], 1, &[1]),
+                (&[0x73], 1, &[1]),
+                (&[0x7d], 2, &[1]),
+                (&[0x6e], 2, &[1, 2]),
+                (&[0x6f], 3, &[1, 2, 3]),
+                (&[0x78], 2, &[2]),
+                (&[0x70], 4, &[3, 4]),
+                (&[OP_0, OP_PICK], 3, &[1]),
+                (&[OP_1, OP_PICK], 3, &[2]),
+                (&[OP_2, OP_PICK], 3, &[3]),
+                (&[0xa6], 1, &[1]),
+                (&[0xa7], 1, &[1]),
+                (&[0xa8], 1, &[1]),
+                (&[0xa9], 1, &[1]),
+                (&[0xaa], 1, &[1]),
+            ];
+            let allowed: [(u8, StackWith); 5] = [
+                (0x7c, |big| vec![big, vec![0x02]]),
+                (0x7a, |big| vec![big, vec![0x02], vec![0x01]]),
+                (0x82, |big| vec![big]),
+                (OP_DROP, |big| vec![big]),
+                (OP_EQUAL, |big| vec![big.clone(), big]),
+            ];
+            let mut mismatches = Vec::new();
+            for (ops, len, read) in reads {
+                let leaf = pq_enabled(ops);
+                for depth in 1..=len {
+                    for fill in [0x01, 0x00] {
+                        for size in [520, 521] {
+                            let banned_here = size == 521 && read.contains(&depth);
+                            let stack = stack_with_big_at(depth, len, vec![fill; size]);
+                            let result = p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE);
+                            let is_banned =
+                                result == Err(script_error(ScriptErrCode::PqLargeElement));
+                            if is_banned != banned_here {
+                                mismatches.push(format!(
+                                    "{ops:02x?} with {size} bytes of {fill:#04x} at depth {depth}: {result:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let stack = stack_with_big_at(read[0], len, vec![0x01; 521]);
+                let op_success = p2mr_leaf(&leaf, stack).verify(P2MR_ACTIVE);
+                if op_success != Ok(true) {
+                    mismatches.push(format!("{ops:02x?} without the flag: {op_success:?}"));
+                }
+            }
+            for (opcode, stack) in allowed {
+                let leaf = pq_enabled(&[opcode]);
+                let result = p2mr_leaf(&leaf, stack(vec![0x01; 521])).verify(P2MR_PQ_ACTIVE);
+                if result == Err(script_error(ScriptErrCode::PqLargeElement)) {
+                    mismatches.push(format!("opcode {opcode:#04x} must still accept 521 bytes"));
+                }
+            }
+            let unexecuted = pq_enabled(&[OP_0, OP_IF, 0x76, OP_ENDIF, OP_DROP]);
+            let result = p2mr_leaf(&unexecuted, vec![vec![0x01; 521]]).verify(P2MR_PQ_ACTIVE);
+            if result != Ok(true) {
+                mismatches.push(format!("an unexecuted OP_DUP: {result:?}"));
+            }
+            assert!(
+                mismatches.is_empty(),
+                "large-element rule:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn any_other_op_success_in_a_post_quantum_leaf_still_succeeds() {
+            const OP_RESERVED: u8 = 0x50;
+            const OP_SUCCESS217: u8 = 0xd9;
+            for leaf in [
+                [OP_CHECKMLSIG, OP_RESERVED],
+                [OP_RESERVED, OP_CHECKMLSIG],
+                [OP_CHECKFALCONSIG, OP_SUCCESS217],
+                [OP_SUCCESS217, OP_CHECKFALCONSIG],
+            ] {
+                assert_eq!(
+                    p2mr_leaf(&leaf, Vec::new()).verify(P2MR_PQ_ACTIVE),
+                    Ok(true),
+                    "leaf {leaf:02x?}"
+                );
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn an_extra_element_over_8000_bytes_fails_each_valid_spend() {
+            for vector in valid_signed(draft_vectors()) {
+                for (size, want) in [
+                    (8_001, Err(script_error(ScriptErrCode::PushSize))),
+                    (8_000, Err(script_error(ScriptErrCode::CleanStack))),
+                ] {
+                    let mut stack = vector.spend.witness();
+                    stack.insert(0, vec![0x01; size]);
+                    assert_eq!(
+                        vector.spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                        want,
+                        "{} with an extra element of {size} bytes",
+                        vector.id
+                    );
+                }
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn each_of_the_nine_opcodes_has_its_draft_scheme_and_form() {
+            let rows: [(u8, usize, &str); 9] = [
+                (0xd0, 1_312, "checksig"),
+                (0xd1, 1_312, "verify"),
+                (0xd2, 1_312, "add"),
+                (0xd3, 32, "checksig"),
+                (0xd4, 32, "verify"),
+                (0xd5, 32, "add"),
+                (0xd6, 897, "checksig"),
+                (0xd7, 897, "verify"),
+                (0xd8, 897, "add"),
+            ];
+            let mut mismatches = Vec::new();
+            for (index, (opcode, key_len, form)) in rows.into_iter().enumerate() {
+                let unexecuted_other_scheme = [OP_0, OP_IF, rows[(index + 3) % 9].0, OP_ENDIF];
+                for prefix in [&[][..], &unexecuted_other_scheme[..]] {
+                    for (len, right_size) in
+                        [(key_len, true), (key_len - 1, false), (key_len + 1, false)]
+                    {
+                        let key = vec![0x07; len];
+                        let (body, want) = match form {
+                            "checksig" => (
+                                [push(&[]), push(&key), vec![opcode, OP_NOT]].concat(),
+                                Ok(true),
+                            ),
+                            "verify" => (
+                                [push(&[]), push(&key), vec![opcode, OP_1]].concat(),
+                                Err(script_error(ScriptErrCode::CheckSigVerify)),
+                            ),
+                            _ => (
+                                [
+                                    push(&[]),
+                                    vec![OP_5],
+                                    push(&key),
+                                    vec![opcode, OP_5, OP_EQUAL],
+                                ]
+                                .concat(),
+                                Ok(true),
+                            ),
+                        };
+                        let want = if right_size {
+                            want
+                        } else {
+                            Err(script_error(ScriptErrCode::PqPubkeySize))
+                        };
+                        let leaf = [prefix, &body].concat();
+                        let result = p2mr_leaf(&leaf, Vec::new()).verify(P2MR_PQ_ACTIVE);
+                        if result != want {
+                            mismatches.push(format!(
+                                "opcode {opcode:#04x} after {prefix:02x?} with a {len}-byte key: {result:?}, want {want:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "opcode table:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        fn soft_fork_runner() -> proptest::test_runner::TestRunner {
+            proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+                cases: 256,
+                failure_persistence: None,
+                ..proptest::test_runner::Config::default()
+            })
+        }
+
+        fn both_rule_sets(spend: &Spend) -> (Result<bool, ScriptError>, Result<bool, ScriptError>) {
+            (spend.verify(P2MR_PQ_ACTIVE), spend.verify(P2MR_ACTIVE))
+        }
+
+        #[derive(Clone, Debug)]
+        enum Variation {
+            Unchanged,
+            FlipSignatureBit { at: usize, bit: u8 },
+            SetSighashByte(u8),
+            Truncate(usize),
+            InsertElement(usize),
+        }
+
+        // SCR-07
+        #[test]
+        fn changed_draft_spends_stay_valid_without_the_flag_and_forged_signatures_fail_only_with_it()
+         {
+            use proptest::prelude::*;
+
+            let valid = valid_signed(draft_vectors());
+            let variation = prop_oneof![
+                Just(Variation::Unchanged),
+                (any::<usize>(), 0_u8..8)
+                    .prop_map(|(at, bit)| Variation::FlipSignatureBit { at, bit }),
+                any::<u8>().prop_map(Variation::SetSighashByte),
+                (0_usize..8_000).prop_map(Variation::Truncate),
+                prop::sample::select(vec![0_usize, 520, 521, 8_000, 8_001])
+                    .prop_map(Variation::InsertElement),
+            ];
+            let outcome =
+                soft_fork_runner().run(&(0..valid.len(), variation), |(index, variation)| {
+                    let vector = valid[index];
+                    let len = match vector.scheme.as_deref() {
+                        Some("ML-DSA-44") => 2_420,
+                        Some("SLH-DSA-SHA2-128s") => 7_856,
+                        _ => 666,
+                    };
+                    let spend = match &variation {
+                        Variation::Unchanged => vector.spend.clone(),
+                        Variation::FlipSignatureBit { at, bit } => {
+                            with_signature(vector, |sig| sig[at % len] ^= 1 << bit)
+                        }
+                        Variation::SetSighashByte(byte) => with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(*byte);
+                        }),
+                        Variation::Truncate(keep) => {
+                            with_signature(vector, |sig| sig.truncate(keep % len))
+                        }
+                        Variation::InsertElement(size) => {
+                            let mut stack = vector.spend.witness();
+                            stack.insert(0, vec![0x01; *size]);
+                            vector.spend.with_witness(stack)
+                        }
+                    };
+                    let (with, without) = both_rule_sets(&spend);
+                    prop_assert!(
+                        with != Ok(true) || without == Ok(true),
+                        "{} {variation:?}: {with:?} with the flag, {without:?} without",
+                        vector.id
+                    );
+                    if matches!(variation, Variation::FlipSignatureBit { .. }) {
+                        prop_assert_eq!(&with, &Err(script_error(ScriptErrCode::PqSig)));
+                        prop_assert_eq!(&without, &Ok(true));
+                    }
+                    Ok(())
+                });
+            if let Err(error) = outcome {
+                panic!("{error}");
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum Token {
+            Opcode(u8),
+            Push { len: usize, fill: u8 },
+        }
+
+        // SCR-07
+        #[test]
+        fn post_quantum_rules_only_narrow_the_valid_set_of_generated_p2mr_leaves() {
+            use proptest::prelude::*;
+
+            let sizes =
+                || prop::sample::select(vec![0_usize, 1, 32, 520, 521, 897, 1_312, 8_000, 8_001]);
+            let fills = || prop::sample::select(vec![0x01_u8, 0xd0, 0xd4, 0xd8]);
+            let token = prop_oneof![
+                (0xd0_u8..=0xd8).prop_map(Token::Opcode),
+                prop::sample::select(vec![
+                    OP_0, OP_1, OP_5, 0x4d, OP_IF, 0x64, 0x67, OP_ENDIF, 0x69, OP_DROP, 0x76, 0x7c,
+                    0x82, OP_EQUAL, OP_NOT, 0xa8, 0xac, 0xba,
+                ])
+                .prop_map(Token::Opcode),
+                (sizes(), fills()).prop_map(|(len, fill)| Token::Push { len, fill }),
+            ];
+            let leaf = prop::collection::vec(token, 0..8);
+            let stack = prop::collection::vec((sizes(), fills()), 0..4);
+            let outcome = soft_fork_runner().run(&(leaf, stack), |(tokens, elements)| {
+                let leaf: Vec<u8> = tokens
+                    .iter()
+                    .flat_map(|token| match token {
+                        Token::Opcode(op) => vec![*op],
+                        Token::Push { len, fill } => push(&vec![*fill; *len]),
+                    })
+                    .collect();
+                let stack = elements
+                    .iter()
+                    .map(|(len, fill)| vec![*fill; *len])
+                    .collect();
+                let (with, without) = both_rule_sets(&p2mr_leaf(&leaf, stack));
+                prop_assert!(
+                    with != Ok(true) || without == Ok(true),
+                    "leaf {tokens:?} on {} elements: {with:?} with the flag, {without:?} without",
+                    elements.len()
+                );
+                Ok(())
+            });
+            if let Err(error) = outcome {
+                panic!("{error}");
+            }
+        }
+
+        fn leaf_sighash(spend: &Spend, leaf: &[u8], key_version: u8) -> [u8; 32] {
+            let spent: Vec<TxOut> = spend
+                .prevouts
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect();
+            crate::pq_signing::p2mr_leaf_sighash(
+                &spend.tx,
+                &spent,
+                spend.input,
+                leaf,
+                key_version,
+                None,
+                u32::MAX,
+            )
+            .expect("BIP342 signing data")
+        }
+
+        fn ml_dsa_signed_leaf_spend(leaf_after_key: &[u8], before_key: &[u8]) -> (Spend, Vec<u8>) {
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x24; 32]),
+            );
+            let pubkey = signer.verifying_key().encode().to_vec();
+            let leaf = [before_key, &push(&pubkey), leaf_after_key].concat();
+            let unsigned = p2mr_leaf(&leaf, Vec::new());
+            let digest = leaf_sighash(&unsigned, &leaf, 1);
+            let signature = signer
+                .sign_deterministic(&digest, &[])
+                .expect("ML-DSA signature")
+                .encode()
+                .to_vec();
+            (unsigned, signature)
+        }
+
+        // SCR-07
+        #[test]
+        fn a_signed_checksigadd_adds_one_and_a_changed_signature_fails() {
+            const OP_6: u8 = 0x56;
+            let (spend, signature) =
+                ml_dsa_signed_leaf_spend(&[OP_CHECKMLSIGADD, OP_6, OP_EQUAL], &[OP_5]);
+            let mut stack = spend.witness();
+            stack.insert(0, signature.clone());
+            assert_eq!(
+                spend.with_witness(stack.clone()).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+            stack[0][100] ^= 0x01;
+            assert_eq!(
+                spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+            let (verify_spend, signature) =
+                ml_dsa_signed_leaf_spend(&[OP_CHECKMLSIGVERIFY, OP_1], &[]);
+            let mut stack = verify_spend.witness();
+            stack.insert(0, signature);
+            assert_eq!(
+                verify_spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails() {
+            let mut signer =
+                crate::pq_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+            let leaf = [push(&signer.pubkey), vec![OP_CHECKFALCONSIG]].concat();
+            let unsigned = p2mr_leaf(&leaf, Vec::new());
+            let signed_with = |signature: Vec<u8>| {
+                let mut stack = unsigned.witness();
+                stack.insert(0, signature);
+                unsigned.with_witness(stack)
+            };
+            let signature = signer.sign(&leaf_sighash(&unsigned, &leaf, 3));
+            assert_eq!((signature.len(), signature[0]), (666, 0x39));
+            assert_eq!(
+                signed_with(signature.clone()).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+            let mut forged = signature;
+            forged[333] ^= 0x01;
+            assert_eq!(
+                signed_with(forged).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+            let other_key_version = signer.sign(&leaf_sighash(&unsigned, &leaf, 1));
+            assert_eq!(
+                signed_with(other_key_version).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn a_signed_spend_commits_its_input_index_annex_and_code_separator_position() {
+            const OP_CODESEPARATOR: u8 = 0xab;
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x24; 32]),
+            );
+            let pubkey = signer.verifying_key().encode().to_vec();
+            let leaf = [
+                vec![OP_1, OP_DROP],
+                push(&[0x01; 80]),
+                vec![OP_DROP, OP_CODESEPARATOR],
+                push(&pubkey),
+                vec![OP_CHECKMLSIG],
+            ]
+            .concat();
+            let codesep_opcode_index = 4;
+            let codesep_byte_offset = 85;
+            assert_eq!(leaf[codesep_byte_offset], OP_CODESEPARATOR);
+            let annex = vec![0x50, 0x01, 0x02];
+            let mut spend = p2mr_leaf(&leaf, Vec::new());
+            let other = OutPoint::new(Txid::default(), 7);
+            spend.tx.inputs.insert(
+                0,
+                TxIn {
+                    previous_output: other,
+                    script_sig: Script::new(),
+                    sequence: Sequence::from_consensus(0xffff_fffd),
+                    witness: Witness::new(),
+                },
+            );
+            spend.prevouts.insert(
+                0,
+                (
+                    other,
+                    TxOut {
+                        value: Amount::from_sat(50_000),
+                        script_pubkey: Script::from_bytes(vec![OP_1]),
+                    },
+                ),
+            );
+            spend.input = 1;
+            let spent: Vec<TxOut> = spend
+                .prevouts
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect();
+            let signed = |input: usize, annex_signed: Option<&[u8]>, codesep_pos: u32| {
+                let digest = crate::pq_signing::p2mr_leaf_sighash(
+                    &spend.tx,
+                    &spent,
+                    input,
+                    &leaf,
+                    1,
+                    annex_signed,
+                    codesep_pos,
+                )
+                .expect("BIP342 signing data");
+                let signature = signer
+                    .sign_deterministic(&digest, &[])
+                    .expect("ML-DSA signature")
+                    .encode()
+                    .to_vec();
+                let mut stack = spend.witness();
+                stack.insert(0, signature);
+                stack.push(annex.clone());
+                spend.with_witness(stack).verify(P2MR_PQ_ACTIVE)
+            };
+            let codesep_pos = u32::try_from(codesep_opcode_index).expect("opcode index");
+            assert_eq!(signed(1, Some(&annex), codesep_pos), Ok(true));
+            let byte_offset = u32::try_from(codesep_byte_offset).expect("byte offset");
+            for (label, result) in [
+                ("input index 0", signed(0, Some(&annex), codesep_pos)),
+                ("no annex", signed(1, None, codesep_pos)),
+                ("no code separator", signed(1, Some(&annex), u32::MAX)),
+                ("byte offset", signed(1, Some(&annex), byte_offset)),
+            ] {
+                assert_eq!(
+                    result,
+                    Err(script_error(ScriptErrCode::PqSig)),
+                    "a signature over {label}"
+                );
+            }
+        }
     }
 }
 mod script_proptest {

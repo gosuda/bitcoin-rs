@@ -29,7 +29,7 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
-pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr";
+pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr-pqsig";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleProfile {
@@ -37,19 +37,26 @@ pub struct RuleProfile {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the {BIP360_P2MR_PROFILE_NAME} rule profile runs only on regtest, not on {network}")]
-pub struct ExperimentNetworkError {
-    pub network: &'static str,
+pub enum ExperimentProfileError {
+    #[error("the {BIP360_P2MR_PROFILE_NAME} rule profile runs only on regtest, not on {network}")]
+    Network { network: &'static str },
+    #[error(
+        "the {BIP360_P2MR_PROFILE_NAME} rule profile needs the post-quantum signature verifiers: this build has none (enable the `p2mr-pqsig` feature)"
+    )]
+    VerifiersNotBuilt,
 }
 
 impl RuleProfile {
     pub const BITCOIN: Self = Self { bip360_p2mr: false };
 
-    pub const fn bip360_p2mr(network: Network) -> Result<Self, ExperimentNetworkError> {
+    pub const fn bip360_p2mr(network: Network) -> Result<Self, ExperimentProfileError> {
         match network {
-            Network::Regtest => Ok(Self { bip360_p2mr: true }),
+            Network::Regtest if crate::script::Verifiers::built().is_some() => {
+                Ok(Self { bip360_p2mr: true })
+            }
+            Network::Regtest => Err(ExperimentProfileError::VerifiersNotBuilt),
             Network::Mainnet | Network::Testnet3 | Network::Testnet4 | Network::Signet => {
-                Err(ExperimentNetworkError {
+                Err(ExperimentProfileError::Network {
                     network: network.identity_name(),
                 })
             }
@@ -109,7 +116,9 @@ pub fn verify_flags(
         flags = flags.union(VerifyFlags::TAPROOT);
     }
     if rule_profile.enforces_bip360_p2mr() {
-        flags = flags.union(VerifyFlags::P2MR);
+        flags = flags
+            .union(VerifyFlags::P2MR)
+            .union(VerifyFlags::P2MR_PQSIG);
     }
     flags
 }
@@ -1170,7 +1179,6 @@ mod tests {
 
     #[test]
     fn the_bip360_p2mr_profile_exists_only_on_regtest() {
-        assert!(RuleProfile::bip360_p2mr(Network::Regtest).is_ok());
         for network in [
             Network::Mainnet,
             Network::Testnet3,
@@ -1179,7 +1187,7 @@ mod tests {
         ] {
             assert_eq!(
                 RuleProfile::bip360_p2mr(network),
-                Err(super::ExperimentNetworkError {
+                Err(super::ExperimentProfileError::Network {
                     network: network.identity_name(),
                 }),
                 "{network:?} must refuse the experiment"
@@ -1187,8 +1195,20 @@ mod tests {
         }
     }
 
+    // SCR-07
+    #[cfg(not(feature = "p2mr-pqsig"))]
     #[test]
-    fn only_the_bip360_p2mr_profile_adds_p2mr_and_from_genesis() {
+    fn a_build_without_the_verifiers_refuses_the_bip360_p2mr_profile() {
+        assert_eq!(
+            RuleProfile::bip360_p2mr(Network::Regtest),
+            Err(super::ExperimentProfileError::VerifiersNotBuilt)
+        );
+    }
+
+    // SCR-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn only_the_bip360_p2mr_profile_adds_p2mr_and_its_signatures_from_genesis() {
         let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
             panic!("regtest must accept the experiment");
         };
@@ -1201,9 +1221,13 @@ mod tests {
             let bitcoin = verify_flags(Network::Regtest, RuleProfile::BITCOIN, height, hash, state);
             let enforced = verify_flags(Network::Regtest, experiment, height, hash, state);
             assert!(!bitcoin.contains(VerifyFlags::P2MR), "height {height}");
+            assert!(
+                !bitcoin.contains(VerifyFlags::P2MR_PQSIG),
+                "height {height}"
+            );
             assert_eq!(
                 enforced,
-                bitcoin.union(VerifyFlags::P2MR),
+                bitcoin.union(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG)),
                 "height {height}"
             );
         }

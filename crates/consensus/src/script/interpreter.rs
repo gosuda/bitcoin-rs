@@ -9,7 +9,8 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::script::checker::{SigVersion, TxSignatureChecker};
-use crate::script::eval::{self, MAX_SCRIPT_ELEMENT_SIZE};
+use crate::script::eval::{self, MAX_SCRIPT_ELEMENT_SIZE, TapscriptLeaf};
+use crate::script::pq::PqLeaf;
 use crate::script::signature_cache::SignatureCache;
 use crate::script::stack::{ScriptItem, Stack};
 use crate::script::taproot;
@@ -42,6 +43,7 @@ impl VerifyFlags {
     pub const DISCOURAGE_OP_SUCCESS: Self = Self(1 << 19);
     pub const DISCOURAGE_UPGRADABLE_PUBKEYTYPE: Self = Self(1 << 20);
     pub const P2MR: Self = Self(1 << 21);
+    pub const P2MR_PQSIG: Self = Self(1 << 22);
     pub const MANDATORY: Self = Self(
         Self::P2SH.0
             | Self::DERSIG.0
@@ -224,6 +226,10 @@ script_errors! {
     OpCodeSeparator = "OP_CODESEPARATOR",
     SigFindAndDelete = "SIG_FINDANDDELETE",
     ScriptNum = "SCRIPTNUM",
+    PqPubkeySize = "PQ_PUBKEY_SIZE",
+    PqSigSize = "PQ_SIG_SIZE",
+    PqSig = "PQ_SIG",
+    PqLargeElement = "PQ_LARGE_ELEMENT",
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -244,6 +250,10 @@ pub enum ScriptError {
     P2mrWrongControlSize,
     #[error("P2MR control byte has its low bit clear")]
     P2mrControlByteLowBit,
+    #[error(
+        "P2MR leaf uses post-quantum signature opcodes, but this build has no verifiers (enable the p2mr-pqsig feature)"
+    )]
+    PqVerifiersNotBuilt,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -478,6 +488,7 @@ fn verify_script<'a>(
         SigVersion::Base,
         &mut weight,
         None,
+        PqLeaf::Disabled,
     )?;
     let redeem_stack = (flags.contains(VerifyFlags::P2SH) && crate::script::is_p2sh(script_pubkey))
         .then(|| stack.clone());
@@ -489,6 +500,7 @@ fn verify_script<'a>(
         SigVersion::Base,
         &mut weight,
         None,
+        PqLeaf::Disabled,
     )?;
     require_true_top(&stack)?;
 
@@ -531,6 +543,7 @@ fn verify_script<'a>(
             SigVersion::Base,
             &mut weight,
             None,
+            PqLeaf::Disabled,
         )?;
         require_true_top(&stack)?;
 
@@ -615,6 +628,7 @@ fn verify_witness_program<'a>(
         SigVersion::WitnessV0,
         &mut weight,
         None,
+        PqLeaf::Disabled,
     )?;
 
     if witness_stack.len() != 1 {
@@ -777,7 +791,7 @@ fn verify_taproot<'a>(
         return Err(invalid(ScriptErrCode::WitnessProgramMismatch));
     }
 
-    verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags)
+    verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags, false)
 }
 
 fn verify_p2mr<'a>(
@@ -815,7 +829,15 @@ fn verify_p2mr<'a>(
         return Ok(());
     }
 
-    verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags)
+    verify_taproot_scriptpath(
+        checker,
+        &view,
+        script,
+        leaf_version,
+        &tapleaf,
+        flags,
+        flags.contains(VerifyFlags::P2MR_PQSIG),
+    )
 }
 
 /// Runs the leaf after its caller has proven that `tapleaf` commits to the witness program.
@@ -827,6 +849,7 @@ fn verify_taproot_scriptpath<'a>(
     leaf_version: u8,
     tapleaf: &Hash256,
     flags: VerifyFlags,
+    pq_opcodes: bool,
 ) -> Result<(), ScriptError> {
     if leaf_version != taproot::TAPROOT_LEAF_TAPSCRIPT {
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
@@ -835,9 +858,10 @@ fn verify_taproot_scriptpath<'a>(
         return Ok(());
     }
 
-    if eval::tapscript_op_success(script, flags)? {
-        return Ok(());
-    }
+    let pq_leaf = match eval::scan_tapscript(script, flags, pq_opcodes)? {
+        TapscriptLeaf::OpSuccess => return Ok(()),
+        TapscriptLeaf::Execute(pq_leaf) => pq_leaf,
+    };
 
     if view.stack_len() > eval::MAX_STACK_SIZE {
         return Err(invalid(ScriptErrCode::StackSize));
@@ -845,7 +869,7 @@ fn verify_taproot_scriptpath<'a>(
     let mut witness_stack = Stack::new();
     for i in 0..view.stack_len() {
         let element = view.stack_item(i);
-        if element.len() > MAX_SCRIPT_ELEMENT_SIZE {
+        if element.len() > pq_leaf.max_element_size() {
             return Err(invalid(ScriptErrCode::PushSize));
         }
         witness_stack
@@ -874,6 +898,7 @@ fn verify_taproot_scriptpath<'a>(
         SigVersion::Tapscript,
         &mut validation_weight_left,
         Some(tapleaf),
+        pq_leaf,
     )?;
 
     if witness_stack.len() != 1 {

@@ -478,6 +478,7 @@ fn validation_engine_defaults_to_native_and_layers_flag_over_environment() {
 }
 
 #[test]
+#[cfg(feature = "p2mr-pqsig")]
 fn bip360_p2mr_experiment_is_off_by_default_and_read_from_every_layer() {
     assert!(
         !resolved(&["bitcoin-rs", "--network", "regtest"], &[])
@@ -515,8 +516,12 @@ fn bip360_p2mr_experiment_is_off_by_default_and_read_from_every_layer() {
         matches!(
             &mainnet,
             Err(TestError::Bin(crate::config::BinError::Config(
-                ConfigError::ExperimentNetwork(error)
-            ))) if error.network == "mainnet"
+                ConfigError::ExperimentProfile(
+                    bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network {
+                        network: "mainnet"
+                    }
+                )
+            )))
         ),
         "the default mainnet selection refuses the experiment: {:?}",
         mainnet.err()

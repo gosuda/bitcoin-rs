@@ -12,7 +12,7 @@
 | Datadir state | Startup action |
 | --- | --- |
 | No `RULE_PROFILE` file | The datadir has the default `bitcoin` profile. Each datadir from before this marker has this state. |
-| Empty datadir and the `bip360-p2mr` profile | Write `CURRENT_SCHEMA`, then write `RULE_PROFILE` as the bytes `bip360-p2mr` and one newline (temp file, fsync, rename, directory fsync), before any store opens |
+| Empty datadir and the `bip360-p2mr-pqsig` profile | Write `CURRENT_SCHEMA`, then write `RULE_PROFILE` as the bytes `bip360-p2mr-pqsig` and one newline (temp file, fsync, rename, directory fsync), before any store opens |
 | Recorded profile equals the configured profile | Continue startup |
 | Recorded profile differs from the configured profile, in either direction | Refuse open with `RuleProfileMismatch`, which names both profiles |
 | Other bytes | Refuse open with `RuleProfileUnrecognized` |

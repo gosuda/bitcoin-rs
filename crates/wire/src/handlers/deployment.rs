@@ -83,6 +83,7 @@ pub(crate) fn at_hash(ctx: &Context, hash: Hash256) -> Result<Value, RpcError> {
         ("DERSIG", VerifyFlags::DERSIG),
         ("NULLDUMMY", VerifyFlags::NULLDUMMY),
         ("P2MR", VerifyFlags::P2MR),
+        ("P2MR_PQSIG", VerifyFlags::P2MR_PQSIG),
         ("P2SH", VerifyFlags::P2SH),
         ("TAPROOT", VerifyFlags::TAPROOT),
         ("WITNESS", VerifyFlags::WITNESS),
@@ -224,7 +225,7 @@ mod tests {
         let mut context = Context::new();
         context.chain.chain_network = Network::Regtest;
         let Ok(profile) = RuleProfile::bip360_p2mr(Network::Regtest) else {
-            panic!("regtest accepts the bip360-p2mr profile");
+            panic!("regtest accepts the bip360-p2mr-pqsig profile");
         };
         context.chain.chain_rule_profile = profile;
         let handler = Handler::new(Arc::new(context));
@@ -233,7 +234,14 @@ mod tests {
             sonic_rs::from_str(&sonic_rs::to_string(&value)?)?;
         assert_eq!(
             typed.script_flags,
-            ["NULLDUMMY", "P2MR", "P2SH", "TAPROOT", "WITNESS"]
+            [
+                "NULLDUMMY",
+                "P2MR",
+                "P2MR_PQSIG",
+                "P2SH",
+                "TAPROOT",
+                "WITNESS"
+            ]
         );
         assert_eq!(typed.deployments.len(), 6);
         Ok(())

@@ -2710,6 +2710,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "p2mr-pqsig")]
     fn the_bip360_p2mr_profile_refuses_every_snapshot_entry_point() -> Result<(), TestError> {
         let pinned = regtest_pin()?;
         let dir = tempfile::tempdir()?;

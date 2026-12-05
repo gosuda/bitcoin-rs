@@ -370,7 +370,7 @@ mod tests {
 
     fn bip360_p2mr() -> TestResult<RuleProfile> {
         RuleProfile::bip360_p2mr(bitcoin_rs_consensus::primitives::Network::Regtest)
-            .map_err(|_| TestError::Missing("regtest accepts the bip360-p2mr profile"))
+            .map_err(|_| TestError::Missing("regtest accepts the bip360-p2mr-pqsig profile"))
     }
 
     fn assert_mismatch(
@@ -427,14 +427,21 @@ mod tests {
     #[test]
     fn an_unrecognized_rule_profile_marker_refuses_every_profile() -> TestResult {
         let experiment = bip360_p2mr()?;
-        let dir = tempfile::tempdir()?;
-        initialize_data_dir(dir.path(), experiment)?;
-        std::fs::write(dir.path().join(RULE_PROFILE_FILE), b"bip360-p2mr-v2\n")?;
-        for profile in [experiment, RuleProfile::BITCOIN] {
-            assert!(matches!(
-                initialize_data_dir(dir.path(), profile),
-                Err(DataDirError::RuleProfileUnrecognized { .. })
-            ));
+        let p2mr_without_pq_signatures: &[u8] = b"bip360-p2mr\n";
+        for marker in [p2mr_without_pq_signatures, b"bip360-p2mr-v2\n"] {
+            let dir = tempfile::tempdir()?;
+            initialize_data_dir(dir.path(), experiment)?;
+            std::fs::write(dir.path().join(RULE_PROFILE_FILE), marker)?;
+            for profile in [experiment, RuleProfile::BITCOIN] {
+                assert!(
+                    matches!(
+                        initialize_data_dir(dir.path(), profile),
+                        Err(DataDirError::RuleProfileUnrecognized { .. })
+                    ),
+                    "{} under {profile}",
+                    String::from_utf8_lossy(marker).trim_end()
+                );
+            }
         }
         Ok(())
     }

@@ -2245,11 +2245,11 @@ mod tests {
     }
 
     #[test]
-    fn next_block_script_flags_carry_p2mr_only_under_the_bip360_p2mr_profile() {
+    fn next_block_script_flags_carry_p2mr_and_its_signatures_only_under_the_bip360_p2mr_profile() {
         let tx = Network::Regtest.genesis_block().txs[0].clone();
         let ctx = Context::new();
         let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
-            panic!("regtest accepts the bip360-p2mr profile");
+            panic!("regtest accepts the bip360-p2mr-pqsig profile");
         };
         let flags = |profile| {
             ChainAdmissionView::new(
@@ -2264,8 +2264,12 @@ mod tests {
         };
         let bitcoin = flags(RuleProfile::BITCOIN);
         let p2mr = bitcoin_rs_consensus::script::VerifyFlags::P2MR;
-        assert!(bitcoin.is_some_and(|flags| !flags.contains(p2mr)));
-        assert_eq!(flags(experiment), bitcoin.map(|flags| flags.union(p2mr)));
+        let pqsig = bitcoin_rs_consensus::script::VerifyFlags::P2MR_PQSIG;
+        assert!(bitcoin.is_some_and(|flags| !flags.contains(p2mr) && !flags.contains(pqsig)));
+        assert_eq!(
+            flags(experiment),
+            bitcoin.map(|flags| flags.union(p2mr).union(pqsig))
+        );
     }
 
     #[test]
