@@ -31,7 +31,7 @@ Owners:
 - A shutdown request takes precedence over a quiet wait or an expired batch deadline.
 - A shutdown request MUST return the stopped result without waiting for a wake.
 - An expired batch deadline MUST return the deadline result without waiting for a wake.
-- A queued wake MUST interrupt an unexpired wait and return the woken result without changing the deadline.
+- A queued wake MUST interrupt an unexpired batch wait and return the woken result without changing the batch deadline.
 - These rules are behavioral requirements, not timing guarantees.
 - Test durations are only scheduling mechanics.
 - Proof: `crates/index/src/runtime.rs` (`quiet_wait_ends_after_one_period_while_wakes_continue`).
