@@ -13,6 +13,7 @@
 - [Sync, recovery, and pruning](run/sync-and-recovery.md)
 - [Shutdown and upgrades](run/shutdown-and-upgrade.md)
 - [Logs, metrics, and stalls](run/observability.md)
+- [Consensus divergence monitor](run/divergence-monitor.md)
 
 # Use the node
 

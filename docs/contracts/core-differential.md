@@ -126,6 +126,55 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 - Host prerequisite: a local Core checkout and a built node binary; CI does
   not run this lane.
 
+### `CORE-08`: Out-of-process divergence classification
+
+- **Owner**: `Monitor::poll` in `tools/divergence-monitor/src/monitor.rs`. The monitor is the only owner of the divergence status. It is a separate process. The node does not need it, and block validity does not depend on it. A reference node is a diagnostic witness. It is not a consensus authority.
+- The monitor reads each node through JSON-RPC: `getblockchaininfo`, `getnetworkinfo`, `getchaintips`, `getblockhash`, and `getblockheader`. It also reads `getconsensusquarantine` on the local node. The only write is `setconsensusquarantine` (`CORE-09`).
+- Each poll gives each reference one status: `clear`, `inconclusive`, `suspected`, or `confirmed`.
+- The status is `inconclusive` when a node does not answer, when a reply is malformed, or when the reference serves another network. A block hash that is not 64 lowercase hexadecimal digits makes a reply malformed. A chainwork that is not 1 to 64 lowercase hexadecimal digits also makes a reply malformed. Another network has a different `chain` or a different block hash at height 0. An operational failure is never a consensus verdict.
+- A reference in initial block download is `inconclusive`. It can accept a block without full validation, so the monitor makes no finding from it.
+- A reference tip that is `--confirm-depth` blocks or more below the local tip is not at the tip. Such a reference is `inconclusive` when it has no finding. A finding keeps its own status.
+- A different tip hash MUST NOT cause a finding. A different height in one poll MUST NOT cause a finding. A competing block above the confirmation depth MUST NOT cause a finding.
+- A verdict conflict is one of these two conditions:
+  - (a) The reference has a block in its active chain, and the local node rejects the block. The monitor examines each `consensus-invalid` and `operator-invalidated` entry of the local rejection record (`API-39`), and each local `invalid` tip.
+  - (b) The local active chain contains an `invalid` tip of the reference. Core does not tell which block of the branch is invalid. Core selects the valid chain that has the most chainwork. Assume that the reference has the data of the branch blocks. A branch block that has more chainwork than the reference tip is then invalid, or it descends from an invalid block. The monitor finds the lowest such block in the local active chain by bisection on the `getblockheader` chainwork, and it names this block. The first invalid block is between the branch start and the named block. When no branch block has more chainwork than the reference tip, the monitor names the `invalid` tip. The finding also holds the branch start height and the `invalid` tip.
+- A verdict conflict is `confirmed` only when all of these conditions are true. Otherwise it is `suspected`.
+  - The rejecting verdict is a consensus verdict: the local category `consensus-invalid`, or the reference status `invalid`.
+  - The accepting node has the block at a depth of `--confirm-depth` or more in its active chain. For (b), the depth applies to the named block. The first invalid block is at that depth or deeper.
+  - The accepting chain has more chainwork than the rejecting chain.
+- These conditions are also `suspected`:
+  - The active chains have different hashes at the height `min(local height, reference height) + 1 - confirm depth`. The monitor finds the last common height by bisection.
+  - The local tip stays at one height for `--stall-polls` polls in which both nodes answer. In each of these polls, the reference tip is above the local tip. In that period, the reference tip increases. A reference tip that is above the local tip in fewer polls MUST NOT cause a finding.
+- The poll status is `confirmed` only when each reference is `confirmed`. Otherwise a `confirmed` reference counts as `suspected`, and the poll status is the highest reference status in the order `clear`, `inconclusive`, `suspected`.
+- Each poll writes one JSON line. The line holds the status, both tips, both chainworks, both software versions, and each finding. It also holds the settings that grade the poll: `confirm_depth`, `stall_polls`, `poll_budget_secs`, and `set_quarantine`. A finding holds the block hash, height, and parent, both verdicts, and the depth.
+- The monitor cuts each text that a node sends to 256 bytes, and it replaces each control character with `?`. These texts are the software version, the `chain` name, the `unsaved_record` reason, and an RPC error message. The status line holds no other text from a node. An error report has at most 512 bytes.
+- A block hash has 64 lowercase hexadecimal digits. A chainwork has 1 to 64 lowercase hexadecimal digits. A height is at most `0x7fffffff`. Any other value makes the reply malformed.
+- Each reply is at most 8 MiB. Each request has one deadline for the connection, the request, and the full reply. Host name resolution is not in the deadline. An IP address in the URL removes this step. The monitor stops reading at the end of the `Content-Length` body. It refuses a reply with a `Transfer-Encoding` other than `identity` when the header ends.
+- A reply holds at most 32 levels of arrays and objects. The reply object is level 1. The monitor counts the levels in the bytes of the reply, outside strings, before it parses the reply. It refuses a deeper reply as malformed. Such a reply thus never reaches the parser.
+- Each poll has a time budget of twice `--interval-secs`, and not less than `--request-timeout-secs`. When the budget ends, the monitor starts no new request. Each node that it did not read is `inconclusive`. The quarantine request (`CORE-09`) is not part of the budget.
+- A reference that the monitor does not read to the end has no finding. A failed request, a malformed reply, or the end of the budget in the middle of the comparison makes the reference `inconclusive`. The monitor drops each finding that it already graded for that reference. This includes a `confirmed` finding.
+- Each poll examines at most 16 invalid tips for each node and 64 rejection entries. The monitor keeps no history except the last `--stall-polls` heights.
+- Credentials come only from auth files. The monitor reads the auth file again for each request. Thus a node that restarts with a new cookie keeps working. An auth file that cannot be read makes the poll `inconclusive`. The monitor refuses an RPC URL that contains `@` before it does other URL checks, and the error does not show that URL. Logs and status lines do not contain credentials.
+- Limit: Core does not tell why a block is invalid. `invalidateblock` on a reference node has the same result as a consensus rejection. Thus the operator MUST NOT use `invalidateblock` on a reference node. A real block gets a local `consensus-invalid` verdict only through a consensus defect. Thus only the fake RPC tests prove the (a) path to `confirmed`.
+- Limit: the node records no header rejection (`ARCH-09`). A divergence in a header rule thus never exceeds `suspected`, and only the stall rule can show it.
+- Limit: the monitor uses plain HTTP. A party on the network path can read the credentials and change the replies. Such a party can cause a `confirmed` status, and a quarantine request with `--set-quarantine`. Use loopback or a trusted network.
+- Proof: the unit tests in `tools/divergence-monitor/src/monitor.rs` and `tools/divergence-monitor/src/rpc.rs` use fake RPC nodes. `tools/divergence-monitor/tests/suite.rs` uses pinned Core 31.1 (`CORE-01`) and a bitcoin-rs node.
+
+### `CORE-09`: Quarantine request on confirmed divergence
+
+- **Owner**: `Monitor::request_quarantine` in `tools/divergence-monitor/src/monitor.rs`. The node owns the quarantine state (`ARCH-09`, `API-39`).
+- The monitor calls `setconsensusquarantine` only when all of these conditions are true:
+  - The operator gives `--set-quarantine`.
+  - The poll status is `confirmed` (`CORE-08`).
+  - The local node needs the request. It needs it when it is clear. It also needs it when it holds the quarantine in memory only (`unsaved_record` is not null).
+- The request gives the source `divergence-monitor`, the block hash and height of the first confirmed finding, and a detail text. The detail text holds the reference name, both heights, both chainworks, and both software versions. The versions are last, so a long version text cannot push the other fields out of the limit.
+- The source is at most 64 bytes, the reason is at most 512 bytes, and the detail is at most 1024 bytes. They contain no control characters. The block hash has 64 lowercase hexadecimal digits, and the height fits in a `u32`. A node that sends another block hash sends a malformed reply (`CORE-08`), so the monitor never sends one.
+- The request ends at the request deadline only. The poll time budget (`CORE-08`) does not apply to it.
+- When the node cannot write the record, the set answers `-32603`, and the node stays quarantined (`API-39`, `RCV-16`). The monitor then reads `getconsensusquarantine` and logs the state at error level. It does not report success. The status line shows `unsaved_record`.
+- A restart loses a quarantine that is not written. Thus the monitor repeats the request at each `confirmed` poll until the node answers without an error (`RCV-16`). It does not repeat the request when the node has written the record. A poll that is not `confirmed` does not repeat it. The node still writes the record again at each maintenance tick (`RCV-16`).
+- The monitor MUST NOT call `clearconsensusquarantine`, `invalidateblock`, `reconsiderblock`, or another method that changes chain state. Only the operator clears the quarantine.
+- The monitor reads the result from `quarantined` and `unsaved_record`, not from `changed`. After a failed request, it reads `getconsensusquarantine` again and reports that state.
+
 ## Verification boundaries
 
 The binary process harness owns real Core comparisons over RPC, P2P announcements, reorgs, and negotiated transport. Shared fixture/custody checks validate inputs; they do not replace a provisioned process run or close the clause-local gaps. The configured CI/evidence lanes own execution results.
