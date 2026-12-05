@@ -975,7 +975,7 @@ fn bulk_owned_row_counts(store: &RocksDbStore) -> TestResult<Vec<u64>> {
     Ok(counts)
 }
 
-// PRJ-05, PRJ-09
+// IDX-05, PRJ-05, PRJ-09
 #[test]
 fn rebuild_index_generation_opens_on_the_node_path_without_writes() -> TestResult {
     let root = tempfile::tempdir()?;
