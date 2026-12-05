@@ -117,16 +117,31 @@ impl RecvTransport {
     /// rejects the delivery.
     /// A `block` frame refused for image budget is also `None`, after
     /// `account` sees its real command, payload, and wire size.
+    #[cfg(test)]
     pub(crate) fn read_message<R: Read>(
+        &mut self,
+        reader: &mut R,
+        magic: Magic,
+        account: impl FnMut(&str, &[u8], usize),
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_or_drop(reader, magic, account, check, admit, |_, _| {})
+    }
+
+    pub(crate) fn read_message_or_drop<R: Read>(
         &mut self,
         reader: &mut R,
         magic: Magic,
         mut account: impl FnMut(&str, &[u8], usize),
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         match self {
-            Self::V1(receiver) => receiver.read_message_with(reader, magic, account, check, admit),
+            Self::V1(receiver) => {
+                receiver.read_message_or_drop(reader, magic, account, check, admit, on_drop)
+            }
             Self::V2(packets) => {
                 let contents = match packets.read_contents_with_transfer(reader) {
                     Err(TransportError::BudgetDrop {
@@ -136,6 +151,7 @@ impl RecvTransport {
                     }) => {
                         account(&command, &payload, wire_len);
                         check(&command, &payload)?;
+                        on_drop(&command, &payload);
                         return Ok(None);
                     }
                     contents => contents.map_err(transport_error)?,

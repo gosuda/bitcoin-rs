@@ -1448,4 +1448,153 @@ mod tests {
         }
         Ok(())
     }
+
+    // P2P-01
+    #[test]
+    fn raw_image_transfer_refusal_drops_block_with_inventory_and_keeps_connection() -> TestResult {
+        use bitcoin::hashes::Hash as _;
+
+        let genesis = Network::Regtest.genesis_block().block_hash();
+        let expected_inv = bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
+            bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+        );
+        for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            assert!(ledger.try_take(ledger.capacity()));
+            let mut peer = make_peer()?;
+            let result = peer.read_message_bounded(&memory, || false)?;
+            assert!(
+                result.is_none(),
+                "image-lane refusal must drop the block frame without closing the connection"
+            );
+            assert_eq!(
+                peer.dropped_block.take(),
+                Some(expected_inv),
+                "raw image-lane refusal must record the block inventory for sync release"
+            );
+            assert_eq!(ledger.used.lock().0, ledger.capacity());
+            assert_eq!(ledger.used.lock().1, 0);
+        }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn ingress_dropped_frames_metric_distinguishes_raw_transfer_from_decode() -> TestResult {
+        use std::collections::BTreeMap;
+
+        struct DropRecorder {
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+        }
+
+        struct DropCounter {
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+            reason: String,
+        }
+
+        impl metrics::CounterFn for DropCounter {
+            fn increment(&self, value: u64) {
+                *self.counts.lock().entry(self.reason.clone()).or_insert(0) += value;
+            }
+
+            fn absolute(&self, value: u64) {
+                self.counts.lock().insert(self.reason.clone(), value);
+            }
+        }
+
+        impl metrics::Recorder for DropRecorder {
+            fn describe_counter(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let reason = if key.name() == "p2p.ingress_dropped_frames" {
+                    key.labels()
+                        .find(|label| label.key() == "reason")
+                        .map_or_else(String::new, |label| label.value().to_owned())
+                } else {
+                    String::from("other")
+                };
+                metrics::Counter::from_arc(Arc::new(DropCounter {
+                    counts: Arc::clone(&self.counts),
+                    reason,
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let recorder = DropRecorder {
+            counts: Arc::clone(&counts),
+        };
+        metrics::with_local_recorder(&recorder, || -> TestResult {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            assert!(ledger.try_take(ledger.capacity()));
+            let mut raw_peer = encrypted_receive_peer()?;
+            assert!(raw_peer.read_message_bounded(&memory, || false)?.is_none());
+
+            let decode_memory = Arc::new(BlockMemory::default());
+            let mut decode_peer = encrypted_receive_peer()?;
+            let end = decode_peer.stream.pause_at;
+            decode_peer.stream.max_read = 17;
+            decode_peer.stream.pause_at = end - 1;
+            assert!(
+                decode_peer
+                    .read_message_bounded(&decode_memory, || false)
+                    .is_err()
+            );
+            let raw_charge = *decode_memory.used.lock();
+            let held =
+                decode_memory.reserve(decode_memory.ledger().capacity() - raw_charge, || false)?;
+            decode_peer.stream.pause_at = end;
+            assert!(
+                decode_peer
+                    .read_message_bounded(&decode_memory, || false)?
+                    .is_none()
+            );
+            drop(held);
+            Ok(())
+        })?;
+
+        let recorded = counts.lock();
+        assert_eq!(recorded.get("raw_transfer").copied(), Some(1));
+        assert_eq!(recorded.get("decode").copied(), Some(1));
+        Ok(())
+    }
 }

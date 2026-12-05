@@ -418,10 +418,19 @@ impl<S: Read> Peer<S> {
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_admitted_or_drop(check, admit, |_, _| {})
+    }
+
+    fn read_message_admitted_or_drop(
+        &mut self,
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         let net_trace = self.net_trace.as_ref();
         let counters = self.counters.as_ref();
         self.recv
-            .read_message(
+            .read_message_or_drop(
                 &mut self.stream,
                 self.magic,
                 |command, payload, wire_len| {
@@ -432,6 +441,7 @@ impl<S: Read> Peer<S> {
                 },
                 check,
                 admit,
+                on_drop,
             )
             .map_err(PeerError::inbound)
     }
@@ -456,8 +466,8 @@ impl<S: Read> Peer<S> {
             );
         }
         let mut credit = None;
-        let mut dropped_block = None;
-        let result = self.read_message_admitted(
+        let dropped_block = std::cell::Cell::new(None);
+        let result = self.read_message_admitted_or_drop(
             |_, _| Ok(()),
             |command, payload| {
                 if crate::inbound::block_memory::expands_on_decode(command) {
@@ -473,22 +483,30 @@ impl<S: Read> Peer<S> {
                             .reserve_peer_decode(distinct, &cancelled)
                             .inspect_err(|_| {
                                 if command == "block" {
-                                    dropped_block = block_inventory(payload);
+                                    dropped_block.set(block_inventory(payload));
                                 }
                             })?,
                     );
                 }
                 Ok(())
             },
+            |command, payload| {
+                if command == "block" {
+                    dropped_block.set(block_inventory(payload));
+                }
+            },
         );
         let (message, raw) = match result {
             Ok(Some(received)) => received,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                self.dropped_block = dropped_block.get();
+                return Ok(None);
+            }
             Err(PeerError::Io(error))
                 if crate::inbound::block_memory::IngressRefusal::DecodePressure
                     .is_cause_of(&error) =>
             {
-                self.dropped_block = dropped_block;
+                self.dropped_block = dropped_block.get();
                 return Ok(None);
             }
             Err(error) => return Err(error),

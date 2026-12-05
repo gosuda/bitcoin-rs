@@ -1818,6 +1818,12 @@ impl ReceivePressureClock {
             }
         }
     }
+
+    fn clear_if_progressed(&mut self, received: usize) {
+        if matches!(self.since, Some((_, seen)) if received > seen) {
+            self.since = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1841,8 +1847,23 @@ mod receive_pressure_tests {
             );
         }
         assert!(now.saturating_duration_since(start) > RECEIVE_STALL_TIMEOUT);
-        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT - step));
+        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT.saturating_sub(step)));
         assert!(clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT));
+    }
+
+    // P2P-01
+    #[test]
+    fn receive_stall_clock_preserves_deadline_across_empty_socket_polls() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        clock.clear_if_progressed(100);
+        assert!(clock.stalled(100, start + RECEIVE_STALL_TIMEOUT));
+
+        let mut progressed = ReceivePressureClock::default();
+        assert!(!progressed.stalled(100, start));
+        progressed.clear_if_progressed(101);
+        assert!(!progressed.stalled(101, start + RECEIVE_STALL_TIMEOUT));
     }
 }
 
@@ -2466,13 +2487,16 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                     .wait_released(crate::inbound::block_memory::RECEIVE_PRESSURE_POLL);
                 continue;
             }
-            receive_pressure = ReceivePressureClock::default();
             if let Some(dropped) = peer.dropped_block.take() {
                 shared.block_not_found(lease.source(endpoint), &[dropped]);
             }
             match read_result {
-                Ok(None) => continue,
+                Ok(None) => {
+                    receive_pressure = ReceivePressureClock::default();
+                    continue;
+                }
                 Ok(Some(received)) => {
+                    receive_pressure = ReceivePressureClock::default();
                     let (memory_credit, message, raw) = {
                         let (message, raw, memory_credit) = received;
                         (memory_credit, message, raw)
@@ -2520,9 +2544,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    receive_pressure.clear_if_progressed(peer.received_len());
                     continue;
                 }
                 Err(error) if lease.ignores_protocol_error(&error) => {
+                    receive_pressure = ReceivePressureClock::default();
                     shared.note_misbehavior(peer_addr, lease, &error);
                     continue;
                 }
