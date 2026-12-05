@@ -218,6 +218,8 @@ Owners:
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The archive in this test keeps the blocks below the frontier.
 - Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_missing_block_at_the_frontier`.
+- Offline `rebuild-index` MUST refuse a `chainstate` whose executed prune frontier is above the durable head. The frontier-to-head range is then empty, and a walk from the head would pass below the frontier.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_frontier_above_the_durable_head`.
 - Offline `rebuild-index` MUST publish `CompactFilters` only when the frontier is height zero. A pruned suffix has no trusted preceding filter header. For that suffix, the rebuild MUST omit filter rows, filter generation metadata, and the filter watermark.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier` omits all three for a pruned suffix. `tools/storage-convert/tests/rebuild_index.rs::rebuild_index_generation_opens_on_the_node_path_without_writes` publishes the filter watermark when the frontier is height zero.
 - Format 9 spend rows omitted events when funding creation was outside retained coverage. An owner-local rebuild from retained canonical blocks and undo is required to recover those events; row conversion cannot recover missing events.

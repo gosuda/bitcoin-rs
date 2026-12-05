@@ -1211,6 +1211,34 @@ fn pruned_rebuild_refuses_a_missing_block_at_the_frontier() -> TestResult {
     Ok(())
 }
 
+// IDX-05
+#[test]
+fn pruned_rebuild_refuses_a_frontier_above_the_durable_head() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let below = blocks
+        .iter()
+        .filter(|block| block.height < frontier)
+        .collect::<Vec<_>>();
+    write_chainstate(&datadir, &below, below.last().copied(), &below)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(
+        !output.status.success(),
+        "an executed prune frontier above the durable head must abort the rebuild"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert!(
+        bulk_owned_row_counts(&store)?.iter().all(|rows| *rows == 0),
+        "the refused rebuild must publish no index rows"
+    );
+    Ok(())
+}
+
 // PRJ-05
 #[test]
 fn rebuild_index_matches_the_live_tail_and_seal_generation() -> TestResult {

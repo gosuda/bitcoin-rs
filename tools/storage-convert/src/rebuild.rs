@@ -502,6 +502,12 @@ fn canonical_chain(
         }
         return Err(ConvertError::MissingDurableHead);
     };
+    if floor > head.height {
+        return Err(ConvertError::PruneFrontierAboveHead {
+            frontier: floor,
+            height: head.height,
+        });
+    }
     if head.height == 0 {
         return Ok(Vec::new());
     }
