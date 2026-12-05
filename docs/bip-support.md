@@ -33,7 +33,7 @@ Linked capability names lead to code or tests; notes link scope and evidence own
 | 325 | [Signet block solution](../crates/consensus/src/signet.rs) | ◐ | - | Default challenge only; custom challenges unsupported |
 | 341 | [Taproot](../crates/consensus/src/script/taproot.rs) | ✅ | - | Height-gated; key and script paths |
 | 342 | [Tapscript](../crates/consensus/src/script/eval.rs) | ✅ | - | OP_SUCCESSx; [tagged hashes](../crates/consensus/src/script/taproot.rs) |
-| 360 | [P2MR script-path verifier](../crates/consensus/src/script/interpreter.rs) | 🧪 | - | Pinned to bitcoin/bips `c597d68e` ([vectors](../testdata/consensus/vectors/bip360-vector-provenance.md)); only a script-path verifier behind the `VerifyFlags::P2MR` flag, which no node code derives; no activation on a network; no post-quantum signature ([policy §6](policies/bip-adoption.md#6-applied-decisions)) |
+| 360 | [P2MR script-path verifier](../crates/consensus/src/script/interpreter.rs) | 🧪 | - | Pinned to bitcoin/bips `c597d68e` ([vectors](../testdata/consensus/vectors/bip360-vector-provenance.md)); enforced only on regtest with `--bip360-p2mr-experiment` (default off; native engine; new data directory); version 2 spends stay non-standard for relay and mining; no activation on a public network; no post-quantum signature ([policy §6](policies/bip-adoption.md#6-applied-decisions)) |
 | 431 | [TRUC v3](../crates/mempool/src/truc.rs) | ✅ | - | Topology, sibling and ephemeral-spend rules |
 
 ## P2P and network

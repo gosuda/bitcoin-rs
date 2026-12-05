@@ -362,6 +362,21 @@ cargo build --release -p bitcoin-rs --features kernel
 
 Direct `bitcoin-rs-consensus` library callers have no config file, environment, or CLI to set. `kernel::BlockParse::parse(raw, engine)` takes a `bitcoin_rs_consensus::ValidationEngine` value. `kernel::verify_tx_scripts(tx, spent, flags, engine, signature_cache)` and `verify_transaction(..., engine, signature_cache)` take both the engine and a trailing `Option<&bitcoin_rs_consensus::script::SignatureCache>`. Pass `None` for uncached calls. Pass `Some(&cache)` for serial native reuse across multiple passes over the same transaction. When `ValidationEngine::Kernel` is selected, kernel verification ignores the signature cache while running all standard checks, and its behavior is unchanged. Lower-level callers using `PreparedTransaction::verify_input(input_index, flags, signature_cache)` also pass the optional cache reference per call without storing it inside the prepared transaction. That keeps `PreparedTransaction` shareable across parallel input checks during block verification. A binary embedder that wants one setting should resolve `ValidationEngine` itself and pass it down exactly as `bitcoin-rs-node` does.
 
+## BIP360 P2MR regtest experiment
+
+`--bip360-p2mr-experiment` (also `BITCOIN_RS_BIP360_P2MR_EXPERIMENT=true` or `bip360_p2mr_experiment = true` in TOML) makes a regtest node enforce the BIP360 Pay-to-Merkle-Root script-path rule from the genesis block. It is off by default. BIP360 is a proposed soft fork that no public network has activated, so this setting is only for tests on your own regtest network.
+
+- It works only with `--network regtest`. With mainnet, testnet3, testnet4, or signet the node refuses to start.
+- It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.
+- It needs a new, empty data directory. On the first start the node writes a `RULE_PROFILE` file there. From then on that data directory starts only with the experiment on, and a data directory created without the experiment starts only with it off. In both cases startup stops with an error that names both settings; nothing is converted or deleted. Keep a separate data directory for each setting. Do not delete the `RULE_PROFILE` file: without it the node opens the data directory under the default rules with no error.
+- Snapshot loading (`loadtxoutset` or `--assumeutxo-manifest`) is refused while the experiment is on.
+- Relay and mining do not change. The mempool still rejects spends of version 2 outputs as non-standard, so block templates never contain them. To test such a spend, put it in a block yourself and submit the block.
+- Post-quantum signature opcodes are not part of this experiment.
+
+```sh
+./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr --bip360-p2mr-experiment
+```
+
 ## Operator migration: validation engine
 
 - No change for `bin/bitcoin-rs` users who never set an engine: the binary's default was already kernel-free and remains `native`. Direct library users take the next bullet instead.

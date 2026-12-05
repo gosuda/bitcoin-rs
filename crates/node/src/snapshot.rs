@@ -200,6 +200,12 @@ pub enum SnapshotImportError {
     Manifest(#[from] bitcoin_rs_chain::manifest::ManifestError),
     #[error("index bundle error: {0}")]
     Bundle(#[from] bitcoin_rs_index::portable::IndexBundleError),
+    #[error(
+        "snapshot import is refused under rule profile {profile}: a snapshot carries history that was not validated under that profile"
+    )]
+    RuleProfileRefusesSnapshot {
+        profile: bitcoin_rs_consensus::verify_block::RuleProfile,
+    },
 }
 
 impl From<SnapshotImportError> for SnapshotControlError {
@@ -214,6 +220,7 @@ impl From<SnapshotImportError> for SnapshotControlError {
             SnapshotImportError::Codec(_) => Self::Invalid(error.to_string()),
             SnapshotImportError::ImportInProgress
             | SnapshotImportError::MempoolNotEmpty
+            | SnapshotImportError::RuleProfileRefusesSnapshot { .. }
             | SnapshotImportError::Activation(
                 AssumeUtxoError::AlreadyActive
                 | AssumeUtxoError::FullRevalidationRequired
@@ -467,6 +474,10 @@ impl SnapshotControl {
     }
 
     fn claim_import(&self) -> Result<parking_lot::MutexGuard<'_, ()>, SnapshotImportError> {
+        let profile = self.chainstate.rule_profile();
+        if profile.enforces_bip360_p2mr() {
+            return Err(SnapshotImportError::RuleProfileRefusesSnapshot { profile });
+        }
         let permit = self
             .import
             .try_lock()
@@ -1406,6 +1417,7 @@ mod tests {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         assert_eq!(
             gateway.submit_transaction(
@@ -2694,6 +2706,46 @@ mod tests {
             AssumeUtxoDiskStatus::Uninitialized
         ));
         assert_eq!(state.chainstate().role(), ChainstateRole::Ordinary);
+        Ok(())
+    }
+
+    #[test]
+    fn the_bip360_p2mr_profile_refuses_every_snapshot_entry_point() -> Result<(), TestError> {
+        let pinned = regtest_pin()?;
+        let dir = tempfile::tempdir()?;
+        let (state, core_path) = snapshot_inputs_with(dir.path(), |config| {
+            config.validation.bip360_p2mr_experiment = true;
+        })?;
+        let core_bytes = std::fs::read(&core_path)?;
+        let manifest_path = write_valid_manifest(dir.path(), pinned, &core_bytes)?;
+        let before_tip = state.chainstate().applied_tip_snapshot();
+        assert!(matches!(
+            state.snapshots.import(&core_path),
+            Err(SnapshotImportError::RuleProfileRefusesSnapshot { .. })
+        ));
+        assert!(matches!(
+            state.import_manifest(&manifest_path),
+            Err(SnapshotImportError::RuleProfileRefusesSnapshot { .. })
+        ));
+        assert_eq!(state.chainstate().applied_tip_snapshot(), before_tip);
+        assert_eq!(state.chainstate().role(), ChainstateRole::Ordinary);
+        assert!(matches!(
+            state.snapshots.manager.status()?,
+            AssumeUtxoDiskStatus::Uninitialized
+        ));
+        drop(state);
+
+        let startup_dir = tempfile::tempdir()?;
+        let mut config = node_config(startup_dir.path());
+        config.validation.bip360_p2mr_experiment = true;
+        config.assumeutxo_manifest = Some(manifest_path);
+        assert!(matches!(
+            crate::state::NodeState::open(config.clone(), None),
+            Err(crate::state::open::NodeOpenError::Config(
+                crate::config::ConfigError::ExperimentRefusesAssumeUtxoManifest
+            ))
+        ));
+        assert!(!config.data_dir.exists());
         Ok(())
     }
 

@@ -2379,7 +2379,10 @@ mod tests {
         #[test]
         fn a_published_engine_image_restores_with_its_engine() -> TestResult {
             let dir = tempfile::tempdir()?;
-            crate::events::initialize_data_dir(dir.path())?;
+            crate::events::initialize_data_dir(
+                dir.path(),
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             publish_checkpoint_with_engine_image(dir.path())?;
             let CheckpointLoad::Complete(restored) = load_checkpoint(dir.path(), config())? else {
                 return Err(TestError::UnexpectedSuccess(
@@ -2421,7 +2424,10 @@ mod tests {
         #[test]
         fn runtime_rejects_a_missing_checkpoint_image() -> TestResult {
             let dir = tempfile::tempdir()?;
-            crate::events::initialize_data_dir(dir.path())?;
+            crate::events::initialize_data_dir(
+                dir.path(),
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             let image = publish_checkpoint_with_engine_image(dir.path())?;
             let root = dir.path().join(CHECKPOINT_ROOT);
             let current_before = fs::read(root.join(CURRENT_FILE))?;

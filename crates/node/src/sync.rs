@@ -859,6 +859,7 @@ mod tests {
                     assume_valid_height: 0,
                     validation_mode: bitcoin_rs_chain::ValidationMode::AssumeValid,
                     validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                     script_cache: None,
                     capture_rawtx: false,
                     capture_block_bytes: true,
@@ -1552,6 +1553,7 @@ mod tests {
                     assume_valid_height: 0,
                     validation_mode: bitcoin_rs_chain::ValidationMode::AssumeValid,
                     validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                     script_cache: None,
                     capture_rawtx: false,
                     capture_block_bytes: true,
@@ -1592,6 +1594,7 @@ mod tests {
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
                 handles.network(),
+                handles.rule_profile(),
             );
             let submitted = gateway.submit_transaction(
                 Arc::new(nonfinal),
@@ -1774,6 +1777,7 @@ mod tests {
                 assume_valid_height: 0,
                 validation_mode: ValidationMode::AssumeValid,
                 validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                 script_cache: None,
                 capture_rawtx: false,
                 capture_block_bytes: false,

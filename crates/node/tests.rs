@@ -557,7 +557,7 @@ mod config_layered {
             hwm: Some(2_147_483_648),
         });
         let error = match config.validate() {
-            Ok(()) => panic!("out-of-range resolved ZMQ HWM must be rejected"),
+            Ok(_) => panic!("out-of-range resolved ZMQ HWM must be rejected"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("ZMQ HWM exceeds libzmq"));
@@ -595,6 +595,7 @@ mod config_layered {
                 assume_valid_height: Some(10_000),
                 mode: None,
                 engine: None,
+                bip360_p2mr_experiment: None,
             },
             ..Default::default()
         };
@@ -603,6 +604,7 @@ mod config_layered {
                 assume_valid_height: Some(30_000),
                 mode: None,
                 engine: None,
+                bip360_p2mr_experiment: None,
             },
             ..Default::default()
         };
@@ -1959,7 +1961,13 @@ mod mining {
             let utxo = state.chainstate().utxo_reader();
             let applied_tip = state.chainstate().applied_tip_reader();
             let block_tree = state.chainstate().block_tree_reader();
-            let view = ChainAdmissionView::new(utxo, applied_tip, block_tree, Network::Regtest);
+            let view = ChainAdmissionView::new(
+                utxo,
+                applied_tip,
+                block_tree,
+                Network::Regtest,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            );
             let outcome = state.mempool_gateway().submit_transaction(
                 Arc::new(tx.clone()),
                 AdmissionOrigin::Rpc,
@@ -6399,6 +6407,7 @@ mod overhaul_fee_history {
             state.chainstate().applied_tip_reader(),
             state.chainstate().block_tree_reader(),
             Network::Regtest,
+            bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
         );
         state
             .mempool_gateway()

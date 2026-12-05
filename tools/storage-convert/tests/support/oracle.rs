@@ -237,6 +237,7 @@ pub(crate) fn write_independent_files(dir: &Path) -> TestResult<Vec<(String, Vec
             "fee-estimator-history.dat",
             b"test_fee_estimator_history_payload".to_vec(),
         ),
+        ("RULE_PROFILE", b"bip360-p2mr\n".to_vec()),
     ];
 
     for (rel_path, content) in &files {

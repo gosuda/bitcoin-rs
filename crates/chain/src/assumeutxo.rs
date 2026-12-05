@@ -2946,7 +2946,10 @@ mod tests {
 
         fn chainstate_store(dir: &Path) -> TestResult<Arc<WriteFaultStore>> {
             std::fs::create_dir_all(dir)?;
-            crate::events::initialize_data_dir(dir)?;
+            crate::events::initialize_data_dir(
+                dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             Ok(Arc::new(WriteFaultStore::new(Arc::new(
                 RocksDbStore::open(dir.join("chainstate"))?,
             ))))
@@ -3987,7 +3990,10 @@ mod tests {
         fn committed_snapshot_corruption_fails_closed_but_orphan_dir_is_ignored() -> TestResult {
             let fixture = Fixture::new()?;
             let dir = tempfile::tempdir()?;
-            crate::events::initialize_data_dir(dir.path())?;
+            crate::events::initialize_data_dir(
+                dir.path(),
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             let orphan = dir
                 .path()
                 .join("assumeutxo")

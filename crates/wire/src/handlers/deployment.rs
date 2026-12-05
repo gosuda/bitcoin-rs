@@ -66,7 +66,13 @@ pub(crate) fn at_hash(ctx: &Context, hash: Hash256) -> Result<Value, RpcError> {
             .iter()
             .any(|status| status.name == "segwit" && status.active_at_block),
     };
-    let flags = bitcoin_rs_consensus::verify_flags(network, height, hash, softforks);
+    let flags = bitcoin_rs_consensus::verify_flags(
+        network,
+        ctx.chain.chain_rule_profile,
+        height,
+        hash,
+        softforks,
+    );
     let deployments = statuses
         .into_iter()
         .map(|status| (status.name.to_owned(), deployment(&status)))
@@ -76,6 +82,7 @@ pub(crate) fn at_hash(ctx: &Context, hash: Hash256) -> Result<Value, RpcError> {
         ("CHECKSEQUENCEVERIFY", VerifyFlags::CHECKSEQUENCEVERIFY),
         ("DERSIG", VerifyFlags::DERSIG),
         ("NULLDUMMY", VerifyFlags::NULLDUMMY),
+        ("P2MR", VerifyFlags::P2MR),
         ("P2SH", VerifyFlags::P2SH),
         ("TAPROOT", VerifyFlags::TAPROOT),
         ("WITNESS", VerifyFlags::WITNESS),
@@ -156,6 +163,7 @@ mod tests {
     use super::getdeploymentinfo;
     use crate::{Handler, context::Context};
     use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_consensus::verify_block::RuleProfile;
     use sonic_rs::json;
     use std::sync::Arc;
 
@@ -183,6 +191,7 @@ mod tests {
             typed.script_flags,
             ["NULLDUMMY", "P2SH", "TAPROOT", "WITNESS"]
         );
+        assert!(!sonic_rs::to_string(&value)?.contains("P2MR"));
         assert!(!sonic_rs::to_string(&value)?.contains("null"));
         assert_eq!(
             value,
@@ -206,6 +215,27 @@ mod tests {
                 Some(code)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_bip360_p2mr_profile_reports_its_flag_in_sorted_position()
+    -> Result<(), crate::test_error::TestError> {
+        let mut context = Context::new();
+        context.chain.chain_network = Network::Regtest;
+        let Ok(profile) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest accepts the bip360-p2mr profile");
+        };
+        context.chain.chain_rule_profile = profile;
+        let handler = Handler::new(Arc::new(context));
+        let value = handler.dispatch("getdeploymentinfo", &json!([]))?;
+        let typed: corepc_types::v31::GetDeploymentInfo =
+            sonic_rs::from_str(&sonic_rs::to_string(&value)?)?;
+        assert_eq!(
+            typed.script_flags,
+            ["NULLDUMMY", "P2MR", "P2SH", "TAPROOT", "WITNESS"]
+        );
+        assert_eq!(typed.deployments.len(), 6);
         Ok(())
     }
 }
