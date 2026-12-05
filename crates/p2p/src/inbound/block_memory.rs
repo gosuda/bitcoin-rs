@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -8,9 +8,41 @@ use crate::wire::PeerError;
 pub const BLOCK_INGRESS_BYTES: usize = 512 * 1024 * 1024;
 pub const RECEIVE_INGRESS_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, thiserror::Error)]
-#[error("receive or decode ingress budget unavailable")]
-struct ResourceRefusal;
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum IngressRefusal {
+    #[error("receive request exceeds ingress budget")]
+    ReceiveTooLarge,
+    #[error("receive ingress budget temporarily unavailable")]
+    ReceivePressure,
+    #[error("receive ingress budget stayed saturated")]
+    ReceiveStalled,
+    #[error("decoder ingress budget stayed saturated")]
+    DecodePressure,
+}
+
+impl IngressRefusal {
+    pub(crate) fn is_cause_of(&self, error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            == Some(self)
+    }
+}
+
+impl From<IngressRefusal> for std::io::Error {
+    fn from(refusal: IngressRefusal) -> Self {
+        use std::io::ErrorKind;
+
+        let kind = match refusal {
+            IngressRefusal::ReceiveTooLarge => ErrorKind::Other,
+            IngressRefusal::ReceivePressure | IngressRefusal::DecodePressure => {
+                ErrorKind::WouldBlock
+            }
+            IngressRefusal::ReceiveStalled => ErrorKind::TimedOut,
+        };
+        Self::new(kind, refusal)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Allocation {
@@ -152,8 +184,11 @@ impl BlockMemory {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<BlockMemoryCredit, std::io::Error> {
-        if bytes > self.ledger.receive_capacity() || !self.ledger.try_take_receive(bytes) {
-            return Err(std::io::Error::other(ResourceRefusal));
+        if bytes > self.ledger.receive_capacity() {
+            return Err(IngressRefusal::ReceiveTooLarge.into());
+        }
+        if !self.ledger.try_take_receive(bytes) {
+            return Err(IngressRefusal::ReceivePressure.into());
         }
         Ok(BlockMemoryCredit {
             owner: Arc::clone(self),
@@ -162,18 +197,35 @@ impl BlockMemory {
         })
     }
 
-    pub(crate) fn try_reserve_decode(
+    pub(crate) fn reserve_peer_decode(
         self: &Arc<Self>,
         bytes: usize,
+        cancelled: impl Fn() -> bool,
     ) -> Result<BlockMemoryCredit, PeerError> {
-        if bytes > self.ledger.capacity() || !self.ledger.try_take(bytes) {
-            return Err(std::io::Error::other(ResourceRefusal).into());
+        let started = Instant::now();
+        let limit = Duration::from_millis(250);
+        loop {
+            if cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "decode cancelled",
+                )
+                .into());
+            }
+            match self.try_reserve(bytes) {
+                Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        metrics::counter!("p2p.ingress_dropped_frames", "reason" => "decode")
+                            .increment(1);
+                        return Err(std::io::Error::from(IngressRefusal::DecodePressure).into());
+                    }
+                    self.ledger
+                        .wait_released(remaining.min(Duration::from_millis(100)));
+                }
+                result => return result,
+            }
         }
-        Ok(BlockMemoryCredit {
-            owner: Arc::clone(self),
-            bytes,
-            allocation: Allocation::Image,
-        })
     }
 
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<BlockMemoryCredit, PeerError> {
@@ -763,7 +815,7 @@ mod tests {
                 let capacity = memory.ledger().receive_capacity();
                 let competing = memory.reserve_receive(capacity);
                 assert!(
-                    matches!(&competing, Err(error) if error.kind() == std::io::ErrorKind::Other),
+                    matches!(&competing, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
                     "partial receive must own quota before {terminal:?}"
                 );
                 drop(memory.try_reserve(memory.ledger().capacity())?);
@@ -945,6 +997,7 @@ mod tests {
         used: Mutex<(usize, usize, usize)>,
         released: Condvar,
         refusals: AtomicUsize,
+        release_image_on_wait: AtomicUsize,
         cancel_on_retry: Option<crate::PeerLease>,
     }
 
@@ -955,6 +1008,7 @@ mod tests {
                 used: Mutex::new((0, 0, 0)),
                 released: Condvar::new(),
                 refusals: AtomicUsize::new(0),
+                release_image_on_wait: AtomicUsize::new(0),
                 cancel_on_retry: None,
             }
         }
@@ -980,7 +1034,12 @@ mod tests {
         }
 
         fn wait_released(&self, timeout: Duration) {
-            self.released.wait_for(&mut self.used.lock(), timeout);
+            let release = self.release_image_on_wait.swap(0, Ordering::Relaxed);
+            if release > 0 {
+                self.give_back(release);
+            } else {
+                self.released.wait_for(&mut self.used.lock(), timeout);
+            }
         }
 
         fn receive_capacity(&self) -> usize {
@@ -1017,16 +1076,18 @@ mod tests {
 
     // BUD-03, BUD-07, SYNC-03, SYNC-04
     #[test]
-    fn message_loop_refuses_receive_pressure_once_and_releases_partial_backing() -> TestResult {
+    fn message_loop_retries_receive_pressure_and_releases_backing_on_cancellation() -> TestResult {
         let image = BlockImage::from_raw(bytes::Bytes::from(lean_big_block_bytes()))
             .map_err(|_| TestError::Missing("large block"))?;
         for make_peer in [legacy_receive_block, encrypted_receive_block] {
             let (outbound, _receiver) = crossbeam_channel::unbounded();
             let lease = crate::PeerLease::new(outbound);
-            let mut probe = ReceiveProbe::new(crate::recv::RECEIVE_CHUNK * 2);
+            let mut probe = ReceiveProbe::new(RECEIVE_INGRESS_BYTES);
             probe.cancel_on_retry = Some(lease.clone());
             let ledger = Arc::new(probe);
             let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            let held =
+                memory.reserve_receive(RECEIVE_INGRESS_BYTES - crate::recv::RECEIVE_CHUNK)?;
             let shared = crate::listener::ConnectionShared::new(
                 Arc::new(crate::PeerTable::new()),
                 crate::BannedReader::fixture_empty(),
@@ -1054,13 +1115,12 @@ mod tests {
                 &shared,
                 None,
             );
-            assert!(
-                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other)
-            );
-            assert!(!result.as_ref().err().is_some_and(PeerError::is_misbehavior));
-            assert_eq!(ledger.refusals.load(Ordering::Relaxed), 1);
+            result?;
+            assert_eq!(ledger.refusals.load(Ordering::Relaxed), 2);
+            assert!(lease.is_cancelled());
+            drop(held);
+            drop(peer);
             assert_eq!(ledger.used.lock().1, 0);
-            assert!(!lease.is_cancelled());
         }
         Ok(())
     }
@@ -1142,7 +1202,7 @@ mod tests {
 
     // BUD-01, BUD-07
     #[test]
-    fn raw_admission_refuses_before_reading_body_and_recovers_after_release() -> TestResult {
+    fn raw_admission_pauses_before_reading_body_and_resumes_same_frame() -> TestResult {
         for (index, make_peer) in [legacy_receive_peer, encrypted_receive_peer]
             .into_iter()
             .enumerate()
@@ -1152,7 +1212,7 @@ mod tests {
             let mut peer = make_peer()?;
             let result = peer.read_message_bounded(&memory, || false);
             assert!(
-                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other)
+                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
             );
             assert_eq!(
                 peer.stream.bytes.position(),
@@ -1160,8 +1220,6 @@ mod tests {
             );
             assert_eq!(*memory.used.lock(), memory.ledger().receive_capacity());
             drop(held);
-            drop(peer);
-            let mut peer = make_peer()?;
             drop(
                 peer.read_message_bounded(&memory, || false)?
                     .ok_or(TestError::Missing("block after release"))?,
@@ -1200,7 +1258,39 @@ mod tests {
 
     // BUD-07
     #[test]
-    fn decode_admission_refuses_without_waiting_on_retained_raw_memory() -> TestResult {
+    fn decode_admission_resumes_after_image_credit_is_released() -> TestResult {
+        for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            let mut peer = make_peer()?;
+            let end = peer.stream.pause_at;
+            peer.stream.max_read = 17;
+            peer.stream.pause_at = end - 1;
+            assert!(matches!(
+                peer.read_message_bounded(&memory, || false),
+                Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+            ));
+            let raw_charge = ledger.used.lock().1;
+            assert!(raw_charge >= end);
+            let held = ledger.capacity() - raw_charge;
+            assert!(ledger.try_take(held));
+            ledger.release_image_on_wait.store(held, Ordering::Relaxed);
+
+            peer.stream.pause_at = end;
+            let decoded = peer
+                .read_message_bounded(&memory, || false)?
+                .ok_or(TestError::Missing("block after decoder wait"))?;
+            assert!(matches!(decoded.0, Message::Block(_)));
+            drop(decoded);
+            assert_eq!(ledger.used.lock().0, 0);
+            assert_eq!(ledger.used.lock().1, 0);
+        }
+        Ok(())
+    }
+
+    // BUD-07
+    #[test]
+    fn decode_admission_yields_after_bounded_wait_on_retained_raw_memory() -> TestResult {
         for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
             let memory = Arc::new(BlockMemory::default());
             let mut peer = make_peer()?;
@@ -1227,17 +1317,7 @@ mod tests {
                 worker
                     .join()
                     .map_err(|_| TestError::Panicked("decoder waiter"))?;
-                let refused = result?;
-                assert!(
-                    matches!(&refused, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other),
-                    "{refused:?}",
-                );
-                assert!(
-                    !refused
-                        .as_ref()
-                        .err()
-                        .is_some_and(PeerError::is_misbehavior)
-                );
+                assert!(result??.is_none());
                 Ok(())
             })?;
             assert_eq!(*memory.used.lock(), 0);

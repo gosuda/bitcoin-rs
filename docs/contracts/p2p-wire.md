@@ -120,7 +120,10 @@ Queue accounting:
 - Before typed decoding on either transport, the connection loop reserves the parser bound.
 - The primitive layout conservative parser and materialization bound is reserved through the node's shared `BlockMemory` owner. Its configured receive/image partition and foreground reserve are defined by BUD-05.
 - This budget is shared by the connections of the service.
-- Reservation waits are cancellation-aware and hold no chain or scheduler lock.
+- Reservation waits check cancellation and hold no chain or scheduler lock.
+- On receive pressure, v1 and v2 retain the partial frame and stop reading its socket. The message loop waits for budget release and retries. Five seconds of continuous refusal ends the connection and frees its receive allocation.
+- On decoder pressure, the connection waits for up to 250 ms before it drops the completed frame and continues reading. A request larger than its budget receives an immediate local error.
+- The `p2p.ingress_dropped_frames` counter distinguishes image transfer refusal from decoder wait expiry.
 - Full-block decoding keeps the raw backing receipt with the bytes and shrinks the separate decoder reservation to attributed metadata. Compact completion splits its existing materialization receipt into full raw capacity and distinct metadata.
 - Raw byte clones and slices retain their receipt after `InboundBlock` or staging is dropped. The separate metadata receipt travels with `InboundBlock` through the inbound queue and binding checks until staging or drop.
 - Parser errors return the reservation by RAII.
@@ -131,7 +134,7 @@ Queue accounting:
 - A decoded charge exceeding its peak reservation returns a local I/O error.
 - This error preserves the original credit until disposal instead of panicking or silently undercounting.
 - This local allocation failure does not punish the peer.
-- `BlockStager` separately enforces `SyncBudget::max_retained_bytes` (512 MiB by default) over wire bytes plus attributed decoded heap.
+- `BlockStager` separately enforces `SyncBudget::max_retained_bytes` over wire bytes plus attributed decoded heap. The node limits this ceiling to the image ingress allowance.
 - An individually oversized body or a non-frontier body without room is dropped for retry.
 - The expected frontier may evict unprotected bodies to fit, using the existing requeue path.
 - The live and historical stagers each own their budget.
@@ -238,6 +241,8 @@ Queue accounting:
 - The download cursor is a scan hint.
 - An unowned frontier behind the hint becomes requestable again, including applied rollback with unchanged headers.
 - Pending and staged bodies keep ownership.
+- A pending frontier with a staged successor can start stall detection at half the staged count limit or half the retained byte limit.
+- The body owner timeout scales with active downloaders up to the greater of 20 minutes and one target block interval.
 - Past handshake credit (P2P-03), only a subsequent accepted active-branch announcement grants body capability.
 - Losing the last credited peer MUST NOT require restart or an unsolicited announcement from a survivor.
 - Header request plus timeout pace discovery.

@@ -2235,6 +2235,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     }
     let budget = lease.budget_handle();
     let mut parked_since: Option<Instant> = None;
+    let mut receive_pressure_since = None;
     let mut compact_reconstruction = crate::compact_blocks::Reconstruction::new();
     let mut address_budget = 32_u64;
     let mut last_address_refill = crate::addrman::now();
@@ -2399,6 +2400,26 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 );
                 return Ok(());
             }
+            if let Err(crate::wire::PeerError::Io(error)) = &read_result
+                && crate::inbound::block_memory::IngressRefusal::ReceivePressure.is_cause_of(error)
+            {
+                if receive_pressure_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    >= Duration::from_secs(5)
+                {
+                    return Err(std::io::Error::from(
+                        crate::inbound::block_memory::IngressRefusal::ReceiveStalled,
+                    )
+                    .into());
+                }
+                shared
+                    .block_memory
+                    .ledger()
+                    .wait_released(Duration::from_millis(100));
+                continue;
+            }
+            receive_pressure_since = None;
             match read_result {
                 Ok(None) => continue,
                 Ok(Some(received)) => {

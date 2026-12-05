@@ -438,17 +438,10 @@ impl<S: Read> Peer<S> {
             );
         }
         let mut credit = None;
-        let Some((message, raw)) = self.read_message_admitted(
+        let result = self.read_message_admitted(
             |_, _| Ok(()),
             |command, payload| {
                 if crate::inbound::block_memory::expands_on_decode(command) {
-                    if cancelled() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "decode cancelled",
-                        )
-                        .into());
-                    }
                     let bound =
                         bitcoin_rs_consensus::primitives::layout::decode_reservation(payload.len());
                     let distinct = if command == "block" {
@@ -456,13 +449,21 @@ impl<S: Read> Peer<S> {
                     } else {
                         bound
                     };
-                    credit = Some(memory.try_reserve_decode(distinct)?);
+                    credit = Some(memory.reserve_peer_decode(distinct, &cancelled)?);
                 }
                 Ok(())
             },
-        )?
-        else {
-            return Ok(None);
+        );
+        let (message, raw) = match result {
+            Ok(Some(received)) => received,
+            Ok(None) => return Ok(None),
+            Err(PeerError::Io(error))
+                if crate::inbound::block_memory::IngressRefusal::DecodePressure
+                    .is_cause_of(&error) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
         match (&message, credit.as_mut()) {
             (Message::Block(payload), Some(credit)) => {
