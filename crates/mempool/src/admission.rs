@@ -75,8 +75,13 @@ pub struct OrphanRetry {
     pub result: Result<SubmitOutcome, SubmitError>,
 }
 
-pub(crate) fn can_hold_orphan(pool: &crate::Mempool, tx: &Tx, policy: &StandardnessPolicy) -> bool {
-    !has_unspendable_input(pool, tx) && is_standard_tx(tx, policy).is_ok()
+pub(crate) fn can_hold_orphan(
+    tx: &Tx,
+    unspendable_input: bool,
+    policy: &StandardnessPolicy,
+    next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags,
+) -> bool {
+    !unspendable_input && is_standard_tx(tx, policy, next_block_script_flags).is_ok()
 }
 
 pub(crate) fn has_unspendable_input(pool: &crate::Mempool, tx: &Tx) -> bool {
@@ -530,7 +535,7 @@ impl MempoolGateway {
             let Some(generation) = fence.current(self) else {
                 continue;
             };
-            let (sequence, mempool_prevouts, holdable) = {
+            let (sequence, mempool_prevouts, unspendable_input, standardness) = {
                 let pool = self.pool.read();
                 let sequence = pool.sequence_number();
                 if self
@@ -554,7 +559,8 @@ impl MempoolGateway {
                 (
                     sequence,
                     prevouts,
-                    peer && can_hold_orphan(&pool, &tx, &pool.policy_snapshot().standardness),
+                    peer && has_unspendable_input(&pool, &tx),
+                    pool.policy_snapshot().standardness,
                 )
             };
             let snapshot = if mempool_prevouts.is_some() {
@@ -601,7 +607,15 @@ impl MempoolGateway {
                 Err(AdmitError::GenerationChanged | AdmitError::MempoolChanged) => {
                     tx = request.tx;
                 }
-                Err(AdmitError::Policy(AcceptanceRejectReason::MissingInputs)) if holdable => {
+                Err(AdmitError::Policy(AcceptanceRejectReason::MissingInputs))
+                    if peer
+                        && can_hold_orphan(
+                            &request.tx,
+                            unspendable_input,
+                            &standardness,
+                            request.next_block_script_flags,
+                        ) =>
+                {
                     return Ok(SubmitOutcome::Held { missing_parents });
                 }
                 Err(AdmitError::Policy(reason)) => return Err(SubmitError::Policy(reason)),
@@ -1012,6 +1026,142 @@ mod tests {
             },
         )]);
         (coin, chain)
+    }
+
+    // POL-07
+    #[test]
+    fn a_peer_orphan_that_creates_a_p2mr_output_is_held_only_under_the_p2mr_rule() {
+        use bitcoin_rs_consensus::script::VerifyFlags;
+        struct NextBlock(VerifyFlags);
+        impl AdmissionChain for NextBlock {
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot {
+                    prevouts: Vec::new(),
+                    height: 1,
+                    locktime_cutoff: 0,
+                    prevout_meta: HashMap::new(),
+                    csv_active: false,
+                    next_block_script_flags: self.0,
+                    confirmed: false,
+                })
+            }
+        }
+        let (parent, child) = parent_and_child();
+        let mut child = (*child).clone();
+        let mut p2mr = vec![0x52, 0x20];
+        p2mr.extend_from_slice(&[7; 32]);
+        child.outputs[0].script_pubkey = Script::from_bytes(p2mr);
+        let child = Arc::new(child);
+        assert_eq!(
+            gateway().submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &NextBlock(VerifyFlags::MANDATORY),
+            ),
+            Err(SubmitError::Policy(AcceptanceRejectReason::NonStandard(
+                crate::standardness::StandardnessError::NonStandardOutput
+            )))
+        );
+        assert_eq!(
+            gateway().submit_transaction(
+                child,
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &NextBlock(
+                    VerifyFlags::MANDATORY
+                        .union(VerifyFlags::P2MR)
+                        .union(VerifyFlags::P2MR_PQSIG)
+                ),
+            ),
+            Ok(SubmitOutcome::Held {
+                missing_parents: vec![parent.txid()]
+            })
+        );
+    }
+
+    // POL-07
+    #[test]
+    fn a_p2mr_spend_of_an_unknown_leaf_version_is_refused_by_the_standard_script_pass() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+        use bitcoin_rs_consensus::script::VerifyFlags;
+        const RULES: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+        const UNKNOWN_LEAF_VERSION: u8 = 0xc2;
+        struct P2mrCoin(OutPoint, TxOut);
+        impl AdmissionChain for P2mrCoin {
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot {
+                    prevouts: vec![(self.0, self.1.clone())],
+                    height: 1,
+                    locktime_cutoff: 0,
+                    prevout_meta: HashMap::new(),
+                    csv_active: false,
+                    next_block_script_flags: RULES,
+                    confirmed: false,
+                })
+            }
+        }
+        impl bitcoin_rs_consensus::UtxoView for P2mrCoin {
+            fn lookup(&self, outpoint: &OutPoint) -> Option<TxOut> {
+                (*outpoint == self.0).then(|| self.1.clone())
+            }
+        }
+        let Ok(version) = LeafVersion::from_consensus(UNKNOWN_LEAF_VERSION) else {
+            panic!("0xc2 is an even leaf version that is not the annex tag");
+        };
+        let leaf = [0x51];
+        let sibling =
+            TapLeafHash::from_script(bitcoin::Script::from_bytes(&[0x52]), LeafVersion::TapScript);
+        let root = TapNodeHash::from_node_hashes(
+            TapLeafHash::from_script(bitcoin::Script::from_bytes(&leaf), version).into(),
+            sibling.into(),
+        );
+        let mut program = vec![0x52, 0x20];
+        program.extend_from_slice(&root.to_byte_array());
+        let coin = P2mrCoin(
+            OutPoint::new(Txid(Hash256::from_le_bytes(&[9; 32])), 0),
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: Script::from_bytes(program),
+            },
+        );
+        let mut control = vec![UNKNOWN_LEAF_VERSION | 1];
+        control.extend_from_slice(&sibling.to_byte_array());
+        let mut tx = standard_spend(coin.0, 1);
+        tx.inputs[0].script_sig = Script::new();
+        tx.inputs[0].witness = Witness::from(vec![leaf.to_vec(), control]);
+        let mut known_control = vec![0xc1];
+        known_control.extend_from_slice(
+            &TapLeafHash::from_script(bitcoin::Script::from_bytes(&leaf), version).to_byte_array(),
+        );
+        let mut known = standard_spend(coin.0, 2);
+        known.inputs[0].script_sig = Script::new();
+        known.inputs[0].witness = Witness::from(vec![vec![0x52], known_control]);
+        let gateway = gateway();
+
+        assert_eq!(
+            bitcoin_rs_consensus::verify_transaction(
+                &tx,
+                &coin,
+                2,
+                0,
+                RULES,
+                ValidationEngine::Native,
+                None,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            gateway.submit_transaction(Arc::new(tx), AdmissionOrigin::Rpc, None, 1, &coin),
+            Err(SubmitError::Consensus)
+        );
+        assert!(matches!(
+            gateway.submit_transaction(Arc::new(known), AdmissionOrigin::Rpc, None, 1, &coin),
+            Ok(SubmitOutcome::Committed(_))
+        ));
     }
 
     #[test]

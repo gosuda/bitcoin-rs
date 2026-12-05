@@ -182,6 +182,44 @@ The deviation notes in that registry carry the rationale.
 - A tapscript initial stack of 1,000 empty items stays standard.
 - Consensus caps that stack at 1,000, and Core caps only the size of each item.
 - Both checks run before sigop cost, fee floors, and script verification, in Core's order.
+- Standardness reads the next-block script flags from the admission request.
+- It keeps no other copy of the rule profile.
+- The `bip360-p2mr-pqsig` rule profile adds `P2MR` and `P2MR_PQSIG` to these flags.
+- Without `P2MR`, a witness version 2 output and a witness version 2 prevout stay non-standard.
+- With `P2MR`, a new output with witness version 2 and a 32-byte program is standard.
+- With `P2MR`, a direct witness version 2 prevout with a 32-byte program is standard.
+- A P2SH-wrapped witness version 2 prevout is not a P2MR prevout, and this clause adds no rule for it.
+- For a P2MR spend, witness standardness refuses an annex.
+- It refuses a control block with no path node, which is a depth-zero tree.
+- It also refuses a witness with fewer than two items, which BIP360 consensus refuses too.
+- At depth one or more, the standard script pass refuses a P2MR leaf version other than `0xc0`.
+- `DISCOURAGE_UPGRADABLE_TAPROOT_VERSION` in `STANDARD` causes this refusal.
+- Admission reports it as `SubmitError::Consensus`, as for each failure of the standard script pass.
+- Section 4 of the third-party draft `DarkincStudio/bitcoin-pq-softfork` at commit `486de72` lists non-standard P2MR cases.
+- The list has three cases: an annex, a depth-zero tree, and an unknown leaf version.
+- In a P2MR leaf with leaf version `0xc0`, an item below the leaf script that is larger than 80 bytes is a large item.
+- The consensus function `p2mr_pq_signature_opcodes` counts the post-quantum signature opcodes in the leaf script.
+- It returns zero when consensus does not run the leaf with post-quantum signature checks.
+- The number of large items must not be more than this count.
+- Each large item is at most the consensus element limit, `MAX_PQ_SCRIPT_ELEMENT_SIZE` (8,000 bytes).
+- Thus a leaf without post-quantum signature checks keeps the 80-byte item limit.
+- Each post-quantum signature opcode takes one signature from the stack, so a signed leaf needs one large item for each opcode.
+- A public key larger than 80 bytes in the witness also counts as a large item.
+- Thus a standard leaf keeps its ML-DSA-44 and Falcon-512 public keys in the leaf script.
+- The draft applies no item limit to P2MR spends.
+- The 80-byte limit for leaves without post-quantum checks and the large-item count are bitcoin-rs deviations from the draft.
+- The draft lists unused 8,000-byte items in post-quantum leaves as open item R15.
+- The large-item count does not close R15.
+- The count includes opcodes that do not run.
+- No policy limit applies to the size of the leaf script.
+- No other policy limit applies to the P2MR witness size.
+- Consensus caps the stack at 1,000 items, and the standard transaction weight is at most 400,000.
+- The standard script pass uses `STANDARD` together with the next-block script flags.
+- For the default profile, this union is equal to `STANDARD`.
+- The second script pass and its `ScriptExecutionCache` key use the next-block script flags without change, as [the validation contract](validation-default.md#admission-signature-cache) states.
+- The node holds an orphan only if `is_standard_tx` accepts it under the same next-block script flags.
+- A block template that the node builds from the mempool selects only admitted transactions. A raw transaction that an operator gives to `generateblock` does not go through admission.
+- Template validation and block connection compute the block flags from the same chain rule profile.
 
 ## Restart snapshots
 

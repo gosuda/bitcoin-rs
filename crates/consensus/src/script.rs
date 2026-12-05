@@ -12,11 +12,12 @@ mod stack;
 mod taproot;
 
 pub use checker::check_signature_encoding;
-pub use eval::{MAX_SCRIPT_SIZE, is_op_success};
+pub use eval::{MAX_SCRIPT_SIZE, is_op_success, p2mr_pq_signature_opcodes};
 pub use interpreter::{
     Interpreter, PreparedTransaction, PrevoutError, ScriptErrCode, ScriptError, VerifyFlags,
     validate_prevouts, validate_prevouts_view,
 };
+pub use pq::MAX_PQ_SCRIPT_ELEMENT_SIZE;
 pub(crate) use pq::Verifiers;
 pub(crate) use script::minimal_push;
 pub use script::{

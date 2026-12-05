@@ -624,20 +624,35 @@ mod adversarial_mempool {
             outputs: vec![],
         };
         assert_eq!(
-            is_standard_tx(&tiny_tx, &policy),
+            is_standard_tx(
+                &tiny_tx,
+                &policy,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::TransactionTooSmall)
         );
 
         let standard = single_input_tx(2, prev, 1_000);
         assert!(standard.base_size() >= 65);
-        assert!(is_standard_tx(&standard, &policy).is_ok());
+        assert!(
+            is_standard_tx(
+                &standard,
+                &policy,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            )
+            .is_ok()
+        );
 
         let mut heavy = standard;
         let padding = usize::try_from(MAX_STANDARD_TX_WEIGHT).unwrap_or(0);
         heavy.inputs[0].witness = Witness::from_stack(vec![vec![0x00; padding]]);
         assert!(heavy.weight() > MAX_STANDARD_TX_WEIGHT);
         assert_eq!(
-            is_standard_tx(&heavy, &policy),
+            is_standard_tx(
+                &heavy,
+                &policy,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::Weight)
         );
     }
@@ -849,7 +864,11 @@ mod adversarial_mempool {
             ],
         };
         assert_eq!(
-            is_standard_tx(&tx_dust, &policy),
+            is_standard_tx(
+                &tx_dust,
+                &policy,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::DustOutput)
         );
     }
@@ -1614,7 +1633,12 @@ mod policy_contract {
             .collect();
 
         assert_eq!(
-            is_standard_tx(&oversized, &policy()).err(),
+            is_standard_tx(
+                &oversized,
+                &policy(),
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            )
+            .err(),
             Some(StandardnessError::Weight)
         );
     }
@@ -1623,7 +1647,12 @@ mod policy_contract {
     fn nonstandard_output_script_is_not_standard() {
         let weird = tx_multi(&[(outpoint(1, 0), 0xFF_FF_FF_FF)], 5_000, op_true_script());
         assert_eq!(
-            is_standard_tx(&weird, &policy()).err(),
+            is_standard_tx(
+                &weird,
+                &policy(),
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            )
+            .err(),
             Some(StandardnessError::NonStandardOutput)
         );
     }
@@ -1631,10 +1660,22 @@ mod policy_contract {
     #[test]
     fn multiple_dust_outputs_are_not_standard() {
         let mut dust = tx_multi(&[(outpoint(1, 0), 0xFF_FF_FF_FF)], 100, p2wpkh_script());
-        assert!(is_standard_tx(&dust, &policy()).is_ok());
+        assert!(
+            is_standard_tx(
+                &dust,
+                &policy(),
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            )
+            .is_ok()
+        );
         dust.outputs.push(dust.outputs[0].clone());
         assert_eq!(
-            is_standard_tx(&dust, &policy()).err(),
+            is_standard_tx(
+                &dust,
+                &policy(),
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            )
+            .err(),
             Some(StandardnessError::DustOutput)
         );
     }
@@ -3007,7 +3048,11 @@ mod standardness_spend {
         ] {
             let (tx, prevouts) = single_input(program, |_| {});
             assert_eq!(
-                is_standard_spend(&tx, &prevouts),
+                is_standard_spend(
+                    &tx,
+                    &prevouts,
+                    bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+                ),
                 Err(StandardnessError::NonStandardInput),
                 "Core Solver classifies an undefined witness program as WITNESS_UNKNOWN or NONSTANDARD, so ValidateInputsStandardness rejects it"
             );
@@ -3022,7 +3067,11 @@ mod standardness_spend {
             input.script_sig = push_data(&redeem(CORE_MAX_P2SH_SIGOPS));
         });
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core MAX_P2SH_SIGOPS is inclusive at 15 accurate sigops"
         );
@@ -3030,7 +3079,11 @@ mod standardness_spend {
             input.script_sig = push_data(&redeem(CORE_MAX_P2SH_SIGOPS + 1));
         });
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardInput),
             "a redeem script above 15 sigops is bad-txns-nonstandard-inputs in Core"
         );
@@ -3060,13 +3113,21 @@ mod standardness_spend {
         };
         let accepted = spending(156);
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "156 sixteen-key multisig spends reach 2,496 legacy sigops, below Core's 2,500 limit"
         );
         let rejected = spending(157);
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardInput),
             "157 sixteen-key multisig spends reach 2,512 legacy sigops, above Core's BIP54 limit"
         );
@@ -3082,13 +3143,21 @@ mod standardness_spend {
         };
         let accepted = with_script_size(CORE_MAX_P2WSH_SCRIPT_SIZE);
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core MAX_STANDARD_P2WSH_SCRIPT_SIZE is inclusive at 3,600 bytes"
         );
         let rejected = with_script_size(CORE_MAX_P2WSH_SCRIPT_SIZE + 1);
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "a 3,601-byte witness script is bad-witness-nonstandard in Core"
         );
@@ -3104,13 +3173,21 @@ mod standardness_spend {
         };
         let accepted = with_stack_items(CORE_MAX_P2WSH_STACK_ITEMS);
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core MAX_STANDARD_P2WSH_STACK_ITEMS is inclusive at 100 items below the witness script"
         );
         let rejected = with_stack_items(CORE_MAX_P2WSH_STACK_ITEMS + 1);
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "101 witness stack items are bad-witness-nonstandard in Core"
         );
@@ -3125,13 +3202,21 @@ mod standardness_spend {
         };
         let accepted = with_item_size(CORE_MAX_P2WSH_STACK_ITEM_SIZE);
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core MAX_STANDARD_P2WSH_STACK_ITEM_SIZE is inclusive at 80 bytes"
         );
         let rejected = with_item_size(CORE_MAX_P2WSH_STACK_ITEM_SIZE + 1);
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "an 81-byte P2WSH stack item is bad-witness-nonstandard in Core"
         );
@@ -3145,7 +3230,11 @@ mod standardness_spend {
             input.witness.push(vec![opcode::OP_CHECKSIG]);
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "Core IsWitnessStandard reads the P2SH redeem script and applies the P2WSH limits to it"
         );
@@ -3169,13 +3258,21 @@ mod standardness_spend {
         };
         let accepted = with_item_size(CORE_MAX_TAPSCRIPT_STACK_ITEM_SIZE);
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE is inclusive at 80 bytes"
         );
         let rejected = with_item_size(CORE_MAX_TAPSCRIPT_STACK_ITEM_SIZE + 1);
         assert_eq!(
-            is_standard_spend(&rejected.0, &rejected.1),
+            is_standard_spend(
+                &rejected.0,
+                &rejected.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "an 81-byte tapscript stack item is bad-witness-nonstandard in Core"
         );
@@ -3187,7 +3284,11 @@ mod standardness_spend {
             ];
         });
         assert_eq!(
-            is_standard_spend(&non_tapscript_leaf.0, &non_tapscript_leaf.1),
+            is_standard_spend(
+                &non_tapscript_leaf.0,
+                &non_tapscript_leaf.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core applies the tapscript item-size limit only to leaf version 0xc0"
         );
@@ -3201,7 +3302,11 @@ mod standardness_spend {
             input.witness.push(vec![0xc0; 33]);
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "Core caps the tapscript initial stack at 1,000 consensus items and sets no standard item count"
         );
@@ -3213,7 +3318,11 @@ mod standardness_spend {
             input.witness = vec![vec![0x07; 64], vec![0x50, 0x00]];
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "Core rejects any non-empty witness item beginning with the 0x50 annex tag"
         );
@@ -3221,7 +3330,11 @@ mod standardness_spend {
             input.witness = vec![vec![0x07; 64]];
         });
         assert_eq!(
-            is_standard_spend(&key_path.0, &key_path.1),
+            is_standard_spend(
+                &key_path.0,
+                &key_path.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "a one-item taproot key-path witness has no annex and no stack script"
         );
@@ -3233,7 +3346,11 @@ mod standardness_spend {
             input.witness = vec![vec![0x07; 64], vec![opcode::OP_CHECKSIG], Vec::new()];
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "Core rejects a taproot path spend whose control block is empty"
         );
@@ -3241,7 +3358,11 @@ mod standardness_spend {
             input.witness = vec![vec![0x07; 64], vec![opcode::OP_CHECKSIG], vec![0xc0]];
         });
         assert_eq!(
-            is_standard_spend(&accepted.0, &accepted.1),
+            is_standard_spend(
+                &accepted.0,
+                &accepted.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "a non-empty tapscript control block passes when every stack item is within the size limit"
         );
@@ -3253,13 +3374,21 @@ mod standardness_spend {
             input.witness = vec![vec![0x01]];
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "Core IsWitnessStandard rejects any witness on a pay-to-anchor output"
         );
         let bare = single_input(p2a_script(), |_| {});
         assert_eq!(
-            is_standard_spend(&bare.0, &bare.1),
+            is_standard_spend(
+                &bare.0,
+                &bare.1,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "a P2A output is a known Solver type, so spending it without a witness is standard"
         );
@@ -3271,7 +3400,11 @@ mod standardness_spend {
             input.witness = vec![vec![0x01]];
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardWitness),
             "Core requires a witness program, direct or P2SH wrapped, for any non-empty witness"
         );
@@ -3281,7 +3414,11 @@ mod standardness_spend {
     fn missing_prevout_fails_closed() {
         let (tx, _) = single_input(p2pkh_script(), |_| {});
         assert_eq!(
-            is_standard_spend(&tx, &[]),
+            is_standard_spend(
+                &tx,
+                &[],
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardInput),
             "Core Solver classifies an unresolved coin's empty scriptPubKey as NONSTANDARD"
         );
@@ -3304,7 +3441,11 @@ mod standardness_spend {
             },
         ]);
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Err(StandardnessError::NonStandardInput),
             "Core runs ValidateInputsStandardness before IsWitnessStandard, so the input reason wins"
         );
@@ -3322,7 +3463,11 @@ mod standardness_spend {
             input.script_sig = push_data(&[opcode::OP_PUSHNUM_1]);
         });
         assert_eq!(
-            is_standard_spend(&tx, &prevouts),
+            is_standard_spend(
+                &tx,
+                &prevouts,
+                bitcoin_rs_consensus::script::VerifyFlags::STANDARD
+            ),
             Ok(()),
             "a P2SH outpoint with a one-byte OP_TRUE redeem script carries no sigops and is a known Solver type"
         );

@@ -9,9 +9,9 @@ use bitcoin_rs_consensus::primitives::{OutPoint, Tx, TxOut, Txid, Witness, Wtxid
 use bitcoin_rs_consensus::primitives::{Amount, LockTime, Script, Sequence};
 use bitcoin_rs_consensus::script::sigops::count_accurate;
 use bitcoin_rs_consensus::script::{
-    Instruction, instructions, is_op_return, is_p2a, is_p2pk, is_p2pkh, is_p2sh, is_p2tr,
-    is_p2wpkh, is_p2wsh, is_push_only, minimal_non_dust, multisig_key_count, opcode,
-    witness_program,
+    Instruction, MAX_PQ_SCRIPT_ELEMENT_SIZE, VerifyFlags, instructions, is_op_return, is_p2a,
+    is_p2pk, is_p2pkh, is_p2sh, is_p2tr, is_p2wpkh, is_p2wsh, is_push_only, minimal_non_dust,
+    multisig_key_count, opcode, p2mr_pq_signature_opcodes, witness_program,
 };
 use thiserror::Error;
 
@@ -38,6 +38,10 @@ const WITNESS_V0_KEYHASH_SIZE: usize = 20;
 const WITNESS_V0_SCRIPTHASH_SIZE: usize = 32;
 
 const WITNESS_V1_TAPROOT_SIZE: usize = 32;
+
+const WITNESS_V2_P2MR_SIZE: usize = 32;
+
+const P2MR_DEPTH_ZERO_CONTROL_SIZE: usize = 1;
 
 const ANNEX_TAG: u8 = 0x50;
 
@@ -94,22 +98,30 @@ pub enum StandardnessError {
     NonStandardWitness,
 }
 
-pub fn is_standard_tx(tx: &Tx, policy: &StandardnessPolicy) -> Result<(), StandardnessError> {
+pub fn is_standard_tx(
+    tx: &Tx,
+    policy: &StandardnessPolicy,
+    next_block_script_flags: VerifyFlags,
+) -> Result<(), StandardnessError> {
     check_version(tx)?;
     check_weight(tx)?;
     check_script_sigs(tx)?;
-    check_outputs(tx, policy)?;
+    check_outputs(tx, policy, next_block_script_flags)?;
     check_min_size(tx)?;
     Ok(())
 }
 
-pub fn is_standard_spend(tx: &Tx, prevouts: &[(OutPoint, TxOut)]) -> Result<(), StandardnessError> {
+pub fn is_standard_spend(
+    tx: &Tx,
+    prevouts: &[(OutPoint, TxOut)],
+    next_block_script_flags: VerifyFlags,
+) -> Result<(), StandardnessError> {
     if tx.is_coinbase() {
         return Ok(());
     }
     let prevouts = prevout_lookup(prevouts);
-    check_inputs_standardness(tx, &prevouts)?;
-    check_witness_standardness(tx, &prevouts)
+    check_inputs_standardness(tx, &prevouts, next_block_script_flags)?;
+    check_witness_standardness(tx, &prevouts, next_block_script_flags)
 }
 
 pub const MAX_PACKAGE_COUNT: usize = 25;
@@ -250,6 +262,7 @@ pub(crate) fn bip68_final(pool: &Mempool, tx: &Tx, finality: &Bip68Admission<'_>
 pub(crate) fn evaluate_one(
     pool: &Mempool,
     policy: &StandardnessPolicy,
+    next_block_script_flags: VerifyFlags,
     tx: &Tx,
     prevouts: &[(OutPoint, TxOut)],
     context: PackageTxContext,
@@ -285,7 +298,7 @@ pub(crate) fn evaluate_one(
         ))
     } else if tx.is_coinbase() {
         Some(AcceptanceRejectReason::Coinbase)
-    } else if let Err(err) = is_standard_tx(tx, policy) {
+    } else if let Err(err) = is_standard_tx(tx, policy, next_block_script_flags) {
         Some(AcceptanceRejectReason::NonStandard(err))
     } else if context.missing_inputs {
         Some(AcceptanceRejectReason::MissingInputs)
@@ -296,7 +309,7 @@ pub(crate) fn evaluate_one(
             StandardnessError::DustOutput,
         ))
     } else if prevouts.len() == tx.inputs.len()
-        && let Err(err) = is_standard_spend(tx, prevouts)
+        && let Err(err) = is_standard_spend(tx, prevouts, next_block_script_flags)
     {
         Some(AcceptanceRejectReason::NonStandard(err))
     } else if context.sigop_cost > MAX_STANDARD_TX_SIGOPS_COST {
@@ -382,7 +395,11 @@ fn check_script_sigs(tx: &Tx) -> Result<(), StandardnessError> {
     Ok(())
 }
 
-fn check_outputs(tx: &Tx, policy: &StandardnessPolicy) -> Result<(), StandardnessError> {
+fn check_outputs(
+    tx: &Tx,
+    policy: &StandardnessPolicy,
+    next_block_script_flags: VerifyFlags,
+) -> Result<(), StandardnessError> {
     let mut datacarrier_bytes = 0_usize;
     let mut dust_outputs = 0_usize;
     for output in &tx.outputs {
@@ -407,7 +424,7 @@ fn check_outputs(tx: &Tx, policy: &StandardnessPolicy) -> Result<(), Standardnes
             }
             continue;
         }
-        if !is_standard_output_script(script) {
+        if !is_standard_output_script(script, next_block_script_flags) {
             return Err(StandardnessError::NonStandardOutput);
         }
         dust_outputs += usize::from(is_dust(output, policy.dust_relay_fee));
@@ -418,8 +435,9 @@ fn check_outputs(tx: &Tx, policy: &StandardnessPolicy) -> Result<(), Standardnes
     Ok(())
 }
 
-fn is_standard_output_script(script: &[u8]) -> bool {
-    is_p2pkh(script)
+fn is_standard_output_script(script: &[u8], next_block_script_flags: VerifyFlags) -> bool {
+    (next_block_script_flags.contains(VerifyFlags::P2MR) && is_p2mr(script))
+        || is_p2pkh(script)
         || is_p2sh(script)
         || is_p2pk(script)
         || is_p2wpkh(script)
@@ -427,6 +445,10 @@ fn is_standard_output_script(script: &[u8]) -> bool {
         || is_p2tr(script)
         || is_p2a(script)
         || is_standard_multisig(script)
+}
+
+fn is_p2mr(script: &[u8]) -> bool {
+    matches!(witness_program(script), Some((2, program)) if program.len() == WITNESS_V2_P2MR_SIZE)
 }
 
 fn is_standard_multisig(script: &[u8]) -> bool {
@@ -443,6 +465,7 @@ fn prevout_lookup(prevouts: &[(OutPoint, TxOut)]) -> HashMap<OutPoint, &TxOut> {
 fn check_inputs_standardness(
     tx: &Tx,
     prevouts: &HashMap<OutPoint, &TxOut>,
+    next_block_script_flags: VerifyFlags,
 ) -> Result<(), StandardnessError> {
     if legacy_sigops(tx, prevouts) > MAX_TX_LEGACY_SIGOPS {
         return Err(StandardnessError::NonStandardInput);
@@ -459,7 +482,7 @@ fn check_inputs_standardness(
             if stack_top_sigops(redeem_script) > MAX_P2SH_SIGOPS {
                 return Err(StandardnessError::NonStandardInput);
             }
-        } else if !is_standard_prevout_script(script) {
+        } else if !is_standard_prevout_script(script, next_block_script_flags) {
             return Err(StandardnessError::NonStandardInput);
         }
     }
@@ -486,7 +509,7 @@ fn legacy_sigops(tx: &Tx, prevouts: &HashMap<OutPoint, &TxOut>) -> u32 {
     sigops
 }
 
-fn is_standard_prevout_script(script: &[u8]) -> bool {
+fn is_standard_prevout_script(script: &[u8], next_block_script_flags: VerifyFlags) -> bool {
     if is_p2pkh(script) || is_p2sh(script) || is_p2pk(script) || is_p2a(script) {
         return true;
     }
@@ -504,6 +527,10 @@ fn is_standard_prevout_script(script: &[u8]) -> bool {
             )
         }
         Some((1, program)) => program.len() == WITNESS_V1_TAPROOT_SIZE,
+        Some((2, program)) => {
+            next_block_script_flags.contains(VerifyFlags::P2MR)
+                && program.len() == WITNESS_V2_P2MR_SIZE
+        }
         Some(_) | None => false,
     }
 }
@@ -541,6 +568,7 @@ fn push_only_stack_top(script: &[u8]) -> Option<StackTop<'_>> {
 fn check_witness_standardness(
     tx: &Tx,
     prevouts: &HashMap<OutPoint, &TxOut>,
+    next_block_script_flags: VerifyFlags,
 ) -> Result<(), StandardnessError> {
     for input in &tx.inputs {
         let witness = &input.witness;
@@ -577,6 +605,13 @@ fn check_witness_standardness(
         }
         if version == 1 && program.len() == WITNESS_V1_TAPROOT_SIZE && !wrapped {
             check_taproot_witness(witness)?;
+        }
+        if version == 2
+            && program.len() == WITNESS_V2_P2MR_SIZE
+            && !wrapped
+            && next_block_script_flags.contains(VerifyFlags::P2MR)
+        {
+            check_p2mr_witness(witness, next_block_script_flags)?;
         }
     }
     Ok(())
@@ -631,6 +666,37 @@ fn check_taproot_witness(witness: &Witness) -> Result<(), StandardnessError> {
             Ok(())
         }
     }
+}
+
+fn check_p2mr_witness(
+    witness: &Witness,
+    next_block_script_flags: VerifyFlags,
+) -> Result<(), StandardnessError> {
+    let Some(script_index) = witness.len().checked_sub(2) else {
+        return Err(StandardnessError::NonStandardWitness);
+    };
+    let (Some(script), Some(control)) = (witness.get(script_index), witness.last()) else {
+        return Err(StandardnessError::NonStandardWitness);
+    };
+    if control.first() == Some(&ANNEX_TAG) || control.len() == P2MR_DEPTH_ZERO_CONTROL_SIZE {
+        return Err(StandardnessError::NonStandardWitness);
+    }
+    if control
+        .first()
+        .is_some_and(|byte| byte & TAPROOT_LEAF_MASK == TAPROOT_LEAF_TAPSCRIPT)
+    {
+        let signature_opcodes = p2mr_pq_signature_opcodes(script, next_block_script_flags);
+        let mut large_items = 0_usize;
+        for item in witness.iter().take(script_index) {
+            if item.len() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE {
+                large_items += 1;
+                if item.len() > MAX_PQ_SCRIPT_ELEMENT_SIZE || large_items > signature_opcodes {
+                    return Err(StandardnessError::NonStandardWitness);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn is_dust(output: &TxOut, dust_relay_fee: u64) -> bool {
@@ -714,7 +780,7 @@ mod tests {
             (4, Err(StandardnessError::Version)),
         ] {
             assert_eq!(
-                is_standard_tx(&standard_tx(version), &policy()),
+                is_standard_tx(&standard_tx(version), &policy(), VerifyFlags::STANDARD),
                 expected,
                 "version {version}"
             );
@@ -731,7 +797,10 @@ mod tests {
                 value: Amount::from_sat(50_000),
                 script_pubkey: p2pkh(&[9_u8; 20]).into(),
             });
-            assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+            assert_eq!(
+                is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+                Ok(())
+            );
         }
     }
 
@@ -741,7 +810,7 @@ mod tests {
         tx.outputs[0].value = Amount::ZERO;
         tx.outputs[0].script_pubkey = vec![opcode::OP_RETURN, opcode::OP_DUP].into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::NonStandardOutput)
         );
     }
@@ -759,7 +828,7 @@ mod tests {
         let mut tx = standard_tx(1);
         tx.outputs[0].script_pubkey = script.into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::NonStandardOutput)
         );
     }
@@ -773,7 +842,10 @@ mod tests {
 
         let mut tx = standard_tx(1);
         tx.outputs[0].script_pubkey = script.into();
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
     }
 
     #[test]
@@ -787,7 +859,10 @@ mod tests {
 
         let mut tx = standard_tx(1);
         tx.outputs[0].script_pubkey = script.into();
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
     }
 
     #[test]
@@ -802,7 +877,7 @@ mod tests {
         let mut tx = standard_tx(1);
         tx.outputs[0].script_pubkey = script.into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::NonStandardOutput)
         );
     }
@@ -814,7 +889,10 @@ mod tests {
             value: Amount::from_sat(240),
             script_pubkey: vec![0x51, 0x02, 0x4e, 0x73].into(),
         });
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
     }
 
     #[test]
@@ -827,7 +905,7 @@ mod tests {
             "the fixture must be undersized or this test proves nothing"
         );
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::TransactionTooSmall)
         );
     }
@@ -837,7 +915,7 @@ mod tests {
         let mut tx = standard_tx(1);
         tx.inputs[0].script_sig = vec![opcode::OP_DUP].into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::ScriptSigNotPushOnly)
         );
     }
@@ -848,7 +926,7 @@ mod tests {
         let big = vec![0_u8; super::MAX_STANDARD_SCRIPTSIG_SIZE];
         tx.inputs[0].script_sig = push_data(&big).into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::ScriptSigTooLarge)
         );
     }
@@ -882,13 +960,16 @@ mod tests {
             ..policy()
         };
 
-        assert_eq!(is_standard_tx(&tx, &aggregate), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &aggregate, VerifyFlags::STANDARD),
+            Ok(())
+        );
         let over = StandardnessPolicy {
             max_datacarrier_bytes: Some(limit - 1),
             ..aggregate
         };
         assert_eq!(
-            is_standard_tx(&tx, &over),
+            is_standard_tx(&tx, &over, VerifyFlags::STANDARD),
             Err(StandardnessError::DataCarrierBytesExceeded)
         );
         let disabled = StandardnessPolicy {
@@ -896,7 +977,7 @@ mod tests {
             ..aggregate
         };
         assert_eq!(
-            is_standard_tx(&tx, &disabled),
+            is_standard_tx(&tx, &disabled, VerifyFlags::STANDARD),
             Err(StandardnessError::DataCarrierDisabled)
         );
     }
@@ -907,12 +988,18 @@ mod tests {
         let threshold = minimal_non_dust(&tx.outputs[0].script_pubkey, DUST_RELAY_FEE_SAT_PER_KVB);
         tx.outputs[0].value = Amount::from_sat(threshold - 1);
 
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
         let lower_fee = StandardnessPolicy {
             dust_relay_fee: BROADCAST_MIN_FEE_SAT_PER_KVB,
             ..policy()
         };
-        assert_eq!(is_standard_tx(&tx, &lower_fee), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &lower_fee, VerifyFlags::STANDARD),
+            Ok(())
+        );
         assert!(tx_has_dust_outputs(&tx, DUST_RELAY_FEE_SAT_PER_KVB));
         assert!(!tx_has_dust_outputs(&tx, BROADCAST_MIN_FEE_SAT_PER_KVB));
     }
@@ -925,17 +1012,23 @@ mod tests {
             value: Amount::from_sat(0),
             script_pubkey: script.into(),
         });
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
     }
 
     #[test]
     fn only_one_ephemeral_dust_output_is_standard() {
         let mut tx = standard_tx(1);
         tx.outputs[0].value = Amount::from_sat(1);
-        assert_eq!(is_standard_tx(&tx, &policy()), Ok(()));
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
         tx.outputs.push(tx.outputs[0].clone());
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::DustOutput)
         );
     }
@@ -945,7 +1038,7 @@ mod tests {
         let mut tx = standard_tx(1);
         tx.outputs[0].script_pubkey = vec![0x74].into();
         assert_eq!(
-            is_standard_tx(&tx, &policy()),
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
             Err(StandardnessError::NonStandardOutput)
         );
     }
@@ -977,6 +1070,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &prevouts,
             context,
@@ -1066,6 +1160,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &[],
             context,
@@ -1096,6 +1191,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &[],
             context,
@@ -1133,6 +1229,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &[],
             context,
@@ -1152,6 +1249,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &[],
             resolved,
@@ -1183,6 +1281,7 @@ mod tests {
         let fact = evaluate_one(
             &pool,
             &policy(),
+            VerifyFlags::STANDARD,
             &tx,
             &[],
             context,
@@ -1196,5 +1295,132 @@ mod tests {
             "Core PreChecks refuses a loose coinbase with reason coinbase"
         );
         assert_eq!(AcceptanceRejectReason::Coinbase.to_string(), "coinbase");
+    }
+
+    const P2MR_RULES: VerifyFlags = VerifyFlags::MANDATORY
+        .union(VerifyFlags::P2MR)
+        .union(VerifyFlags::P2MR_PQSIG);
+
+    fn witness_v2_script(program: &[u8]) -> Vec<u8> {
+        let mut script = vec![0x52, u8::try_from(program.len()).unwrap_or(0)];
+        script.extend_from_slice(program);
+        script
+    }
+
+    fn p2mr_spend(witness: Vec<Vec<u8>>) -> (Tx, Vec<(OutPoint, TxOut)>) {
+        let outpoint = OutPoint::new(
+            bitcoin_rs_consensus::primitives::Txid(
+                bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3; 32]),
+            ),
+            0,
+        );
+        let mut tx = standard_tx(2);
+        tx.inputs[0].previous_output = outpoint;
+        tx.inputs[0].witness = Witness::from(witness);
+        let prevout = TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: witness_v2_script(&[7; 32]).into(),
+        };
+        (tx, vec![(outpoint, prevout)])
+    }
+
+    // POL-07
+    #[test]
+    fn p2mr_outputs_are_standard_only_under_the_p2mr_rule() {
+        let mut tx = standard_tx(2);
+        tx.outputs[0].script_pubkey = witness_v2_script(&[7; 32]).into();
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::MANDATORY),
+            Err(StandardnessError::NonStandardOutput)
+        );
+        assert_eq!(is_standard_tx(&tx, &policy(), P2MR_RULES), Ok(()));
+        tx.outputs[0].script_pubkey = witness_v2_script(&[7; 20]).into();
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), P2MR_RULES),
+            Err(StandardnessError::NonStandardOutput)
+        );
+    }
+
+    // POL-07
+    #[test]
+    fn p2mr_script_path_spends_keep_the_tapscript_item_limit_under_the_p2mr_rule() {
+        let leaf = vec![opcode::OP_PUSHNUM_1];
+        let mut control = vec![0xc1];
+        control.extend_from_slice(&[5; 32]);
+        for (label, witness, rules, expected) in [
+            (
+                "80-byte argument",
+                vec![vec![1; 80], leaf.clone(), control.clone()],
+                P2MR_RULES,
+                Ok(()),
+            ),
+            (
+                "no argument",
+                vec![leaf.clone(), control.clone()],
+                P2MR_RULES,
+                Ok(()),
+            ),
+            (
+                "81-byte argument",
+                vec![vec![1; 81], leaf.clone(), control.clone()],
+                P2MR_RULES,
+                Err(StandardnessError::NonStandardWitness),
+            ),
+            (
+                "annex",
+                vec![leaf.clone(), control.clone(), vec![ANNEX_TAG]],
+                P2MR_RULES,
+                Err(StandardnessError::NonStandardWitness),
+            ),
+            (
+                "depth-zero tree",
+                vec![leaf.clone(), vec![0xc1]],
+                P2MR_RULES,
+                Err(StandardnessError::NonStandardWitness),
+            ),
+            (
+                "control block alone",
+                vec![control.clone()],
+                P2MR_RULES,
+                Err(StandardnessError::NonStandardWitness),
+            ),
+            (
+                "default rules",
+                vec![leaf.clone(), control.clone()],
+                VerifyFlags::MANDATORY,
+                Err(StandardnessError::NonStandardInput),
+            ),
+        ] {
+            let (tx, prevouts) = p2mr_spend(witness);
+            assert_eq!(
+                is_standard_spend(&tx, &prevouts, rules),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    // POL-07
+    #[test]
+    fn a_p2sh_wrapped_witness_v2_spend_gets_no_p2mr_witness_rule() {
+        use bitcoin::hashes::Hash as _;
+        let depth_zero = vec![vec![opcode::OP_PUSHNUM_1], vec![0xc1]];
+        let (direct, direct_prevouts) = p2mr_spend(depth_zero.clone());
+        assert_eq!(
+            is_standard_spend(&direct, &direct_prevouts, P2MR_RULES),
+            Err(StandardnessError::NonStandardWitness)
+        );
+        let redeem_script = witness_v2_script(&[7; 32]);
+        let mut p2sh = vec![opcode::OP_HASH160, 0x14];
+        p2sh.extend_from_slice(
+            &bitcoin::hashes::hash160::Hash::hash(&redeem_script).to_byte_array(),
+        );
+        p2sh.push(opcode::OP_EQUAL);
+        let (mut wrapped, mut prevouts) = p2mr_spend(depth_zero);
+        wrapped.inputs[0].script_sig = push_data(&redeem_script).into();
+        prevouts[0].1.script_pubkey = p2sh.into();
+        for rules in [VerifyFlags::MANDATORY, P2MR_RULES] {
+            assert_eq!(is_standard_spend(&wrapped, &prevouts, rules), Ok(()));
+        }
     }
 }
