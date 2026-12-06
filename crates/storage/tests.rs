@@ -2392,6 +2392,7 @@ mod coins {
     fn committed_delta(key: CoinKey, value: Bytes) -> WindowDelta {
         WindowDelta {
             records: vec![(key, Some(value))],
+            ..WindowDelta::default()
         }
     }
 
@@ -2737,6 +2738,7 @@ mod coins {
                     (key, Some(image(key, 100)?)),
                     (other, Some(image(other, 700)?)),
                 ],
+                ..WindowDelta::default()
             };
             let feed = coins.plan_stats_feed(&initial)?;
             let mut batch = store.new_batch();
@@ -2755,6 +2757,7 @@ mod coins {
                     (key, None),
                     (key, final_image.clone()),
                 ],
+                ..WindowDelta::default()
             };
             let feed = coins.plan_stats_feed(&delta)?;
             let mut batch = store.new_batch();
