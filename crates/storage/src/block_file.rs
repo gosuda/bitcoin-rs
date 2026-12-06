@@ -270,7 +270,7 @@ impl FlatFileBlockStore {
         }
     }
 
-    pub(crate) fn sync(&self) -> Result<(), StorageError> {
+    pub fn sync(&self) -> Result<(), StorageError> {
         let mut writer = self.writer.lock();
         self.recover_failed_append(&mut writer)?;
         writer.file.flush()?;
@@ -336,6 +336,15 @@ impl FlatFileBlockStore {
     ) -> Result<Option<Vec<u8>>, StorageError> {
         self.reader()
             .load_range(position, height, hash, offset, len)
+    }
+
+    /// The end of the last appended record: the next append starts here.
+    #[must_use]
+    pub fn append_cursor(&self) -> crate::durable_head::BodyExtent {
+        crate::durable_head::BodyExtent {
+            file_no: self.current_file_number(),
+            offset: self.append_offset(),
+        }
     }
 
     #[must_use]
