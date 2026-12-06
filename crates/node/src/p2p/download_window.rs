@@ -1600,7 +1600,9 @@ impl DownloadWindow {
                 self.prefix_probe = None;
                 self.retain_peer_assignments(|peer| *peer != owner);
                 self.mark_peer_unresponsive(owner, now);
-                self.preferred_peer = Some(alternate);
+                if self.front_interval_ewma_ms.is_none() {
+                    self.preferred_peer = Some(alternate);
+                }
                 tracing::info!(
                     owner = ?owner.endpoint,
                     winner = ?alternate.endpoint,
@@ -5424,5 +5426,10 @@ mod tests {
         window.mark_received_from(hash(0x01), 80, Some(fast), delivered_at);
         assert!(window.peer_in_staller_cooldown(slow, delivered_at));
         assert!(window.peer_priority_key(fast) < window.peer_priority_key(slow));
+        assert_eq!(
+            window.preferred_peer(),
+            None,
+            "a warm hedge win must not pin request selection to one peer"
+        );
     }
 }
