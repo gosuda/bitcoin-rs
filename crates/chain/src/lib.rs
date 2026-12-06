@@ -1741,18 +1741,16 @@ impl ResolvedUtxoView {
                 }
             }
             let entries = utxo.get_entries(&chunk);
-            let chunk_bytes = chunk
-                .into_iter()
-                .zip(entries)
-                .filter_map(|(outpoint, entry)| entry.map(|entry| (outpoint, entry)))
-                .filter_map(|(outpoint, entry)| {
-                    let entry_bytes = resolved_entry_bytes(&entry);
-                    external
-                        .insert(outpoint, entry)
-                        .is_none()
-                        .then_some(entry_bytes)
-                })
-                .fold(0_u64, u64::saturating_add);
+            let mut chunk_bytes = 0_u64;
+            for (outpoint, entry) in chunk.into_iter().zip(entries) {
+                let Some(entry) = entry else {
+                    continue;
+                };
+                let entry_bytes = resolved_entry_bytes(&entry);
+                if external.insert(outpoint, entry).is_none() {
+                    chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+                }
+            }
             if let Some(handle) = charge.clone() {
                 match hold.as_mut() {
                     Some(held) => {
