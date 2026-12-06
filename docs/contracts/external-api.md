@@ -743,7 +743,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 ### `API-34`: Active-tip waits
 
 - `waitfornewblock`, `waitforblock`, and `waitforblockheight` observe the Chainstate-owned durable applied tip through `chain::ActiveTipWait`.
-- Header-only admission, mempool changes, and historical AssumeUTXO replay do not publish the active tip.
+- Header-only admission and mempool changes do not publish the active tip.
 - No mining capability is required.
 - New-block waits compare hashes including the optional Core `current_tip`.
 - Block waits require the target to equal the current tip.

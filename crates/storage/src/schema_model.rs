@@ -1207,6 +1207,8 @@ mod tests {
             (MarkerClassification::RetiredEpoch4, false),
             (MarkerClassification::RetiredEpoch5, true),
             (MarkerClassification::RetiredEpoch5, false),
+            (MarkerClassification::RetiredEpoch6, true),
+            (MarkerClassification::RetiredEpoch6, false),
             (MarkerClassification::FutureEpoch, true),
             (MarkerClassification::FutureEpoch, false),
         ];
@@ -1302,6 +1304,7 @@ mod tests {
         assert!(MarkerClassification::RetiredEpoch3.is_convertible());
         assert!(MarkerClassification::RetiredEpoch4.is_convertible());
         assert!(MarkerClassification::RetiredEpoch5.is_convertible());
+        assert!(MarkerClassification::RetiredEpoch6.is_convertible());
         assert!(MarkerClassification::CurrentEpoch7.is_convertible());
     }
 
@@ -1455,21 +1458,26 @@ mod tests {
     }
     // RCV-09, RCV-10
     #[test]
-    fn converter_successful_retired_epoch5_migration() {
-        let mut s = State::init(converter_inputs(MarkerClassification::RetiredEpoch5));
-        assert!(safety(&s));
-        s = run_pipeline(s);
-        s = step(&s, Action::FinalSyncSuccess);
-        assert!(safety(&s));
-        assert_eq!(s.outcome, Outcome::Success);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch7));
-        assert_eq!(s.dest_cells, [5, 6, 7, 8]);
-        assert!(s.required_files_durable);
-        assert!(s.scratch_deleted);
-        assert!(s.has_success_receipt());
-        assert!(s.observed_final_sync);
-        assert_eq!(s.source_marker, MarkerClassification::RetiredEpoch5);
-        assert_eq!(s.source_contents, [5, 6, 7, 8]);
+    fn converter_successful_retired_epoch5_and_epoch6_migration() {
+        for marker in [
+            MarkerClassification::RetiredEpoch5,
+            MarkerClassification::RetiredEpoch6,
+        ] {
+            let mut s = State::init(converter_inputs(marker));
+            assert!(safety(&s));
+            s = run_pipeline(s);
+            s = step(&s, Action::FinalSyncSuccess);
+            assert!(safety(&s));
+            assert_eq!(s.outcome, Outcome::Success);
+            assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch7));
+            assert_eq!(s.dest_cells, [5, 6, 7, 8]);
+            assert!(s.required_files_durable);
+            assert!(s.scratch_deleted);
+            assert!(s.has_success_receipt());
+            assert!(s.observed_final_sync);
+            assert_eq!(s.source_marker, marker);
+            assert_eq!(s.source_contents, [5, 6, 7, 8]);
+        }
     }
 
     // RCV-10

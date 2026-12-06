@@ -4,7 +4,7 @@ use bitcoin_rs_consensus::primitives::Hash256;
 use crate::durable_head::{
     BodyExtent, DurableHead, crc32c, parse_payload as parse_canonical_payload,
 };
-pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
+const LEGACY_DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
 
 const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
 
@@ -32,7 +32,7 @@ impl LegacyDurableHead {
 
         let mut frame = [0_u8; DURABLE_HEAD_FRAME_LEN];
         frame[..DURABLE_HEAD_MAGIC.len()].copy_from_slice(&DURABLE_HEAD_MAGIC);
-        frame[DURABLE_HEAD_MAGIC.len()] = DURABLE_HEAD_FORMAT_VERSION;
+        frame[DURABLE_HEAD_MAGIC.len()] = LEGACY_DURABLE_HEAD_FORMAT_VERSION;
         let checksum = crc32c(&payload);
         frame[5..9].copy_from_slice(&checksum.to_le_bytes());
         frame[9..].copy_from_slice(&payload);
@@ -44,7 +44,7 @@ impl LegacyDurableHead {
         let header = DURABLE_HEAD_MAGIC.len() + 1 + 4;
         if bytes.len() != DURABLE_HEAD_FRAME_LEN
             || bytes[..DURABLE_HEAD_MAGIC.len()] != DURABLE_HEAD_MAGIC
-            || bytes[DURABLE_HEAD_MAGIC.len()] != DURABLE_HEAD_FORMAT_VERSION
+            || bytes[DURABLE_HEAD_MAGIC.len()] != LEGACY_DURABLE_HEAD_FORMAT_VERSION
         {
             return None;
         }
@@ -94,5 +94,46 @@ impl From<LegacyDurableHead> for DurableHead {
             body_extent: head.body_extent,
             undo_extent: head.undo_extent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assumeutxo::AssumeUtxoDiskStatus;
+    use bitcoin_rs_consensus::primitives::hex::hex_encode;
+
+    #[test]
+    fn v4_finalized_head_matches_epoch6_wire_image() {
+        let tip = Hash256::from_le_bytes(&[0x42; 32]);
+        let head = LegacyDurableHead {
+            assumeutxo: AssumeUtxoDiskStatus::Finalized {
+                base_height: 110,
+                base_hash: tip,
+                validated_hash_serialized: Hash256::from_le_bytes(&[0xa5; 32]),
+            },
+            commit_id: 7,
+            height: 110,
+            tip,
+            chain_tx_count: 111,
+            body_extent: Some(BodyExtent {
+                file_no: 3,
+                offset: 4096,
+            }),
+            undo_extent: Some((110, tip)),
+        };
+        let golden = concat!(
+            "4252534404bc20afd700000000000000070000006e4242424242424242424242424242424242424242424242",
+            "424242424242424242000000000000006f01000000030000000000001000010000006e424242424242424242",
+            "4242424242424242424242424242424242424242424242020000006e42424242424242424242424242424242",
+            "42424242424242424242424242424242a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+            "a5a5a5a500000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "0000",
+        );
+        assert_eq!(hex_encode(&head.encode()), golden);
+        assert_eq!(LegacyDurableHead::decode(&head.encode()), Some(head));
     }
 }

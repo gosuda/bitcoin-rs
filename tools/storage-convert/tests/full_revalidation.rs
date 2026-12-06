@@ -93,7 +93,7 @@ fn converted_full_revalidation_marker_selects_cold_startup() -> TestResult {
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
 
-    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Cold || state.engine.is_some() {
         return Err(TestError::Assertion(
             "the marked datadir must take the cold full-revalidation startup route".into(),

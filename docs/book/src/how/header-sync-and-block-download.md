@@ -60,7 +60,7 @@ Deployment state comes from `softfork_state` (`crates/chain/src/chain/deployment
 
 Each `SyncBudget` field pairs a count with a byte budget; both must hold. The window tracks per-peer delivery speed (an EWMA of front-of-window intervals, `download_window.rs:141`) and detects stalls: when the window front stops moving, `stall_timeout` (`download_window.rs:906`) grows from `stall_timeout_initial` to `stall_timeout_max`, the stalling peer is put on `staller_cooldown`, and its heights re-request from others. Timeouts scale with peers that could serve the height (`BLOCK_DOWNLOAD_TIMEOUT_BASE = 2` plus one per peer, `policy.rs:16`).
 
-The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, advances historical validation, builds the frontier, and sends `getdata` per `frontier.plan()`.
+The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, builds the frontier, and sends `getdata` per `frontier.plan()`.
 
 ## The frontier
 

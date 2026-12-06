@@ -64,7 +64,7 @@ The deletion rows and the frontier are in one batch, so a crash cannot leave row
 
 The retention reservation also blocks readers: while a prune pass holds its reservation, a history request below the reserved line returns `HistoryUnavailable::Reserved`, so a reader cannot start work on a row the pass is about to delete.
 
-The node refuses two cases before any deletion:
+The node refuses deletion in this case:
 
 - A height at or above the safe line, as described above.
 

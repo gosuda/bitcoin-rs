@@ -628,7 +628,7 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData
         ));
         data.remove_file(CURRENT_SCHEMA_FILE)?;
-        for epoch in [b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"5\n"] {
+        for epoch in [b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n"] {
             let mut stale_schema = data.create(CURRENT_SCHEMA_FILE)?;
             stale_schema.write_all(epoch)?;
             stale_schema.sync_all()?;

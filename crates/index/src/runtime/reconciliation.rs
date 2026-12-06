@@ -548,7 +548,6 @@ impl Worker {
                 self.catch_up_to(target, fence, watermarks, watermark, capabilities, pending)?;
             match leg {
                 ForwardLeg::Settled(action) => {
-                    if !matches!(action, ReconcileAction::CaughtUp) {}
                     return Ok(action);
                 }
                 ForwardLeg::BodyAbsent => after_start = Some(forward_start(watermark)),

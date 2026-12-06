@@ -1670,7 +1670,7 @@ fn assert_root_marker_survives_conversion(source_epoch: u32) -> TestResult<()> {
         vec![FULL_REVALIDATION_MARKER]
     );
     assert!(requires_full_revalidation(&to));
-    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     assert_eq!(state.initial.resume_source, ResumeSource::Cold);
     assert!(state.engine.is_none());
     Ok(())
