@@ -208,9 +208,9 @@ impl BootstrapError {
             Self::BlockMissing { .. } => "block_missing",
             Self::BlockDecode { .. } => "block_decode",
             Self::BlockBinding { source, .. } => match source {
-                ConsensusError::MerkleRoot | ConsensusError::MerkleMutation => {
-                    "block_merkle_mismatch"
-                }
+                ConsensusError::MerkleRoot
+                | ConsensusError::MerkleMutation
+                | ConsensusError::SixtyFourByteMutation => "block_merkle_mismatch",
                 _ => "block_witness_mismatch",
             },
             Self::UndoCoverage { .. } => "undo_coverage",
@@ -233,5 +233,27 @@ impl BootstrapError {
             Self::IndexFromSnapshot { .. } => "index_from_snapshot",
             Self::CorePinMismatch { .. } => "core_pin_mismatch",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_merkle_tree_binding_failure_reports_the_merkle_kind() {
+        for source in [
+            ConsensusError::MerkleRoot,
+            ConsensusError::MerkleMutation,
+            ConsensusError::SixtyFourByteMutation,
+        ] {
+            let error = BootstrapError::BlockBinding { height: 1, source };
+            assert_eq!(error.kind(), "block_merkle_mismatch");
+        }
+        let witness = BootstrapError::BlockBinding {
+            height: 1,
+            source: ConsensusError::WitnessCommitment,
+        };
+        assert_eq!(witness.kind(), "block_witness_mismatch");
     }
 }

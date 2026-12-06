@@ -322,11 +322,31 @@ pub(crate) fn assemble_file(
         .open(target)
         .map_err(BootstrapError::io(target))?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
-    io::copy(&mut reader, &mut writer).map_err(|error| chunk_error(dir, error))?;
+    copy_chunks(&mut reader, dir, &mut writer, target)?;
     let file = writer
         .into_inner()
         .map_err(|error| BootstrapError::io(target)(error.into_error()))?;
     file.sync_all().map_err(BootstrapError::io(target))
+}
+
+fn copy_chunks(
+    reader: &mut impl Read,
+    dir: &Path,
+    writer: &mut impl Write,
+    target: &Path,
+) -> Result<(), BootstrapError> {
+    let mut buf = vec![0_u8; 1 << 16];
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(chunk_error(dir, error)),
+        };
+        writer
+            .write_all(&buf[..read])
+            .map_err(BootstrapError::io(target))?;
+    }
 }
 
 pub(crate) fn drain(reader: &mut ChunkReader, dir: &Path) -> Result<(), BootstrapError> {
@@ -394,6 +414,32 @@ mod tests {
             precheck(dir.path(), &artifact, C),
             Err(BootstrapError::ChunkMissing { index: 1, .. })
         ));
+        Ok(())
+    }
+
+    struct FullDisk;
+
+    impl Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_failure_names_the_target_not_the_chunk_directory() -> Result<(), BootstrapError> {
+        let dir = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
+        let artifact = written(dir.path(), b"bytes")?;
+        let target = dir.path().join("assembled.dat");
+        let mut reader = ChunkReader::open(dir.path(), &artifact)?;
+        let result = copy_chunks(&mut reader, dir.path(), &mut FullDisk, &target);
+        assert!(
+            matches!(&result, Err(BootstrapError::Io { path, .. }) if *path == target),
+            "{result:?}"
+        );
         Ok(())
     }
 }

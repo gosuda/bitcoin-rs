@@ -127,6 +127,11 @@ impl<'a, R: Read> UndoArchiveReader<'a, R> {
             }
         })?;
         let height = u32::from_be_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
+        if height < self.next_height {
+            return Err(BootstrapError::UndoArchive(
+                "a record repeats or precedes an earlier height",
+            ));
+        }
         if height != self.next_height {
             return Err(BootstrapError::UndoCoverage {
                 height: self.next_height,
@@ -215,15 +220,48 @@ mod tests {
     #[test]
     fn undo_archive_refuses_order_gaps_headers_and_trailing_bytes() {
         let swapped = archive(&[(2, [2; 32], b"two"), (1, [1; 32], b"one")], &[]);
-        assert!(read_all(&swapped).is_err());
+        assert!(matches!(
+            read_all(&swapped),
+            Err(BootstrapError::UndoCoverage { height: 1 })
+        ));
         let gap = archive(&[(1, [1; 32], b"one")], &[]);
-        assert!(read_all(&gap).is_err());
+        assert!(matches!(
+            read_all(&gap),
+            Err(BootstrapError::UndoCoverage { height: 2 })
+        ));
+        let repeated = archive(&[(1, [1; 32], b"one"), (1, [1; 32], b"one")], &[]);
+        assert!(matches!(
+            read_all(&repeated),
+            Err(BootstrapError::UndoArchive(_))
+        ));
         let trailing = archive(&[(1, [1; 32], b"one"), (2, [2; 32], b"two")], &[0]);
-        assert!(read_all(&trailing).is_err());
+        assert!(matches!(
+            read_all(&trailing),
+            Err(BootstrapError::UndoArchive(_))
+        ));
         let wrong_tip = archive(&[(1, [1; 32], b"one"), (2, [3; 32], b"two")], &[]);
-        assert!(read_all(&wrong_tip).is_err());
+        assert!(matches!(
+            read_all(&wrong_tip),
+            Err(BootstrapError::UndoArchive(_))
+        ));
         let mut bad_header = archive(&[(1, [1; 32], b"one"), (2, [2; 32], b"two")], &[]);
         bad_header[12] = 5;
-        assert!(read_all(&bad_header).is_err());
+        assert!(matches!(
+            read_all(&bad_header),
+            Err(BootstrapError::UndoArchive(_))
+        ));
+    }
+
+    // RCV-17
+    #[test]
+    fn undo_archive_refuses_a_record_length_above_its_bound_before_reading_the_body() {
+        let mut oversized = archive(&[], &[]);
+        oversized.extend_from_slice(&1_u32.to_be_bytes());
+        oversized.extend_from_slice(&[1; 32]);
+        oversized.extend_from_slice(&(MAX_RECORD_BYTES + 1).to_le_bytes());
+        assert!(matches!(
+            read_all(&oversized),
+            Err(BootstrapError::UndoArchive(_))
+        ));
     }
 }
