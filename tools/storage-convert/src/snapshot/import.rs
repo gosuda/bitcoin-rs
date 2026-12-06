@@ -307,7 +307,6 @@ fn assemble(
             &manifest.utxo.hash_serialized_3,
         )?),
         chain_tx_count: manifest.anchor.chain_tx_count,
-        index_commitments: [None; 4],
     };
     ingest_utxo(request, artifact(UTXO)?, &anchor, &coins, manifest)?;
     phases.record("utxo", clock);
