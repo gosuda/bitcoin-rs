@@ -614,7 +614,7 @@ impl BlockSync {
                         DeliveryCredit::Duplicate => {
                             scheduler
                                 .window
-                                .credit_duplicate_delivery(*hash, source_peer);
+                                .credit_duplicate_delivery(*hash, source_peer, now);
                         }
                         DeliveryCredit::Delivery(answered) => {
                             scheduler.window.credit_delivery_from(
