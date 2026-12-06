@@ -84,24 +84,6 @@ pub enum ApplyError {
     #[error("coinstats rewind: {0}")]
     CoinStatsRewind(#[source] bitcoin_rs_storage::utxo::stats::CoinStatsRewindError),
     #[error(
-        "cannot disconnect block at height {height} at or below assumeutxo base height {base_height}"
-    )]
-    DisconnectBelowSnapshotBase { height: u32, base_height: u32 },
-    #[error(
-        "cannot prune while historical validation is required through assumeutxo base height {base_height}"
-    )]
-    PruneDuringHistoricalValidation { base_height: u32 },
-    #[error(
-        "historical chainstate cannot connect block at height {height} past target height {base_height}"
-    )]
-    ConnectPastHistoricalTarget { height: u32, base_height: u32 },
-    #[error("historical target at height {base_height} is {found}, expected {expected}")]
-    HistoricalTargetHashMismatch {
-        base_height: u32,
-        expected: bitcoin_rs_consensus::primitives::Hash256,
-        found: bitcoin_rs_consensus::primitives::Hash256,
-    },
-    #[error(
         "window prefix of {staged} block(s) is not covered by its coin workspace ({covered} block(s)); refusing a coin-less commit"
     )]
     WindowWorkspaceIncomplete { staged: usize, covered: usize },

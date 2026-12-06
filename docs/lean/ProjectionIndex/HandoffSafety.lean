@@ -8,7 +8,7 @@ Anchors: David Parnas, Claude Shannon
 Models consensus commit creating CommittedFacts, bounded queue
 admission, overflow dropping with gap signaling (PRJ-04), payload-free
 wake notification (IDX-08), live fact consumption with zero body reads
-(PRJ-01), fallback recovery loading (PRJ-02), and three independent
+(PRJ-01), fallback recovery loading (PRJ-02), and two independent
 positions (PRJ-13).
 
 Design model only: specifies the state machine and invariant safety.
@@ -19,7 +19,6 @@ namespace ProjectionIndex.Handoff
 
 structure State where
   appliedHeight : Nat
-  verifiedHeight : Nat
   coverageHeight : Nat
   queueLen : Nat
   queueBytes : Nat
@@ -32,11 +31,9 @@ deriving Repr, DecidableEq
 
 def maxHeight : Nat := 3
 def queueBudget : Nat := 2
-def maxVerified : Nat := 2
 
 def init : State :=
   { appliedHeight := 0,
-    verifiedHeight := 0,
     coverageHeight := 0,
     queueLen := 0,
     queueBytes := 0,
@@ -48,7 +45,6 @@ def init : State :=
 
 inductive Action
   | commitBlock
-  | verifyHistorical
   | workerLiveStep
   | workerRecoveryStep
   | reorganize (fork : Nat)
@@ -66,10 +62,6 @@ def step (s : State) : Action → State
         { s with appliedHeight := s.appliedHeight + 1,
                  gap := true,
                  wakePending := true }
-    else s
-  | .verifyHistorical =>
-    if s.verifiedHeight < maxVerified then
-      { s with verifiedHeight := s.verifiedHeight + 1 }
     else s
   | .workerLiveStep =>
     if s.gap = false ∧ s.queueLen > 0 then
@@ -106,10 +98,9 @@ def safety (s : State) : Prop :=
   ∧ s.queueLen ≤ s.queueBytes
   ∧ s.coverageHeight + s.queueLen ≤ s.appliedHeight
   ∧ (s.gap = false → s.queueBytes = s.queueLen)
-  ∧ s.verifiedHeight ≤ maxVerified
 
 theorem safety_init : safety init := by
-  unfold safety init queueBudget maxVerified
+  unfold safety init queueBudget
   decide
 
 -- PRJ-01, PRJ-02, PRJ-04, PRJ-13, IDX-08
@@ -117,18 +108,17 @@ theorem safety_init : safety init := by
 theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     safety (step s a) := by
   unfold safety at *
-  rcases h with ⟨hLive, hQBytes, hQLen, hCov, hGap, hVer⟩
+  rcases h with ⟨hLive, hQBytes, hQLen, hCov, hGap⟩
   cases a <;> simp only [step] <;> (try split) <;> (try split)
   all_goals
     try dsimp only
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
   all_goals
     try exact hLive
-    try exact hVer
     try (intro hg; contradiction)
     try (intro hg; rw [hGap hg])
     try (intro hg; rfl)
     try (intro hg; rename_i hCond; have := hCond.1; contradiction)
     try (intro hg; rename_i hCond1 hCond2; have := hCond2.1; contradiction)
     try (intro hg; rename_i h1 h2 h3; omega)
-    try (simp only [queueBudget, maxHeight, maxVerified] at *; omega)
+    try (simp only [queueBudget, maxHeight] at *; omega)

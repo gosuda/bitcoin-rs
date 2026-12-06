@@ -156,7 +156,7 @@ impl<S: KvStore> IndexWriter<S> {
         commit_ordinary(self.indexer.store.as_ref(), self.generation, &fence, batch)
     }
 
-    pub(crate) fn reset_interrupted_script_live_seed(&self) -> Result<bool, IndexError> {
+    pub(crate) fn reset_unpublished_script_live(&self) -> Result<bool, IndexError> {
         if self.watermarks()?.script_live.is_some() {
             return Ok(false);
         }

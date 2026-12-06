@@ -64,10 +64,9 @@ The deletion rows and the frontier are in one batch, so a crash cannot leave row
 
 The retention reservation also blocks readers: while a prune pass holds its reservation, a history request below the reserved line returns `HistoryUnavailable::Reserved`, so a reader cannot start work on a row the pass is about to delete.
 
-The node refuses two cases before any deletion:
+The node refuses deletion when:
 
-- A snapshot role with a base height. `PruneAuthority::begin` checks the chainstate role and returns `ApplyError::PruneDuringHistoricalValidation { base_height }`, displayed as `cannot prune while historical validation is required through assumeutxo base height {base_height}` (`PruneAuthority::begin` in `crates/chain/src/lib.rs`). Both `AssumedActive` and `Historical` carry a base height, so prefix pruning is refused while either role exists (`crates/chain/src/assumeutxo.rs:56-89`).
-- A height at or above the safe line, as described above.
+- A height above the safe line, as described above.
 
 ## What a pruned node advertises and refuses
 
@@ -133,7 +132,6 @@ Height 4 is gone, height 5 is the first retained block, and `size_on_disk` staye
 
 - Height above the applied tip: RPC `prune height cannot exceed applied tip`; no batch is staged.
 - Height inside the margin: `prune height is within reorg safety margin` from the RPC, or the same message from storage if a caller bypasses the RPC check.
-- Snapshot role present: `cannot prune while historical validation is required through assumeutxo base height {base_height}`. No rows are staged.
 - Ambiguous `write_durable`: the pass proves success from the three keys or fails closed. It never treats an unreadable frontier as empty.
 - Missing executed frontier with other prune metadata: open fails with `missing executed prune frontier; preserve this store and replay into a separately named datadir`.
 - Deep reorg whose disconnected body was pruned: planning returns `no stored body for block {hash} at height {height}`, and a boot rewind with a disconnect marker reports `a rewound block body is missing` inside `DurableHeadGapUnrecoverable`. Neither path substitutes a different block at the same height. [`RCV-07`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-07-missing-disconnected-body-routes-to-canonical-rebuild) routes retained history to a canonical rebuild and a pruned node to unavailable.
@@ -143,7 +141,7 @@ Height 4 is gone, height 5 is the first retained block, and `size_on_disk` staye
 
 ## Where the invariant is proven
 
-- `ARCH-08` owns durable pruning and the executed frontier; `SYNC-07` owns required-history availability; `RCV-07` owns missing-body recovery; `ARCH-07b` owns the snapshot roles that refuse pruning.
+- `ARCH-08` owns durable pruning and the executed frontier; `SYNC-07` owns required-history availability; `RCV-07` owns missing-body recovery.
 - `crates/storage/tests.rs::prune_to_height_deletes_rows_below_the_line_and_persists_pruneheight` proves the exclusive boundary and the stored height. It ran on this checkout:
 
 ```text
@@ -154,7 +152,7 @@ test result: ok. 2 passed; 0 failed; 52 filtered out
 - In the same file, `undo_pruning_keeps_records_the_durable_tip_still_needs`, `prune_to_height_respects_an_active_retention_lease`, `retention_lease_stops_the_prune_line_at_its_floor`, and `history_request_between_planning_and_commit_is_refused` prove the lease and reservation bounds.
 - `ambiguous_durability_promotes_the_line_the_batch_already_persisted`, `ambiguous_durability_releases_the_claim_when_nothing_applied`, `ambiguous_durability_fails_closed_when_the_outcome_is_unprovable`, and `ambiguous_durability_does_not_confuse_a_retry_with_its_earlier_pass` prove the crash matrix.
 - `executed_frontier_survives_restart_and_refuses_deleted_heights`, `executed_frontier_is_monotonic_across_passes_and_reintroduced_rows`, `missing_executed_frontier_after_prune_fails_closed`, and `corrupt_prune_metadata_never_becomes_an_empty_frontier` prove the three keys.
-- `crates/node/src/state.rs::prune_waits_for_chain_transition_and_revalidates_applied_tip` proves the transition fence; `assumeutxo_validating_blocks_prefix_pruning_even_above_base_height` proves the snapshot-role refusal.
+- `crates/node/src/state.rs::prune_waits_for_chain_transition_and_revalidates_applied_tip` proves the transition fence.
 - `crates/node/src/state.rs::prune_then_reorg_refuses_deleted_history_but_keeps_retained_reorgs` proves reorgs still work inside retained history.
 - `crates/node/crash_recovery_tests.rs::pruned_frontier_survives_sigkill_and_preserves_boundary` proves a `SIGKILL` leaves the frontier intact.
 

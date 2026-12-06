@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_state_with_engine};
-use bitcoin_rs_consensus::primitives::{Hash256, Network, OutPoint, Txid};
+use bitcoin_rs_chain::recovery::ResumeSource;
+use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_storage::checkpoint::{CHECKPOINT_ROOT, CheckpointManifestV1, MANIFEST_FILE};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::snapshot::read_snapshot_strict_v4;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
@@ -145,7 +146,7 @@ fn epoch2_source_copies_snapshot_archive_into_epoch3_target() -> TestResult<()> 
 }
 
 #[test]
-fn epoch3_archive_source_retires_archive_and_reopens_published_checkpoint() -> TestResult<()> {
+fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> TestResult<()> {
     let source = tempdir()?;
     let dest = tempdir()?;
     let from = source.path();
@@ -208,11 +209,10 @@ fn epoch3_archive_source_retires_archive_and_reopens_published_checkpoint() -> T
         ));
     }
 
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
-            "the converted datadir must resume from the published checkpoint".into(),
+            "the converted checkpoint artifacts must be readable in the isolated fixture".into(),
         ));
     }
     let applied = state
@@ -221,7 +221,7 @@ fn epoch3_archive_source_retires_archive_and_reopens_published_checkpoint() -> T
         .ok_or_else(|| TestError::Assertion("restored tip missing".into()))?;
     if applied.height != snapshot.height || applied.hash != snapshot.tip_hash {
         return Err(TestError::Assertion(
-            "the converted datadir must resume at the checkpoint tip".into(),
+            "the staged checkpoint must restore the original checkpoint tip".into(),
         ));
     }
     if state.initial.coin_stats.tx_count != manifest.applied_tip.chain_tx_count {
