@@ -1,7 +1,8 @@
 # SwiftSync prototype
 
 Research record for SwiftSync-style synchronization hints, measured against a
-pinned regtest chain. The prototype is offline. It never enters a node build and
+pinned regtest chain and against a mainnet block archive (see "Hint-bit
+validation of a mainnet archive"). The prototype is offline. It never enters a node build and
 it shares no code with `crates/p2p`, `crates/chain`, or `crates/index`.
 
 The crate is an independent Cargo workspace, like `tools/ldk` and
@@ -272,6 +273,83 @@ Scope limits of these numbers.
 - Both modes hold the whole chain in memory, so peak RSS is dominated by the
   fixture and does not separate the two modes.
 - One range, one seed, one host. No campaign claim is made.
+
+## Hint-bit validation of a mainnet archive
+
+The second half of the tool runs the SwiftSync design on real mainnet blocks.
+It reads a Core-framed block archive (`magic | length | block` frames, heights
+in order from genesis).
+
+```text
+cargo run --locked --release -- hints-from-archive --archive <C150.archive.bin> --out <dir>
+cargo run --locked --release -- validate-archive --archive <C150.archive.bin> \
+  --hints <dir>/hints.bin --undo <dir>/undo.bin [--scripts on|off] [--order forward|stride]
+```
+
+`hints-from-archive` is the hint producer. It replays the archive once, in
+order, through an in-memory coin map. It does not validate. It writes two files:
+
+- `hints.bin`: the tip hash, the output count of each block, and one bit for
+  each output in chain order. The bit is set when the output is in the coin set
+  at the tip. Unspendable outputs (`OP_RETURN`, script over 10,000 bytes) and
+  the genesis output always have a clear bit, because Core never adds them.
+- `undo.bin`: for each block, the spent coin of each non-coinbase input in
+  input order (height, coinbase flag, value, script), and the coins that a BIP30
+  exception block overwrites.
+
+`validate-archive` is the consumer. It visits blocks in parallel and, with the
+default `--order stride`, out of height order. Each block is checked alone:
+
+- Header: link to the previous header, proof of work, exact retarget bits,
+  time above the median of the previous 11 headers.
+- Block rules: merkle root and mutation, size, coinbase placement, transaction
+  structure, legacy sigops, weight.
+- Each transaction, with the undo coins as prevouts: finality, input value at
+  least output value, scripts with the native engine (`--scripts off` skips
+  only this step), and the block sigop cost including P2SH.
+- Coinbase maturity and creation order. A spent coin must come from a lower
+  height, or from an earlier transaction in the same block.
+- The coinbase pays at most subsidy plus fees.
+- Aggregate. A spendable output with a clear bit adds a salted SHA-256 of
+  `outpoint | height and coinbase flag | value | script`. Each input subtracts
+  the same hash of its undo coin. Arithmetic is modulo 2^256. The salt is 32
+  random bytes for each run. An output with a set bit goes into the final set
+  instead. It is added to a MuHash accumulator, so the result can be compared
+  with `gettxoutsetinfo`.
+
+After all blocks, the aggregate must be zero. That holds when the hinted-spent
+outputs and the undo coins are the same multiset. BIP30 is then checked exactly:
+for every repeated coinbase txid, each spendable output of the earlier copy was
+spent at a lower height than the later copy. The only exception is a BIP30
+exception block, where the output was overwritten instead.
+
+What the hints and undo cannot do: make an invalid chain pass. A wrong bit, a
+wrong undo value, script or height, a missing or extra spend, and a forged
+overwrite each leave a non-zero aggregate or fail a per-block check. What they
+can do: make a valid chain fail. The failure appears only after the whole range,
+and it does not say which block or which file is wrong.
+
+The validator covers heights below BIP34 activation only. It returns
+`Unsupported` above that height, because it does not check BIP34, BIP65, BIP66,
+CSV or segwit.
+
+### C150 result
+
+C150 is mainnet heights 0 to 150,000 (657 MiB). Measured on the same host as
+above, `taskset -c 20-35` (16 CPUs), with the archive in the page cache:
+
+| Step | Wall s | CPU s | Peak RSS |
+| :--- | ---: | ---: | ---: |
+| `hints-from-archive` (one thread) | 29.9 | 29.9 | 1.1 GiB |
+| `validate-archive`, scripts on (4 runs) | 17.1 to 21.1 | 250 to 298 | 0.9 GiB |
+| `validate-archive`, scripts off (2 runs) | 3.4 | 35 | 0.9 GiB |
+
+The wall figures include about 0.9 s to read the three files. The final set has
+1,127,181 coins, 749,989,998,999,999 satoshis and MuHash
+`383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`. These are
+the values that Core 31.1 `gettxoutsetinfo muhash` reports at height 150,000.
+`hints.bin` is 1,099,471 bytes (499,423 of them are the bit map), and `undo.bin`
+is 124,581,197 bytes. The validator writes nothing durable.
 
 ## What a production adoption needs
 
