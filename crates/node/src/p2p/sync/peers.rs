@@ -465,6 +465,14 @@ impl BlockSync {
                 || required_hash
                     .is_some_and(|hash| body_unavailable.refuses(candidate.peer.source, hash, now));
         }
+        if candidates.len() > 1 {
+            candidates.sort_by_key(|candidate| {
+                (
+                    std::cmp::Reverse(candidate.peer.best_known_height),
+                    window.peer_priority_key(candidate.peer.source),
+                )
+            });
+        }
         let cold_preferred = configure_request_mode(window, candidates, now);
         (
             window.request_peer_scan_limit(stager, now),

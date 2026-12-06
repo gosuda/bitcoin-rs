@@ -454,14 +454,16 @@ impl BlockSync {
         let candidates: SmallVec<[PeerSource; 8]> = {
             let scheduler = self.scheduler.lock();
             let window = &scheduler.window;
-            eligible
+            let mut filtered: SmallVec<[PeerSource; 8]> = eligible
                 .into_iter()
                 .filter(|source| {
                     !window.peer_has_expired_pending(*source, now)
                         && !window.peer_in_staller_cooldown(*source, now)
                         && !scheduler.body_unavailable.refuses(*source, front_hash, now)
                 })
-                .collect()
+                .collect();
+            filtered.sort_by_key(|source| window.peer_priority_key(*source));
+            filtered
         };
         let mut message = Message::GetData(vec![Inventory::WitnessBlock(
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
