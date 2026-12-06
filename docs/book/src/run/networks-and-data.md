@@ -50,6 +50,8 @@ A clean shutdown adds the checkpoint and the owner-local files:
 
 `CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `6`, written as `6` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
 
+A regtest data directory created with `--bip360-p2mr-experiment` also holds `RULE_PROFILE`. It records that the stored chain was checked under that experiment. The node then starts on this data directory only with the experiment on.
+
 `.lock` is the data-directory lock. `process-epoch` is a monotonically increasing number written at startup, and `.process-epoch.lock` guards it. A corrupt `process-epoch` refuses startup instead of reusing an epoch.
 
 `chainstate/` is the authoritative chainstate store. With the default `rocksdb` backend it holds native RocksDB files. The exact file set varies with the RocksDB version; `CURRENT` marks the set. Coins live in the `coins` keyspace (`ColumnFamily::Coins`). `blocks/` holds block body files with `BRSB` framing.
@@ -69,6 +71,8 @@ Stop the node first. Then:
 `mempool-snapshot.dat` is owner-local. Deleting it starts the next run with an empty pool. It has no effect on chainstate, and the node logs `no mempool snapshot; starting with an empty pool` when it is absent.
 
 `chainstate/`, `blocks/`, `chainstate-checkpoints/`, `CURRENT_SCHEMA`, and `process-epoch` are not independent caches. Removing one of them can leave a durable head that references missing bytes. The node then fails closed with `incompatible_schema` or a recovery error; it does not rebuild, reset, or repair in place.
+
+Do not delete, rename, or edit `RULE_PROFILE`. The node cannot tell that it is gone. Without it, the node opens the data directory under the default rules with no error, and the experiment rule is then off for a chain that was checked with it on. To stop using the experiment, start a new data directory instead.
 
 > **Warning** Do not delete `chainstate` or `blocks` to clear a startup error. Read the error, check `CURRENT_SCHEMA`, and follow the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). A full reset means moving the whole data directory aside, not deleting parts of it.
 

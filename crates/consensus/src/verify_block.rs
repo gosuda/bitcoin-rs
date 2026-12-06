@@ -29,9 +29,58 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
+pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleProfile {
+    bip360_p2mr: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the {BIP360_P2MR_PROFILE_NAME} rule profile runs only on regtest, not on {network}")]
+pub struct ExperimentNetworkError {
+    pub network: &'static str,
+}
+
+impl RuleProfile {
+    pub const BITCOIN: Self = Self { bip360_p2mr: false };
+
+    pub const fn bip360_p2mr(network: Network) -> Result<Self, ExperimentNetworkError> {
+        match network {
+            Network::Regtest => Ok(Self { bip360_p2mr: true }),
+            Network::Mainnet | Network::Testnet3 | Network::Testnet4 | Network::Signet => {
+                Err(ExperimentNetworkError {
+                    network: network.identity_name(),
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn enforces_bip360_p2mr(self) -> bool {
+        self.bip360_p2mr
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        if self.bip360_p2mr {
+            BIP360_P2MR_PROFILE_NAME
+        } else {
+            "bitcoin"
+        }
+    }
+}
+
+impl core::fmt::Display for RuleProfile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 #[must_use]
 pub fn verify_flags(
     network: Network,
+    rule_profile: RuleProfile,
     height: u32,
     block_hash: Hash256,
     softfork_state: SoftforkState,
@@ -58,6 +107,9 @@ pub fn verify_flags(
     }
     if network.is_taproot_active(height) {
         flags = flags.union(VerifyFlags::TAPROOT);
+    }
+    if rule_profile.enforces_bip360_p2mr() {
+        flags = flags.union(VerifyFlags::P2MR);
     }
     flags
 }
@@ -752,7 +804,7 @@ mod tests {
     };
 
     use super::{
-        BlockRuleContext, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
+        BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
         check_block_body_binding, compute_merkle_root, is_sixty_four_byte_mutation,
         merkle_root_and_mutation, merkle_root_and_mutation_borrowed, merkle_root_spine,
         verify_block_non_contextual, verify_block_rules, verify_block_rules_precomputed,
@@ -1078,6 +1130,7 @@ mod tests {
     fn verify_flags_follow_activation_and_the_bip16_exception() {
         let flags = verify_flags(
             Network::Mainnet,
+            RuleProfile::BITCOIN,
             481_824,
             Hash256::from_le_bytes(&[0x11; 32]),
             SoftforkState {
@@ -1104,6 +1157,7 @@ mod tests {
         };
         let exempt = verify_flags(
             Network::Mainnet,
+            RuleProfile::BITCOIN,
             170_060,
             exception,
             SoftforkState {
@@ -1112,6 +1166,47 @@ mod tests {
             },
         );
         assert!(!exempt.contains(VerifyFlags::P2SH));
+    }
+
+    #[test]
+    fn the_bip360_p2mr_profile_exists_only_on_regtest() {
+        assert!(RuleProfile::bip360_p2mr(Network::Regtest).is_ok());
+        for network in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+        ] {
+            assert_eq!(
+                RuleProfile::bip360_p2mr(network),
+                Err(super::ExperimentNetworkError {
+                    network: network.identity_name(),
+                }),
+                "{network:?} must refuse the experiment"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_bip360_p2mr_profile_adds_p2mr_and_from_genesis() {
+        let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest must accept the experiment");
+        };
+        let state = SoftforkState {
+            csv_active: true,
+            segwit_active: true,
+        };
+        let hash = Hash256::from_le_bytes(&[0x22; 32]);
+        for height in [0, 1, 431, 1_000_000] {
+            let bitcoin = verify_flags(Network::Regtest, RuleProfile::BITCOIN, height, hash, state);
+            let enforced = verify_flags(Network::Regtest, experiment, height, hash, state);
+            assert!(!bitcoin.contains(VerifyFlags::P2MR), "height {height}");
+            assert_eq!(
+                enforced,
+                bitcoin.union(VerifyFlags::P2MR),
+                "height {height}"
+            );
+        }
     }
 
     #[test]

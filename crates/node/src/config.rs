@@ -2,6 +2,9 @@ use crate::options::{IndexBundleDirError, OptionParseError, UserConfig, check_in
 use bitcoin_rs_chain::ValidationMode;
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_consensus::verify_block::{
+    BIP360_P2MR_PROFILE_NAME, ExperimentNetworkError, RuleProfile,
+};
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_p2p::PeerNetwork;
 use bitcoin_rs_p2p::endpoint::{ClassifiedEndpoint, classify_endpoint};
@@ -141,6 +144,12 @@ pub enum ConfigError {
         "validation engine `{engine}` is not supported by this build: bitcoinkernel support is not compiled in (enable the `kernel` feature)"
     )]
     ValidationEngineUnsupported { engine: ValidationEngine },
+    #[error(
+        "the {BIP360_P2MR_PROFILE_NAME} rule profile requires validation engine `native`; engine `{engine}` does not enforce it"
+    )]
+    ExperimentRequiresNativeEngine { engine: ValidationEngine },
+    #[error(transparent)]
+    ExperimentNetwork(#[from] ExperimentNetworkError),
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
     #[error(transparent)]
@@ -538,6 +547,7 @@ pub struct ValidationConfig {
     pub assume_valid_height: u32,
     pub mode: ValidationMode,
     pub engine: ValidationEngine,
+    pub bip360_p2mr_experiment: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -632,13 +642,14 @@ impl NodeConfig {
                     .validation
                     .engine
                     .unwrap_or(ValidationEngine::Native),
+                bip360_p2mr_experiment: settings.validation.bip360_p2mr_experiment.unwrap_or(false),
             },
             mining: MiningConfig::default(),
             pool: None,
         }
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<RuleProfile, ConfigError> {
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::DataDirEmpty);
         }
@@ -713,6 +724,7 @@ impl NodeConfig {
                 backend: self.storage.backend,
             });
         }
+        let rule_profile = self.rule_profile()?;
         if !self.validation.engine.is_supported() {
             return Err(ConfigError::ValidationEngineUnsupported {
                 engine: self.validation.engine,
@@ -733,7 +745,19 @@ impl NodeConfig {
         self.validate_p2p_network()?;
         self.p2p.overlay.validate()?;
         bitcoin_rs_wire::zmq::validate_endpoint_configs(&self.notifications.zmq)?;
-        Ok(())
+        Ok(rule_profile)
+    }
+
+    fn rule_profile(&self) -> Result<RuleProfile, ConfigError> {
+        if !self.validation.bip360_p2mr_experiment {
+            return Ok(RuleProfile::BITCOIN);
+        }
+        if self.validation.engine != ValidationEngine::Native {
+            return Err(ConfigError::ExperimentRequiresNativeEngine {
+                engine: self.validation.engine,
+            });
+        }
+        Ok(RuleProfile::bip360_p2mr(self.network)?)
     }
 
     fn validate_p2p_network(&self) -> Result<(), ConfigError> {
@@ -2447,6 +2471,57 @@ mod tests {
         );
     }
 
+    fn bip360_p2mr_layer(network: NetworkSelection, engine: ValidationEngine) -> UserConfig {
+        UserConfig {
+            network: Some(network),
+            validation: ValidationOverrides {
+                engine: Some(engine),
+                bip360_p2mr_experiment: Some(true),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        }
+    }
+
+    #[test]
+    fn bip360_p2mr_experiment_is_off_by_default_and_regtest_only() {
+        assert!(!resolved(&[]).validation.bip360_p2mr_experiment);
+        let regtest = bip360_p2mr_layer(NetworkSelection::Regtest, ValidationEngine::Native);
+        let config = resolved(&[&regtest]);
+        assert!(config.validation.bip360_p2mr_experiment);
+        assert!(matches!(
+            config.rule_profile(),
+            Ok(profile) if profile.enforces_bip360_p2mr()
+        ));
+        for network in [
+            NetworkSelection::Mainnet,
+            NetworkSelection::Testnet3,
+            NetworkSelection::Testnet4,
+            NetworkSelection::Signet,
+            NetworkSelection::Drynet4,
+        ] {
+            let layer = bip360_p2mr_layer(network, ValidationEngine::Native);
+            assert!(
+                matches!(
+                    super::resolve(&[&layer]),
+                    Err(ConfigError::ExperimentNetwork(_))
+                ),
+                "{network:?} must refuse the bip360-p2mr profile at startup"
+            );
+        }
+    }
+
+    #[test]
+    fn bip360_p2mr_experiment_refuses_the_kernel_engine_in_every_build() {
+        let layer = bip360_p2mr_layer(NetworkSelection::Regtest, ValidationEngine::Kernel);
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::ExperimentRequiresNativeEngine {
+                engine: ValidationEngine::Kernel
+            })
+        ));
+    }
+
     #[test]
     #[cfg(not(feature = "kernel"))]
     fn validation_engine_kernel_is_rejected_without_kernel_support() {
@@ -2579,6 +2654,7 @@ mod tests {
                 assume_valid_height: Some(7),
                 mode: None,
                 engine: None,
+                bip360_p2mr_experiment: None,
             },
             ..UserConfig::default()
         };

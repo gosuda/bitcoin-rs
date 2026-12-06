@@ -246,15 +246,18 @@ attach a PQ key to an old UTXO.
 
 ### Synchronization and durable state
 
-The documentation change has no synchronization impact. It changes no
-validation, transition, or commit path.
-A future implementation would affect [synchronization obligations][sync],
+The regtest experiment of issue #1896 changes validation only under its
+opt-in rule profile, and the data directory records that profile in its
+`RULE_PROFILE` file. The #1896 entries in the
+[BIP adoption policy](policies/bip-adoption.md) state its boundaries. With
+the default profile, validation and commit behavior do not change.
+A deployment beyond regtest would affect [synchronization obligations][sync],
 particularly `SYNC-03`, `SYNC-04`, `SYNC-05`, and `SYNC-07`.
 
 Verification work must remain bounded. Invalid inputs must not publish state.
 Restart, replay, reorganization, and historical validation must apply the
-correct rules. AssumeValid and AssumeUTXO need an explicit review under the
-experimental rule schedule. They must not silently certify an incompatible
+correct rules. AssumeValid needs an explicit review under the
+experimental rule schedule. It must not silently certify an incompatible
 experimental history.
 
 Use a separate data directory and an explicit experiment identity.
@@ -576,7 +579,27 @@ The required results are:
    despite different local alerts. Activation, reorg, and restart preserve
    that result without reusing a weaker validation outcome.
 
-No result in this list is established by this source review.
+Status of each result for the regtest experiment of issue #1896 (the #1896
+entries in the [BIP adoption policy](policies/bip-adoption.md)). Its rule
+profile has no activation boundary: it is active from the genesis block. The
+wallet path is out of scope, because the [wallet contract][wallet] keeps keys
+and signing in external processes.
+
+1. Not established. The profile has no post-quantum signature check.
+2. Not established.
+3. There is no activation boundary to test. Regtest node tests cover
+   reorganization and restart under the profile. With the default profile,
+   the node accepts a P2MR spend that the profile refuses.
+4. Established for startup. Only the native engine enforces the profile.
+   Startup refuses the profile with the `kernel` engine and on each network
+   other than regtest.
+5. Partly established. Regtest node tests cover block validation and restart
+   for P2MR spends. Mempool admission refuses P2MR spends as non-standard.
+   Block template assembly does not apply this rule itself. The mining and
+   wallet paths are not covered.
+6. Not established.
+7. Not applicable. The experiment adds no legacy restriction.
+8. Not applicable. The experiment has no circuit breaker.
 The next implementation milestone is the isolated commitment and verifier
 experiment. Legacy sunsets and any hard fork require their own decisions.
 

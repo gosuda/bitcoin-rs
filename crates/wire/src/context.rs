@@ -5,6 +5,7 @@ use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader, TipSnapshot, softfork_
 use bitcoin_rs_consensus::latch::LatchReader;
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_consensus::latch::LatchWriter;
+use bitcoin_rs_consensus::verify_block::RuleProfile;
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_mempool::BodyInterest;
 use bitcoin_rs_mempool::{AdmissionChain, ChainAdmissionSnapshot, MempoolGateway, PrevoutMeta};
@@ -266,6 +267,7 @@ pub struct ChainHandles {
     pub coin_stats: Arc<bitcoin_rs_storage::utxo::stats::CoinStatsListener>,
     pub block_tree: BlockTreeReader,
     pub chain_network: Network,
+    pub chain_rule_profile: RuleProfile,
     pub chain_transition: bitcoin_rs_chain::chain::StableRead,
     pub block_body_source: Option<Arc<dyn BlockBodySource>>,
     pub block_undo_source: Option<Arc<dyn bitcoin_rs_storage::utxo::contract::BlockUndoSource>>,
@@ -279,6 +281,7 @@ pub struct ChainAdmissionView {
     applied_tip: TipReader,
     block_tree: BlockTreeReader,
     network: Network,
+    rule_profile: RuleProfile,
 }
 
 impl ChainAdmissionView {
@@ -288,12 +291,14 @@ impl ChainAdmissionView {
         applied_tip: TipReader,
         block_tree: BlockTreeReader,
         network: Network,
+        rule_profile: RuleProfile,
     ) -> Self {
         Self {
             utxo,
             applied_tip,
             block_tree,
             network,
+            rule_profile,
         }
     }
 }
@@ -317,6 +322,7 @@ impl AdmissionChain for ChainAdmissionView {
             });
             bitcoin_rs_consensus::verify_block::verify_flags(
                 self.network,
+                self.rule_profile,
                 height + 1,
                 Hash256::default(),
                 state,
@@ -542,6 +548,7 @@ impl ChainHandles {
             coin_stats: Arc::new(coin_stats_listener),
             block_tree,
             chain_network: Network::Mainnet,
+            chain_rule_profile: RuleProfile::BITCOIN,
             chain_transition,
             block_body_source: None,
             block_undo_source: None,
@@ -1150,6 +1157,7 @@ impl ChainHandles {
             self.applied_tip.clone(),
             self.block_tree.clone(),
             self.chain_network,
+            self.chain_rule_profile,
         )
     }
 
@@ -2121,6 +2129,7 @@ mod tests {
                 chain_control: None,
                 block_tree: BlockTreeReader::new(Arc::clone(&block_tree)),
                 chain_network: Network::Mainnet,
+                chain_rule_profile: RuleProfile::BITCOIN,
                 block_body_source: None,
                 block_undo_source: None,
                 closed_for_recovery: LatchWriter::new().reader(),
@@ -2208,9 +2217,34 @@ mod tests {
             ctx.chain.applied_tip.clone(),
             ctx.chain.block_tree.clone(),
             Network::Regtest,
+            RuleProfile::BITCOIN,
         );
         assert!(view.snapshot(&tx).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn next_block_script_flags_carry_p2mr_only_under_the_bip360_p2mr_profile() {
+        let tx = Network::Regtest.genesis_block().txs[0].clone();
+        let ctx = Context::new();
+        let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest accepts the bip360-p2mr profile");
+        };
+        let flags = |profile| {
+            ChainAdmissionView::new(
+                ctx.chain.utxo.clone(),
+                ctx.chain.applied_tip.clone(),
+                ctx.chain.block_tree.clone(),
+                Network::Regtest,
+                profile,
+            )
+            .snapshot(&tx)
+            .map(|snapshot| snapshot.next_block_script_flags)
+        };
+        let bitcoin = flags(RuleProfile::BITCOIN);
+        let p2mr = bitcoin_rs_consensus::script::VerifyFlags::P2MR;
+        assert!(bitcoin.is_some_and(|flags| !flags.contains(p2mr)));
+        assert_eq!(flags(experiment), bitcoin.map(|flags| flags.union(p2mr)));
     }
 
     #[test]
@@ -2227,6 +2261,7 @@ mod tests {
             ctx.chain.applied_tip.clone(),
             ctx.chain.block_tree.clone(),
             Network::Regtest,
+            RuleProfile::BITCOIN,
         );
         assert!(view.snapshot(&tx).is_none());
         Ok(())
