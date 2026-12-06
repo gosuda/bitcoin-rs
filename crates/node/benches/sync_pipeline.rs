@@ -76,6 +76,7 @@ const SPEND_PROXY_COINBASE_MATURITY: u32 = 100;
 const SPEND_PROXY_FANOUT: u32 = 64;
 
 const SYNC_PROXY_HEADER_EXTRA: u32 = 16;
+const SCHEDULER_REPLAY_TIMEOUT: Duration = Duration::from_secs(300);
 const WINDOW_GROUP_BLOCKS: usize = 64;
 const WINDOW_CPU_TICK_NS: u64 = 10_000_000;
 
@@ -1868,20 +1869,22 @@ fn run_single_unit(
                 sync.tick();
                 requested_blocks += drain_getdata_requests(&peer_rxs);
             }
+            let deadline = std::time::Instant::now() + SCHEDULER_REPLAY_TIMEOUT;
             while state
                 .chainstate()
                 .applied_tip_snapshot()
                 .is_none_or(|tip| tip.height < target_height)
             {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "scheduler-replay did not reach height {target_height} within {SCHEDULER_REPLAY_TIMEOUT:?}; applied tip {:?}",
+                    state
+                        .chainstate()
+                        .applied_tip_snapshot()
+                        .map(|tip| tip.height)
+                );
                 sync.tick();
                 requested_blocks += drain_getdata_requests(&peer_rxs);
-                if state
-                    .chainstate()
-                    .applied_tip_snapshot()
-                    .is_some_and(|tip| tip.height >= target_height)
-                {
-                    break;
-                }
                 std::thread::yield_now();
             }
         }
