@@ -222,6 +222,7 @@ const TX_LOOKUP_KEY_LEN: usize = 32 + 4;
 /// artifact, so equal entry sets give equal artifact bytes.
 pub struct TxLookupArtifactBuilder {
     staged: BufWriter<File>,
+    scratch: PathBuf,
 }
 
 impl TxLookupArtifactBuilder {
@@ -229,6 +230,7 @@ impl TxLookupArtifactBuilder {
         let file = tempfile::tempfile_in(scratch).map_err(|error| io_error(scratch, error))?;
         Ok(Self {
             staged: BufWriter::with_capacity(IO_BUFFER_BYTES, file),
+            scratch: scratch.to_path_buf(),
         })
     }
 
@@ -252,7 +254,9 @@ impl TxLookupArtifactBuilder {
             .staged
             .into_inner()
             .map_err(|error| io_error(path, error.into_error()))?;
-        external_sort(&mut staged, TX_LOOKUP_KEY_LEN, path, &|| false)?;
+        external_sort(&mut staged, TX_LOOKUP_KEY_LEN, &self.scratch, path, &|| {
+            false
+        })?;
         let file = create_new_file(path)?;
         let mut out = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
         out.write_all(&[0_u8; HEADER_LEN]).map_err(failed)?;
@@ -262,12 +266,13 @@ impl TxLookupArtifactBuilder {
         let mut pending: Option<([u8; TX_LOOKUP_KEY_LEN], Vec<TxPosition>)> = None;
         let mut flush = |out: &mut BufWriter<File>,
                          key: &[u8; TX_LOOKUP_KEY_LEN],
-                         positions: &[TxPosition]|
+                         positions: &mut [TxPosition]|
          -> Result<(), IndexBundleError> {
             let mut txid = [0_u8; 32];
             txid[..8].copy_from_slice(&key[..8]);
             txid[8..].copy_from_slice(&key[12..]);
             let height = u32::from_be_bytes([key[8], key[9], key[10], key[11]]);
+            positions.sort_unstable();
             let written = write_record(out, &txid, height, positions).map_err(failed)?;
             records = records.saturating_add(1);
             payload_bytes = payload_bytes.saturating_add(written);
@@ -284,15 +289,15 @@ impl TxLookupArtifactBuilder {
             match pending.as_mut() {
                 Some((current, positions)) if *current == key => positions.push(position),
                 _ => {
-                    if let Some((current, positions)) = pending.take() {
-                        flush(&mut out, &current, &positions)?;
+                    if let Some((current, mut positions)) = pending.take() {
+                        flush(&mut out, &current, &mut positions)?;
                     }
                     pending = Some((key, vec![position]));
                 }
             }
         }
-        if let Some((current, positions)) = pending.take() {
-            flush(&mut out, &current, &positions)?;
+        if let Some((current, mut positions)) = pending.take() {
+            flush(&mut out, &current, &mut positions)?;
         }
         let mut file = out
             .into_inner()
@@ -489,6 +494,7 @@ fn read_framed(reader: &mut impl Read, key_len: usize) -> io::Result<Option<(Vec
 fn external_sort(
     file: &mut File,
     key_len: usize,
+    spill: &Path,
     path: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), IndexBundleError> {
@@ -529,7 +535,7 @@ fn external_sort(
             return Err(IndexBundleError::Cancelled);
         }
         chunk.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut run = tempfile::tempfile().map_err(failed)?;
+        let mut run = tempfile::tempfile_in(spill).map_err(|error| io_error(spill, error))?;
         let mut written = 0_u64;
         for (key, payload) in &chunk {
             written = written.saturating_add(1);
@@ -547,7 +553,7 @@ fn external_sort(
             if cancelled() {
                 return Err(IndexBundleError::Cancelled);
             }
-            let mut out = tempfile::tempfile().map_err(failed)?;
+            let mut out = tempfile::tempfile_in(spill).map_err(|error| io_error(spill, error))?;
             merge_runs(group, &mut out, key_len, path, cancelled)?;
             out.seek(SeekFrom::Start(0)).map_err(failed)?;
             merged.push(out);
@@ -700,9 +706,22 @@ impl RowExporter<'_> {
         if rows == 0 {
             return Ok((0, 0));
         }
-        external_sort(&mut staged, STAGED_SORT_KEY_LEN, self.path, cancelled)?;
+        let spill = tempfile::env::temp_dir();
+        external_sort(
+            &mut staged,
+            STAGED_SORT_KEY_LEN,
+            &spill,
+            self.path,
+            cancelled,
+        )?;
         let mut resolved = self.resolve(&mut staged, rows, cancelled)?;
-        external_sort(&mut resolved, RESOLVED_SORT_KEY_LEN, self.path, cancelled)?;
+        external_sort(
+            &mut resolved,
+            RESOLVED_SORT_KEY_LEN,
+            &spill,
+            self.path,
+            cancelled,
+        )?;
         self.emit(&mut resolved, rows, out, cancelled)
     }
 
@@ -1041,6 +1060,65 @@ mod tests {
         Ok(())
     }
 
+    fn build_tx_lookup(scratch: &Path, entries: &[TxLookupEntry]) -> Result<Vec<u8>, TestError> {
+        let out = tempfile::tempdir()?;
+        let path = out.path().join("txlookup-v1.dat");
+        let mut builder = TxLookupArtifactBuilder::new(scratch)?;
+        for staged in entries {
+            builder.push(staged)?;
+        }
+        builder.finish(
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+            IndexWatermark {
+                height: 9,
+                hash: [0xAB; 32],
+            },
+            &path,
+        )?;
+        Ok(fs::read(&path)?)
+    }
+
+    #[test]
+    fn tx_lookup_artifact_orders_positions_within_one_record() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let first = entry(1, 2, 7, 81);
+        let second = entry(1, 2, 7, 141);
+        let descending = build_tx_lookup(dir.path(), &[second, first])?;
+        let ascending = build_tx_lookup(dir.path(), &[first, second])?;
+        assert_eq!(descending, ascending);
+        let ordered = [first.position, second.position];
+        assert!(positions_are_valid(&ordered));
+        assert!(!positions_are_valid(&[second.position, first.position]));
+        let count_at = HEADER_LEN + 32 + 4;
+        assert_eq!(descending[count_at], 2);
+        assert_eq!(&descending[count_at + 1..], ordered.as_bytes());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tx_lookup_artifact_spills_its_sort_runs_under_scratch() -> TestResult {
+        let scratch = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let mut builder = TxLookupArtifactBuilder::new(scratch.path())?;
+        builder.push(&entry(1, 2, 7, 81))?;
+        let scratch_path = scratch.path().to_path_buf();
+        scratch.close()?;
+        let result = builder.finish(
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+            IndexWatermark {
+                height: 9,
+                hash: [0xAB; 32],
+            },
+            &out.path().join("txlookup-v1.dat"),
+        );
+        assert!(
+            matches!(&result, Err(IndexBundleError::Io { path, .. }) if *path == scratch_path),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
     thread_local! {
         static SYNC_CALLS: Cell<u32> = const { Cell::new(0) };
     }
@@ -1188,7 +1266,7 @@ mod tests {
         let path = Path::new("cancel-sort");
         let polls = AtomicUsize::new(0);
         let cancelled = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
-        let result = external_sort(&mut file, 8, path, &cancelled);
+        let result = external_sort(&mut file, 8, &tempfile::env::temp_dir(), path, &cancelled);
         assert!(
             matches!(result, Err(IndexBundleError::Cancelled)),
             "a cancelled sort must abort instead of running to completion"
