@@ -11694,6 +11694,21 @@ mod mining_pool_sv1 {
         }
     }
 
+    // POOL-03
+    #[test]
+    fn connection_stack_default_and_minimum_are_two_mib() {
+        let policy = DifficultyPolicy::new("10.0", "1.0", "100.0")
+            .unwrap_or_else(|error| panic!("test operation failed: {error:?}"));
+        let mut config = ServerConfig::new(policy);
+        assert_eq!(config.thread_stack_bytes, 2 * 1024 * 1024);
+        assert_eq!(config.validate(), Ok(()));
+        config.thread_stack_bytes -= 1;
+        assert_eq!(
+            config.validate().map_err(|error| error.field),
+            Err("thread_stack_bytes")
+        );
+    }
+
     const ROLLED: [u8; 4] = [0, 0, 0, 1];
 
     struct MinerFixture {

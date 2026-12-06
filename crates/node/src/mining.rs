@@ -1787,19 +1787,7 @@ mod tests {
 
         let policy = DifficultyPolicy::new("1", "1", "1")
             .map_err(|_| TestError::ExpectationFailed("difficulty policy"))?;
-        let mut config = ServerConfig::new(policy);
-        let stack_bytes = config.thread_stack_bytes;
-        assert_eq!(
-            stack_bytes,
-            2 * 1024 * 1024,
-            "SV1 connection stack default must stay 2 MiB"
-        );
-        config.validate()?;
-        config.thread_stack_bytes = stack_bytes - 1;
-        assert!(
-            config.validate().is_err(),
-            "the default is the minimum accepted stack"
-        );
+        let stack_bytes = ServerConfig::new(policy).thread_stack_bytes;
 
         let secp = Secp256k1::new();
         let key = |byte| {
