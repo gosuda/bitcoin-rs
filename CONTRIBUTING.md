@@ -161,8 +161,8 @@ Compose project, cluster, and kubeconfig, and removes them at the end.
 
 The `deploy` CI job runs all three stages when a pull request changes
 `Dockerfile`, `.dockerignore`, `deploy/`, `scripts/deploy-check.sh`, or the
-Rust sources that go into the image (`bin/`, `crates/`, `Cargo.toml`,
-`Cargo.lock`). The
+Rust sources and build settings that go into the image (`bin/`, `crates/`,
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`). The
 image workflow also runs the `compose` stage on each candidate image before it
 pushes the image.
 

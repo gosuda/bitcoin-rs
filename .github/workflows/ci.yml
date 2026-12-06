@@ -119,7 +119,7 @@ jobs:
           persist-credentials: false
       - name: Compose and Helm deployment checks
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|Cargo\.(toml|lock)$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh helm kind kubeconform
           ./scripts/deploy-check.sh lint
