@@ -161,6 +161,9 @@ test_crates_node_wire() {
     cargo_test -p bitcoin-rs-wire --no-default-features
   profile "test: bitcoin-rs-wire (pool, pool-sv2)" \
     cargo_test -p bitcoin-rs-wire --features pool,pool-sv2
+  # Fake RPC nodes only. The pinned-Core process suite runs in the workspace lane.
+  profile "test: bitcoin-rs-divergence-monitor (unit)" \
+    cargo_test -p bitcoin-rs-divergence-monitor --bin divergence-monitor
 }
 
 test_crates_profiles() {
