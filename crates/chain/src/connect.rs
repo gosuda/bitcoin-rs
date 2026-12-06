@@ -2424,7 +2424,6 @@ struct PersistedPayload {
     tip: TipSnapshot,
     block_bytes: bytes::Bytes,
     block_connected_dur: std::time::Duration,
-    coin_stats_height_delta: i64,
 }
 
 fn persist_payload(
@@ -2469,14 +2468,11 @@ fn persist_payload(
     timings.block_tree_insert = block_tree_insert_dur;
 
     let block_connected_dur = input.total_started.elapsed();
-    let coin_stats_height_delta =
-        i64::from(input.height) - i64::from(input.handles.coin_stats.snapshot().height);
     Ok(PersistedPayload {
         undo_record,
         tip,
         block_bytes,
         block_connected_dur,
-        coin_stats_height_delta,
     })
 }
 
@@ -2484,7 +2480,7 @@ fn finish_block_outcome(
     input: BlockOutcomeInputs<'_, '_>,
     persisted: PersistedPayload,
     timings: &mut ApplyTimings,
-) -> (ConnectOutcome, UndoRecord, i64) {
+) -> (ConnectOutcome, UndoRecord) {
     let handles = input.handles;
     debug_assert!(
         handles
@@ -2546,11 +2542,7 @@ fn finish_block_outcome(
         raw_txs,
         committed_facts: None,
     };
-    (
-        outcome,
-        persisted.undo_record,
-        persisted.coin_stats_height_delta,
-    )
+    (outcome, persisted.undo_record)
 }
 
 struct Publication<'a, 'p, 'b> {
@@ -2564,8 +2556,6 @@ struct Publication<'a, 'p, 'b> {
     undo_record: UndoRecord,
     attestation: Option<ScriptAttestation>,
     prev_hash: Hash256,
-    #[expect(dead_code)]
-    coin_stats_height_delta: i64,
 }
 
 impl Publication<'_, '_, '_> {
@@ -2580,7 +2570,6 @@ impl Publication<'_, '_, '_> {
             undo_record,
             attestation,
             prev_hash,
-            coin_stats_height_delta: _,
         } = self;
         match publication {
             PublishMode::Now => {
@@ -2994,8 +2983,7 @@ fn commit_application(
         total_started,
     };
     let persisted = persist_payload(&persist_input, timings)?;
-    let (outcome, undo_record, coin_stats_height_delta) =
-        finish_block_outcome(persist_input, persisted, timings);
+    let (outcome, undo_record) = finish_block_outcome(persist_input, persisted, timings);
     Publication {
         handles,
         image: payload,
@@ -3006,7 +2994,6 @@ fn commit_application(
         undo_record,
         attestation,
         prev_hash,
-        coin_stats_height_delta,
     }
     .run()
 }
