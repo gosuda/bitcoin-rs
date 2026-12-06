@@ -594,8 +594,9 @@ and signing in external processes.
    Startup refuses the profile with the `kernel` engine and on each network
    other than regtest.
 5. Partly established. Regtest node tests cover block validation and restart
-   for P2MR spends. Admission and mining refuse P2MR spends as non-standard.
-   The wallet path is not covered.
+   for P2MR spends. Mempool admission refuses P2MR spends as non-standard.
+   Block template assembly does not apply this rule itself. The mining and
+   wallet paths are not covered.
 6. Not established.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.

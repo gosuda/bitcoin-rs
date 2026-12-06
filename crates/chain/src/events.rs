@@ -281,6 +281,7 @@ pub fn allocate_process_epoch(dir: &cap_std::fs::Dir) -> Result<u64, DataDirErro
     Ok(epoch)
 }
 
+/// The caller must hold the exclusive data directory lock for `path` during this call.
 pub fn initialize_data_dir(
     path: &std::path::Path,
     rule_profile: RuleProfile,
