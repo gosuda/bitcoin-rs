@@ -28,19 +28,19 @@ use std::time::Duration;
 use storage::NodeStorage;
 use storage::StoredBlockBodySource;
 
-mod data_dir_lock;
-
 #[cfg(feature = "pool")]
 pub(crate) fn lock_pool_directory(
     path: &std::path::Path,
 ) -> core::result::Result<bitcoin_rs_storage::StoreGuard, DataDirLockError> {
-    Ok(Arc::new(data_dir_lock::DataDirLock::acquire(path)?))
+    Ok(Arc::new(
+        bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(path)?,
+    ))
 }
 mod index;
 pub(crate) mod open;
 mod storage;
 
-pub use data_dir_lock::DataDirLockError;
+pub use bitcoin_rs_storage::data_dir_lock::DataDirLockError;
 pub use index::IndexWorkerError;
 
 struct IndexChainCursorSource(Arc<ChainEventPublisher>);
@@ -1102,8 +1102,8 @@ mod tests {
         use crate::test_support::TestError;
 
         use crate::lifecycle::start_node;
-        use crate::state::data_dir_lock::{DataDirLock, DataDirLockError};
         use crate::state::open::NodeOpenError;
+        use bitcoin_rs_storage::data_dir_lock::{DataDirLock, DataDirLockError};
         use std::net::SocketAddr;
 
         const CHILD_DIR_ENV: &str = "BITCOIN_RS_TEST_DATA_DIR_LOCK_CHILD_DIR";
