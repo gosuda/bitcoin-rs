@@ -5,7 +5,9 @@ Normative requirements live in [`../contracts/ibd-performance.md`](../contracts/
 
 ## 1. In-process Rust harness (`crates/node/benches/sync_pipeline.rs`)
 
-Runs all three matched IBD workload variants (`local-no-index`, `local-indexed`, `p2p-sync`) plus `--window-attribution` using production `NodeState`, `BlockSync`, `apply_window`, `NodeBudget`, and `DerivedIndexWorker` without adding production runtime dependencies.
+Runs the local replay variants (`local-no-index`, `local-indexed`), a `scheduler-replay` arm, and `--window-attribution` using production `NodeState`, `BlockSync`, `apply_window`, `NodeBudget`, and `DerivedIndexWorker` without adding production runtime dependencies.
+
+`scheduler-replay` injects decoded local blocks through the inbound block channel. It measures `BlockSync` scheduling and window application, not wire receive, decode, or request-driven delivery, so it is not P2P IBD evidence. Use `ibd_bench.py run-binary` (section 2) for the controlled P2P IBD arm.
 
 ### Fast deterministic smoke check (CI)
 
@@ -14,7 +16,7 @@ cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --be
 cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline
 ```
 
-### Release measurement across all three IBD variants (spend-heavy corpus)
+### Release measurement across the in-process variants (spend-heavy corpus)
 
 Set `TMPDIR` to a disk-backed filesystem (the harness refuses `tmpfs`/`ramfs` on measured runs):
 

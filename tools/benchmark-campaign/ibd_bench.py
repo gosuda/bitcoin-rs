@@ -5,8 +5,12 @@ Coordinates the three matched IBD workload variants required by issue #1944:
   1. local-no-index: Local windowed/offline replay with indexes disabled.
   2. local-indexed:  Local replay with derived indexes enabled (measuring both
                      time to applied tip and time to fully ready indexes).
-  3. p2p-sync:       Controlled P2P IBD over loopback / deterministic peer
-                     schedule with the same corpus and starting-state recipe.
+  3. scheduler-replay: In-process BlockSync scheduling with local blocks
+                     injected through the inbound channel. It skips wire
+                     receive and decode, so it is not P2P IBD evidence.
+
+`run-binary` is the actual P2P IBD arm: it drives the compiled node against a
+deterministic TCP corpus peer.
 
 Also provides `compare` for matched revision-to-revision JSON and Markdown
 comparisons using the shared evidence custody and nearest-rank percentile rules
@@ -986,7 +990,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Run the in-process Rust IBD harness across workloads")
-    run_p.add_argument("--mode", default="all", choices=["smoke", "local-no-index", "local-indexed", "p2p-sync", "window-attribution", "all"])
+    run_p.add_argument("--mode", default="all", choices=["smoke", "local-no-index", "local-indexed", "scheduler-replay", "window-attribution", "all"])
     run_p.add_argument("--corpus-profile", default="spend-heavy", choices=["coinbase", "spend-heavy"])
     run_p.add_argument("--blocks", type=int, default=64)
     run_p.add_argument("--seed-blocks", type=int, default=100)

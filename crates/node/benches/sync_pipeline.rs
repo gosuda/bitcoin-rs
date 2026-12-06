@@ -87,7 +87,7 @@ enum BenchMode {
     Smoke,
     LocalNoIndex,
     LocalIndexed,
-    P2pSync,
+    SchedulerReplay,
     WindowAttribution,
     All,
 }
@@ -98,7 +98,7 @@ impl BenchMode {
             Self::Smoke => "smoke",
             Self::LocalNoIndex => "local-no-index",
             Self::LocalIndexed => "local-indexed",
-            Self::P2pSync => "p2p-sync",
+            Self::SchedulerReplay => "scheduler-replay",
             Self::WindowAttribution => "window-attribution",
             Self::All => "all",
         }
@@ -109,7 +109,7 @@ impl BenchMode {
             "smoke" => Some(Self::Smoke),
             "local-no-index" => Some(Self::LocalNoIndex),
             "local-indexed" => Some(Self::LocalIndexed),
-            "p2p-sync" => Some(Self::P2pSync),
+            "scheduler-replay" => Some(Self::SchedulerReplay),
             "window-attribution" => Some(Self::WindowAttribution),
             "all" => Some(Self::All),
             _ => None,
@@ -299,7 +299,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!(
         "usage:\n\
          \tsync_pipeline [--smoke]\n\
-         \tsync_pipeline --mode <local-no-index|local-indexed|p2p-sync|window-attribution|all> [options]\n\
+         \tsync_pipeline --mode <local-no-index|local-indexed|scheduler-replay|window-attribution|all> [options]\n\
          \tsync_pipeline --window-attribution <control|candidate> <single_group|multi_group|spend_heavy>\n\n\
          options:\n\
          \t--corpus-profile <coinbase|spend-heavy>   Synthetic corpus shape (default: spend-heavy)\n\
@@ -307,8 +307,8 @@ fn print_usage_and_exit(code: i32) -> ! {
          \t--seed-blocks <N>                         Starting-state blocks before timer (default: 100 for spend-heavy, 0 for coinbase)\n\
          \t--warmup <N>                              Warmup units excluded from stats (default: 1)\n\
          \t--runs <N>                                Measured units (default: 3)\n\
-         \t--peers <N>                               Synthetic peer count for p2p-sync (default: 4)\n\
-         \t--delivery <in-order|reverse>             P2P block delivery order (default: in-order)\n\
+         \t--peers <N>                               Synthetic peers for scheduler-replay (default: 4)\n\
+         \t--delivery <in-order|reverse>             Scheduler-replay delivery order (default: in-order)\n\
          \t--backend <rocksdb|surrealkv|mdbx>        Storage backend (default: rocksdb)\n\
          \t--dbcache <MiB>                           Cache budget in MiB (default: 256)\n\
          \t--txindex <true|false>                    Override txindex\n\
@@ -1681,7 +1681,7 @@ fn wait_for_indexes_ready(state: &NodeState, target_height: u32) {
 enum UnitKind {
     LocalNoIndex,
     LocalIndexed,
-    P2pSync,
+    SchedulerReplay,
 }
 
 impl UnitKind {
@@ -1689,7 +1689,7 @@ impl UnitKind {
         match self {
             Self::LocalNoIndex => "local-no-index",
             Self::LocalIndexed => "local-indexed",
-            Self::P2pSync => "p2p-sync",
+            Self::SchedulerReplay => "scheduler-replay",
         }
     }
 
@@ -1697,7 +1697,7 @@ impl UnitKind {
         match self {
             Self::LocalNoIndex => (false, ScriptIndexMode::Disabled, false),
             Self::LocalIndexed => (true, ScriptIndexMode::Full, true),
-            Self::P2pSync => (false, ScriptIndexMode::Disabled, false),
+            Self::SchedulerReplay => (false, ScriptIndexMode::Disabled, false),
         }
     }
 }
@@ -1766,7 +1766,7 @@ fn run_single_unit(
         .last()
         .map_or(corpus.genesis.header.time, |h| h.time);
     let mut all_headers = measured_headers;
-    if matches!(kind, UnitKind::P2pSync) {
+    if matches!(kind, UnitKind::SchedulerReplay) {
         let mut prev_hash = all_headers
             .last()
             .map_or_else(|| corpus.genesis.block_hash(), Header::compute_hash);
@@ -1806,7 +1806,7 @@ fn run_single_unit(
     let target_height =
         u32::try_from(corpus.seed_blocks.len() + corpus.measured_blocks.len()).unwrap();
 
-    let peer_rxs = if matches!(kind, UnitKind::P2pSync) {
+    let peer_rxs = if matches!(kind, UnitKind::SchedulerReplay) {
         let best_h = i32::try_from(target_height + SYNC_PROXY_HEADER_EXTRA).unwrap();
         install_synthetic_peers(&state.peer_table(), args.peers.max(1), best_h)
     } else {
@@ -1828,11 +1828,11 @@ fn run_single_unit(
                 .unwrap_or_else(|e| panic!("admit measured headers failed: {e}"));
             apply_images_in_windows(&state, &images);
         }
-        UnitKind::P2pSync => {
+        UnitKind::SchedulerReplay => {
             state
                 .chainstate()
                 .admit_headers(&all_headers)
-                .unwrap_or_else(|e| panic!("admit p2p headers failed: {e}"));
+                .unwrap_or_else(|e| panic!("admit scheduler-replay headers failed: {e}"));
             let sync = state.sync();
             let inbound_tx = state.inbound_blocks_sender();
             sync.tick();
@@ -2092,13 +2092,13 @@ fn run_window_attribution(
     unit_args.runs = args.runs.max(3);
 
     for _ in 0..unit_args.warmup {
-        let _ = run_single_unit(UnitKind::P2pSync, &corpus, &unit_args);
+        let _ = run_single_unit(UnitKind::SchedulerReplay, &corpus, &unit_args);
     }
 
     let mut units = Vec::with_capacity(unit_args.runs);
     let mut last_identity = None;
     for _ in 0..unit_args.runs {
-        let (unit, identity) = run_single_unit(UnitKind::P2pSync, &corpus, &unit_args);
+        let (unit, identity) = run_single_unit(UnitKind::SchedulerReplay, &corpus, &unit_args);
         if !scenario.spend_heavy {
             let flush_count = unit.metrics.span_values(WindowSpanKind::FlushWait).len();
             assert!(
@@ -2244,7 +2244,11 @@ fn main() {
         BenchMode::Smoke => {
             workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
             workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
-            workloads.push(summarize_workload(UnitKind::P2pSync, &corpus, &args));
+            workloads.push(summarize_workload(
+                UnitKind::SchedulerReplay,
+                &corpus,
+                &args,
+            ));
         }
         BenchMode::LocalNoIndex => {
             workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
@@ -2252,8 +2256,12 @@ fn main() {
         BenchMode::LocalIndexed => {
             workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
         }
-        BenchMode::P2pSync => {
-            workloads.push(summarize_workload(UnitKind::P2pSync, &corpus, &args));
+        BenchMode::SchedulerReplay => {
+            workloads.push(summarize_workload(
+                UnitKind::SchedulerReplay,
+                &corpus,
+                &args,
+            ));
         }
         BenchMode::WindowAttribution => {
             for scenario in WINDOW_SCENARIOS {
@@ -2267,7 +2275,11 @@ fn main() {
         BenchMode::All => {
             workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
             workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
-            workloads.push(summarize_workload(UnitKind::P2pSync, &corpus, &args));
+            workloads.push(summarize_workload(
+                UnitKind::SchedulerReplay,
+                &corpus,
+                &args,
+            ));
         }
     }
 

@@ -67,5 +67,5 @@ Existing authoritative owners remain unchanged:
 ## Evidence and checks
 
 - `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence` validates six-identity enforcement, non-overlap interval summation, repeated-sample retention, and exact quantile statistics.
-- `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline` exercises the fast deterministic smoke pass across `local-no-index`, `local-indexed`, and `p2p-sync`.
+- `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline` exercises the fast deterministic smoke pass across `local-no-index`, `local-indexed`, and `scheduler-replay`. `scheduler-replay` bypasses wire receive and decode, so it is never Controlled P2P IBD evidence; that arm is `ibd_bench.py run-binary`.
 - `tools/benchmark-campaign/` unit tests (`test_evidence.py`, `test_ibd_bench.py`, `test_offline_full_validation.py`, `test_p2p_loopback.py`) and `tools/campaign-corpus/test_corpus.py` validate canonical custody, corpus verification, P2P loopback framing, and revision comparison.
