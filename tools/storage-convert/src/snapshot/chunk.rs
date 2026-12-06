@@ -134,15 +134,15 @@ pub(crate) fn precheck(
     artifact: &Artifact,
     chunk_bytes: u64,
 ) -> Result<(), BootstrapError> {
-    let lengths = chunk_lengths(artifact.bytes, chunk_bytes);
-    if lengths.len() != artifact.chunks.len() {
+    let needed = artifact.bytes.div_ceil(chunk_bytes.max(1));
+    if u64::try_from(artifact.chunks.len()).ok() != Some(needed) {
         return Err(BootstrapError::CoverageArtifactMismatch(format!(
-            "artifact {} lists {} chunks, its length needs {}",
+            "artifact {} lists {} chunks, its length needs {needed}",
             artifact.name,
             artifact.chunks.len(),
-            lengths.len()
         )));
     }
+    let lengths = chunk_lengths(artifact.bytes, chunk_bytes);
     for (index, expected) in lengths.into_iter().enumerate() {
         let path = dir.join(chunk_file_name(&artifact.name, index));
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -329,7 +329,6 @@ pub(crate) fn assemble_file(
     file.sync_all().map_err(BootstrapError::io(target))
 }
 
-/// Reads to the end, so a reader that stops early still proves every remaining chunk.
 pub(crate) fn drain(reader: &mut ChunkReader, dir: &Path) -> Result<(), BootstrapError> {
     io::copy(reader, &mut io::sink())
         .map(drop)

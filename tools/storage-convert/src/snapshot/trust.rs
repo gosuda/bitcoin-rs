@@ -10,7 +10,6 @@ pub(crate) struct ManifestPin {
     pub(crate) manifest_sha256: [u8; 32],
 }
 
-/// No network has a published snapshot yet; a pin comes with its own reviewed change.
 pub(crate) const MANIFEST_PINS: &[ManifestPin] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

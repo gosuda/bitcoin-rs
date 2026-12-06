@@ -60,7 +60,7 @@ fn main() -> ExitCode {
                 })
                 .and_then(|report| {
                     sonic_rs::to_string_pretty(&report)
-                        .map_err(snapshot::BootstrapError::ManifestEncode)
+                        .map_err(snapshot::BootstrapError::ReportEncode)
                 })
             }));
         }
@@ -86,8 +86,7 @@ fn main() -> ExitCode {
                     to,
                     trust,
                 })?;
-                sonic_rs::to_string_pretty(&report)
-                    .map_err(snapshot::BootstrapError::ManifestEncode)
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
             };
             return snapshot_outcome(run());
         }

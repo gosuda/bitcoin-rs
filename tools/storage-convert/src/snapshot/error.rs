@@ -30,6 +30,8 @@ pub(crate) enum BootstrapError {
     ManifestTooLarge { max: u64 },
     #[error("manifest encoding failed: {0}")]
     ManifestEncode(#[source] sonic_rs::Error),
+    #[error("report encoding failed: {0}")]
+    ReportEncode(#[source] sonic_rs::Error),
     #[error("manifest is not a valid state snapshot manifest: {0}")]
     ManifestInvalid(#[source] sonic_rs::Error),
     #[error("manifest bytes are not the canonical encoding of the manifest")]
@@ -93,8 +95,12 @@ pub(crate) enum BootstrapError {
     },
     #[error("no block body at height {height} matches the header chain")]
     BlockMissing { height: u32 },
-    #[error("block at height {height} does not decode: {reason}")]
-    BlockDecode { height: u32, reason: String },
+    #[error("block at height {height} does not decode: {source}")]
+    BlockDecode {
+        height: u32,
+        #[source]
+        source: bitcoin_rs_consensus::primitives::DecodeError,
+    },
     #[error("block at height {height} fails its body binding: {source}")]
     BlockBinding {
         height: u32,
@@ -117,10 +123,8 @@ pub(crate) enum BootstrapError {
     },
     #[error("undo archive is invalid: {0}")]
     UndoArchive(&'static str),
-    #[error(
-        "the TxLookup artifact does not match the transaction positions of the restored blocks"
-    )]
-    TxLookupLocatorMismatch,
+    #[error("a live coin value does not encode: {0}")]
+    LiveCoinEncode(#[source] bitcoin_rs_index::ScriptLiveValueError),
     #[error("index artifact failed: {0}")]
     IndexBundle(#[from] bitcoin_rs_index::portable::IndexBundleError),
     #[error("index failed: {0}")]
@@ -146,8 +150,14 @@ pub(crate) enum BootstrapError {
     },
     #[error("the source datadir has pending recovery state: {0}")]
     PendingRecovery(&'static str),
-    #[error("the source datadir is pruned; an index snapshot needs every block body")]
+    #[error("the source datadir is pruned; a snapshot needs every block body and undo record")]
     PrunedSource,
+    #[error("{path} is not a RocksDB store; the export reads RocksDB datadirs only")]
+    UnsupportedEngine { path: PathBuf },
+    #[error(
+        "the index rows came from the trusted snapshot with manifest sha256 {manifest_sha256}; run rebuild-index, or export with --utxo-only"
+    )]
+    IndexFromSnapshot { manifest_sha256: String },
     #[error("UTXO artifact hash {found} does not match the compiled Core pin {expected}")]
     CorePinMismatch { expected: String, found: String },
 }
@@ -158,7 +168,6 @@ impl BootstrapError {
         move |source| Self::Io { path, source }
     }
 
-    /// A stable name for each refusal, printed beside the message for scripts and tests.
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Io { .. } => "io",
@@ -172,6 +181,7 @@ impl BootstrapError {
             Self::NestedRoots(_) => "nested_roots",
             Self::ManifestTooLarge { .. } => "manifest_too_large",
             Self::ManifestEncode(_) => "manifest_encode",
+            Self::ReportEncode(_) => "report_encode",
             Self::ManifestInvalid(_) => "manifest_invalid",
             Self::NonCanonicalManifest => "non_canonical_manifest",
             Self::ManifestField { .. } => "manifest_field",
@@ -207,7 +217,7 @@ impl BootstrapError {
             Self::UndoBlockMismatch { .. } => "undo_block_mismatch",
             Self::UndoDecode { .. } => "undo_decode",
             Self::UndoArchive(_) => "undo_archive",
-            Self::TxLookupLocatorMismatch => "tx_lookup_locator_mismatch",
+            Self::LiveCoinEncode(_) => "live_coin_encode",
             Self::IndexBundle(_) => "index_artifact",
             Self::Index(_) => "index",
             Self::Commit(_) => "commit",
@@ -219,6 +229,8 @@ impl BootstrapError {
             Self::IndexNotAtAnchor { .. } => "index_not_at_anchor",
             Self::PendingRecovery(_) => "pending_recovery",
             Self::PrunedSource => "pruned_source",
+            Self::UnsupportedEngine { .. } => "unsupported_engine",
+            Self::IndexFromSnapshot { .. } => "index_from_snapshot",
             Self::CorePinMismatch { .. } => "core_pin_mismatch",
         }
     }

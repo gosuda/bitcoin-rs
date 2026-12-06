@@ -6,6 +6,7 @@ pub(crate) const FORMAT: &str = "bitcoin-rs-state-snapshot";
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const CHUNK_BYTES: u64 = 1 << 30;
 pub(crate) const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_CHUNKS: usize = 1_000;
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const CHUNKS_DIR: &str = "chunks";
 

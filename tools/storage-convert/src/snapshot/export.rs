@@ -5,14 +5,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bitcoin_rs_consensus::primitives::{Hash256, Network};
-use bitcoin_rs_index::portable::{TxLookupArtifactBuilder, TxLookupEntry};
 use bitcoin_rs_index::{IndexCapability, IndexReader as _, IndexWatermark, IndexWriter};
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::undo::UndoStore as _;
 use bitcoin_rs_storage::utxo::core_snapshot::{CoreV2Base, write_core_v2_snapshot};
 use bitcoin_rs_storage::{
     ColumnFamily, DurableHeadStore as _, KvDurableHeadStore, KvStore, RocksDbStore,
-    ScriptAttestation, block_undo_key,
+    ScriptAttestation, StorageBackend, block_undo_key,
 };
 
 use super::chunk::{ChunkWriter, split_file};
@@ -20,12 +19,12 @@ use super::error::BootstrapError;
 use super::manifest::{
     ATTESTATION_ASSUME_VALID, ATTESTATION_FULL, Anchor, Artifact, CAP_SCRIPT_HISTORY,
     CAP_SCRIPT_LIVE, CAP_TX_LOOKUP, CHUNK_BYTES, CHUNKS_DIR, Coverage, FORMAT, HEADERS,
-    IndexCoverage, MANIFEST_FILE, Manifest, Provenance, SCRIPT_HISTORY, StorageFormat, TX_LOOKUP,
-    UNDO, UTXO, UtxoCommitment, VERSION, display_hash, hex,
+    IndexCoverage, MANIFEST_FILE, Manifest, Provenance, SCRIPT_HISTORY, StorageFormat, UNDO, UTXO,
+    UtxoCommitment, VERSION, display_hash, hex,
 };
 use super::undo_archive::{UndoArchiveHeader, write_record};
-use super::{Phases, block_positions, publish_staging, staging_dir, undo_codec_version};
-use crate::rebuild::{read_datadir_epoch, read_record_body, scan_archive};
+use super::{Phases, publish_staging, staging_dir, undo_codec_version};
+use crate::rebuild::read_datadir_epoch;
 
 pub(crate) struct ExportRequest<'a> {
     pub(crate) datadir: &'a Path,
@@ -76,6 +75,7 @@ pub(crate) fn run_snapshot_export(
         ));
     }
     let chainstate_dir = request.datadir.join("chainstate");
+    require_rocksdb(&chainstate_dir)?;
     let store = Arc::new(RocksDbStore::open(&chainstate_dir).map_err(BootstrapError::Storage)?);
     let source = load_source_head(&store)?;
     let head = source.head;
@@ -110,13 +110,12 @@ pub(crate) fn run_snapshot_export(
     let undo_floor = bitcoin_rs_storage::pruning::load_executed_frontier(store.as_ref())?
         .map_or(0, |frontier| frontier.height())
         .max(1);
-    let pruned = bitcoin_rs_storage::pruning::load_pruneheight(store.as_ref())?.is_some();
+    if bitcoin_rs_storage::pruning::load_pruneheight(store.as_ref())?.is_some() {
+        return Err(BootstrapError::PrunedSource);
+    }
     let index = if request.utxo_only {
         None
     } else {
-        if pruned {
-            return Err(BootstrapError::PrunedSource);
-        }
         Some(open_index_at_anchor(
             request.datadir,
             head.height,
@@ -187,31 +186,6 @@ pub(crate) fn run_snapshot_export(
             height: head.height,
             hash: anchor_hash,
         };
-        let archive = scan_archive(&request.datadir.join("blocks"))?;
-        let mut builder = TxLookupArtifactBuilder::new(&work)?;
-        for (height, header) in (0_u32..).zip(&headers) {
-            let hash = super::header_hash(header);
-            let record = archive
-                .records
-                .get(&hash)
-                .ok_or(BootstrapError::BlockMissing { height })?;
-            let body = read_record_body(&archive, record)?;
-            for (txid, position) in block_positions(height, body)? {
-                builder.push(&TxLookupEntry {
-                    txid,
-                    height,
-                    position,
-                })?;
-            }
-        }
-        let tx_lookup_path = work.join(TX_LOOKUP);
-        builder.finish(request.network, base, &tx_lookup_path)?;
-        artifacts.push(split_file(
-            &tx_lookup_path,
-            &chunks,
-            TX_LOOKUP,
-            CHUNK_BYTES,
-        )?);
         let script_history_path = work.join(SCRIPT_HISTORY);
         let summary = bitcoin_rs_index::portable::write_script_history_artifact(
             &index,
@@ -369,7 +343,13 @@ fn open_index_at_anchor(
             reason: "the datadir has no txindex namespace".to_owned(),
         });
     }
+    require_rocksdb(&path)?;
     let store = Arc::new(RocksDbStore::open(&path)?);
+    if let Some(manifest_sha256) = bitcoin_rs_index::snapshot_provenance(store.as_ref())? {
+        return Err(BootstrapError::IndexFromSnapshot {
+            manifest_sha256: hex(&manifest_sha256),
+        });
+    }
     let writer = IndexWriter::open(store, 1)?;
     let watermarks = writer.watermarks()?;
     let snapshot = writer.snapshot()?;
@@ -409,6 +389,15 @@ fn open_index_at_anchor(
     }
     drop(snapshot);
     Ok(writer)
+}
+
+fn require_rocksdb(dir: &Path) -> Result<(), BootstrapError> {
+    match bitcoin_rs_storage::detect_engine(dir)? {
+        Some(StorageBackend::RocksDb) => Ok(()),
+        _ => Err(BootstrapError::UnsupportedEngine {
+            path: dir.to_path_buf(),
+        }),
+    }
 }
 
 fn write_undo(

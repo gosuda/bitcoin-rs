@@ -216,15 +216,28 @@ fn spawn_at(datadir: TempDir, args: &[&str]) -> Result<ProcessNode> {
 
 fn wait_txindex(node: &mut ProcessNode, height: u64) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last = json!(null);
     loop {
-        let info = node.rpc("getindexinfo", &json!([])).unwrap_or(json!(null));
-        if info["txindex"]["synced"].as_bool() == Some(true)
-            && info["txindex"]["best_block_height"].as_u64() == Some(height)
-        {
+        let info = node
+            .rpc("getindexinfo", &json!([]))
+            .unwrap_or_else(|error| json!({ "rpc_error": error.to_string() }));
+        let settled = info.as_object().is_some_and(|indexes| {
+            !indexes.is_empty()
+                && indexes.iter().all(|(_, index)| {
+                    index["synced"].as_bool() == Some(true)
+                        && index["best_block_height"].as_u64() == Some(height)
+                })
+        });
+        if settled {
             return Ok(());
         }
+        if info.get("rpc_error").is_none() {
+            last = info.clone();
+        }
         if Instant::now() > deadline {
-            return Err(Error::Assertion(format!("txindex did not sync: {info}")));
+            return Err(Error::Assertion(format!(
+                "indexes did not settle at {height}: last answer {last}, now {info}"
+            )));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -356,27 +369,20 @@ fn reference_node() -> Result<TempDir> {
     node.stop_keep_datadir()
 }
 
-fn export_settled(a_dir: TempDir, out: &Path) -> Result<(TempDir, Value)> {
-    let mut a_dir = a_dir;
-    for _ in 0..5 {
-        let output = export(&a_dir.path().join("node"), out, false)?;
-        if output.status.success() {
-            return Ok((a_dir, report(&output)?));
-        }
-        if refused(&output)? != "index_not_at_anchor" {
-            return Err(Error::Assertion(format!(
-                "export failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let mut node = spawn_at(a_dir, INDEXED)?;
-        std::thread::sleep(Duration::from_secs(2));
-        wait_txindex(&mut node, ANCHOR)?;
-        a_dir = node.stop_keep_datadir()?;
+fn export_indexed(a_dir: TempDir, out: &Path) -> Result<(TempDir, Value)> {
+    let exported = succeeded(&export(&a_dir.path().join("node"), out, false)?)?;
+    Ok((a_dir, exported))
+}
+
+fn rebuild_index(datadir: &Path) -> Result<()> {
+    let output = run_convert(&["rebuild-index", "--datadir", path_str(datadir)?])?;
+    if !output.status.success() {
+        return Err(Error::Assertion(format!(
+            "rebuild-index failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
-    Err(Error::Assertion(
-        "the indexes did not settle at the anchor".into(),
-    ))
+    Ok(())
 }
 
 // RCV-16, RCV-17, RCV-18, IDX-13
@@ -385,11 +391,16 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let work = TempDir::new()?;
     let a_dir = reference_node()?;
     let a_blocks_before = tree_digest(&a_dir.path().join("node/blocks"))?;
+    let a_checkpoints_before = tree_digest(&a_dir.path().join("node/chainstate-checkpoints"))?;
     let snapshot = work.path().join("snapshot");
-    let (a_dir, exported) = export_settled(a_dir, &snapshot)?;
+    let (a_dir, exported) = export_indexed(a_dir, &snapshot)?;
     assert_eq!(
         tree_digest(&a_dir.path().join("node/blocks"))?,
         a_blocks_before
+    );
+    assert_eq!(
+        tree_digest(&a_dir.path().join("node/chainstate-checkpoints"))?,
+        a_checkpoints_before
     );
     let manifest = fs::read(snapshot.join("manifest.json"))?;
     let digest = sha256_hex(&manifest);
@@ -440,6 +451,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let mut b = spawn_at(b_dir, &caught_up_args)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
 
+    let disconnected = block_txids(&mut a, ANCHOR - 1..=ANCHOR)?;
     let fork_point = a.rpc("getblockhash", &json!([ANCHOR - 1]))?;
     a.rpc("invalidateblock", &json!([fork_point]))?;
     mine_bare_blocks(&mut a, 13)?;
@@ -454,6 +466,24 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
+    let reorged_height = a.rpc("getblockcount", &json!([]))?.as_u64().unwrap_or(0);
+    wait_txindex(&mut a, reorged_height)?;
+    wait_txindex(&mut b, reorged_height)?;
+    assert_eq!(
+        b.rpc("getindexinfo", &json!([]))?,
+        a.rpc("getindexinfo", &json!([]))?
+    );
+    let mut reorg_txids = block_txids(&mut a, ANCHOR - 1..=reorged_height)?;
+    reorg_txids.extend(disconnected);
+    reorg_txids.extend(new_txids.iter().cloned());
+    for txid in &reorg_txids {
+        assert_eq!(
+            raw_or_error(&mut b, txid)?,
+            raw_or_error(&mut a, txid)?,
+            "tx {txid} after the reorg"
+        );
+    }
+    assert_eq!(script_views(&mut b)?, script_views(&mut a)?);
 
     let killed_dir = b.take_datadir()?;
     drop(b);
@@ -652,7 +682,8 @@ impl Fixture {
             to: &to,
             trust,
             network,
-        })?)?;
+        })?)
+        .map_err(|error| Error::Assertion(format!("case {}: {error}", case.name)))?;
         assert_eq!(kind, case.expected, "case {}", case.name);
         assert!(!to.exists(), "case {} left a destination", case.name);
         assert!(
@@ -711,7 +742,7 @@ impl Fixture {
 fn fixture() -> Result<Fixture> {
     let work = TempDir::new()?;
     let snapshot = work.path().join("exported");
-    let (a_dir, exported) = export_settled(reference_node()?, &snapshot)?;
+    let (a_dir, exported) = export_indexed(reference_node()?, &snapshot)?;
     let digest = exported.str_field("manifest_sha256")?.to_owned();
     Ok(Fixture {
         work,
@@ -804,6 +835,41 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
         &utxo_hash,
         &"22".repeat(32),
     )?;
+    let commitment = |field: &str| -> Result<String> {
+        let value = &manifest["utxo"][field];
+        Ok(value
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| value.as_u64().map(|count| count.to_string()))
+            .unwrap_or_default())
+    };
+    let muhash = commitment("muhash")?;
+    fx.refuse_edited(
+        &case("utxo-muhash", "utxo_commitment_mismatch"),
+        &muhash,
+        &"33".repeat(32),
+    )?;
+    let coins = commitment("coins_count")?;
+    fx.refuse_edited(
+        &case("utxo-coins-count", "utxo_commitment_mismatch"),
+        &format!("\"coins_count\":{coins}"),
+        &format!("\"coins_count\":{}", coins.parse::<u64>().unwrap_or(0) + 1),
+    )?;
+    let chainwork = manifest["anchor"]["chainwork"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    fx.refuse_edited(
+        &case("chainwork", "anchor_mismatch"),
+        &chainwork,
+        &"44".repeat(32),
+    )?;
+    let tx_count = manifest["anchor"]["chain_tx_count"].as_u64().unwrap_or(0);
+    fx.refuse_edited(
+        &case("chain-tx-count", "anchor_mismatch"),
+        &format!("\"chain_tx_count\":{tx_count}"),
+        &format!("\"chain_tx_count\":{}", tx_count + 5),
+    )?;
     fx.refuse_edited(
         &case("provenance", "incompatible_provenance"),
         "\"exporter_attestation\":\"full\"",
@@ -842,12 +908,6 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
         "regtest",
     )?;
 
-    fx.refuse_chunk(
-        &case("txlookup-shift", "tx_lookup_locator_mismatch"),
-        "txlookup-v1.dat",
-        true,
-        |b| b[73 + 37] ^= 1,
-    )?;
     fx.refuse_chunk(&case("undo-gap", "undo_coverage"), "undo.dat", true, |b| {
         let records = undo_records(b);
         let (start, value, len, _) = records[149];
@@ -954,7 +1014,7 @@ const CORE_SNAPSHOT: &[u8] = include_bytes!("../../testdata/storage/fixtures/cor
 const CORE_BLOCKS: &str = include_str!("../../testdata/storage/fixtures/core-v2/blocks200.json");
 const CORE_COMMITMENT: &str = "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a";
 
-// RCV-16, RCV-17, API-33
+// RCV-16, RCV-17
 #[test]
 fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
     let hexes: Vec<String> = sonic_rs::from_str(CORE_BLOCKS)?;
@@ -994,12 +1054,13 @@ fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
     imported.stop()
 }
 
-// RCV-16, RCV-18
+// RCV-16, RCV-18, IDX-13
 #[test]
 fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()> {
     let work = TempDir::new()?;
-    let (a_dir, exported) = export_settled(reference_node()?, &work.path().join("a"))?;
+    let (a_dir, exported) = export_indexed(reference_node()?, &work.path().join("a"))?;
     let digest = exported.str_field("manifest_sha256")?.to_owned();
+    let digest_a = digest.clone();
     let a_blocks = work.path().join("a-blocks");
     copy_dir(&a_dir.path().join("node/blocks"), &a_blocks)?;
 
@@ -1022,7 +1083,7 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
         );
     }
     wait_txindex(&mut c, ANCHOR)?;
-    let (_c_dir, c_exported) = export_settled(c.stop_keep_datadir()?, &work.path().join("c"))?;
+    let (_c_dir, c_exported) = export_indexed(c.stop_keep_datadir()?, &work.path().join("c"))?;
     assert_eq!(c_exported.str_field("manifest_sha256")?, digest);
 
     let b_dir = TempDir::new()?;
@@ -1035,7 +1096,23 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
     })?)?;
     let mut b = spawn_at(b_dir, INDEXED)?;
     b.wait_block_count(ANCHOR, Duration::from_secs(120))?;
+    wait_txindex(&mut b, ANCHOR)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
-    b.stop()?;
+    let b_dir = b.stop_keep_datadir()?;
+    let b_node = b_dir.path().join("node");
+    assert_eq!(attestation_level(&b_node)?, 2);
+    assert!(!b_node.join("full-revalidation").exists());
+
+    let kind = refused(&export(&b_node, &work.path().join("b-indexed"), false)?)?;
+    assert_eq!(kind, "index_from_snapshot");
+    assert!(!work.path().join("b-indexed").exists());
+    succeeded(&export(&b_node, &work.path().join("b-utxo"), true)?)?;
+    rebuild_index(&b_node)?;
+    let mut b = spawn_at(b_dir, INDEXED)?;
+    wait_txindex(&mut b, ANCHOR)?;
+    let b_dir = b.stop_keep_datadir()?;
+    let b_node = b_dir.path().join("node");
+    let rebuilt = succeeded(&export(&b_node, &work.path().join("b-rebuilt"), false)?)?;
+    assert_eq!(rebuilt.str_field("manifest_sha256")?, digest_a);
     a.stop()
 }

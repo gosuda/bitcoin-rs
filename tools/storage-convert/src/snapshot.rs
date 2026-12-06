@@ -17,16 +17,14 @@ pub(crate) use export::{ExportRequest, run_snapshot_export};
 pub(crate) use import::{ImportRequest, run_snapshot_import};
 
 pub(crate) fn parse_network(name: &str) -> Result<Network, BootstrapError> {
-    [
-        Network::Mainnet,
-        Network::Testnet3,
-        Network::Testnet4,
-        Network::Signet,
-        Network::Regtest,
-    ]
-    .into_iter()
-    .find(|network| network.identity_name() == name)
-    .ok_or_else(|| BootstrapError::UnknownNetwork(name.to_owned()))
+    match name {
+        "mainnet" => Ok(Network::Mainnet),
+        "testnet" | "testnet3" => Ok(Network::Testnet3),
+        "testnet4" => Ok(Network::Testnet4),
+        "signet" => Ok(Network::Signet),
+        "regtest" => Ok(Network::Regtest),
+        other => Err(BootstrapError::UnknownNetwork(other.to_owned())),
+    }
 }
 
 pub(crate) fn parse_trust_value(text: &str) -> Result<[u8; 32], BootstrapError> {
@@ -56,19 +54,6 @@ pub(crate) fn header_hash(header: &[u8; 80]) -> [u8; 32] {
     sha2::Sha256::digest(sha2::Sha256::digest(header)).into()
 }
 
-pub(crate) fn block_positions(
-    height: u32,
-    body: Vec<u8>,
-) -> Result<Vec<([u8; 32], TxPosition)>, BootstrapError> {
-    let image = BlockImage::from_raw(bytes::Bytes::from(body)).map_err(|error| {
-        BootstrapError::BlockDecode {
-            height,
-            reason: error.to_string(),
-        }
-    })?;
-    Ok(image_positions(&image))
-}
-
 pub(crate) fn image_positions(image: &BlockImage) -> Vec<([u8; 32], TxPosition)> {
     (0..image.tx_count())
         .map(|index| {
@@ -82,7 +67,6 @@ pub(crate) fn image_positions(image: &BlockImage) -> Vec<([u8; 32], TxPosition)>
         .collect()
 }
 
-/// A hidden sibling of `target` for staged writes, so a rename publishes it whole.
 pub(crate) fn staging_dir(target: &Path) -> Result<(PathBuf, String, PathBuf), BootstrapError> {
     let name = target
         .file_name()

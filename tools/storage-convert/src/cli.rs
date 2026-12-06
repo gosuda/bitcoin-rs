@@ -49,11 +49,13 @@ pub(crate) enum Command {
     },
     /// Export a trusted state snapshot of a stopped datadir at its durable head.
     SnapshotExport {
-        /// Stopped source datadir. The export holds its lock and does not change it.
+        /// Stopped RocksDB source datadir. The export holds its lock and writes no rows, block
+        /// files or checkpoints to it.
         #[arg(long = "datadir", value_name = "DIR")]
         datadir: PathBuf,
 
-        /// Network of the source datadir.
+        /// Network of the source datadir: mainnet, testnet (or testnet3), testnet4, signet or
+        /// regtest.
         #[arg(long = "network", value_name = "NAME")]
         network: String,
 
@@ -67,7 +69,8 @@ pub(crate) enum Command {
     },
     /// Verify a trusted state snapshot and assemble a new datadir from it.
     SnapshotImport {
-        /// Network that the snapshot must be for.
+        /// Network that the snapshot must be for: mainnet, testnet (or testnet3), testnet4,
+        /// signet or regtest.
         #[arg(long = "network", value_name = "NAME")]
         network: String,
 
