@@ -2360,7 +2360,12 @@ mod tests {
                 .map_err(|_| TestError::Missing("external prevouts resolve"))?;
             let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
             workspace
-                .advance(block, &txids, height, &hashbrown::HashSet::new())
+                .advance(
+                    &bitcoin_rs_consensus::primitives::BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &hashbrown::HashSet::new(),
+                )
                 .map_err(|_| TestError::Missing("block advances the workspace"))?;
         }
 
