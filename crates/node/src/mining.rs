@@ -1770,7 +1770,7 @@ mod tests {
     // POOL-03
     #[cfg(feature = "pool")]
     #[test]
-    fn submit_block_on_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block()
+    fn submit_block_on_half_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block()
     -> Result<(), crate::test_support::TestError> {
         use crate::test_support::TestError;
         use bitcoin::hashes::Hash as _;
@@ -1787,7 +1787,7 @@ mod tests {
 
         let policy = DifficultyPolicy::new("1", "1", "1")
             .map_err(|_| TestError::ExpectationFailed("difficulty policy"))?;
-        let stack_bytes = ServerConfig::new(policy).thread_stack_bytes;
+        let half_default_stack = ServerConfig::new(policy).thread_stack_bytes / 2;
 
         let secp = Secp256k1::new();
         let key = |byte| {
@@ -1900,7 +1900,7 @@ mod tests {
         let submitted = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("pool-03-sv1-stack".into())
-                .stack_size(stack_bytes)
+                .stack_size(half_default_stack)
                 .spawn_scoped(scope, || mining.submit_block(image))
                 .map_err(TestError::Io)?
                 .join()
