@@ -443,8 +443,10 @@ mod tests {
     // CORE-08
     #[test]
     fn a_refused_address_falls_through_to_the_next_address_of_the_host() -> Result<(), TestError> {
-        let refused = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let refused_listener = TcpListener::bind("127.0.0.1:0")?;
+        let refused = refused_listener.local_addr()?;
         let open = TcpListener::bind("127.0.0.1:0")?;
+        drop(refused_listener);
         let stream = super::connect(
             [refused, open.local_addr()?],
             std::time::Instant::now() + DEADLINE,
