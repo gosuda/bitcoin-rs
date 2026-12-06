@@ -83,7 +83,7 @@ impl SpendRowStream {
         let mut from = scope.prefix().to_vec();
         if let Some(after) = after {
             from.extend_from_slice(after);
-            from.push(0);
+            from.extend_from_slice(&[u8::MAX; size_of::<u32>() + 1]);
         }
         Self {
             scope,
@@ -122,9 +122,11 @@ impl SpendRowStream {
     }
 }
 
+/// The record identity of one spend row: the outpoint prefix, the output index, and
+/// the spending height. Rows that differ only in the spending ordinal share it.
 fn spend_identity(key: &[u8]) -> Result<[u8; SPENDING_RECORD_KEY_LEN], IndexError> {
     format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
-    key.get(8..)
+    key.get(8..8 + SPENDING_RECORD_KEY_LEN)
         .and_then(|identity| identity.try_into().ok())
         .ok_or_else(|| malformed("spend_dir identity"))
 }
@@ -810,13 +812,13 @@ impl<'a> SegmentSnapshot<'a> {
             let scan = self.scan(ColumnFamily::SpendDir, &prefix, limit)?;
             complete &= scan.complete;
             for (key, value) in scan.rows {
-                let (_, txid, vout, height) =
+                let spend =
                     format::decode_spend_dir_key(&key).ok_or_else(|| malformed("spend_dir key"))?;
-                if txid != *outpoint.txid.as_bytes() || vout != outpoint.vout {
-                    return Err(malformed("spend_dir outpoint prefix"));
-                }
                 if let Some(position) = self.spend_position(scope, &key, &value)? {
-                    spends.entry(height).or_default().push(position);
+                    spends
+                        .entry(spend.spending_height)
+                        .or_default()
+                        .push(position);
                 }
             }
         }
@@ -1368,18 +1370,21 @@ impl SegmentSnapshot<'_> {
             };
             let mut positions = Vec::new();
             for stream in &mut streams {
-                if !stream
-                    .rows
-                    .front()
-                    .is_some_and(|(key, _)| key.get(8..) == Some(identity.as_slice()))
-                {
-                    continue;
-                }
-                let Some((key, value)) = stream.rows.pop_front() else {
-                    continue;
-                };
-                if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
-                    positions.push(position);
+                loop {
+                    stream.refill(self.kv.as_ref())?;
+                    let same = match stream.rows.front() {
+                        Some((key, _)) => spend_identity(key)? == identity,
+                        None => false,
+                    };
+                    if !same {
+                        break;
+                    }
+                    let Some((key, value)) = stream.rows.pop_front() else {
+                        break;
+                    };
+                    if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
+                        positions.push(position);
+                    }
                 }
             }
             if positions.is_empty() || after.is_some_and(|cursor| identity.as_slice() <= cursor) {
@@ -1455,15 +1460,16 @@ impl SegmentSnapshot<'_> {
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<TxPosition>, IndexError> {
-        let (segment, _, _, height) =
-            format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
-        if segment != scope.segment_id() {
+        let spend = format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
+        if spend.gen_id != scope.segment_id() {
             return Err(malformed("spend_dir segment"));
         }
-        let ordinal =
-            format::decode_spend_dir_value(value).ok_or_else(|| malformed("spend_dir value"))?;
+        if !value.is_empty() {
+            return Err(malformed("spend_dir value"));
+        }
+        let height = spend.spending_height;
         let tx = self
-            .resolve_ordinal(scope, ordinal)?
+            .resolve_ordinal(scope, spend.spending_ordinal)?
             .ok_or_else(|| malformed("spend names an ordinal absent from tx directory"))?;
         if tx.height != height {
             return Err(malformed(
@@ -1749,6 +1755,84 @@ mod tests {
             .expect("tx lookup page");
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].value, TxPositionValue::encode(&both));
+    }
+
+    // IDX-02
+    #[test]
+    fn spends_with_one_outpoint_prefix_at_one_height_keep_a_row_for_each_spender() {
+        let funding = txid(7);
+        let mut collision = funding;
+        collision[31] ^= 1;
+        let spenders = [TxPosition::new(81, 100), TxPosition::new(181, 120)];
+        let mut tx_dir = BTreeMap::new();
+        let mut spend_dir = BTreeMap::new();
+        for (ordinal, spent, position) in [(0, funding, spenders[0]), (1, collision, spenders[1])] {
+            tx_dir.insert(
+                format::encode_tx_ordinal_key(0, ordinal).to_vec(),
+                ordinal_value(
+                    &txid(100 + ordinal),
+                    5,
+                    position.offset(),
+                    position.byte_len(),
+                ),
+            );
+            let key = format::encode_spend_dir_key(&format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: format::spend_txid_prefix(&spent),
+                vout: 2,
+                spending_height: 5,
+                spending_ordinal: ordinal,
+            });
+            assert_eq!(key.len(), 8 + 8 + 4 + 4 + 4);
+            spend_dir.insert(key.to_vec(), Vec::new());
+        }
+        assert_eq!(spend_dir.len(), 2);
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] =
+            Some(vec![Scope::Tail { lo: 5, hi: 5 }]);
+        let snapshot = SegmentSnapshot {
+            kv: Box::new(CountingSnapshot {
+                rows: BTreeMap::from([
+                    (ColumnFamily::TxDir.index(), tx_dir),
+                    (ColumnFamily::SpendDir.index(), spend_dir),
+                ]),
+                scans: Arc::new(AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            published,
+        };
+        let both = TxPositionValue::encode(&spenders);
+        for spent in [funding, collision] {
+            let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&spent)), 2);
+            let scan = snapshot
+                .spending_rows_for(&outpoint, unlimited_scan())
+                .expect("spending rows");
+            assert!(scan.complete);
+            assert_eq!(scan.rows.len(), 1);
+            assert_eq!(scan.rows[0].row.height(), 5);
+            assert_eq!(scan.rows[0].value, both);
+        }
+        let other_vout = OutPoint::new(Txid(Hash256::from_le_bytes(&funding)), 3);
+        assert!(
+            snapshot
+                .spending_rows_for(&other_vout, unlimited_scan())
+                .expect("spending rows of another output")
+                .rows
+                .is_empty()
+        );
+        let page = snapshot
+            .spending_record_page(None, unlimited_scan())
+            .expect("spending record page");
+        assert!(page.complete);
+        let mut identity = funding[..8].to_vec();
+        identity.extend_from_slice(&2_u32.to_be_bytes());
+        identity.extend_from_slice(&5_u32.to_be_bytes());
+        assert_eq!(page.rows, vec![(identity.clone(), both)]);
+        let rest = snapshot
+            .spending_record_page(Some(&identity), unlimited_scan())
+            .expect("spending record page after the cursor");
+        assert!(rest.complete);
+        assert!(rest.rows.is_empty());
     }
 
     // IDX-02, IDX-12

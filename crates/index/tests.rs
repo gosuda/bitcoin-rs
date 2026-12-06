@@ -1779,16 +1779,22 @@ mod generation_parity {
             "one funding and one spending posting share the script"
         );
         {
-            use bitcoin_rs_index::segment::format::{decode_spend_dir_key, decode_spend_dir_value};
+            use bitcoin_rs_index::segment::format::{SpendDirKey, decode_spend_dir_key};
             let spends = snapshot
                 .iter_prefix(ColumnFamily::SpendDir, &1u64.to_be_bytes())?
                 .collect::<Result<Vec<_>, _>>()?;
             assert_eq!(spends.len(), 1);
             assert_eq!(
                 decode_spend_dir_key(&spends[0].0),
-                Some((1, [0xCC; 32], 0, 1))
+                Some(SpendDirKey {
+                    gen_id: 1,
+                    txid_prefix: [0xCC; 8],
+                    vout: 0,
+                    spending_height: 1,
+                    spending_ordinal: 0,
+                })
             );
-            assert_eq!(decode_spend_dir_value(&spends[0].1), Some(0));
+            assert!(spends[0].1.is_empty());
         }
         Ok(())
     }

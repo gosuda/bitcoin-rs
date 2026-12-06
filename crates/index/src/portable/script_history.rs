@@ -162,8 +162,8 @@ mod tests {
     use crate::portable::{IndexBundleError, ManifestArtifactTarget, SpillBudget};
     use crate::segment::bulk_builder::BulkSegmentBuilder;
     use crate::segment::format::{
-        TX_KIND_TXID, decode_spend_dir_key, decode_spend_dir_value, decode_tx_dir_key,
-        decode_tx_dir_value, decode_tx_ordinal_value, encode_tx_ordinal_key, tx_dir_kind_prefix,
+        TX_KIND_TXID, decode_spend_dir_key, decode_tx_dir_key, decode_tx_dir_value,
+        decode_tx_ordinal_value, encode_tx_ordinal_key, tx_dir_kind_prefix,
     };
     use crate::segment::import::{ImportedSegment, put_segment};
     use crate::segment::import::{ScriptHistoryImportError, script_history_segment};
@@ -927,15 +927,17 @@ mod tests {
         let mut resolved = 0;
         for entry in receiver_store.iter_prefix(ColumnFamily::SpendDir, &[])? {
             let (key, value) = entry?;
-            let Some((_, funding_txid, vout, spending_height)) = decode_spend_dir_key(&key) else {
+            let Some(spend) = decode_spend_dir_key(&key) else {
                 continue;
             };
-            if funding_txid == funding && (vout == 0 || vout == 1) {
-                assert_eq!(spending_height, 2, "the event carries its spending height");
+            if spend.txid_prefix == funding[..8] && (spend.vout == 0 || spend.vout == 1) {
+                assert!(value.is_empty(), "the event is in the key");
                 assert_eq!(
-                    decode_spend_dir_value(&value)
-                        .ok_or_else(|| std::io::Error::other("spend directory value"))?,
-                    spender_ordinal,
+                    spend.spending_height, 2,
+                    "the event carries its spending height"
+                );
+                assert_eq!(
+                    spend.spending_ordinal, spender_ordinal,
                     "both spent outpoints name the one spending transaction"
                 );
                 resolved += 1;
@@ -1214,7 +1216,7 @@ mod tests {
             records: totals.records,
             payload_bytes: totals.payload_bytes,
         };
-        let mut expected_key = funding_id.to_vec();
+        let mut expected_key = funding_id[..8].to_vec();
         expected_key.extend_from_slice(&3_u32.to_be_bytes());
         expected_key.extend_from_slice(&floor.to_be_bytes());
         let mut reader = ScriptRecordReader::new(body.as_slice(), &header, floor);
@@ -1223,7 +1225,7 @@ mod tests {
             if record.family == ScriptFamily::Spending {
                 assert_eq!(
                     record.key, expected_key,
-                    "the event names the exact outpoint"
+                    "the event names the outpoint by its txid prefix and output index"
                 );
                 let positions =
                     TxPositionValue::decode(&record.value).ok_or("exported spender positions")?;

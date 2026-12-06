@@ -17,9 +17,9 @@ pub const SCRIPT_DICT_VALUE_LEN: usize = 4;
 pub const SCRIPT_POST_KEY_LEN: usize = 16;
 pub const SCRIPT_POST_CHUNK_MAX_BYTES: usize = 4096;
 
-pub const SPEND_DIR_OUTPOINT_PREFIX_LEN: usize = 44;
-pub const SPEND_DIR_KEY_LEN: usize = 48;
-pub const SPEND_DIR_VALUE_LEN: usize = 4;
+pub const SPEND_DIR_TXID_PREFIX_LEN: usize = 8;
+pub const SPEND_DIR_OUTPOINT_PREFIX_LEN: usize = 20;
+pub const SPEND_DIR_KEY_LEN: usize = 28;
 
 pub const SCRIPT_STATS_KEY_LEN: usize = 12;
 pub const SCRIPT_STATS_VALUE_LEN: usize = 32;
@@ -421,6 +421,27 @@ pub fn decode_posting_items(mut bytes: &[u8]) -> Option<Vec<PostingItem>> {
     Some(items)
 }
 
+/// One spend event: the spent outpoint, by the first eight bytes of its transaction id,
+/// and the height and the ordinal of the spending transaction.
+///
+/// Two outpoints can share the prefix and the output index. A reader must compare the
+/// full outpoint with the inputs of the spending transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendDirKey {
+    pub gen_id: u64,
+    pub txid_prefix: [u8; SPEND_DIR_TXID_PREFIX_LEN],
+    pub vout: u32,
+    pub spending_height: u32,
+    pub spending_ordinal: u32,
+}
+
+#[must_use]
+pub fn spend_txid_prefix(txid: &[u8; 32]) -> [u8; SPEND_DIR_TXID_PREFIX_LEN] {
+    let mut prefix = [0u8; SPEND_DIR_TXID_PREFIX_LEN];
+    prefix.copy_from_slice(&txid[..SPEND_DIR_TXID_PREFIX_LEN]);
+    prefix
+}
+
 #[must_use]
 pub fn spend_dir_outpoint_prefix(
     gen_id: u64,
@@ -429,49 +450,34 @@ pub fn spend_dir_outpoint_prefix(
 ) -> [u8; SPEND_DIR_OUTPOINT_PREFIX_LEN] {
     let mut prefix = [0u8; SPEND_DIR_OUTPOINT_PREFIX_LEN];
     prefix[..8].copy_from_slice(&gen_id.to_be_bytes());
-    prefix[8..40].copy_from_slice(txid);
-    prefix[40..44].copy_from_slice(&vout.to_be_bytes());
+    prefix[8..16].copy_from_slice(&spend_txid_prefix(txid));
+    prefix[16..20].copy_from_slice(&vout.to_be_bytes());
     prefix
 }
 
 #[must_use]
-pub fn encode_spend_dir_key(
-    gen_id: u64,
-    txid: &[u8; 32],
-    vout: u32,
-    spending_height: u32,
-) -> [u8; SPEND_DIR_KEY_LEN] {
-    let mut key = [0u8; SPEND_DIR_KEY_LEN];
-    key[..SPEND_DIR_OUTPOINT_PREFIX_LEN]
-        .copy_from_slice(&spend_dir_outpoint_prefix(gen_id, txid, vout));
-    key[SPEND_DIR_OUTPOINT_PREFIX_LEN..].copy_from_slice(&spending_height.to_be_bytes());
-    key
+pub fn encode_spend_dir_key(key: &SpendDirKey) -> [u8; SPEND_DIR_KEY_LEN] {
+    let mut bytes = [0u8; SPEND_DIR_KEY_LEN];
+    bytes[..8].copy_from_slice(&key.gen_id.to_be_bytes());
+    bytes[8..16].copy_from_slice(&key.txid_prefix);
+    bytes[16..20].copy_from_slice(&key.vout.to_be_bytes());
+    bytes[20..24].copy_from_slice(&key.spending_height.to_be_bytes());
+    bytes[24..28].copy_from_slice(&key.spending_ordinal.to_be_bytes());
+    bytes
 }
 
 #[must_use]
-pub fn decode_spend_dir_key(key: &[u8]) -> Option<(u64, [u8; 32], u32, u32)> {
+pub fn decode_spend_dir_key(key: &[u8]) -> Option<SpendDirKey> {
     if key.len() != SPEND_DIR_KEY_LEN {
         return None;
     }
-    Some((
-        u64::from_be_bytes(key[..8].try_into().ok()?),
-        key[8..40].try_into().ok()?,
-        u32::from_be_bytes(key[40..44].try_into().ok()?),
-        u32::from_be_bytes(key[44..48].try_into().ok()?),
-    ))
-}
-
-#[must_use]
-pub fn encode_spend_dir_value(spending_ordinal: u32) -> [u8; SPEND_DIR_VALUE_LEN] {
-    spending_ordinal.to_be_bytes()
-}
-
-#[must_use]
-pub fn decode_spend_dir_value(val: &[u8]) -> Option<u32> {
-    if val.len() != SPEND_DIR_VALUE_LEN {
-        return None;
-    }
-    Some(u32::from_be_bytes(val[0..4].try_into().ok()?))
+    Some(SpendDirKey {
+        gen_id: u64::from_be_bytes(key[..8].try_into().ok()?),
+        txid_prefix: key[8..16].try_into().ok()?,
+        vout: u32::from_be_bytes(key[16..20].try_into().ok()?),
+        spending_height: u32::from_be_bytes(key[20..24].try_into().ok()?),
+        spending_ordinal: u32::from_be_bytes(key[24..28].try_into().ok()?),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

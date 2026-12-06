@@ -407,9 +407,14 @@ impl StreamingSegmentBuilder {
             if input.txid == [0u8; 32] && input.vout == u32::MAX {
                 continue;
             }
-            let key = encode_spend_dir_key(self.gen_id, &input.txid, input.vout, height);
-            let value = encode_spend_dir_value(ordinal);
-            self.spend_dir.push_row(key.to_vec(), value.to_vec())?;
+            let key = encode_spend_dir_key(&SpendDirKey {
+                gen_id: self.gen_id,
+                txid_prefix: spend_txid_prefix(&input.txid),
+                vout: input.vout,
+                spending_height: height,
+                spending_ordinal: ordinal,
+            });
+            self.spend_dir.push_row(key.to_vec(), Vec::new())?;
             self.push_occurrence(&input.script, ordinal, POSTING_FLAG_SPENDING, input.value)?;
         }
         Ok(())
@@ -1430,24 +1435,26 @@ mod tests {
             2,
             "each spending height retains the exact outpoint"
         );
+        let spend = |spending_height, spending_ordinal| {
+            Some(crate::segment::format::SpendDirKey {
+                gen_id: 1,
+                txid_prefix: [0xaa; 8],
+                vout: 0,
+                spending_height,
+                spending_ordinal,
+            })
+        };
         assert_eq!(
             crate::segment::format::decode_spend_dir_key(&rows[0].0),
-            Some((1, dup, 0, 2)),
-            "the first spend retains its funding txid and spending height"
-        );
-        assert_eq!(
-            crate::segment::format::decode_spend_dir_value(&rows[0].1),
-            Some(1)
+            spend(2, 1),
+            "the first spend retains its outpoint prefix and spending height"
         );
         assert_eq!(
             crate::segment::format::decode_spend_dir_key(&rows[1].0),
-            Some((1, dup, 0, 4)),
+            spend(4, 3),
             "the later spend retains the same outpoint at a different height"
         );
-        assert_eq!(
-            crate::segment::format::decode_spend_dir_value(&rows[1].1),
-            Some(3)
-        );
+        assert!(rows.iter().all(|(_, value)| value.is_empty()));
         Ok(())
     }
 

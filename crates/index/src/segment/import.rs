@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::format::{
-    PostingItem, TxOrdinalRow, chunk_postings, encode_script_dict_key, encode_script_dict_value,
-    encode_spend_dir_key, encode_spend_dir_value, encode_tx_dir_key, encode_tx_dir_value,
-    encode_tx_ordinal_key, encode_tx_ordinal_value,
+    PostingItem, SPEND_DIR_TXID_PREFIX_LEN, SpendDirKey, TxOrdinalRow, chunk_postings,
+    encode_script_dict_key, encode_script_dict_value, encode_spend_dir_key, encode_tx_dir_key,
+    encode_tx_dir_value, encode_tx_ordinal_key, encode_tx_ordinal_value,
 };
 use super::tail::{self, TailBounds};
 use super::{Coverage, SEAL_NEXT_GEN_KEY, SealedGen, encode_sealed_gen, sealed_gen_key};
@@ -220,7 +220,7 @@ fn funding_height(key: &[u8]) -> Option<u32> {
 
 #[cfg(test)]
 struct Spend {
-    txid: [u8; 32],
+    txid_prefix: [u8; SPEND_DIR_TXID_PREFIX_LEN],
     vout: u32,
     height: u32,
     spender: Identity,
@@ -231,10 +231,10 @@ fn parse_spend(key: &[u8], value: &[u8]) -> Result<Spend, ScriptHistoryImportErr
     if key.len() != SPENDING_RECORD_KEY_LEN {
         return Err(record_error(0, "spending key has the wrong length"));
     }
-    let mut txid = [0_u8; 32];
-    txid.copy_from_slice(&key[..32]);
-    let vout = u32::from_be_bytes([key[32], key[33], key[34], key[35]]);
-    let height = u32::from_be_bytes([key[36], key[37], key[38], key[39]]);
+    let mut txid_prefix = [0_u8; SPEND_DIR_TXID_PREFIX_LEN];
+    txid_prefix.copy_from_slice(&key[..8]);
+    let vout = u32::from_be_bytes([key[8], key[9], key[10], key[11]]);
+    let height = u32::from_be_bytes([key[12], key[13], key[14], key[15]]);
     let positions = TxPositionValue::decode(value)
         .ok_or_else(|| record_error(height, "entries are not positions"))?;
     let [position] = positions else {
@@ -250,7 +250,7 @@ fn parse_spend(key: &[u8], value: &[u8]) -> Result<Spend, ScriptHistoryImportErr
         ));
     }
     Ok(Spend {
-        txid,
+        txid_prefix,
         vout,
         height,
         spender: identity_of(height, *position),
@@ -460,8 +460,15 @@ fn spend_rows(
     for spend in spends {
         let spending = ordinals[&spend.spender];
         rows.push((
-            encode_spend_dir_key(0, &spend.txid, spend.vout, spend.height).to_vec(),
-            encode_spend_dir_value(spending).to_vec(),
+            encode_spend_dir_key(&SpendDirKey {
+                gen_id: 0,
+                txid_prefix: spend.txid_prefix,
+                vout: spend.vout,
+                spending_height: spend.height,
+                spending_ordinal: spending,
+            })
+            .to_vec(),
+            Vec::new(),
         ));
     }
     rows.sort_unstable();

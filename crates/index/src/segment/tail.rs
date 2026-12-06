@@ -248,10 +248,7 @@ pub fn block_tail_bytes_bound(block: &CommittedBlock) -> u64 {
         format::encode_script_dict_key(0, &[0; 32]).len(),
         format::encode_script_dict_value(0).len(),
     );
-    let spend = row(
-        format::SPEND_DIR_KEY_LEN,
-        format::encode_spend_dir_value(0).len(),
-    );
+    let spend = row(format::SPEND_DIR_KEY_LEN, 0);
     let tx_rows = row(format::TX_DIR_KEY_LEN, format::TX_DIR_VALUE_LEN)
         + row(format::TX_ORDINAL_KEY_LEN, format::TX_ORDINAL_VALUE_LEN);
     let mut total = u64::try_from(LOG_HEADER_LEN)
@@ -538,9 +535,14 @@ fn append_inputs(rec: &mut Recorder<'_>, spends: SpendingInputs<'_>, state: &mut
         if is_coinbase_marker(&input.txid, input.vout) {
             continue;
         }
-        let key = format::encode_spend_dir_key(0, &input.txid, input.vout, spends.height);
-        let val = format::encode_spend_dir_value(spends.ordinal);
-        rec.put(Family::SpendDir, &key, &val);
+        let key = format::encode_spend_dir_key(&format::SpendDirKey {
+            gen_id: 0,
+            txid_prefix: format::spend_txid_prefix(&input.txid),
+            vout: input.vout,
+            spending_height: spends.height,
+            spending_ordinal: spends.ordinal,
+        });
+        rec.put(Family::SpendDir, &key, &[]);
         if let Some(hash) = hash {
             let script_id = script_id_for(rec, hash, state);
             record_occurrence(

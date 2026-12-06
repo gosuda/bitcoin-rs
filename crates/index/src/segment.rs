@@ -1726,11 +1726,20 @@ mod tests {
             })
             .collect::<Result<_, bitcoin_rs_storage::StorageError>>()?;
         let input = &spending.txs[0].inputs[0];
+        let spend = |spending_height, spending_ordinal| {
+            Some(crate::segment::format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: crate::segment::format::spend_txid_prefix(&input.txid),
+                vout: input.vout,
+                spending_height,
+                spending_ordinal,
+            })
+        };
         assert_eq!(
             spends,
             vec![
-                Some((0, input.txid, input.vout, spending.height)),
-                Some((0, input.txid, input.vout, repeated.height)),
+                spend(spending.height, spending_ordinal),
+                spend(repeated.height, spending_ordinal + 2),
             ],
             "each spending height retains its own event for the exact repeated outpoint"
         );

@@ -817,8 +817,14 @@ mod tests {
         }
         batch.put(
             ColumnFamily::SpendDir,
-            &crate::segment::format::encode_spend_dir_key(0, outpoint.txid.as_bytes(), 1, 2),
-            &crate::segment::format::encode_spend_dir_value(ordinal),
+            &crate::segment::format::encode_spend_dir_key(&crate::segment::format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: crate::segment::format::spend_txid_prefix(outpoint.txid.as_bytes()),
+                vout: 1,
+                spending_height: 2,
+                spending_ordinal: ordinal,
+            }),
+            &[],
         );
         store.write(batch)?;
         assert_eq!(engine.spender(outpoint)?, expected);
