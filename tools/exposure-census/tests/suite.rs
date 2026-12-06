@@ -35,6 +35,10 @@ enum TestError {
     Utxo(#[from] bitcoin_rs_storage::utxo::UtxoError),
     #[error("pinned vector {0} is missing")]
     MissingVector(&'static str),
+    #[error("pinned vector {0} states no expected_p2mr_pre_activation")]
+    MissingPreActivationFlag(&'static str),
+    #[error("no block template for script {0}")]
+    MissingTemplate(usize),
 }
 
 #[derive(Deserialize)]
@@ -46,9 +50,15 @@ struct Vectors {
 struct ScriptVector {
     id: String,
     script_pubkey: String,
+    evidence: Evidence,
     expected: String,
-    #[serde(default)]
-    expected_p2mr_pre_activation: bool,
+    expected_p2mr_pre_activation: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Evidence {
+    complete: bool,
+    bip360_active: bool,
 }
 
 fn command(height: &str, hash: &str) -> Command {
@@ -225,7 +235,10 @@ fn chain(scripts: impl IntoIterator<Item = String>) -> Result<(Vec<String>, Bloc
     let templates: Vec<String> = sonic_rs::from_str(BLOCKS)?;
     let mut blocks = Vec::new();
     let mut parent = BlockHash::from(Network::Regtest.genesis_block_hash());
-    for (template, script) in templates.iter().zip(scripts) {
+    for (index, script) in scripts.into_iter().enumerate() {
+        let template = templates
+            .get(index)
+            .ok_or(TestError::MissingTemplate(index))?;
         let mut block: Block = deserialize(&hex_decode(template)?)?;
         block.txs[0].outputs = vec![TxOut {
             value: Amount::from_sat(12_345),
@@ -239,23 +252,26 @@ fn chain(scripts: impl IntoIterator<Item = String>) -> Result<(Vec<String>, Bloc
     Ok((blocks, parent))
 }
 
-#[test]
-fn disclosure_before_funding_is_counted_once() -> Result<(), TestError> {
-    let key_push = "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    let scripts = [
-        format!("6a{key_push}{key_push}"),
-        "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_owned(),
-    ];
-    let (blocks, parent) = chain(scripts)?;
+fn census(scripts: impl IntoIterator<Item = String>) -> Result<Value, TestError> {
+    let (blocks, tip) = chain(scripts)?;
     let dir = tempdir()?;
     let path = dir.path().join("blocks.hex");
     archive(&mut File::create(&path)?, &blocks)?;
-    let r = report(
-        command("2", &parent.to_string())
+    report(
+        command(&blocks.len().to_string(), &tip.to_string())
             .arg("--blocks")
             .arg(&path)
             .output()?,
-    )?;
+    )
+}
+
+#[test]
+fn disclosure_before_funding_is_counted_once() -> Result<(), TestError> {
+    let key_push = "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let r = census([
+        format!("6a{key_push}{key_push}"),
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_owned(),
+    ])?;
     assert_eq!(r["total"], json!({"outputs":1,"sats":12345}));
     assert_eq!(r["rows"][0]["level"], "EXPOSED_AT_REST");
     assert_eq!(r["rows"][0]["source"], "historical");
@@ -271,22 +287,18 @@ fn unspent_p2mr_output_takes_its_pinned_level_and_pre_activation_flag() -> Resul
         .into_iter()
         .find(|vector| vector.id == "S11")
         .ok_or(TestError::MissingVector("S11"))?;
-    let (blocks, tip) = chain([vector.script_pubkey])?;
-    let dir = tempdir()?;
-    let path = dir.path().join("blocks.hex");
-    archive(&mut File::create(&path)?, &blocks)?;
-    let r = report(
-        command("1", &tip.to_string())
-            .arg("--blocks")
-            .arg(&path)
-            .output()?,
-    )?;
+    let pre_activation = vector
+        .expected_p2mr_pre_activation
+        .ok_or(TestError::MissingPreActivationFlag("S11"))?;
+    assert_eq!(
+        (vector.evidence.complete, vector.evidence.bip360_active),
+        (true, false),
+        "S11 must describe a complete run before BIP 360 activation"
+    );
+    let r = census([vector.script_pubkey])?;
     assert_eq!(r["total"], json!({"outputs":1,"sats":12345}));
     assert_eq!(r["rows"][0]["output_type"], "p2mr");
     assert_eq!(r["rows"][0]["level"], vector.expected.as_str());
-    assert_eq!(
-        r["rows"][0]["p2mr_pre_activation"],
-        vector.expected_p2mr_pre_activation
-    );
+    assert_eq!(r["rows"][0]["p2mr_pre_activation"], pre_activation);
     Ok(())
 }
