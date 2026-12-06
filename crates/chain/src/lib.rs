@@ -8928,6 +8928,21 @@ mod tests {
                 )),
                 "an operator invalidation is its own category"
             );
+            crate::reorg::invalidate_block(
+                &chain,
+                &mut NoopObserver,
+                mutated_hash,
+                |_, outcome| outcome,
+            )?;
+            assert_eq!(
+                summary(&chain)
+                    .iter()
+                    .filter(|entry| entry.0 == mutated_hash
+                        && entry.3 == RejectionCategory::OperatorInvalidated)
+                    .count(),
+                1,
+                "a repeated invalidation keeps one entry"
+            );
             Ok(())
         }
     }

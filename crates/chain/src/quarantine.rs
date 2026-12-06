@@ -9,7 +9,7 @@ use bitcoin_rs_storage::recovery_evidence::{
     QUARANTINE_REASON_MAX_BYTES, clear_consensus_quarantine, read_consensus_quarantine,
     write_consensus_quarantine,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RecursiveRwLock, RecursiveRwLockReadGuard};
 
 pub const QUARANTINE_GAUGE: &str = "chain.consensus_quarantine";
 pub const VERDICT_REJECTIONS_LIMIT: usize = 64;
@@ -45,7 +45,7 @@ pub enum QuarantineError {
     #[error(transparent)]
     Evidence(#[from] EvidenceError),
     #[error(
-        "the clear reason is empty, longer than {QUARANTINE_REASON_MAX_BYTES} bytes, or not valid text"
+        "the clear reason is empty, longer than {QUARANTINE_REASON_MAX_BYTES} bytes, or contains a control character"
     )]
     InvalidClearReason,
     #[error(
@@ -120,11 +120,17 @@ struct Shared {
     genesis_hash: String,
     state: ArcSwap<QuarantineState>,
     transition: Mutex<()>,
+    gate: RecursiveRwLock<()>,
     rejections: Mutex<Rejections>,
 }
 
 pub struct ConsensusQuarantine {
     shared: Arc<Shared>,
+}
+
+#[must_use]
+pub struct ClearGuard<'a> {
+    _gate: RecursiveRwLockReadGuard<'a, ()>,
 }
 
 #[derive(Clone)]
@@ -167,6 +173,7 @@ impl ConsensusQuarantine {
                 genesis_hash,
                 state: ArcSwap::from_pointee(state),
                 transition: Mutex::new(()),
+                gate: RecursiveRwLock::new(()),
                 rejections: Mutex::new(Rejections::default()),
             }),
         };
@@ -181,6 +188,7 @@ impl ConsensusQuarantine {
         }
     }
 
+    /// Returns only after every `ClearGuard` is dropped. A caller must hold no guard and no lock that a guard holder waits for.
     pub fn set(
         &self,
         evidence: ConsensusQuarantineEvidence,
@@ -188,6 +196,15 @@ impl ConsensusQuarantine {
     ) -> Result<QuarantineTransition, QuarantineError> {
         let record =
             ConsensusQuarantineRecord::new(&self.shared.genesis_hash, set_at, evidence.cleaned())?;
+        let outcome = self.set_record(record);
+        drop(self.shared.gate.write());
+        outcome
+    }
+
+    fn set_record(
+        &self,
+        record: ConsensusQuarantineRecord,
+    ) -> Result<QuarantineTransition, QuarantineError> {
         let _transition = self.shared.transition.lock();
         let current = self.shared.state.load_full();
         let (held, changed) = match &*current {
@@ -353,6 +370,7 @@ impl ConsensusQuarantine {
                 (&mut rejections.operational, OPERATIONAL_REJECTIONS_LIMIT)
             }
         };
+        ring.retain(|entry| entry.hash != rejection.hash || entry.category != rejection.category);
         if ring.len() == limit {
             ring.pop_front();
         }
@@ -373,6 +391,13 @@ impl ConsensusQuarantineReader {
     #[must_use]
     pub fn is_quarantined(&self) -> bool {
         self.shared.state.load().is_quarantined()
+    }
+
+    /// While the guard lives, a `set` that accepts its evidence does not return.
+    #[must_use = "the guard protects only while it lives"]
+    pub fn clear_guard(&self) -> Option<ClearGuard<'_>> {
+        let gate = self.shared.gate.read();
+        (!self.is_quarantined()).then_some(ClearGuard { _gate: gate })
     }
 
     #[must_use]
@@ -664,6 +689,91 @@ mod tests {
                 .changed
         );
         assert_eq!(*owner.reader().state(), QuarantineState::Clear);
+    }
+
+    // ARCH-09, API-39, POOL-10
+    #[test]
+    fn a_set_returns_only_after_every_clear_guard_is_dropped() {
+        let owner = ConsensusQuarantine::detached(Network::Regtest);
+        let reader = owner.reader();
+        let order = Mutex::new(Vec::new());
+        let guard = reader.clear_guard().expect("a clear node grants a guard");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                owner.set(evidence("split"), 1).expect("set");
+                order.lock().push("set returned");
+            });
+            while !reader.is_quarantined() {
+                std::thread::yield_now();
+            }
+            assert!(reader.clear_guard().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            order.lock().push("guarded commit");
+            drop(guard);
+        });
+        assert_eq!(*order.lock(), ["guarded commit", "set returned"]);
+        assert!(reader.clear_guard().is_none());
+        owner.clear("verified").expect("clear");
+        assert!(reader.clear_guard().is_some());
+    }
+
+    // ARCH-09, API-39
+    #[test]
+    fn a_set_that_finds_the_node_quarantined_waits_for_every_clear_guard() {
+        let owner = ConsensusQuarantine::detached(Network::Regtest);
+        let reader = owner.reader();
+        let order = Mutex::new(Vec::new());
+        let guard = reader.clear_guard().expect("a clear node grants a guard");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                owner.set(evidence("first"), 1).expect("first set");
+                order.lock().push("first set returned");
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reader.is_quarantined() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the first set did not start"
+                );
+                std::thread::yield_now();
+            }
+            scope.spawn(|| {
+                let again = owner.set(evidence("second"), 2).expect("second set");
+                assert!(!again.changed);
+                order.lock().push("second set returned");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            order.lock().push("guarded commit");
+            drop(guard);
+        });
+        let order = order.lock();
+        assert_eq!(order.first(), Some(&"guarded commit"));
+        assert_eq!(order.len(), 3);
+    }
+
+    // ARCH-09
+    #[test]
+    fn a_repeated_rejection_of_one_block_keeps_one_entry_per_category() {
+        let owner = ConsensusQuarantine::detached(Network::Regtest);
+        owner.record_rejection(rejection(1, RejectionCategory::ConsensusInvalid));
+        owner.record_rejection(rejection(2, RejectionCategory::ConsensusInvalid));
+        for _ in 0..VERDICT_REJECTIONS_LIMIT {
+            owner.record_rejection(rejection(1, RejectionCategory::OperatorInvalidated));
+        }
+        let summary: Vec<_> = owner
+            .reader()
+            .rejections()
+            .into_iter()
+            .map(|entry| (entry.height, entry.category))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Some(1), RejectionCategory::OperatorInvalidated),
+                (Some(2), RejectionCategory::ConsensusInvalid),
+                (Some(1), RejectionCategory::ConsensusInvalid),
+            ]
+        );
     }
 
     // ARCH-09

@@ -64,19 +64,6 @@ impl NodeChainView {
         self.chainstate.applied_tip_snapshot()
     }
 
-    fn is_consensus_quarantined(&self) -> bool {
-        self.chainstate
-            .consensus_quarantine_reader()
-            .is_quarantined()
-    }
-
-    pub(crate) fn pass_aborted(
-        &self,
-        before: Option<&Arc<bitcoin_rs_chain::chain::TipSnapshot>>,
-    ) -> bool {
-        self.is_consensus_quarantined() || !tip_unchanged(before, self.tip_generation().as_ref())
-    }
-
     fn load_block(&self, height: u32, hash: Hash256) -> Result<Block, ChainViewError> {
         let bytes = self
             .bodies
@@ -682,13 +669,17 @@ impl LedgerHost {
         let mut round_after: Option<u64> = None;
         let mut payout_after: Option<u64> = None;
         let mut attempts = 0;
+        let quarantine = chain.chainstate.consensus_quarantine_reader();
         let reconcile_result = loop {
-            if chain.is_consensus_quarantined() {
+            let Some(_clear) = quarantine.clear_guard() else {
                 break Ok(());
-            }
+            };
             let before = chain.tip_generation();
             let observation = RawChainView(chain);
-            let aborted = || chain.pass_aborted(before.as_ref());
+            let aborted = || {
+                quarantine.is_quarantined()
+                    || !tip_unchanged(before.as_ref(), chain.tip_generation().as_ref())
+            };
             let result: Result<(bool, bool, Option<u64>, Option<u64>), pool_ledger::LedgerError> =
                 (|| {
                     let (_, round_more, round_next) = self.ledger.reconcile_rounds_checked_limit(
