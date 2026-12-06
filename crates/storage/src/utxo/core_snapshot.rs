@@ -336,6 +336,9 @@ impl<'a, R: Read> CoreSnapshotStream<'a, R> {
         self.anchor
     }
 
+    /// Delivers each record to `sink` before the commitment check at the end of
+    /// the stream. A record is verified only when `stream` returns `Ok`, so on an
+    /// error the caller must discard every effect of `sink`.
     pub fn stream<E>(
         mut self,
         mut sink: impl FnMut(Hash256, &UtxoRecord) -> Result<(), E>,
@@ -1716,6 +1719,27 @@ mod tests {
             super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Regtest, &pinned)
                 .expect("open with explicit anchor");
         assert!(stream.stream::<SnapshotError>(|_, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn explicit_anchor_open_refuses_another_network_and_another_base_block() {
+        let pinned = *Network::Regtest
+            .assume_utxo_for_height(200)
+            .expect("regtest pin at 200");
+        let mut reader = Cursor::new(CORE);
+        assert!(matches!(
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Testnet4, &pinned),
+            Err(SnapshotError::WrongNetwork { expected, actual })
+                if expected == Network::Testnet4.magic() && actual == Network::Regtest.magic()
+        ));
+        let mut other_base = pinned;
+        other_base.block_hash = Hash256::from_le_bytes(&[7_u8; 32]);
+        let mut reader = Cursor::new(CORE);
+        assert!(matches!(
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Regtest, &other_base),
+            Err(SnapshotError::UnsupportedAnchor { network: Network::Regtest, base_hash })
+                if base_hash == pinned.block_hash
+        ));
     }
 
     #[test]
