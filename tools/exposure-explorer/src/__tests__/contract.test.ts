@@ -5,7 +5,7 @@ import {
   parseCensusReport,
 } from '../lib/contract';
 import { formatBtcExact, formatRatioPercent } from '../lib/format';
-import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from '../data/sampleSchemaDemo';
+import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from './fixtures/sampleSchemaDemo';
 
 function makeValidReport(overrides: Record<string, unknown> = {}) {
   return {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_DATASETS, parseOptionalLiveMainnet } from '../data/datasets';
+import { parseOptionalLiveMainnet } from '../data/datasets';
+import { BUILTIN_DATASETS } from './fixtures';
 import {
   aggregateByScriptType,
   buildTreemapData,
@@ -9,7 +10,7 @@ import {
   sumRows,
 } from '../lib/aggregate';
 import { buildBreakdownCsv } from '../lib/export';
-import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from '../data/sampleSchemaDemo';
+import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from './fixtures/sampleSchemaDemo';
 
 describe('exposure aggregation and regtest fixture reconciliation', () => {
   it('rejects non-mainnet reports at the live mainnet boundary', () => {

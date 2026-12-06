@@ -95,13 +95,13 @@ export function ExposureTreemap({
         sats: leaf.sats.toString(),
         itemStyle: {
           color: LEVEL_COLORS[leaf.level],
-          borderColor: '#0e1624',
+          borderColor: '#25283e',
           borderWidth: 2,
           gapWidth: 2,
         },
       })),
       itemStyle: {
-        borderColor: '#1f2d44',
+        borderColor: '#393c55',
         borderWidth: 2,
         gapWidth: 3,
       },
@@ -111,7 +111,7 @@ export function ExposureTreemap({
       backgroundColor: 'transparent',
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#0c1320',
+        backgroundColor: '#202237',
         borderColor: '#2d3f5e',
         textStyle: { color: '#e6edf7', fontSize: 12 },
         formatter: (params: unknown) => {
@@ -151,12 +151,19 @@ export function ExposureTreemap({
         {
           name: 'UTXO Exposure Map',
           type: 'treemap',
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: 0,
           roam: false,
           nodeClick: false,
           breadcrumb: { show: false },
           label: {
             show: true,
-            formatter: '{b}',
+            formatter: (params: unknown) => {
+              const data = (params as { data?: { level?: ExposureLevel } }).data;
+              return data?.level ? LEVEL_LABELS[data.level] : '';
+            },
             color: '#f8fafc',
             fontSize: 12,
             fontWeight: 600,
@@ -165,12 +172,13 @@ export function ExposureTreemap({
             show: true,
             height: 24,
             color: '#d8e3f5',
-            backgroundColor: '#131f33',
+            backgroundColor: '#30334b',
             fontSize: 12,
             fontWeight: 600,
           },
           levels: [
             {
+              upperLabel: { show: false },
               itemStyle: {
                 borderColor: '#24344d',
                 borderWidth: 2,
@@ -180,7 +188,7 @@ export function ExposureTreemap({
             {
               colorSaturation: [0.85, 1],
               itemStyle: {
-                borderColor: '#0c1320',
+                borderColor: '#202237',
                 borderWidth: 1,
                 gapWidth: 2,
               },
@@ -202,8 +210,7 @@ export function ExposureTreemap({
       onFilterChange({
         scriptType: filter.scriptType === clickedType ? 'ALL' : clickedType,
         level: p.data?.level && filter.level !== p.data.level ? p.data.level : filter.level,
-        source:
-          p.data?.source && filter.source !== p.data.source ? p.data.source : filter.source,
+        source: p.data?.source && filter.source !== p.data.source ? p.data.source : filter.source,
       });
     };
 
@@ -219,10 +226,6 @@ export function ExposureTreemap({
       <div className="panel-header">
         <div>
           <h2 id="treemap-heading">Exposure Map</h2>
-          <p className="muted">
-            Area proportional to {metric === 'sats' ? 'BTC value (satoshis)' : 'UTXO output count'}.
-            Click any cell to filter by script type, exposure level, and source.
-          </p>
         </div>
 
         <div className="controls-row">
@@ -322,29 +325,12 @@ export function ExposureTreemap({
           <button
             type="button"
             className="btn-ghost"
-            onClick={() =>
-              onFilterChange({ level: 'ALL', scriptType: 'ALL', source: 'ALL' })
-            }
+            onClick={() => onFilterChange({ level: 'ALL', scriptType: 'ALL', source: 'ALL' })}
           >
             Reset Filters
           </button>
         )}
       </div>
-
-      <ul className="legend-list" aria-label="Exposure level legend">
-        {EXPOSURE_LEVELS.map((lvl) => (
-          <li key={lvl}>
-            <span
-              className="legend-swatch"
-              style={{ backgroundColor: LEVEL_COLORS[lvl] }}
-              aria-hidden="true"
-            />
-            <span>
-              <strong>{LEVEL_SHORT_CODES[lvl]}</strong> · {LEVEL_LABELS[lvl]}
-            </span>
-          </li>
-        ))}
-      </ul>
 
       {rows.length === 0 || branches.length === 0 ? (
         <div className="empty-state">
@@ -383,9 +369,7 @@ export function ExposureTreemap({
                   </td>
                   <td>{SOURCE_LABELS[row.source]}</td>
                   <td className="num mono">{formatInteger(row.outputs)}</td>
-                  <td className="num mono">
-                    {formatRatioPercent(row.outputs, total.outputs)}
-                  </td>
+                  <td className="num mono">{formatRatioPercent(row.outputs, total.outputs)}</td>
                   <td className="num mono">{formatBtcExact(row.sats)}</td>
                   <td className="num mono">{formatRatioPercent(row.sats, total.sats)}</td>
                 </tr>

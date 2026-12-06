@@ -6,7 +6,7 @@ import { LegacyComparison } from './components/LegacyComparison';
 import { OverviewCards } from './components/OverviewCards';
 import { ProvenanceFooter } from './components/ProvenanceFooter';
 import { ScriptTypeBreakdown } from './components/ScriptTypeBreakdown';
-import { BUILTIN_DATASETS, parseOptionalLiveMainnet } from './data/datasets';
+import { parseOptionalLiveMainnet } from './data/datasets';
 import {
   extractShareableSearchParams,
   filterRows,
@@ -29,10 +29,11 @@ export default function App() {
     [],
   );
 
-  const [datasets, setDatasets] = useState<DatasetDescriptor[]>(BUILTIN_DATASETS);
+  const [datasets, setDatasets] = useState<DatasetDescriptor[]>([]);
   const [selectedId, setSelectedId] = useState<string>(() => {
-    return initialView.datasetId ?? BUILTIN_DATASETS[0].id;
+    return initialView.datasetId ?? '';
   });
+  const [loading, setLoading] = useState(true);
   const [metric, setMetric] = useState<MetricMode>(initialView.metric);
   const [filter, setFilter] = useState<FilterState>(initialView.filter);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -47,8 +48,8 @@ export default function App() {
   );
 
   const filteredRows = useMemo(
-    () => filterRows(activeDataset.report.rows, filter),
-    [activeDataset.report.rows, filter],
+    () => filterRows(activeDataset?.report.rows ?? [], filter),
+    [activeDataset?.report.rows, filter],
   );
 
   useEffect(() => {
@@ -65,7 +66,7 @@ export default function App() {
         const res = await fetch('/api/node-status.json', { cache: 'no-store' });
         if (res.ok) {
           const payload = (await res.json()) as NodeLiveStatus;
-          if (!cancelled && typeof payload?.blocks === 'number') {
+          if (!cancelled && payload?.network === 'mainnet' && typeof payload.blocks === 'number') {
             setLiveStatus(payload);
           }
         }
@@ -93,12 +94,14 @@ export default function App() {
       }
     }
 
-    void probeLiveDeploymentAssets();
+    void probeLiveDeploymentAssets().finally(() => {
+      if (!cancelled) setLoading(false);
+    });
     const timer = window.setInterval(() => {
       void fetch('/api/node-status.json', { cache: 'no-store' })
         .then((r) => (r.ok ? (r.json() as Promise<NodeLiveStatus>) : null))
         .then((payload) => {
-          if (!cancelled && payload && typeof payload.blocks === 'number') {
+          if (!cancelled && payload?.network === 'mainnet' && typeof payload.blocks === 'number') {
             setLiveStatus(payload);
           }
         })
@@ -140,6 +143,9 @@ export default function App() {
     try {
       const text = await file.text();
       const { report, rawJson } = parseCensusJsonText(text);
+      if (report.network !== 'mainnet') {
+        throw new CensusContractError('Only mainnet reports are supported.');
+      }
       const id = `upload-${file.name.replace(/[^a-zA-Z0-9_-]+/g, '-')}`;
       const descriptor: DatasetDescriptor = {
         id,
@@ -172,132 +178,142 @@ export default function App() {
     }
   };
 
-  const report = activeDataset.report;
+  const report = activeDataset?.report;
 
   return (
     <div className="app-shell">
-      <header className="hero">
-        <div className="hero-top">
-          <div>
-            <p className="eyebrow">bitcoin-rs · BIP 362 v0.8.0 UTXO Research Interface</p>
-            <h1>Bitcoin Exposure Map</h1>
-            <p className="subtitle">
-              Visualizing anchored public-key exposure across the UTXO set without reimplementing BIP 362 classification outside Rust.
-            </p>
-          </div>
-          <span className={`provenance-chip chip-${activeDataset.provenanceKind}`}>
-            {activeDataset.provenanceBadge}
-          </span>
-        </div>
-
-        {liveStatus && (
-          <div className="node-banner" role="status">
-            <div>
-              <strong>Isolated Local Mainnet Node:</strong>{' '}
-              <span className="mono">
-                {liveStatus.network} · height {liveStatus.blocks.toLocaleString('en-US')} /{' '}
-                {liveStatus.headers.toLocaleString('en-US')}
-              </span>{' '}
-              ({(liveStatus.verificationprogress * 100).toFixed(2)}%
-              {liveStatus.initialblockdownload ? ' · IBD' : ' · Synced'}
-              {liveStatus.pruned ? ' · Pruned' : ' · Archival'})
-            </div>
-            <div className="mono muted-inline">
-              tip {liveStatus.bestblockhash.slice(0, 14)}...
-            </div>
-          </div>
-        )}
-
-        <div className="dataset-toolbar">
-          <div className="dataset-tabs" role="tablist" aria-label="Census datasets">
-            {datasets.map((ds) => (
-              <button
-                key={ds.id}
-                type="button"
-                role="tab"
-                aria-selected={ds.id === activeDataset.id}
-                className={`tab-btn ${ds.id === activeDataset.id ? 'active' : ''}`}
-                onClick={() => handleSelectDataset(ds.id)}
-              >
-                <span>{ds.shortLabel}</span>
-                <span className={`provenance-chip chip-${ds.provenanceKind}`}>
-                  {ds.provenanceKind === 'independent_mainnet'
-                    ? 'MAINNET'
-                    : ds.provenanceKind === 'user_upload'
-                      ? 'UPLOAD'
-                      : ds.provenanceKind.toUpperCase()}
-                </span>
-              </button>
+      <header className="topbar">
+        <a className="brand" href="./">
+          <span className="brand-mark" aria-hidden="true">
+            ₿
+          </span>{' '}
+          Exposure<span className="brand-caption">bitcoin-rs</span>
+        </a>
+        <div className="report-controls">
+          <select
+            aria-label="Census dataset"
+            value={activeDataset?.id ?? ''}
+            disabled={datasets.length === 0}
+            onChange={(event) => handleSelectDataset(event.target.value)}
+          >
+            {datasets.length === 0 && <option value="">Mainnet</option>}
+            {datasets.map((dataset) => (
+              <option key={dataset.id} value={dataset.id}>
+                {dataset.shortLabel}
+              </option>
             ))}
-          </div>
-
-          <div className="upload-controls">
+          </select>
+          <label className="btn-secondary upload-button">
+            Load JSON
             <input
               ref={fileInputRef}
               type="file"
               accept=".json,application/json"
               aria-label="Load exposure-census JSON file"
-              onChange={(e) => {
-                void handleFileChange(e);
+              onChange={(event) => {
+                void handleFileChange(event);
               }}
             />
-          </div>
+          </label>
         </div>
+      </header>
 
-        <p className="muted">
-          <strong>{activeDataset.label}:</strong> {activeDataset.description} (
-          <span className="mono">
-            {formatInteger(report.total.outputs)} UTXOs ·{' '}
-            {formatBtcCompact(report.total.sats)}
-          </span>
-          )
-        </p>
-
+      <main>
         {uploadError && (
           <div className="callout callout-error" role="alert">
             <strong>Rejected Census Report:</strong> {uploadError}
             {uploadIssues.length > 0 && (
-              <ul className="plain-list">
-                {uploadIssues.slice(0, 6).map((issue, i) => (
-                  <li key={i}>{issue}</li>
+              <ul>
+                {uploadIssues.slice(0, 6).map((issue, index) => (
+                  <li key={index}>{issue}</li>
                 ))}
               </ul>
             )}
           </div>
         )}
-      </header>
+        {activeDataset && report ? (
+          <>
+            <div className="page-heading">
+              <div>
+                <h1>Bitcoin Exposure Map</h1>
+                <p className="muted">Public-key exposure · BIP 362</p>
+              </div>
+              <div className="anchor-summary">
+                <span className="network-label">{report.network}</span>
+                <span className="mono">Block {formatInteger(BigInt(report.height))}</span>
+              </div>
+            </div>
+            <div className="dataset-summary">
+              <span>{formatInteger(report.total.outputs)} UTXOs</span>
+              <span>{formatBtcCompact(report.total.sats)}</span>
+              <span>{report.history_complete ? 'Full history' : 'Partial history'}</span>
+              {activeDataset.provenanceKind === 'user_upload' && (
+                <span className="data-origin">User upload</span>
+              )}
+            </div>
+            {liveStatus && (
+              <div className="node-status" role="status">
+                <span className="status-dot" />
+                {liveStatus.network} node{' '}
+                <span className="mono">
+                  {liveStatus.blocks.toLocaleString('en-US')} /{' '}
+                  {liveStatus.headers.toLocaleString('en-US')}
+                </span>
+                <span>
+                  {liveStatus.initialblockdownload ? 'Syncing' : 'Synced'} ·{' '}
+                  {(liveStatus.verificationprogress * 100).toFixed(2)}%
+                </span>
+              </div>
+            )}
 
-      <OverviewCards
-        report={report}
-        metric={metric}
-        activeLevel={filter.level}
-        onToggleLevel={handleToggleLevel}
-      />
+            <OverviewCards
+              report={report}
+              metric={metric}
+              activeLevel={filter.level}
+              onToggleLevel={handleToggleLevel}
+            />
 
-      <ExposureTreemap
-        rows={filteredRows}
-        allRows={report.rows}
-        total={report.total}
-        metric={metric}
-        filter={filter}
-        onMetricChange={setMetric}
-        onFilterChange={setFilter}
-        onChartReady={setTreemapChart}
-      />
+            <ExposureTreemap
+              rows={filteredRows}
+              allRows={report.rows}
+              total={report.total}
+              metric={metric}
+              filter={filter}
+              onMetricChange={setMetric}
+              onFilterChange={setFilter}
+              onChartReady={setTreemapChart}
+            />
 
-      <ScriptTypeBreakdown
-        rows={filteredRows}
-        total={report.total}
-        metric={metric}
-        activeScriptType={filter.scriptType}
-        onSelectScriptType={handleSelectScriptType}
-      />
+            <ScriptTypeBreakdown
+              rows={filteredRows}
+              total={report.total}
+              metric={metric}
+              activeScriptType={filter.scriptType}
+              onSelectScriptType={handleSelectScriptType}
+            />
 
-      <EvidenceAndCoverage report={report} />
-
-      <LegacyComparison report={report} />
-
-      <ProvenanceFooter dataset={activeDataset} treemapChart={treemapChart} />
+            <details className="research-details">
+              <summary>
+                About this data <span>Coverage, methodology &amp; source</span>
+              </summary>
+              <EvidenceAndCoverage report={report} />
+              {report.legacy && <LegacyComparison report={report} />}
+              <ProvenanceFooter dataset={activeDataset} treemapChart={treemapChart} />
+            </details>
+          </>
+        ) : (
+          <section className="empty-state empty-report">
+            <span className="network-label">Mainnet</span>
+            <h1>{loading ? 'Loading report…' : 'No mainnet report loaded'}</h1>
+            <p>Load a mainnet census JSON to explore public-key exposure.</p>
+          </section>
+        )}
+      </main>
+      <footer className="site-footer">
+        <span>bitcoin-rs</span>
+        <span>On-chain exposure at the selected block</span>
+        <a href="https://github.com/gosuda/bitcoin-rs/tree/dev/tools/exposure-census">Source</a>
+      </footer>
     </div>
   );
 }

@@ -31,6 +31,7 @@ export function ScriptTypeBreakdown({
   onSelectScriptType,
 }: ScriptTypeBreakdownProps) {
   const barRef = useRef<HTMLDivElement | null>(null);
+  const [showBarChart, setShowBarChart] = useState(false);
   const [showZeroCategories, setShowZeroCategories] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('sats');
   const [sortAsc, setSortAsc] = useState(false);
@@ -49,7 +50,8 @@ export function ScriptTypeBreakdown({
           cmp = a.label.localeCompare(b.label);
           break;
         case 'outputs':
-          cmp = a.total.outputs === b.total.outputs ? 0 : a.total.outputs > b.total.outputs ? 1 : -1;
+          cmp =
+            a.total.outputs === b.total.outputs ? 0 : a.total.outputs > b.total.outputs ? 1 : -1;
           break;
         case 'sats':
           cmp = a.total.sats === b.total.sats ? 0 : a.total.sats > b.total.sats ? 1 : -1;
@@ -75,7 +77,7 @@ export function ScriptTypeBreakdown({
   }, [aggregates, metric, sortAsc, sortKey]);
 
   useEffect(() => {
-    if (!barRef.current || aggregates.length === 0) {
+    if (!showBarChart || !barRef.current || aggregates.length === 0) {
       return;
     }
     const chart = echarts.init(barRef.current);
@@ -153,7 +155,7 @@ export function ScriptTypeBreakdown({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [aggregates, metric]);
+  }, [aggregates, metric, showBarChart]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -169,22 +171,29 @@ export function ScriptTypeBreakdown({
       <div className="panel-header">
         <div>
           <h2 id="breakdown-heading">Script Type Breakdown</h2>
-          <p className="muted">
-            Direct output-script key exposure is separated from historical chain/spend disclosure.
-          </p>
         </div>
 
-        <label className="checkbox-inline">
-          <input
-            type="checkbox"
-            checked={showZeroCategories}
-            onChange={(e) => setShowZeroCategories(e.target.checked)}
-          />
-          <span>Show zero-valued canonical script types</span>
-        </label>
+        <div className="controls-row">
+          <button
+            className="btn-secondary"
+            type="button"
+            aria-pressed={showBarChart}
+            onClick={() => setShowBarChart((value) => !value)}
+          >
+            Bar chart
+          </button>
+          <label className="checkbox-inline">
+            <input
+              type="checkbox"
+              checked={showZeroCategories}
+              onChange={(e) => setShowZeroCategories(e.target.checked)}
+            />
+            <span>Show zero-valued canonical script types</span>
+          </label>
+        </div>
       </div>
 
-      {aggregates.length > 0 && (
+      {showBarChart && aggregates.length > 0 && (
         <div
           ref={barRef}
           className="chart-box-compact"
@@ -230,10 +239,7 @@ export function ScriptTypeBreakdown({
             {sortedAggregates.map((agg) => {
               const isSelected = activeScriptType === agg.scriptType;
               return (
-                <tr
-                  key={agg.scriptType}
-                  className={isSelected ? 'row-selected' : ''}
-                >
+                <tr key={agg.scriptType} className={isSelected ? 'row-selected' : ''}>
                   <td>
                     <button
                       type="button"

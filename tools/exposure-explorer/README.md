@@ -1,38 +1,21 @@
-# Bitcoin Exposure Map (`tools/exposure-explorer`)
+# Bitcoin Exposure Map
 
-Standalone TypeScript visualization interface for BIP 362 v0.8.0 public-key exposure reports produced by [`tools/exposure-census`](../exposure-census/README.md).
+A mainnet viewer for anchored reports from [exposure-census](../exposure-census/README.md).
 
-## Architecture & Guarantees
+The dashboard shows exposure shares, a filterable treemap and a sortable script table. Open **About this data** for coverage, methodology, legacy comparisons and exports. The bar chart is optional.
 
-- **Rust remains the sole classifier**: TypeScript never parses Bitcoin scripts or reimplements BIP 362 classification. It validates and aggregates anchored reports emitted by `exposure-census`.
-- **Schema boundary (`src/lib/contract.ts`)**:
-  - Enforces `schema_version = "bip362-census.v1"`, while supporting earlier unversioned `exposure-census` JSON reports via an explicit compatibility normalization path (`unversioned_compat`).
-  - Preserves exact integer satoshi and UTXO accounting using `BigInt`, verifying that `rows`, `by_level`, `total`, `snapshot.total`, and `legacy` reconcile before rendering.
-- **Bundled fixtures**:
-  - `regtest-200-full.json`: Actual Rust `exposure-census` output for Core regtest 200 with complete active-chain history (`200` P2WSH outputs / `872,500,000,000` sats classified as `EXPOSED_ON_SPEND`).
-  - `regtest-200-snapshot.json`: Actual Rust `exposure-census` output for Core regtest 200 snapshot-only mode (`200` outputs / `872,500,000,000` sats classified as `UNDETERMINED`).
-  - `regtest-102-p2pk.json`: Actual Rust `exposure-census` output for `tools/p2pk-scan/examples/regtest-p2pk.blocks.hex` demonstrating multi-type & mixed direct/historical disclosures.
-  - `sampleSchemaDemo.ts`: Explicitly labeled `[SAMPLE FIXTURE — NOT MAINNET DATA]` demonstrating all script types and the optional `legacy` comparison section without fabricating mainnet values.
+The app loads /mainnet/census.json on startup. Select **Load JSON** to open a local mainnet report. Without a report, the app shows an empty state. Regtest and testnet reports are rejected.
 
-## Development & Verification
+For the container, mount a directory containing census.json at /srv/mainnet-census. The optional /api/node-status.json endpoint reads /srv/node-status/node-status.json.
 
-```sh
-cd tools/exposure-explorer
-npm ci
-npm run typecheck
-npm test
-npm run build
-```
+## Development
 
-To serve the static production build locally:
+Run npm ci, npm run typecheck, npm test and npm run build from this directory. Run npm run preview to serve the production bundle.
 
-```sh
-npm run preview
-```
+Build the container with docker build -t bitcoin-rs-exposure-explorer tools/exposure-explorer from the repository root. Mount reports read-only and publish port 80 on a local port.
 
-Or build and run via Docker:
+## Report validation
 
-```sh
-docker build -t bitcoin-rs-exposure-explorer tools/exposure-explorer
-docker run --rm -p 127.0.0.1:8084:80 bitcoin-rs-exposure-explorer
-```
+Rust owns script classification. The frontend checks bip362-census.v1 reports and accepts older unversioned reports through its compatibility path. It uses BigInt for integer satoshi and output accounting and checks row, level and snapshot totals before display. Tooltip labels escape uploaded text.
+
+Regtest reports and the synthetic schema sample stay under src/__tests__/fixtures/. They provide test inputs and are not part of the dashboard bundle.
