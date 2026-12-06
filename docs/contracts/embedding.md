@@ -1,6 +1,6 @@
 # Embedded node lifecycle
 
-The typed in-process surface provides `Node::start`, gateway broadcast, and consuming shutdown. Typed reads include `Node::snapshot`, `Node::sync_progress`, `Node::capabilities`, `Node::tx_by_id`, `Node::block_by_hash`, `Node::block_header`, `Node::mempool_info`, `Node::fee_estimate`, and `Node::chainstates_summary`. Settled reads include `Node::settled_snapshot`, `Node::subscribe_chain`/`Node::poll_chain`, and `Node::pin_chain`/`Node::replay_chain`. The daemon runner is the first embedder: one lifecycle implementation, not two.
+The typed in-process surface provides `Node::start`, gateway broadcast, and consuming shutdown. Typed reads include `Node::snapshot`, `Node::sync_progress`, `Node::capabilities`, `Node::tx_by_id`, `Node::block_by_hash`, `Node::block_header`, `Node::mempool_info` and `Node::fee_estimate`. Settled reads include `Node::settled_snapshot`, `Node::subscribe_chain`/`Node::poll_chain`, and `Node::pin_chain`/`Node::replay_chain`. The daemon runner is the first embedder: one lifecycle implementation, not two.
 
 ## Invariants
 
@@ -74,8 +74,6 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - Owner: `lifecycle.rs::NodeServices::teardown`.
 
 ## Startup failure and cancellation
-
-Portable Core v2 files enter via `loadtxoutset`, and manifest bundles enter via `Node::import_manifest`. The embed surface keeps one Core v2 input contract with caller-relative paths, one import permit and one activation owner (no format translation). Each enters the node-owned activation boundary after header sync admits the pinned base. The activation boundary uses mempool fencing and consumer alignment without exporting `NodeState`. Refusal is `NodeError::Snapshot`. Reporting-storage failure is `NodeError::Unavailable`. See `ARCH-07b`.
 
 `start_node` records every worker, socket owner, and channel end in a startup guard at creation. Any later bootstrap failure rolls back through the same ordered teardown in `StartupAbort` mode. This mode never publishes a clean checkpoint. Nothing is handed out via tuple or second factory.
 

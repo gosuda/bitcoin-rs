@@ -64,8 +64,6 @@ pub enum NodeOpenError {
     ZmqBind(#[from] bitcoin_rs_wire::zmq::ZmqBindError),
     #[error(transparent)]
     Apply(Box<bitcoin_rs_chain::ApplyError>),
-    #[error(transparent)]
-    Snapshot(#[from] crate::snapshot::SnapshotImportError),
     #[error("create data_dir {path}")]
     CreateDataDir {
         path: PathBuf,
@@ -103,10 +101,6 @@ pub enum NodeOpenError {
     MempoolRestoreClockRange,
     #[error("{0}")]
     GatewayObserverLeg(&'static str),
-    #[error("assumeutxo open failed: {error}")]
-    AssumeUtxoOpen {
-        error: Box<bitcoin_rs_chain::AssumeUtxoError>,
-    },
     #[error(
         "startup verification of the last {depth} applied blocks failed. Verification repairs nothing, but recovery earlier in this startup may already have changed the data directory. Restore it from a backup, or remove or quarantine {}, {}, {}, and {}, then resync.",
         paths.blocks.display(),
@@ -234,7 +228,7 @@ impl NodeState {
             let budget = Arc::clone(&budget);
             Arc::new(move || budget.window_limits())
         };
-        let (storage, block_files) = NodeStorage::open(
+        let (mut storage, block_files) = NodeStorage::open(
             &config,
             cache_allocation,
             &data_dir_guard,
@@ -272,13 +266,13 @@ impl NodeState {
                     .stored_prune_height()
                     .is_some_and(|height| height > 0),
             )?;
-            let in_flight = storage.commit_authority().in_flight_snapshot_activation()?;
-            bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
-                &config.data_dir,
-                config.network,
-                head.as_ref(),
-                in_flight.as_ref(),
-            )?
+            match storage.admitted_checkpoint.take() {
+                Some(checkpoint) => *checkpoint,
+                None => bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
+                    &config.data_dir,
+                    config.network,
+                )?,
+            }
         };
         let bitcoin_rs_chain::recovery::RestoredState {
             engine, initial, ..
@@ -333,7 +327,6 @@ impl NodeState {
             ) {
                 let witness_height = witness.height;
                 let source = match resume_source {
-                    ResumeSource::Snapshot => "snapshot",
                     ResumeSource::Cold => "cold",
                     ResumeSource::Checkpoint => "checkpoint",
                 };
@@ -413,7 +406,6 @@ impl NodeState {
             retention: storage.mandatory_retention(),
             window_limits: window_limits_source,
             history: storage.bounded_history(),
-            role: bitcoin_rs_chain::ChainstateRole::Ordinary,
         });
         chainstate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
             budget.clone(),
@@ -614,11 +606,6 @@ impl NodeState {
                 .map_or(0, |tip| tip.height),
         ));
         chainstate.configure_checkpointing(&config.data_dir, Arc::clone(&durable_tip_height))?;
-        bitcoin_rs_chain::recover_snapshot_activation(&chainstate, &config.data_dir).map_err(
-            |error| NodeOpenError::AssumeUtxoOpen {
-                error: Box::new(error),
-            },
-        )?;
         if engine.is_some() || resume_source == ResumeSource::Cold {
             bitcoin_rs_chain::recovery::install_engine_checkpoint(&chainstate, engine.as_ref())?;
         }
@@ -726,16 +713,6 @@ impl NodeState {
                 .map_err(NodeOpenError::GatewayObserverLeg)?;
         }
         let ibd = chainstate.ibd_latch();
-        let assumeutxo = Arc::new(
-            bitcoin_rs_chain::AssumeUtxoManager::open(
-                config.network,
-                Arc::clone(&chainstate),
-                config.data_dir.clone(),
-            )
-            .map_err(|error| NodeOpenError::AssumeUtxoOpen {
-                error: Box::new(error),
-            })?,
-        );
         let sync = Arc::new(crate::sync::block_sync(crate::sync::BlockSyncInputs {
             handles: Arc::clone(&chainstate),
             followers: followers.clone(),
@@ -743,7 +720,6 @@ impl NodeState {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd: Arc::clone(&ibd),
-            assumeutxo: Some(Arc::clone(&assumeutxo)),
             budget: Arc::clone(&budget),
         }));
         let staged_cap = usize::try_from(budget.caps().image_ingress_cap()).unwrap_or(usize::MAX);
@@ -781,34 +757,11 @@ impl NodeState {
             total_cache_bytes = cache_budget,
             "opened storage backend with effective cache capacities"
         );
-        let script_live_seed = derived_index_parts
-            .as_ref()
-            .filter(|_| {
-                derived_index_capabilities(&config)
-                    .contains(bitcoin_rs_index::IndexCapability::ScriptLive)
-            })
-            .map(|(runtime, _, _, _)| Arc::clone(runtime.script_live_seed()));
-        if let Some(seed) = script_live_seed.as_ref() {
-            seed.set_spill_dir(&config.data_dir);
-        }
-        let derived_index_runtime = derived_index_parts
-            .as_ref()
-            .map(|(runtime, _, _, _)| Arc::clone(runtime));
         let snapshots = Arc::new(crate::snapshot::SnapshotControl::new(
-            assumeutxo,
             Arc::clone(&chainstate),
-            followers.clone(),
             config.data_dir.clone(),
             config.network,
-            script_live_seed,
-            derived_index_runtime,
-            Some(Arc::clone(&derived_index_status)),
         ));
-        snapshots.wire_historical_facts(facts_queue.clone());
-        if let Some(manifest_path) = config.assumeutxo_manifest.as_ref() {
-            snapshots.admit_startup_manifest(manifest_path)?;
-        }
-        snapshots.sync_historical_window()?;
         verify_startup_window(&chainstate, &config.data_dir)?;
         let shutdown = Arc::new(chainstate.shutdown_reader().child());
         Ok(Self {
