@@ -18,6 +18,13 @@ const LEGACY_COLUMN_FAMILIES: [&str; 1] = ["coin_records"];
 const BLOOM_BITS_PER_KEY: f64 = 10.0;
 const WRITE_BUFFER_SIZE: usize = 128 << 20;
 
+const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
+    match cf {
+        ColumnFamily::Coins => DBCompressionType::Lz4,
+        _ => DBCompressionType::Zstd,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriteDurability {
     Default,
@@ -109,10 +116,11 @@ impl RocksDbStore {
             .iter()
             .copied()
             .map(|cf| {
-                let options = match cf {
+                let mut options = match cf {
                     ColumnFamily::Coins => coins_cf_options.clone(),
                     _ => default_cf_options.clone(),
                 };
+                options.set_bottommost_compression_type(bottommost_compression(cf));
                 ColumnFamilyDescriptor::new(cf.name(), options)
             })
             .chain(legacy);
@@ -387,6 +395,7 @@ impl KvStore for RocksDbStore {
 
         let mut writer_opts = Options::default();
         writer_opts.set_compression_type(DBCompressionType::Lz4);
+        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
 
         let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
         let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
@@ -718,5 +727,66 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             )
             .map(|item| item.map_err(StorageError::backend));
         crate::trait_::collect_bounded_prefix(rows, prefix, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_rocksdb::{BottommostLevelCompaction, CompactOptions};
+
+    use super::RocksDbStore;
+    use crate::{ColumnFamily, KvStore, StorageError};
+
+    const ROWS: u32 = 4096;
+    const VALUE_LEN: u16 = 1024;
+
+    #[test]
+    fn bottommost_level_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
+    -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let rows: Vec<([u8; 4], Vec<u8>)> = (0..ROWS)
+            .map(|row| {
+                let value = (0..VALUE_LEN)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        u8::try_from(state >> 58).unwrap_or(u8::MAX)
+                    })
+                    .collect();
+                (row.to_be_bytes(), value)
+            })
+            .collect();
+        let mut logical_bytes = 0_u64;
+        for (key, value) in &rows {
+            store.put(ColumnFamily::UndoData, key, value)?;
+            logical_bytes += u64::from(VALUE_LEN) + 4;
+        }
+
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        store.db.flush_cf(cf).map_err(StorageError::backend)?;
+        let mut compact = CompactOptions::default();
+        compact.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        store
+            .db
+            .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+        let stored_bytes = store
+            .db
+            .property_int_value_cf(cf, "rocksdb.total-sst-files-size")
+            .map_err(StorageError::backend)?;
+
+        assert!(
+            stored_bytes.is_some_and(|stored| stored * 8 < logical_bytes * 7),
+            "{stored_bytes:?} SST bytes hold {logical_bytes} logical bytes"
+        );
+        for (key, value) in &rows {
+            assert_eq!(
+                store.get(ColumnFamily::UndoData, key)?.as_ref(),
+                Some(value)
+            );
+        }
+        Ok(())
     }
 }
