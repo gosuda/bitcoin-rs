@@ -648,6 +648,42 @@ impl FlatFileBlockReader {
     }
 }
 
+/// Reads up to `limit` body bytes of the record at `offset` in the block file `path`.
+///
+/// The call opens the file read-only and changes no file. A missing file returns
+/// `Ok(None)`; a frame that is damaged or names another block is an error.
+pub fn read_block_record(
+    path: &Path,
+    offset: u64,
+    len: u32,
+    height: u32,
+    hash: [u8; 32],
+    limit: Option<u64>,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let file_no = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_block_file_name);
+    let (Some(blocks_dir), Some(file_no)) = (path.parent(), file_no) else {
+        return Ok(None);
+    };
+    FlatFileBlockReader {
+        blocks_dir: blocks_dir.to_path_buf(),
+        state: None,
+    }
+    .load_frame_bytes(
+        BlockFilePosition {
+            file_no,
+            offset,
+            len,
+        },
+        height,
+        hash,
+        0,
+        limit,
+    )
+}
+
 #[cfg(unix)]
 fn sync_blocks_dir(blocks_dir: &Path) -> Result<(), StorageError> {
     File::open(blocks_dir)?.sync_all()?;

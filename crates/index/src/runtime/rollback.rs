@@ -108,7 +108,7 @@ impl Worker {
         let body = self.load_body(watermark.height, watermark_hash, &lease)?;
         let anchor = capabilities
             .contains(IndexCapability::ScriptLive)
-            .then(|| self.live_anchor(watermark.height, watermark.hash))
+            .then(|| self.live_anchor(watermark.height, watermark.hash, &body))
             .transpose()?;
         lease.release();
 
@@ -176,6 +176,7 @@ impl Worker {
         &self,
         height: u32,
         hash_bytes: [u8; 32],
+        body: &[u8],
     ) -> Result<UndoScripts, DerivedIndexWorkerError> {
         if height == 0 {
             return Ok(UndoScripts {
@@ -190,7 +191,13 @@ impl Worker {
             .undo_record(height, hash)
             .map_err(DerivedIndexWorkerError::Storage)?
             .ok_or(DerivedIndexWorkerError::UndoUnavailable { height, hash })?;
-        UndoScripts::from_undo_bytes(&bytes, hash)
+        let Ok(inputs) = bitcoin_rs_storage::utxo::contract::block_bytes_input_outpoints(body)
+        else {
+            return Ok(UndoScripts {
+                coins: hashbrown::HashMap::new(),
+            });
+        };
+        UndoScripts::from_undo_bytes(&bytes, hash, &inputs)
             .map_err(|_| DerivedIndexWorkerError::UndoUnavailable { height, hash })
     }
 }

@@ -714,7 +714,7 @@ impl Worker {
             if !needs_anchor {
                 return Ok(prepare(&NoSpentScripts));
             }
-            let anchor = self.live_anchor(identity.height, identity.hash)?;
+            let anchor = self.live_anchor(identity.height, identity.hash, body)?;
             Ok(prepare(&anchor))
         };
         let outcomes: Vec<AnchoredPreparation> = if parallel {

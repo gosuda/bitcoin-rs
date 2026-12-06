@@ -577,7 +577,7 @@ fn committed_block(
             computed: hex(&computed),
         });
     }
-    let mut prevouts = load_undo_prevouts(store, record.height, *hash)?;
+    let mut prevouts = load_undo_prevouts(store, record.height, *hash, &image)?;
     let txs = (0..image.tx_count())
         .map(|index| tx_facts(&image, index, record.height, hash, &mut prevouts))
         .collect::<Result<Vec<_>, _>>()?;
@@ -696,6 +696,7 @@ fn load_undo_prevouts(
     store: Option<&dyn KvStore>,
     height: u32,
     hash: [u8; 32],
+    image: &BlockImage,
 ) -> Result<PrevoutMap, ConvertError> {
     let mut prevouts = PrevoutMap::new();
     let Some(store) = store else {
@@ -706,7 +707,8 @@ fn load_undo_prevouts(
     else {
         return Ok(prevouts);
     };
-    let batch = decode_undo_record(&bytes, block_hash).map_err(|source| {
+    let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
+    let batch = decode_undo_record(&bytes, block_hash, &inputs).map_err(|source| {
         ConvertError::UnreadableUndoRow {
             height,
             hash: hex(&hash),
@@ -751,7 +753,10 @@ mod tests {
     fn pending_startup_reset_refuses_offline_rebuild_without_mutation() -> Result<(), ConvertError>
     {
         let root = tempfile::tempdir()?;
-        std::fs::write(root.path().join("CURRENT_SCHEMA"), b"6\n")?;
+        std::fs::write(
+            root.path().join("CURRENT_SCHEMA"),
+            format!("{CURRENT_SCHEMA_VERSION}\n"),
+        )?;
         let namespace = root.path().join("txindex");
         std::fs::create_dir(&namespace)?;
         std::fs::write(namespace.join("keep"), b"offline index bytes")?;

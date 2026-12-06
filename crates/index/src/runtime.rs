@@ -585,8 +585,9 @@ impl UndoScripts {
     pub(crate) fn from_undo_bytes(
         bytes: &[u8],
         hash: Hash256,
+        inputs: &[bitcoin_rs_consensus::primitives::OutPoint],
     ) -> Result<Self, bitcoin_rs_storage::utxo::contract::UndoCodecError> {
-        let batch = bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash)?;
+        let batch = bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash, inputs)?;
         let mut coins = hashbrown::HashMap::with_capacity(batch.restores().len());
         for add in batch.restores() {
             coins.insert(
@@ -6480,6 +6481,7 @@ mod recovery_tests {
                         height,
                         Hash256::from_le_bytes(&key.1),
                         &undo,
+                        &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(&image),
                     )
                     .expect("undo record");
                     self.bodies

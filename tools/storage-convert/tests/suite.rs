@@ -18,4 +18,5 @@ mod pool_ledger;
 mod rebuild_index;
 mod scoped_peers;
 mod suffix_checkpoint;
+mod undo_recode;
 mod validation;

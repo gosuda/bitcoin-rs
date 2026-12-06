@@ -62,7 +62,7 @@ fn parse_rebuild_report(output: &Output) -> TestResult<RebuildIndexReport> {
 fn seeded_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
     let scripthash = bitcoin_rs_index::ScriptHash::from_script_bytes(&[0x51, 0x01]);
@@ -172,7 +172,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -203,7 +203,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -220,7 +220,7 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("chainstate"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let cs_store = RocksDbStore::open(datadir.join("chainstate"))?;
     drop(cs_store);
 
@@ -311,20 +311,28 @@ fn spending_tx(prev: ([u8; 32], u32), witness: Witness, outputs: &[(u64, Vec<u8>
 }
 
 fn encode_undo(block_hash: [u8; 32], restores: &[RestoreSpec]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(2);
-    out.extend_from_slice(&block_hash);
-    out.extend_from_slice(&u32::try_from(restores.len()).expect("fits").to_le_bytes());
-    for (txid, vout, value, script, coinbase, height) in restores {
-        out.extend_from_slice(txid);
-        out.extend_from_slice(&vout.to_le_bytes());
-        out.extend_from_slice(&value.to_le_bytes());
-        push_compact_size(&mut out, script.len());
-        out.extend_from_slice(script);
-        out.push(u8::from(*coinbase));
-        out.extend_from_slice(&height.to_le_bytes());
-    }
-    out
+    use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut};
+    use bitcoin_rs_storage::utxo::contract::{UndoBatch, UtxoAdd, encode_undo_record};
+    let adds = restores
+        .iter()
+        .map(|(txid, vout, value, script, coinbase, height)| {
+            UtxoAdd::new(
+                OutPoint::new(Hash256::from_le_bytes(txid).into(), *vout),
+                TxOut {
+                    value: Amount::from_sat(*value),
+                    script_pubkey: Script::from_bytes(script.clone()),
+                },
+                *coinbase,
+                *height,
+            )
+        })
+        .collect();
+    encode_undo_record(
+        &UndoBatch::from_parts(adds, Vec::new()),
+        Hash256::from_le_bytes(&block_hash),
+        &[],
+    )
+    .expect("fixture undo record encodes")
 }
 
 struct BlockSpec {
@@ -450,7 +458,7 @@ fn assemble_block(spec: BlockSpec, ledger: &mut CoinLedger) -> FixtureBlock {
     }
 
     let undo = encode_undo(hash, &restores);
-    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash))
+    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash), &[])
         .expect("fixture undo record decodes");
     assert_eq!(decoded.restores().len(), restores.len());
     assert!(decoded.removes().is_empty());
@@ -649,7 +657,7 @@ fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("blocks"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     drop(store);
     Ok(datadir)
@@ -1218,7 +1226,7 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
     drop(store);
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     symlink(&victim, datadir.join("txindex"))?;
     let output = rebuild(&datadir)?;
     assert!(
