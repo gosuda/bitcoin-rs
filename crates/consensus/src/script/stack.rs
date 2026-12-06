@@ -1,6 +1,5 @@
 use smallvec::SmallVec;
 use thiserror::Error;
-use tinyvec::ArrayVec;
 
 // SCR-02
 #[derive(Clone, Debug)]
@@ -8,12 +7,6 @@ pub(crate) enum ScriptItem<'a> {
     Num(i64),
     Bytes(SmallVec<[u8; 32]>),
     Borrowed(&'a [u8]),
-}
-
-impl<'a> Default for ScriptItem<'a> {
-    fn default() -> Self {
-        Self::Bytes(SmallVec::new())
-    }
 }
 
 impl<'a> PartialEq for ScriptItem<'a> {
@@ -36,7 +29,7 @@ pub(crate) const MAX_STACK_DEPTH: usize = 1000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Stack<'a> {
-    items: ArrayVec<[ScriptItem<'a>; MAX_STACK_DEPTH]>,
+    items: Vec<ScriptItem<'a>>,
 }
 
 impl<'a> Stack<'a> {
@@ -47,11 +40,16 @@ impl<'a> Stack<'a> {
         Self::default()
     }
 
+    fn is_full(&self) -> bool {
+        self.items.len() >= Self::MAX_DEPTH
+    }
+
     pub(crate) fn push(&mut self, item: ScriptItem<'a>) -> Result<(), StackError> {
-        match self.items.try_push(item) {
-            Some(_) => Err(StackError::Overflow),
-            None => Ok(()),
+        if self.is_full() {
+            return Err(StackError::Overflow);
         }
+        self.items.push(item);
+        Ok(())
     }
 
     pub(crate) fn pop(&mut self) -> Result<ScriptItem<'a>, StackError> {
@@ -92,7 +90,7 @@ impl<'a> Stack<'a> {
         if depth > self.items.len() {
             return Err(StackError::Underflow);
         }
-        if self.items.is_full() {
+        if self.is_full() {
             return Err(StackError::Overflow);
         }
         let index = self.items.len() - depth;
@@ -193,6 +191,26 @@ mod tests {
         assert_eq!(stack.pop(), Ok(ScriptItem::Num(1)));
         assert_eq!(stack.pop(), Ok(ScriptItem::Num(3)));
         assert!(stack.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn growth_past_the_depth_limit_is_refused_for_push_and_insert() -> Result<(), StackError> {
+        let mut stack = Stack::new();
+        for _ in 0..Stack::MAX_DEPTH {
+            stack.push(ScriptItem::Num(7))?;
+        }
+        let before = stack.clone();
+        assert_eq!(stack.push(ScriptItem::Num(8)), Err(StackError::Overflow));
+        assert_eq!(
+            stack.insert_at(2, ScriptItem::Num(8)),
+            Err(StackError::Overflow)
+        );
+        assert_eq!(stack, before);
+        assert_eq!(stack.pop(), Ok(ScriptItem::Num(7)));
+        stack.insert_at(2, ScriptItem::Num(8))?;
+        assert_eq!(stack.len(), Stack::MAX_DEPTH);
+        assert_eq!(stack.peek_at(2), Ok(&ScriptItem::Num(8)));
         Ok(())
     }
 
