@@ -21,6 +21,16 @@ fn fixture() -> Value {
             "features": {"default": [], "test-seam": []},
         },
         {
+            "name": "bitcoin-rs-storage",
+            "dependencies": [],
+            "features": {},
+        },
+        {
+            "name": "bitcoin-rs-mempool",
+            "dependencies": [dependency("bitcoin-rs-consensus", None, &[])],
+            "features": {},
+        },
+        {
             "name": "bitcoin-rs-chain",
             "dependencies": [dependency("bitcoin-rs-consensus", None, &[])],
             "features": {"default": [], "test-seam": []},
@@ -48,6 +58,19 @@ fn package<'a>(metadata: &'a mut Value, name: &str) -> &'a mut Value {
         .iter_mut()
         .find(|package| package["name"] == name)
         .expect("fixture package")
+}
+
+// ARCH-01
+#[test]
+fn mempool_cannot_depend_on_storage() {
+    for kind in [None, Some("build")] {
+        let mut metadata = fixture();
+        package(&mut metadata, "bitcoin-rs-mempool")["dependencies"]
+            .as_array_mut()
+            .expect("fixture dependencies")
+            .push(dependency("bitcoin-rs-storage", kind, &[]));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
 }
 
 fn assert_test_seam_rejected(metadata: &Value, origin: &str, target: &str) {
