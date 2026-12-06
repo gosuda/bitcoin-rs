@@ -1126,6 +1126,14 @@ mod tests {
             .concat()
         }
 
+        fn dead_branch_p2sh_script() -> Vec<u8> {
+            let hash = vec![
+                0x60, 0xdc, 0xe5, 0xf8, 0x78, 0x81, 0x19, 0xd9, 0x6e, 0x0d, 0x6e, 0xf6, 0x8b, 0x00,
+                0x72, 0x63, 0x85, 0xdc, 0x39, 0xe5,
+            ];
+            [vec![OP_HASH160, 20], hash, vec![OP_EQUAL]].concat()
+        }
+
         fn legacy_block_body(
             parent: BlockHash,
             funding: &Tx,
@@ -1158,6 +1166,11 @@ mod tests {
             expected: &Result<(), ConsensusError>,
         ) -> TestResult {
             let hash = block.block_hash().0;
+            let height = chain
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("missing applied tip"))?
+                .height
+                + 1;
             if matches!(path, Path::Window | Path::AssumeValid) {
                 chain
                     .block_tree
@@ -1166,12 +1179,13 @@ mod tests {
             }
             if matches!(path, Path::AssumeValid) {
                 chain.validation_mode = ValidationMode::AssumeValid;
-                chain.assume_valid_height = 101;
-                chain.assume_valid_gate = Arc::new(AssumeValidGate::with_anchor(Some((101, hash))));
+                chain.assume_valid_height = height;
+                chain.assume_valid_gate =
+                    Arc::new(AssumeValidGate::with_anchor(Some((height, hash))));
                 chain.assume_valid_gate.evaluate(&chain.block_tree.read());
                 assert!(chain.scripts_verified_upstream(
                     crate::BlockProvenance::Network,
-                    101,
+                    height,
                     hash
                 ));
             }
@@ -1292,6 +1306,189 @@ mod tests {
             Ok(())
         }
 
+        #[derive(Clone, Copy)]
+        struct SpendFaults {
+            overpaid_coinbase: bool,
+            locked_sequence: bool,
+            immature_spend: bool,
+            sigops: bool,
+            overspend: bool,
+        }
+
+        fn csv_funded_chain() -> TestResult<(crate::Chainstate, Tx, BlockHash)> {
+            let chain = handles(
+                Network::Regtest,
+                Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+            );
+            seed_genesis(&chain)?;
+            let p2sh = dead_branch_p2sh_script();
+            let mut funding = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
+            funding.txs[0].outputs = (0..10)
+                .map(|_| p2sh.clone())
+                .chain([vec![OP_PUSHNUM_1]])
+                .map(|script_pubkey| TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: script_pubkey.into(),
+                })
+                .collect();
+            remine(&mut funding)?;
+            chain.apply_block(&BlockImage::from_local(funding.clone()))?;
+            let mut parent = funding.block_hash();
+            for height in 2..=500 {
+                let child = mined_child(parent, height)?;
+                chain.apply_block(&BlockImage::from_local(child.clone()))?;
+                parent = child.block_hash();
+            }
+            Ok((chain, funding.txs.remove(0), parent))
+        }
+
+        fn spend_faults_block(
+            parent: BlockHash,
+            funding: &Tx,
+            faults: SpendFaults,
+        ) -> TestResult<Block> {
+            let mut block = mined_child(parent, 501)?;
+            let coinbase_tx = &mut block.txs[0];
+            if faults.overpaid_coinbase {
+                let paid = coinbase_tx.outputs[0].value.to_sat() + 1_000_000_000;
+                coinbase_tx.outputs[0].value = Amount::from_sat(paid);
+            }
+            if faults.sigops {
+                coinbase_tx.outputs.push(TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: vec![OP_CHECKSIG].into(),
+                });
+            }
+            let mut locked = spend(vec![input(
+                OutPoint::new(funding.txid(), 10),
+                Vec::new(),
+                Witness::new(),
+            )]);
+            locked.outputs[0].value = Amount::from_sat(5_000);
+            if faults.locked_sequence {
+                locked.inputs[0].sequence = Sequence::from_consensus(1_000);
+            }
+            let locked_output = OutPoint::new(locked.txid(), 0);
+            block.txs.push(locked);
+            if faults.immature_spend {
+                let immature = coinbase(500);
+                let mut spend_immature = spend(vec![input(
+                    OutPoint::new(immature.txid(), 0),
+                    vec![OP_PUSHNUM_1],
+                    Witness::new(),
+                )]);
+                spend_immature.outputs[0].value = immature.outputs[0].value;
+                block.txs.push(spend_immature);
+            }
+            let redeem = push_data(&dead_branch_multisig_script());
+            block.txs.push(spend(
+                (0..10)
+                    .map(|vout| {
+                        input(
+                            OutPoint::new(funding.txid(), vout),
+                            redeem.clone(),
+                            Witness::new(),
+                        )
+                    })
+                    .collect(),
+            ));
+            if faults.overspend {
+                let mut overspend = spend(vec![input(locked_output, Vec::new(), Witness::new())]);
+                overspend.outputs[0].value = Amount::from_sat(6_000);
+                block.txs.push(overspend);
+            }
+            remine(&mut block)?;
+            Ok(block)
+        }
+
+        #[test]
+        fn several_failing_spend_checks_report_one_fixed_first_failure() -> TestResult {
+            let all = SpendFaults {
+                overpaid_coinbase: true,
+                locked_sequence: true,
+                immature_spend: true,
+                sigops: true,
+                overspend: true,
+            };
+            let none = SpendFaults {
+                overpaid_coinbase: false,
+                locked_sequence: false,
+                immature_spend: false,
+                sigops: false,
+                overspend: false,
+            };
+            let cases = [
+                (
+                    all,
+                    Err(ConsensusError::InputsLessThanOutputs {
+                        input_value: 5_000,
+                        output_value: 6_000,
+                    }),
+                ),
+                (
+                    SpendFaults {
+                        overspend: false,
+                        ..all
+                    },
+                    Err(ConsensusError::SigopsLimit {
+                        cost: 80_004,
+                        max: 80_000,
+                    }),
+                ),
+                (
+                    SpendFaults {
+                        overpaid_coinbase: true,
+                        locked_sequence: true,
+                        immature_spend: true,
+                        ..none
+                    },
+                    Err(ConsensusError::Bip {
+                        bip: "COINBASE_MATURITY",
+                        reason: "spent coinbase output created at height 500 cannot be spent at \
+                                 height 501 (depth 1 < 100)"
+                            .to_owned(),
+                    }),
+                ),
+                (
+                    SpendFaults {
+                        overpaid_coinbase: true,
+                        locked_sequence: true,
+                        ..none
+                    },
+                    Err(ConsensusError::Bip {
+                        bip: "BIP68",
+                        reason: "input sequence height-based lock unmet: prevout at height 1 + \
+                                 1000 blocks > current 501"
+                            .to_owned(),
+                    }),
+                ),
+                (
+                    SpendFaults {
+                        overpaid_coinbase: true,
+                        ..none
+                    },
+                    Err(ConsensusError::CoinbaseAmount {
+                        paid: 1_625_000_000,
+                        allowed: 625_104_999,
+                    }),
+                ),
+                (none, Ok(())),
+            ];
+            for path in [
+                Path::Direct,
+                Path::Proposal,
+                Path::Window,
+                Path::AssumeValid,
+            ] {
+                let (mut chain, funding, parent) = csv_funded_chain()?;
+                for (faults, expected) in &cases {
+                    let block = spend_faults_block(parent, &funding, *faults)?;
+                    check_budget(&mut chain, block, path, expected)?;
+                }
+            }
+            Ok(())
+        }
+
         #[test]
         fn coinbase_only_blocks_obey_the_sigop_budget() -> TestResult {
             for (count, cost) in [(1_000, 80_000), (1_001, 80_080)] {
@@ -1322,11 +1519,7 @@ mod tests {
                     let program = if witness {
                         [vec![0, 32], Sha256::digest(&script).to_vec()].concat()
                     } else {
-                        let hash = vec![
-                            0x60, 0xdc, 0xe5, 0xf8, 0x78, 0x81, 0x19, 0xd9, 0x6e, 0x0d, 0x6e, 0xf6,
-                            0x8b, 0x00, 0x72, 0x63, 0x85, 0xdc, 0x39, 0xe5,
-                        ];
-                        [vec![OP_HASH160, 20], hash, vec![OP_EQUAL]].concat()
+                        dead_branch_p2sh_script()
                     };
                     let count: u32 = if witness { 40 } else { 10 };
                     let mut create = spend(vec![input(
