@@ -1096,7 +1096,7 @@ mod cache_tests {
         let network = Network::Regtest;
         let Ok(experiment) = RuleProfile::bip360_p2mr(network) else {
             return Err(TestError::Missing(
-                "regtest must accept the bip360-p2mr profile",
+                "regtest must accept the bip360-p2mr-pqsig profile",
             ));
         };
         let window_flags = |profile: RuleProfile| -> TestResult<VerifyFlags> {
@@ -1118,7 +1118,12 @@ mod cache_tests {
         let enforced = window_flags(experiment)?;
         assert!(bitcoin.contains(VerifyFlags::WITNESS));
         assert!(!bitcoin.contains(VerifyFlags::P2MR));
-        assert_eq!(enforced, bitcoin.union(VerifyFlags::P2MR));
+        assert_eq!(
+            enforced,
+            bitcoin
+                .union(VerifyFlags::P2MR)
+                .union(VerifyFlags::P2MR_PQSIG)
+        );
         Ok(())
     }
 

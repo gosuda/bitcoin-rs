@@ -3,6 +3,7 @@
 mod checker;
 mod eval;
 mod interpreter;
+mod pq;
 #[expect(clippy::module_inception, reason = "absorbed script crate submodule")]
 mod script;
 mod signature_cache;
@@ -16,6 +17,7 @@ pub use interpreter::{
     Interpreter, PreparedTransaction, PrevoutError, ScriptErrCode, ScriptError, VerifyFlags,
     validate_prevouts, validate_prevouts_view,
 };
+pub(crate) use pq::Verifiers;
 pub(crate) use script::minimal_push;
 pub use script::{
     EarlyEndOfScript, Instruction, Instructions, has_valid_ops, instructions, is_multisig,

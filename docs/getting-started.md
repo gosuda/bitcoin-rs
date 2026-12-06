@@ -370,9 +370,12 @@ Direct `bitcoin-rs-consensus` library callers have no config file, environment, 
 - It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.
 - It needs a new, empty data directory. On the first start the node writes a `RULE_PROFILE` file there. From then on that data directory starts only with the experiment on, and a data directory created without the experiment starts only with it off. In both cases startup stops with an error that names both settings; nothing is converted or deleted. Keep a separate data directory for each setting. Do not delete the `RULE_PROFILE` file: without it the node opens the data directory under the default rules with no error.
 - Relay and mining do not change. The mempool still rejects spends of version 2 outputs as non-standard, so block templates never contain them. To test such a spend, put it in a block yourself and submit the block.
-- Post-quantum signature opcodes are not part of this experiment.
+- The experiment also runs post-quantum signature checks (ML-DSA-44, SLH-DSA-SHA2-128s, and round-3 Falcon-512 with padded 666-byte signatures, not FIPS 206) in P2MR leaves. These rules come from a third-party draft that is not a BIP, so a spend that uses them can be invalid on any other implementation.
+- It needs a binary built with the `p2mr-pqsig` feature. Other builds refuse to start with the experiment on.
+- The `RULE_PROFILE` file records the profile name `bip360-p2mr-pqsig`. A data directory from an earlier build records `bip360-p2mr`. The node refuses that data directory at startup, with or without the experiment. Use a new, empty data directory.
 
 ```sh
+cargo build --release -p bitcoin-rs --features p2mr-pqsig
 ./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr --bip360-p2mr-experiment
 ```
 

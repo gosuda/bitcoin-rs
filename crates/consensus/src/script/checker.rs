@@ -3,6 +3,7 @@ use secp256k1::{Message, PublicKey, XOnlyPublicKey, ecdsa::Signature as EcdsaSig
 
 use crate::script::eval::{OP_CODESEPARATOR, remove_all};
 use crate::script::interpreter::{ScriptErrCode, ScriptError, VerifyFlags};
+use crate::script::pq::{PqScheme, Verifiers};
 use crate::script::signature_cache::SignatureCache;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -134,28 +135,8 @@ impl<'a> TxSignatureChecker<'a> {
             return Ok(false);
         }
 
-        if sig.len() != 64 && sig.len() != 65 {
-            return Err(ScriptError::Invalid {
-                code: ScriptErrCode::SchnorrSigSize,
-            });
-        }
-
-        let (schnorr_sig_bytes, hashtype_byte) = if sig.len() == 65 {
-            (&sig[..64], sig[64])
-        } else {
-            (sig, 0x00)
-        };
-
-        if sig.len() == 65 && hashtype_byte == 0x00 {
-            return Err(ScriptError::Invalid {
-                code: ScriptErrCode::SchnorrSigHashtype,
-            });
-        }
-
-        let sighash_type =
-            Sighash::from_consensus_u8(hashtype_byte).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::SchnorrSigHashtype,
-            })?;
+        let (schnorr_sig_bytes, sighash_type) =
+            split_sighash_type(sig, 64, ScriptErrCode::SchnorrSigSize)?;
 
         if pubkey.len() != 32 {
             return Err(ScriptError::Verification(
@@ -212,6 +193,41 @@ impl<'a> TxSignatureChecker<'a> {
             })
     }
 
+    pub(crate) fn check_pq_signature(
+        &self,
+        verifiers: Verifiers,
+        scheme: PqScheme,
+        sig: &[u8],
+        pubkey: &[u8],
+        leaf_hash: Option<&Hash256>,
+        codesep_pos: u32,
+    ) -> Result<(), ScriptError> {
+        let (body, sighash_type) =
+            split_sighash_type(sig, scheme.signature_len(), ScriptErrCode::PqSigSize)?;
+        let leaf_hash = leaf_hash.ok_or_else(|| {
+            ScriptError::Verification(
+                "post-quantum signature check requested outside a tapscript leaf".to_owned(),
+            )
+        })?;
+        let sighash = self
+            .cache
+            .signature_hash_with_key_version(
+                self.input_index,
+                self.prevouts,
+                self.annex,
+                Some((*leaf_hash, codesep_pos, scheme.key_version())),
+                sighash_type,
+            )
+            .map_err(|e| ScriptError::Verification(e.to_string()))?;
+        if verifiers.verify(scheme, pubkey, sighash.as_byte_array(), body) {
+            Ok(())
+        } else {
+            Err(ScriptError::Invalid {
+                code: ScriptErrCode::PqSig,
+            })
+        }
+    }
+
     #[must_use]
     pub(crate) fn check_locktime(&self, locktime: i64) -> bool {
         let tx_locktime = i64::from(self.tx.lock_time().to_consensus());
@@ -261,6 +277,24 @@ impl<'a> TxSignatureChecker<'a> {
 
         seq_masked <= tx_masked
     }
+}
+
+fn split_sighash_type(
+    sig: &[u8],
+    body_len: usize,
+    size_error: ScriptErrCode,
+) -> Result<(&[u8], Sighash), ScriptError> {
+    let hashtype_error = ScriptError::Invalid {
+        code: ScriptErrCode::SchnorrSigHashtype,
+    };
+    let (body, hashtype_byte) = match sig.split_at_checked(body_len) {
+        Some((body, [])) => (body, 0x00),
+        Some((_, [0x00])) => return Err(hashtype_error),
+        Some((body, [hashtype_byte])) => (body, *hashtype_byte),
+        _ => return Err(ScriptError::Invalid { code: size_error }),
+    };
+    let sighash_type = Sighash::from_consensus_u8(hashtype_byte).map_err(|_| hashtype_error)?;
+    Ok((body, sighash_type))
 }
 
 pub fn check_signature_encoding(sig: &[u8], flags: VerifyFlags) -> Result<(), ScriptError> {

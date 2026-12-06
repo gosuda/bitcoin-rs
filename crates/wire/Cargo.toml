@@ -65,6 +65,8 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 bitcoin-rs-wire = { workspace = true, features = ["test-seam"] }
+# The bip360-p2mr-pqsig flag tests need that profile, which exists only with the verifiers.
+bitcoin-rs-consensus = { workspace = true, features = ["p2mr-pqsig"] }
 bitcoin-rs-p2p = { workspace = true, features = ["test-seam"] }
 toml.workspace = true
 bitcoin-rs-e2e.workspace = true

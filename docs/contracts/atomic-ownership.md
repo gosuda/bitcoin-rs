@@ -111,6 +111,20 @@ Nothing below the owner facade can interpret or copy the same data again.
 - A script-result cache entry must bind the transaction, the resolved prevouts, and the verification flags.
 - Cache eviction must not change validation results.
 
+### `SCR-07`: Post-quantum signature opcodes in P2MR leaves
+
+- The interpreter must run the opcodes `0xd0` to `0xd8` as post-quantum signature checks only in a P2MR leaf with leaf version `0xc0`, and only when the verification flags contain `P2MR` and `P2MR_PQSIG`.
+- In all other scripts, these opcodes must keep their earlier meaning: `OP_SUCCESSx` in tapscript, and an invalid opcode in other scripts.
+- In the node, only the regtest `bip360-p2mr-pqsig` rule profile can set `P2MR_PQSIG`. A library caller can pass the flag directly. A build without the verifiers must not make that profile.
+- A spend that is valid with `P2MR_PQSIG` must also be valid without it. A spend with a changed post-quantum signature must fail only with the flag.
+- Each check with a signature that is not empty must charge the validation weight of its scheme before it examines the key or the signature: 150 for ML-DSA-44, 1100 for SLH-DSA-SHA2-128s, and 100 for Falcon-512.
+- The signature message must be the BIP 342 signature message with the `key_version` of the scheme: 1, 2, or 3.
+- The Falcon-512 check must verify round-3 Falcon with padded 666-byte signatures. It must not verify FIPS 206 signatures.
+- With `P2MR_PQSIG`, any other `OP_SUCCESSx` in a P2MR leaf must make the leaf succeed. Its position before or after one of these opcodes must not change this result.
+- In a leaf that contains one of these opcodes, the element size limit is 8000 bytes. An executed opcode in that leaf must not copy or hash an element that is longer than 520 bytes.
+- A build without the verifiers must reject a leaf that contains one of these opcodes. It must not accept that leaf.
+- These rules follow a third-party draft at a pinned commit. The draft is not a BIP and it is not Bitcoin Core.
+
 ### `WIN-01`: Ordered transaction resolution
 
 - The execution owner must resolve transactions in consensus order against the published coin state plus window-local creations and spends.

@@ -3,7 +3,7 @@ use bitcoin_rs_chain::ValidationMode;
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_consensus::primitives::Network;
 use bitcoin_rs_consensus::verify_block::{
-    BIP360_P2MR_PROFILE_NAME, ExperimentNetworkError, RuleProfile,
+    BIP360_P2MR_PROFILE_NAME, ExperimentProfileError, RuleProfile,
 };
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_p2p::PeerNetwork;
@@ -149,7 +149,7 @@ pub enum ConfigError {
     )]
     ExperimentRequiresNativeEngine { engine: ValidationEngine },
     #[error(transparent)]
-    ExperimentNetwork(#[from] ExperimentNetworkError),
+    ExperimentProfile(#[from] ExperimentProfileError),
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
     #[error(transparent)]
@@ -2484,8 +2484,8 @@ mod tests {
     }
 
     #[test]
-    fn bip360_p2mr_experiment_is_off_by_default_and_regtest_only() {
-        assert!(!resolved(&[]).validation.bip360_p2mr_experiment);
+    #[cfg(feature = "p2mr-pqsig")]
+    fn bip360_p2mr_experiment_runs_on_regtest_with_the_verifiers() {
         let regtest = bip360_p2mr_layer(NetworkSelection::Regtest, ValidationEngine::Native);
         let config = resolved(&[&regtest]);
         assert!(config.validation.bip360_p2mr_experiment);
@@ -2493,6 +2493,11 @@ mod tests {
             config.rule_profile(),
             Ok(profile) if profile.enforces_bip360_p2mr()
         ));
+    }
+
+    #[test]
+    fn bip360_p2mr_experiment_is_off_by_default_and_regtest_only() {
+        assert!(!resolved(&[]).validation.bip360_p2mr_experiment);
         for network in [
             NetworkSelection::Mainnet,
             NetworkSelection::Testnet3,
@@ -2504,9 +2509,11 @@ mod tests {
             assert!(
                 matches!(
                     super::resolve(&[&layer]),
-                    Err(ConfigError::ExperimentNetwork(_))
+                    Err(ConfigError::ExperimentProfile(
+                        super::ExperimentProfileError::Network { .. }
+                    ))
                 ),
-                "{network:?} must refuse the bip360-p2mr profile at startup"
+                "{network:?} must refuse the bip360-p2mr-pqsig profile at startup"
             );
         }
     }
