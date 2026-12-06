@@ -212,7 +212,10 @@ impl WorkspaceGraph {
                         "dependency direction violation: `{name}` (layer {layer}) depends on \
                          `{dep}` (layer {dep_layer}); edges must point down the layer model"
                     ));
-                } else if name == "bitcoin-rs-e2e" && dep == SERVING_CRATE {
+                } else if matches!(
+                    (name.as_str(), dep.as_str()),
+                    ("bitcoin-rs-e2e", SERVING_CRATE) | ("bitcoin-rs-p2p", STORAGE_CRATE)
+                ) {
                     violations.push(format!(
                         "dependency direction violation: `{name}` must not depend on `{dep}`"
                     ));
