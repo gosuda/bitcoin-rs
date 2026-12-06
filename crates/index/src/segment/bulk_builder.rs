@@ -403,6 +403,7 @@ impl StreamingSegmentBuilder {
         ordinal: u32,
         inputs: &[SpentPrevout],
     ) -> Result<(), BulkBuilderError> {
+        let mut written = SpendKeysOfTransaction::new(inputs.len());
         for input in inputs {
             if input.txid == [0u8; 32] && input.vout == u32::MAX {
                 continue;
@@ -414,7 +415,9 @@ impl StreamingSegmentBuilder {
                 spending_height: height,
                 spending_ordinal: ordinal,
             });
-            self.spend_dir.push_row(key.to_vec(), Vec::new())?;
+            if written.insert(&key) {
+                self.spend_dir.push_row(key.to_vec(), Vec::new())?;
+            }
             self.push_occurrence(&input.script, ordinal, POSTING_FLAG_SPENDING, input.value)?;
         }
         Ok(())
@@ -1360,6 +1363,70 @@ mod tests {
         .build_generation_rows(1, &blocks)?;
         assert!(gated.tx_dir.is_empty());
         assert_eq!(gated.filters.len(), blocks.len());
+        Ok(())
+    }
+
+    // IDX-02
+    #[test]
+    fn one_transaction_that_spends_two_outpoints_with_one_prefix_has_one_spend_row()
+    -> Result<(), BulkBuilderError> {
+        let first = [0xaa; 32];
+        let mut second = first;
+        second[31] ^= 1;
+        let spend = |txid: [u8; 32]| SpentPrevout {
+            txid,
+            vout: 3,
+            value: 5_000,
+            script: FactsScript::copy_from_slice(&[0x51]),
+            height: 1,
+            coinbase: false,
+        };
+        let blocks = vec![CommittedBlock {
+            height: 2,
+            hash: [2; 32],
+            parent_hash: [1; 32],
+            header: [0; 80],
+            txs: vec![TxFacts {
+                txid: [0xbb; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![spend(first), spend(second)],
+                outputs: Vec::new(),
+            }],
+        }];
+
+        let scratch = tempfile::tempdir()?;
+        let generation = BulkSegmentBuilder::new(
+            Arc::new(UnboundedBudget),
+            None,
+            scratch.path().to_path_buf(),
+        )
+        .build_generation_rows(1, &blocks)?;
+
+        let rows: Vec<_> = generation
+            .spend_dir
+            .iter()
+            .map(|(key, value)| {
+                (
+                    crate::segment::format::decode_spend_dir_key(key),
+                    value.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(
+                Some(crate::segment::format::SpendDirKey {
+                    gen_id: 1,
+                    txid_prefix: [0xaa; 8],
+                    vout: 3,
+                    spending_height: 2,
+                    spending_ordinal: 0,
+                }),
+                0
+            )],
+            "the two inputs have one key, and a generation holds each key one time"
+        );
         Ok(())
     }
 

@@ -435,6 +435,32 @@ pub struct SpendDirKey {
     pub spending_ordinal: u32,
 }
 
+/// The spend keys that one transaction wrote.
+///
+/// Two inputs of one transaction can spend outpoints that share the transaction id prefix
+/// and the output index. Those inputs have one key, and the transaction has one row for it.
+/// The row names the spending transaction, whose inputs hold both full outpoints.
+pub struct SpendKeysOfTransaction {
+    seen: hashbrown::HashSet<[u8; SPEND_DIR_KEY_LEN]>,
+    one_input: bool,
+}
+
+impl SpendKeysOfTransaction {
+    #[must_use]
+    pub fn new(inputs: usize) -> Self {
+        let one_input = inputs <= 1;
+        Self {
+            seen: hashbrown::HashSet::with_capacity(if one_input { 0 } else { inputs }),
+            one_input,
+        }
+    }
+
+    /// Records `key` and tells if the transaction has no row for it.
+    pub fn insert(&mut self, key: &[u8; SPEND_DIR_KEY_LEN]) -> bool {
+        self.one_input || self.seen.insert(*key)
+    }
+}
+
 #[must_use]
 pub fn spend_txid_prefix(txid: &[u8; 32]) -> [u8; SPEND_DIR_TXID_PREFIX_LEN] {
     let mut prefix = [0u8; SPEND_DIR_TXID_PREFIX_LEN];

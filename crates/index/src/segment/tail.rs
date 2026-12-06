@@ -531,6 +531,7 @@ struct FundingOutputs<'a> {
 }
 
 fn append_inputs(rec: &mut Recorder<'_>, spends: SpendingInputs<'_>, state: &mut TailWriterState) {
+    let mut written = format::SpendKeysOfTransaction::new(spends.prevouts.len());
     for (input, hash) in spends.prevouts.iter().zip(spends.hashes) {
         if is_coinbase_marker(&input.txid, input.vout) {
             continue;
@@ -542,7 +543,9 @@ fn append_inputs(rec: &mut Recorder<'_>, spends: SpendingInputs<'_>, state: &mut
             spending_height: spends.height,
             spending_ordinal: spends.ordinal,
         });
-        rec.put(Family::SpendDir, &key, &[]);
+        if written.insert(&key) {
+            rec.put(Family::SpendDir, &key, &[]);
+        }
         if let Some(hash) = hash {
             let script_id = script_id_for(rec, hash, state);
             record_occurrence(
