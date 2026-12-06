@@ -148,13 +148,21 @@ tests them:
 ./scripts/deploy-check.sh kind IMAGE      # kind cluster: install, helm test, pod replacement, upgrade
 ```
 
-The `compose` and `kind` stages need Docker. The `lint` and `kind` stages also
-need `helm`, `kubeconform`, and `kind`. On Linux, `scripts/ci-setup.sh helm
-kind kubeconform` installs the pinned versions. Each stage uses its own
+The stages need these tools:
+
+- `lint`: `helm` and `kubeconform`.
+- `compose`: Docker with Docker Compose v2.24 or later.
+- `kind`: Docker, `kind`, `helm`, and `kubectl`.
+
+On Linux, `scripts/ci-setup.sh helm kind kubeconform` installs the pinned
+versions of the first three tools. It does not install `kubectl`, because the
+CI runner image has it. Each stage uses its own
 Compose project, cluster, and kubeconfig, and removes them at the end.
 
 The `deploy` CI job runs all three stages when a pull request changes
-`Dockerfile`, `.dockerignore`, `deploy/`, or `scripts/deploy-check.sh`. The
+`Dockerfile`, `.dockerignore`, `deploy/`, `scripts/deploy-check.sh`, or the
+Rust sources that go into the image (`bin/`, `crates/`, `Cargo.toml`,
+`Cargo.lock`). The
 image workflow also runs the `compose` stage on each candidate image before it
 pushes the image.
 

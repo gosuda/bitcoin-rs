@@ -11,7 +11,7 @@ The transcripts come from Docker Compose v5.8.1. The Compose file needs Docker C
 | `compose.yaml` | The node service and a one-shot `data-owner` service. `data-owner` gives the data volume to UID `10001`, the user that the image runs as. |
 | `.env.example` | The template for `.env`: network, ports, RPC credentials, image, and node configuration. |
 | `compose.metrics.yaml` | Turns on node metrics and adds a Prometheus service. |
-| `compose.public.yaml` | Serves REST and Esplora reads on a second port. |
+| `compose.public.yaml` | Serves Esplora reads on a second port, and REST reads if REST is on. |
 
 Docker Compose reads `.env` for the `NODE_*` values. The Compose file also passes every `BITCOIN_RS_*` line in `.env` to the node as an environment variable. The node skips `BITCOIN_RS_*` names that it does not know, so a misspelled name has no effect. Read the `bitcoin-rs node booting` log line to see the configuration that the node resolved.
 
@@ -45,7 +45,7 @@ RPC is published on `127.0.0.1` only. In `.env.example`, `NODE_P2P_HOST_IP` also
 
 ## Call RPC
 
-The cookie file is inside the container and changes on each start. Use the user and password from `.env`:
+Compose gives the node an RPC user and password, so the node does not write a cookie file. Use the user and password from `.env`:
 
 ```sh
 $ set -a; . ./.env; set +a
@@ -99,7 +99,7 @@ Compose sends `SIGTERM` and waits for `NODE_STOP_GRACE_PERIOD` (default `5m`). T
 {"message": "bitcoin-rs node exited cleanly"}
 ```
 
-The container exits with status `0`. If the grace period ends first, Docker sends `SIGKILL`. Then the next start replays from the durable head, and the mempool starts empty. The `5m` default is not measured on a mainnet node. After a stop, look for the `bitcoin-rs node exited cleanly` line. If it is missing, increase `NODE_STOP_GRACE_PERIOD`.
+The container exits with status `0`. If the grace period ends first, Docker sends `SIGKILL`. Then the next start replays from the durable head. The mempool starts empty, unless an older snapshot exists. The `5m` default is not measured on a mainnet node. After a stop, look for the `bitcoin-rs node exited cleanly` line. If it is missing, increase `NODE_STOP_GRACE_PERIOD`.
 
 ## Restart with the same data
 
@@ -137,7 +137,7 @@ $ docker compose -f compose.yaml -f compose.metrics.yaml up --detach
 
 The node serves metrics on port `9332` inside the Compose network only. Prometheus scrapes it and serves its own interface on `127.0.0.1:9090`. In the transcript run, the scrape target `http://bitcoin-rs:9332/metrics` was `up`, and Prometheus held 34 node series.
 
-## Public REST and Esplora
+## Public Esplora and REST
 
 Set the accepted `Host` values in `.env`, for example `BITCOIN_RS_PUBLIC_ALLOWED_HOSTS=127.0.0.1:8080`. Then start the stack with the public file:
 
@@ -147,7 +147,7 @@ $ curl -s http://127.0.0.1:8080/api/blocks/tip/height
 0
 ```
 
-The public port serves REST and Esplora reads. JSON-RPC on that port gets `404`, and a request with another `Host` header gets `403`. The port is on `127.0.0.1` by default. Put a TLS proxy in front of it. If the proxy runs on another host, set `NODE_PUBLIC_HOST_IP`. [REST and Esplora](../use/rest-esplora.md) describes the routes and the toggles.
+The public port serves the Esplora routes. REST is off by default, so `/rest/*` gets `404`. To turn it on, add `BITCOIN_RS_REST=true` to `.env`. JSON-RPC on the public port gets `404`, and a request with another `Host` header gets `403`. The port is on `127.0.0.1` by default. Put a TLS proxy in front of it. If the proxy runs on another host, set `NODE_PUBLIC_HOST_IP`. [REST and Esplora](../use/rest-esplora.md) describes the routes and the toggles.
 
 ## Back up the data
 
@@ -174,7 +174,7 @@ $ docker compose up --detach
 4. Change the image. Set `NODE_IMAGE` to a new digest or version tag, or update the checkout and run `docker compose build`.
 5. Start the node with `docker compose up --detach`.
 
-If the new image uses a different schema epoch, the node refuses the data with `incompatible_schema` and leaves it unchanged. The restart policy then starts the container again and again. Run `docker compose stop`, go back to the old image, and follow the conversion or resync procedure in [Shutdown and upgrades](shutdown-and-upgrade.md#upgrade-steps).
+If the new image uses a different schema epoch, the node refuses the data and leaves it unchanged. The log shows `CURRENT_SCHEMA is not the current datadir schema epoch`. The restart policy then starts the container again and again. Run `docker compose stop`, go back to the old image, and follow the conversion or resync procedure in [Shutdown and upgrades](shutdown-and-upgrade.md#upgrade-steps).
 
 ## Troubleshooting
 

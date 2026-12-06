@@ -87,6 +87,8 @@ $ kubectl -n bitcoin-rs port-forward svc/node-bitcoin-rs-rpc 18443:18443
 
 The `NetworkPolicy` admits RPC only from pods with the label `bitcoin-rs/rpc-client: node-bitcoin-rs`. Add that label to each client pod. The policy has an effect only with a network plugin that enforces `NetworkPolicy`.
 
+The node reads the RPC credentials only at startup. After a change to the Secret, restart the pod: `kubectl -n bitcoin-rs rollout restart statefulset node-bitcoin-rs`.
+
 > **Warning** RPC uses HTTP Basic authentication without encryption. Do not expose the RPC Service outside the cluster.
 
 ## Probes
@@ -106,7 +108,7 @@ $ kubectl -n bitcoin-rs delete pod node-bitcoin-rs-0
 
 The `StatefulSet` creates the pod again, and the node logs `restored chainstate checkpoint`.
 
-An OOM kill, a node failure, or the end of the grace period is an abrupt stop. The next start replays from the durable head, and the mempool starts empty.
+An OOM kill, a node failure, or the end of the grace period is an abrupt stop. The next start replays from the durable head. The mempool starts empty, unless an older snapshot exists.
 
 ## Resources and storage
 
@@ -122,15 +124,26 @@ $ kubectl -n bitcoin-rs exec node-bitcoin-rs-0 -- sh -c 'ulimit -n'
 
 ## Upgrade
 
-1. Choose the new image by digest.
-2. Stop the node cleanly:
+1. Choose the new image by digest. Record the current image and the current revision, for a rollback:
 
    ```sh
+   $ IMAGE="$(kubectl -n bitcoin-rs get statefulset node-bitcoin-rs \
+     -o jsonpath='{.spec.template.spec.containers[0].image}')"
+   $ helm history node --namespace bitcoin-rs --max 1
+   ```
+
+2. Stop the node cleanly. `kubectl scale` returns before the pod stops, so wait until the pod is gone, and look for `bitcoin-rs node exited cleanly` in the log:
+
+   ```sh
+   $ kubectl -n bitcoin-rs logs --follow node-bitcoin-rs-0 > stop.log &
    $ kubectl -n bitcoin-rs scale statefulset node-bitcoin-rs --replicas=0
+   $ kubectl -n bitcoin-rs wait --for=delete pod/node-bitcoin-rs-0 --timeout=10m
+   $ wait; grep -c 'bitcoin-rs node exited cleanly' stop.log
+   1
    ```
 
 3. Snapshot the volume. If your storage driver supports it, use a `VolumeSnapshot`.
-4. Read the schema epoch from the stopped volume:
+4. Read the schema epoch from the stopped volume. The command uses the current image in `IMAGE`:
 
    ```sh
    $ kubectl -n bitcoin-rs run schema-check --rm --attach --quiet --restart=Never \
@@ -147,11 +160,17 @@ $ kubectl -n bitcoin-rs exec node-bitcoin-rs-0 -- sh -c 'ulimit -n'
      --set image.digest=sha256:<digest> --wait
    ```
 
-If the new image uses a different schema epoch, the node refuses the data with `incompatible_schema` and leaves it unchanged. The pod then goes into `CrashLoopBackOff`. Run `helm rollback node --namespace bitcoin-rs` to return to the old image. Then convert the data offline into a new volume, or resync into a new volume, as [Shutdown and upgrades](shutdown-and-upgrade.md#upgrade-steps) describes.
+If the new image uses a different schema epoch, the node refuses the data and leaves it unchanged. The log shows `CURRENT_SCHEMA is not the current datadir schema epoch`, and the pod goes into `CrashLoopBackOff`. To go back to the old image:
+
+1. Run `helm rollback node <revision> --namespace bitcoin-rs` with the revision from step 1. Do not add `--wait`.
+2. A `StatefulSet` does not replace a pod that never became Ready. Delete the failed pod without `--force`: `kubectl -n bitcoin-rs delete pod node-bitcoin-rs-0`.
+3. The new pod uses the old image. Wait until it is Ready.
+
+Then convert the data offline into a new volume, or resync into a new volume, as [Shutdown and upgrades](shutdown-and-upgrade.md#upgrade-steps) describes.
 
 ## Back up and restore
 
-Take a snapshot only after a clean stop: scale the `StatefulSet` to 0 first. A snapshot of a running node is no better than a copy after a crash. To restore, create the claim `data-<release>-bitcoin-rs-0` from the snapshot before you install the release. The `StatefulSet` then uses the existing claim.
+Take a snapshot only after a clean stop: scale the `StatefulSet` to 0, and wait until the pod is gone, as in [Upgrade](#upgrade). A snapshot of a running node is no better than a copy after a crash. To restore, create the claim from the snapshot before you install the release. The `StatefulSet` then uses the existing claim. The claim name is `data-<fullname>-0`. `<fullname>` is `<release>-bitcoin-rs`, or only `<release>` if the release name contains `bitcoin-rs`. For the release `node`, the claim is `data-node-bitcoin-rs-0`.
 
 ## Uninstall
 
@@ -175,7 +194,7 @@ networkPolicy:
           kubernetes.io/metadata.name: monitoring
 ```
 
-`publicApi.enabled=true` serves REST and Esplora reads on a second listener and Service. The RPC listener then serves JSON-RPC only. Set `publicApi.allowedHosts` to the host names of your Ingress. `ingress.enabled=true` adds an Ingress for the public Service and needs `publicApi.enabled=true`.
+`publicApi.enabled=true` adds a second listener and Service for public reads. It serves the Esplora routes. REST is off by default, so set `config.rest: true` for the `/rest/*` routes. The RPC listener then serves JSON-RPC only. Set `publicApi.allowedHosts` to the host names of your Ingress. `ingress.enabled=true` adds an Ingress for the public Service and needs `publicApi.enabled=true`.
 
 ## Troubleshooting
 

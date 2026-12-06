@@ -64,7 +64,7 @@ Help output is the authoritative flag list for the binary in front of you. The [
 
 ## Docker
 
-The repository publishes the image as `ghcr.io/gosuda/bitcoin-rs`. A push to `main` publishes the tags `edge` and `sha-<commit>`. A version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y`, and `latest`. Pin a digest or a full version tag in a deployment. Each published image has a build provenance attestation:
+The `image` workflow publishes the image as `ghcr.io/gosuda/bitcoin-rs`, for `linux/amd64` only. On an arm64 host, build the image from the checkout. A push to `main` publishes the tags `edge` and `sha-<commit>`. A version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y`, and `latest`. Pin a digest or a full version tag in a deployment. Each published image has a build provenance attestation:
 
 ```sh
 $ gh attestation verify oci://ghcr.io/gosuda/bitcoin-rs@sha256:<digest> -R gosuda/bitcoin-rs
