@@ -2,11 +2,17 @@
 
 use bitcoin::{Amount, ScriptBuf, TxOut};
 
+use bitcoin_rs_consensus::primitives::{self as consensus, Network, OutPoint, Txid};
+use swiftsync_poc::aggregate::{Aggregate, Salt};
+use swiftsync_poc::archive::Archive;
 use swiftsync_poc::chain::{
     self, Chain, ChainBuilder, ChainSpec, Spend, coinbase_script, replay_final_set,
 };
 use swiftsync_poc::fold::{Fold, SyncOptions, sync};
+use swiftsync_poc::hint_file::{BlockUndo, HintCoin, Hints, UndoFile, UndoWriter};
+use swiftsync_poc::hinted::{self, Options, Order};
 use swiftsync_poc::hints::{HintSet, compare};
+use swiftsync_poc::produce;
 use swiftsync_poc::{Error, reconstruct};
 
 const REGTEST_GENESIS: &str = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
@@ -556,4 +562,157 @@ fn a_transaction_spending_one_outpoint_twice_is_rejected() {
         ),
         "duplicate inputs are the validator's rule; got {error}"
     );
+}
+
+fn hint_coin(height: u32, coinbase: bool, value: u64) -> HintCoin {
+    HintCoin {
+        height,
+        coinbase,
+        txout: consensus::TxOut {
+            value: consensus::Amount::from_sat(value),
+            script_pubkey: consensus::Script::from_bytes(vec![0x51]),
+        },
+    }
+}
+
+fn outpoint(byte: u8, vout: u32) -> OutPoint {
+    OutPoint::new(
+        Txid::from(consensus::Hash256::from_le_bytes(&[byte; 32])),
+        vout,
+    )
+}
+
+#[test]
+fn hint_aggregate_is_zero_only_when_the_spent_multiset_equals_the_created_multiset() {
+    let salt = Salt::new([7; 32]);
+    let first = salt.element(&outpoint(1, 0), &hint_coin(5, true, 50));
+    let second = salt.element(&outpoint(2, 1), &hint_coin(6, false, 20));
+    let third = salt.element(&outpoint(3, 0), &hint_coin(7, false, 30));
+    let mut balanced = Aggregate::ZERO;
+    for created in [&first, &second, &third] {
+        balanced.add(created);
+    }
+    for spent in [&third, &first, &second] {
+        balanced.subtract(spent);
+    }
+    assert!(balanced.is_zero(), "the same multiset in any order cancels");
+
+    let mut double_spend = Aggregate::ZERO;
+    for created in [&first, &second, &third] {
+        double_spend.add(created);
+    }
+    for spent in [&first, &first, &second] {
+        double_spend.subtract(spent);
+    }
+    assert!(
+        !double_spend.is_zero(),
+        "spending one coin twice must not cancel"
+    );
+
+    let mut wrong_height = Aggregate::ZERO;
+    wrong_height.add(&first);
+    wrong_height.subtract(&salt.element(&outpoint(1, 0), &hint_coin(6, true, 50)));
+    assert!(
+        !wrong_height.is_zero(),
+        "the creation height is part of the element"
+    );
+}
+
+fn mainnet_prefix_archive(directory: &std::path::Path) -> Archive {
+    let blocks =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/consensus/blocks");
+    let mut bytes = Vec::new();
+    for height in [0, 1] {
+        let block =
+            std::fs::read(blocks.join(format!("{height}.bin"))).expect("reference block reads");
+        bytes.extend_from_slice(&[0xf9, 0xbe, 0xb4, 0xd9]);
+        bytes.extend_from_slice(
+            &u32::try_from(block.len())
+                .expect("block length fits")
+                .to_le_bytes(),
+        );
+        bytes.extend_from_slice(&block);
+    }
+    let path = directory.join("prefix.archive.bin");
+    std::fs::write(&path, bytes).expect("archive writes");
+    Archive::read(&path).expect("archive frames parse")
+}
+
+fn validate_prefix(
+    archive: &Archive,
+    hints: &Hints,
+    undo: &UndoFile,
+) -> Result<hinted::Report, Error> {
+    hinted::validate(
+        archive,
+        hints,
+        undo,
+        Salt::new([9; 32]),
+        Network::Mainnet,
+        Options {
+            scripts: true,
+            order: Order::Stride,
+        },
+    )
+}
+
+#[test]
+fn mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = mainnet_prefix_archive(directory.path());
+    let hints_path = directory.path().join("hints.bin");
+    let undo_path = directory.path().join("undo.bin");
+    produce::produce(&archive, &hints_path, &undo_path).expect("hints produce");
+    let hints = Hints::read(&hints_path).expect("hints read");
+    let undo = UndoFile::read(&undo_path).expect("undo reads");
+    let report = validate_prefix(&archive, &hints, &undo).expect("the prefix validates");
+    assert_eq!(report.blocks, 2);
+    assert_eq!(
+        report.stats.utxo_count, 1,
+        "Core never adds the genesis output, so only the block 1 coinbase is unspent"
+    );
+    assert_eq!(
+        report.stats.total_amount, 5_000_000_000,
+        "the height 1 subsidy"
+    );
+
+    let mut flipped = hints;
+    flipped.flip(1);
+    assert!(matches!(
+        validate_prefix(&archive, &flipped, &undo),
+        Err(Error::AggregateUnbalanced {
+            added: 1,
+            removed: 0
+        })
+    ));
+}
+
+#[test]
+fn an_overwrite_record_outside_a_bip30_exception_is_rejected() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = mainnet_prefix_archive(directory.path());
+    let hints_path = directory.path().join("hints.bin");
+    let undo_path = directory.path().join("undo.bin");
+    produce::produce(&archive, &hints_path, &undo_path).expect("hints produce");
+    let hints = Hints::read(&hints_path).expect("hints read");
+    let mut forged = UndoWriter::default();
+    forged.push(&BlockUndo::default());
+    let block_one = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/consensus/blocks/1.txids.txt"),
+    )
+    .expect("reference txids read");
+    let txid_hex = String::from_utf8(block_one).expect("txids are text");
+    let txid: Txid = txid_hex.trim().parse().expect("txid parses");
+    forged.push(&BlockUndo {
+        spent: Vec::new(),
+        overwritten: vec![(OutPoint::new(txid, 0), hint_coin(0, true, 5_000_000_000))],
+    });
+    let forged_path = directory.path().join("forged-undo.bin");
+    forged.write(&forged_path).expect("forged undo writes");
+    let undo = UndoFile::read(&forged_path).expect("forged undo reads");
+    assert!(matches!(
+        validate_prefix(&archive, &hints, &undo),
+        Err(Error::Overwrite { height: 1 })
+    ));
 }

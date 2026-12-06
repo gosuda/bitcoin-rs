@@ -2,10 +2,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_storage::utxo::stats::CoinStats;
+use swiftsync_poc::aggregate::Salt;
+use swiftsync_poc::archive::Archive;
 use swiftsync_poc::chain::{self, Chain, ChainSpec};
 use swiftsync_poc::fold::{self, SyncOptions};
+use swiftsync_poc::hint_file::{Hints, UndoFile};
+use swiftsync_poc::hinted::{self, Options, Order};
 use swiftsync_poc::hints::{self, HintSet};
 use swiftsync_poc::metrics::{self, Meter};
+use swiftsync_poc::produce;
 use swiftsync_poc::{Error, reconstruct};
 
 fn main() -> ExitCode {
@@ -29,6 +36,8 @@ fn run() -> Result<(), Error> {
         "sync" => run_sync(&flags),
         "verify" => verify(&flags),
         "reconstruct" => run_reconstruct(&flags),
+        "hints-from-archive" => hints_from_archive(&flags),
+        "validate-archive" => validate_archive(&flags),
         other => Err(Error::UnknownArgument {
             argument: other.to_owned(),
         }),
@@ -240,6 +249,108 @@ fn run_reconstruct(flags: &BTreeMap<String, String>) -> Result<(), Error> {
     );
     line("wall_ms", metrics::milliseconds(measure.wall));
     line("cpu_ms", metrics::milliseconds(measure.cpu));
+    line("process_peak_rss_mib", rss(measure));
+    Ok(())
+}
+
+fn stats_lines(stats: &CoinStats) {
+    line("final_coins", stats.utxo_count);
+    line("final_total_amount_sat", stats.total_amount);
+    line("final_bogo_size", stats.bogo_size);
+    line("final_muhash", stats.muhash.finalize_hash().to_string_be());
+}
+
+fn hints_from_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
+    let archive_path = PathBuf::from(flag(flags, "--archive")?);
+    let out = PathBuf::from(flag(flags, "--out")?);
+    std::fs::create_dir_all(&out).map_err(|source| Error::Io {
+        path: out.clone(),
+        source,
+    })?;
+    let meter = Meter::start();
+    let archive = Archive::read(&archive_path)?;
+    let report = produce::produce(&archive, &out.join("hints.bin"), &out.join("undo.bin"))?;
+    let measure = meter.finish();
+    line("blocks", report.blocks);
+    line("outputs", report.outputs);
+    line("unspendable_outputs", report.unspendable);
+    line("spent_coins", report.spent);
+    line("overwritten_coins", report.overwritten);
+    stats_lines(&report.stats);
+    line("hints_bytes", report.hints_bytes);
+    line("undo_bytes", report.undo_bytes);
+    line("wall_ms", metrics::milliseconds(measure.wall));
+    line("cpu_ms", metrics::milliseconds(measure.cpu));
+    line("process_peak_rss_mib", rss(measure));
+    Ok(())
+}
+
+fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
+    let scripts = match flags.get("scripts").map(String::as_str) {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(other) => {
+            return Err(Error::FlagValue {
+                flag: "--scripts",
+                value: other.to_owned(),
+            });
+        }
+    };
+    let order = match flags.get("order").map(String::as_str) {
+        None | Some("stride") => Order::Stride,
+        Some("forward") => Order::Forward,
+        Some(other) => {
+            return Err(Error::FlagValue {
+                flag: "--order",
+                value: other.to_owned(),
+            });
+        }
+    };
+    let flip = match flags.get("flip-hint") {
+        Some(value) => Some(value.parse::<u64>().map_err(|_| Error::FlagValue {
+            flag: "--flip-hint",
+            value: value.clone(),
+        })?),
+        None => None,
+    };
+    let meter = Meter::start();
+    let archive = Archive::read(Path::new(flag(flags, "--archive")?))?;
+    let mut hints = Hints::read(Path::new(flag(flags, "--hints")?))?;
+    let undo = UndoFile::read(Path::new(flag(flags, "--undo")?))?;
+    if let Some(index) = flip {
+        hints.flip(index);
+    }
+    let load = meter.finish();
+    let meter = Meter::start();
+    let report = hinted::validate(
+        &archive,
+        &hints,
+        &undo,
+        Salt::from_os()?,
+        Network::Mainnet,
+        Options { scripts, order },
+    )?;
+    let measure = meter.finish();
+    line("threads", rayon::current_num_threads());
+    line("scripts", if scripts { "on" } else { "off" });
+    line("order", format!("{order:?}"));
+    line("blocks", report.blocks);
+    line("archive_bytes", archive.byte_len());
+    line("undo_bytes", undo.byte_len());
+    line("hinted_outputs", hints.total());
+    line("hinted_unspent", hints.unspent_count());
+    line("transactions", report.transactions);
+    line("inputs", report.inputs);
+    line("outputs", report.outputs);
+    line("aggregate_added", report.aggregate_added);
+    line("aggregate_removed", report.aggregate_removed);
+    line("coinbase_duplicates", report.coinbase_duplicates);
+    stats_lines(&report.stats);
+    line("aggregate", "zero");
+    line("load_wall_ms", metrics::milliseconds(load.wall));
+    line("load_cpu_ms", metrics::milliseconds(load.cpu));
+    line("validate_wall_ms", metrics::milliseconds(measure.wall));
+    line("validate_cpu_ms", metrics::milliseconds(measure.cpu));
     line("process_peak_rss_mib", rss(measure));
     Ok(())
 }
