@@ -38,6 +38,7 @@ metrics.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+log.workspace = true
 tracing.workspace = true
 
 rust-rocksdb.workspace = true
