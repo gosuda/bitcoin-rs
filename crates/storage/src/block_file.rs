@@ -424,12 +424,9 @@ impl FlatFileBlockStore {
         }
         let recovered_offset = framed_stats_between(&mut file, scan_start, file_len)?.1;
         if recovered_offset != file_len {
-            tracing::info!(
+            log::info!(
                 target: "bitcoin_rs_storage::block_file",
-                file_no,
-                recovered_offset,
-                file_len,
-                "discarding incomplete block-file tail"
+                "discarding incomplete block-file tail: file_no={file_no} recovered_offset={recovered_offset} file_len={file_len}"
             );
             file.set_len(recovered_offset)?;
         }
@@ -1475,56 +1472,62 @@ mod tests {
 
     #[test]
     fn torn_tail_recovery_is_visible_to_operator_filter() -> Result<(), crate::StorageError> {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::cell::Cell;
 
-        #[derive(Clone, Default)]
-        struct OperatorFilter(Arc<AtomicBool>);
+        thread_local! {
+            static SEEN: Cell<bool> = const { Cell::new(false) };
+        }
 
-        impl tracing::Subscriber for OperatorFilter {
-            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-                *metadata.level() <= tracing::Level::INFO
+        struct OperatorFilter;
+
+        impl log::Log for OperatorFilter {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Info
                     && metadata
                         .target()
                         .starts_with("bitcoin_rs_storage::block_file")
             }
 
-            fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
-            }
-
-            fn event(&self, event: &tracing::Event<'_>) {
-                if self.enabled(event.metadata()) {
-                    self.0.store(true, Ordering::SeqCst);
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    SEEN.set(true);
                 }
             }
 
-            fn enter(&self, _span: &tracing::span::Id) {}
-
-            fn exit(&self, _span: &tracing::span::Id) {}
+            fn flush(&self) {}
         }
 
-        let data_dir = tempdir()?;
-        {
-            let store = FlatFileBlockStore::open(data_dir.path())?;
-            store.append(7, hash(7), b"complete")?;
-        }
-        let path = data_dir.path().join("blocks/blk00000.dat");
-        {
-            let mut file = OpenOptions::new().append(true).open(&path)?;
+        static OPERATOR_FILTER: OperatorFilter = OperatorFilter;
+
+        fn torn_tail_dir() -> Result<tempfile::TempDir, crate::StorageError> {
+            let data_dir = tempdir()?;
+            FlatFileBlockStore::open(data_dir.path())?.append(7, hash(7), b"complete")?;
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(data_dir.path().join("blocks/blk00000.dat"))?;
             file.write_all(&BLOCK_FILE_MAGIC[..2])?;
             file.flush()?;
+            Ok(data_dir)
         }
-        let seen = OperatorFilter::default();
-        let dispatch = tracing::Dispatch::new(seen.clone());
-        tracing::dispatcher::with_default(&dispatch, || FlatFileBlockStore::open(data_dir.path()))?;
+
         assert!(
-            seen.0.load(Ordering::SeqCst),
+            log::set_logger(&OPERATOR_FILTER).is_ok(),
+            "no other logger may be installed in this test process"
+        );
+        log::set_max_level(log::LevelFilter::Info);
+
+        let other_dir = torn_tail_dir()?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| FlatFileBlockStore::open(other_dir.path()))
+                .join()
+        })
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+
+        let data_dir = torn_tail_dir()?;
+        FlatFileBlockStore::open(data_dir.path())?;
+        assert!(
+            SEEN.get(),
             "torn tail recovery must be visible to bitcoin_rs_storage::block_file filter"
         );
         Ok(())
