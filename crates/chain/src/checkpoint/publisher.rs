@@ -300,28 +300,43 @@ mod tests {
     struct GatedPublication {
         publisher: std::thread::JoinHandle<Result<Option<u64>, CheckpointError>>,
         release: mpsc::Sender<()>,
+        fence_held_during_digest: bool,
+    }
+
+    impl GatedPublication {
+        fn finish(self) -> TestResult<Option<u64>> {
+            self.release
+                .send(())
+                .map_err(|_| TestError::Missing("gated publication"))?;
+            Ok(self
+                .publisher
+                .join()
+                .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))??)
+        }
     }
 
     fn publish_with_gated_digest(chain: &crate::Chainstate) -> TestResult<GatedPublication> {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let publishing = chain.clone();
+        let admission = Arc::clone(&chain.admission);
         let publisher = std::thread::spawn(move || {
             crate::checkpoint::gate_next_engine_digest(move || {
-                let _ = entered_tx.send(());
+                let _ = entered_tx.send(admission.barrier.is_locked_exclusive());
                 let _ = release_rx.recv();
             });
             publishing.publish_checkpoint()
         });
-        if entered_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+        let Ok(fence_held_during_digest) = entered_rx.recv_timeout(Duration::from_secs(10)) else {
             let _ = release_tx.send(());
             return Err(TestError::Missing(
                 "publication never reached the engine digest",
             ));
-        }
+        };
         Ok(GatedPublication {
             publisher,
             release: release_tx,
+            fence_held_during_digest,
         })
     }
 
@@ -348,27 +363,25 @@ mod tests {
         Ok(coinbase.txid().0.to_le_bytes())
     }
 
-    // RCV-10, RCV-14
+    // RCV-10, RCV-14, SYNC-03
     #[test]
     fn apply_proceeds_while_the_engine_image_digest_runs() -> TestResult {
         let fixture = rocks_chain(1)?;
         let captured = fixture.blocks[1].clone();
         let next = fixture.blocks[2].clone();
         let gated = publish_with_gated_digest(&fixture.chain)?;
+        let fence_held_during_digest = gated.fence_held_during_digest;
         let (applier, applied) = apply_in_background(&fixture.chain, &next);
         let applied_during_digest = applied.recv_timeout(Duration::from_secs(10)).is_ok();
         fixture.store.flush()?;
-        gated
-            .release
-            .send(())
-            .map_err(|_| TestError::Missing("gated publication"))?;
-        let published = gated
-            .publisher
-            .join()
-            .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))??;
+        let published = gated.finish()?;
         applier
             .join()
             .map_err(|_| TestError::WorkerPanicked("apply thread panicked"))??;
+        assert!(
+            !fence_held_during_digest,
+            "the digest of the captured engine image must run without the apply fence"
+        );
         assert!(
             applied_during_digest,
             "apply must not wait for the digest of the captured engine image"
@@ -429,29 +442,127 @@ mod tests {
         fixture.chain.undo_store.arm_disconnect(1, hash)?;
         fixture.chain.undo_store.complete_disconnect(1, hash)?;
         let gated = publish_with_gated_digest(&fixture.chain)?;
-        let (applier, applied) = apply_in_background(&fixture.chain, &child);
-        let applied_during_digest = applied.recv_timeout(Duration::from_millis(300)).is_ok();
-        gated
-            .release
-            .send(())
-            .map_err(|_| TestError::Missing("gated publication"))?;
-        let published = gated
-            .publisher
-            .join()
-            .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))??;
-        applier
-            .join()
-            .map_err(|_| TestError::WorkerPanicked("apply thread panicked"))??;
+        let fence_held_during_digest = gated.fence_held_during_digest;
+        let published = gated.finish()?;
         assert!(
-            !applied_during_digest,
+            fence_held_during_digest,
             "a publication that retires a disconnect marker must hold the apply fence"
         );
         assert!(published.is_some());
         assert!(fixture.chain.undo_store.load_disconnect_marker()?.is_none());
+        Ok(())
+    }
+
+    fn publish_while_a_disconnect_starts(
+        settle: bool,
+    ) -> TestResult<(Option<u64>, Option<bitcoin_rs_storage::DisconnectMarker>)> {
+        let fixture = rocks_chain(1)?;
+        let hash = Hash256::from(fixture.blocks[1].block_hash());
+        let gated = publish_with_gated_digest(&fixture.chain)?;
+        let started = fixture
+            .chain
+            .undo_store
+            .arm_disconnect(1, hash)
+            .and_then(|()| {
+                if settle {
+                    fixture.chain.undo_store.complete_disconnect(1, hash)
+                } else {
+                    Ok(())
+                }
+            });
+        let published = gated.finish()?;
+        started?;
+        Ok((
+            published,
+            fixture.chain.undo_store.load_disconnect_marker()?,
+        ))
+    }
+
+    // RCV-14, RCV-15
+    #[test]
+    fn an_in_flight_disconnect_that_starts_after_the_capture_stays_armed() -> TestResult {
+        let (published, marker) = publish_while_a_disconnect_starts(false)?;
+        assert!(published.is_some());
+        let marker = marker.ok_or(TestError::Missing("in-flight disconnect marker"))?;
+        assert_eq!(marker.phase, bitcoin_rs_storage::DisconnectPhase::InFlight);
+        assert_eq!(marker.height, 1);
+        Ok(())
+    }
+
+    // RCV-14, RCV-15
+    #[test]
+    fn a_rolled_back_disconnect_that_starts_after_the_capture_keeps_its_marker() -> TestResult {
+        let (published, marker) = publish_while_a_disconnect_starts(true)?;
+        assert!(published.is_some());
+        let marker = marker.ok_or(TestError::Missing("rolled-back disconnect marker"))?;
         assert_eq!(
-            fixture.chain.applied_tip_snapshot().map(|tip| tip.height),
-            Some(1)
+            marker.phase,
+            bitcoin_rs_storage::DisconnectPhase::RolledBack
         );
+        assert_eq!(marker.height, 1);
+        Ok(())
+    }
+
+    // RCV-14, SYNC-04
+    #[test]
+    fn an_apply_permit_taken_during_the_digest_closes_only_after_the_publication() -> TestResult {
+        let fixture = rocks_chain(1)?;
+        let gated = publish_with_gated_digest(&fixture.chain)?;
+        let closing = fixture.chain.clone();
+        let (permit_tx, permit_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            let Ok(_permit) = closing.admission.enter() else {
+                return;
+            };
+            let _ = permit_tx.send(());
+            closing.fail_closed_for_recovery();
+            let _ = closed_tx.send(());
+        });
+        let permit_during_digest = permit_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while permit_during_digest
+            && !fixture
+                .chain
+                .admission
+                .close_attempted
+                .load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let publication_locked = fixture.chain.admission.publication.is_locked();
+        let closed_during_digest = fixture.chain.is_closed_for_recovery();
+        let close_returned_during_digest = closed_rx.try_recv().is_ok();
+        let published = gated.finish()?;
+        closer
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("recovery closure thread panicked"))?;
+        assert!(
+            permit_during_digest,
+            "an apply permit must be admitted while the digest runs"
+        );
+        assert!(publication_locked);
+        assert!(!closed_during_digest);
+        assert!(!close_returned_during_digest);
+        assert!(published.is_some());
+        assert!(fixture.chain.is_closed_for_recovery());
+        let config = crate::checkpoint::headers::HeaderCheckpointConfig {
+            network: Network::Regtest,
+            genesis: Network::Regtest.genesis_block_hash(),
+        };
+        let CheckpointLoad::Complete(restored) =
+            crate::checkpoint::load_checkpoint(&fixture.data_dir, config)?
+        else {
+            return Err(TestError::UnexpectedSuccess(
+                "the admitted publication did not complete before closure",
+            ));
+        };
+        assert_eq!(restored.applied_tip.height, 1);
+        assert!(matches!(
+            fixture.chain.publish_checkpoint(),
+            Err(CheckpointError::ClosedForRecovery)
+        ));
         Ok(())
     }
 
