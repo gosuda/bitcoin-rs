@@ -101,14 +101,30 @@ fn release_unavailable_body(
         }
         return false;
     }
-    if owns_window_request {
+    release_owned_body(window, owned_body_fetches, source, hash, now);
+    body_unavailable.note(source, hash, now);
+    true
+}
+
+fn release_owned_body(
+    window: &mut crate::p2p::download_window::DownloadWindow,
+    owned_body_fetches: &mut Vec<(PeerSource, Hash256)>,
+    source: PeerSource,
+    hash: Hash256,
+    now: Instant,
+) -> bool {
+    let owns_window_request = window.pending_owner(&hash) == Some(source);
+    let offered_hedge = window.hedge_offered(source, &hash);
+    if owns_window_request || offered_hedge {
         window.reject_delivery(hash, Some(source), now);
     }
+    let deferred = owned_body_fetches
+        .iter()
+        .position(|(owner, owned)| *owner == source && *owned == hash);
     if let Some(index) = deferred {
         owned_body_fetches.remove(index);
     }
-    body_unavailable.note(source, hash, now);
-    true
+    owns_window_request || offered_hedge || deferred.is_some()
 }
 
 impl BlockSync {
@@ -149,6 +165,32 @@ impl BlockSync {
             );
         }
         released > 0
+    }
+
+    pub(crate) fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
+        let Some(hash) = not_found_block_hash(item) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut released = false;
+        self.peer_table.with_current(source, || {
+            let mut scheduler = self.scheduler.lock();
+            let SchedulerState {
+                window,
+                owned_body_fetches,
+                ..
+            } = &mut *scheduler;
+            released = release_owned_body(window, owned_body_fetches, source, hash, now);
+        });
+        if released {
+            metrics::counter!("node.sync.body_local_drop_releases").increment(1);
+            log::debug!(
+                "block sync: released request for locally dropped block {hash} from {:?}",
+                source.endpoint
+            );
+            return true;
+        }
+        false
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {
@@ -437,7 +479,12 @@ impl BlockSync {
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
         )]);
         for source in candidates {
-            match self.peer_table.send(source, message) {
+            match self.peer_table.send_then(source, message, || {
+                self.scheduler
+                    .lock()
+                    .window
+                    .confirm_cold_front_hedge(owner, source, front_hash);
+            }) {
                 Ok(()) => {
                     tracing::info!(
                         owner = ?owner.endpoint,

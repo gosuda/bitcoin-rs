@@ -9,6 +9,11 @@ pub trait BlockSyncObserver: Send + Sync {
         source: crate::PeerSource,
         items: &[bitcoin::p2p::message_blockdata::Inventory],
     ) -> bool;
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        item: &bitcoin::p2p::message_blockdata::Inventory,
+    ) -> bool;
     fn note_header_response_received(&self, source: crate::PeerSource);
     fn owns_body_fetch(
         &self,
@@ -442,6 +447,31 @@ impl ConnectionShared {
             return;
         };
         if sync.block_not_found(source, items) {
+            wake_sync(self.wake_tx.as_ref());
+        }
+    }
+
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        block: crate::peer::DroppedBlock,
+        reconstruction: &mut crate::compact_blocks::Reconstruction,
+    ) {
+        let item = match block {
+            crate::peer::DroppedBlock::Body(item) => item,
+            crate::peer::DroppedBlock::Transactions(hash) => {
+                if !reconstruction
+                    .discard_pending(crate::inv::native_block_hash(hash), Instant::now())
+                {
+                    return;
+                }
+                bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(hash)
+            }
+        };
+        let Some(sync) = self.block_sync.as_ref() else {
+            return;
+        };
+        if sync.block_dropped_locally(source, &item) {
             wake_sync(self.wake_tx.as_ref());
         }
     }
@@ -1795,6 +1825,74 @@ impl Keepalive {
     }
 }
 
+const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct ReceivePressureClock {
+    since: Option<(Instant, usize)>,
+}
+
+impl ReceivePressureClock {
+    fn stalled(&mut self, received: usize, now: Instant) -> bool {
+        match self.since {
+            Some((since, seen)) if received <= seen => {
+                now.saturating_duration_since(since) >= RECEIVE_STALL_TIMEOUT
+            }
+            _ => {
+                self.since = Some((now, received));
+                false
+            }
+        }
+    }
+
+    fn clear_if_progressed(&mut self, received: usize) {
+        if matches!(self.since, Some((_, seen)) if received > seen) {
+            self.since = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod receive_pressure_tests {
+    use super::{RECEIVE_STALL_TIMEOUT, ReceivePressureClock};
+    use std::time::{Duration, Instant};
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn receive_stall_clock_restarts_on_progress_and_fires_without_it() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        let step = Duration::from_secs(1);
+        let mut now = start;
+        for received in (200..=1_000).step_by(100) {
+            now += step;
+            assert!(
+                !clock.stalled(received, now),
+                "a peer whose frame keeps growing is not stalled at {received} bytes"
+            );
+        }
+        assert!(now.saturating_duration_since(start) > RECEIVE_STALL_TIMEOUT);
+        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT.saturating_sub(step)));
+        assert!(clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT));
+    }
+
+    // P2P-01
+    #[test]
+    fn receive_stall_clock_preserves_deadline_across_empty_socket_polls() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        clock.clear_if_progressed(100);
+        assert!(clock.stalled(100, start + RECEIVE_STALL_TIMEOUT));
+
+        let mut progressed = ReceivePressureClock::default();
+        assert!(!progressed.stalled(100, start));
+        progressed.clear_if_progressed(101);
+        assert!(!progressed.stalled(101, start + RECEIVE_STALL_TIMEOUT));
+    }
+}
+
 #[cfg(test)]
 mod keepalive_tests {
     use super::{Keepalive, KeepaliveAction, PING_INTERVAL, TIMEOUT_INTERVAL};
@@ -2235,6 +2333,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     }
     let budget = lease.budget_handle();
     let mut parked_since: Option<Instant> = None;
+    let mut receive_pressure = ReceivePressureClock::default();
     let mut compact_reconstruction = crate::compact_blocks::Reconstruction::new();
     let mut address_budget = 32_u64;
     let mut last_address_refill = crate::addrman::now();
@@ -2399,9 +2498,35 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 );
                 return Ok(());
             }
+            if let Err(crate::wire::PeerError::Io(error)) = &read_result
+                && crate::inbound::block_memory::IngressRefusal::ReceivePressure.is_cause_of(error)
+            {
+                if receive_pressure.stalled(peer.received_len(), Instant::now()) {
+                    return Err(std::io::Error::from(
+                        crate::inbound::block_memory::IngressRefusal::ReceiveStalled,
+                    )
+                    .into());
+                }
+                shared
+                    .block_memory
+                    .ledger()
+                    .wait_released(crate::inbound::block_memory::RECEIVE_PRESSURE_POLL);
+                continue;
+            }
+            if let Some(dropped) = peer.dropped_block.take() {
+                shared.block_dropped_locally(
+                    lease.source(endpoint),
+                    dropped,
+                    &mut compact_reconstruction,
+                );
+            }
             match read_result {
-                Ok(None) => continue,
+                Ok(None) => {
+                    receive_pressure = ReceivePressureClock::default();
+                    continue;
+                }
                 Ok(Some(received)) => {
+                    receive_pressure = ReceivePressureClock::default();
                     let (memory_credit, message, raw) = {
                         let (message, raw, memory_credit) = received;
                         (memory_credit, message, raw)
@@ -2449,9 +2574,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    receive_pressure.clear_if_progressed(peer.received_len());
                     continue;
                 }
                 Err(error) if lease.ignores_protocol_error(&error) => {
+                    receive_pressure = ReceivePressureClock::default();
                     shared.note_misbehavior(peer_addr, lease, &error);
                     continue;
                 }
@@ -9360,6 +9487,9 @@ mod aggregate_budget_tests {
         ) {
         }
         fn block_not_found(&self, _: crate::PeerSource, _: &[Inventory]) -> bool {
+            false
+        }
+        fn block_dropped_locally(&self, _: crate::PeerSource, _: &Inventory) -> bool {
             false
         }
         fn note_header_response_received(&self, _: crate::PeerSource) {}

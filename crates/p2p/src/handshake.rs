@@ -199,6 +199,12 @@ fn read_handshake_message<S: Read>(
             }
             Ok(None) => continue,
             Err(PeerError::Io(error))
+                if crate::inbound::block_memory::IngressRefusal::ReceivePressure
+                    .is_cause_of(&error) =>
+            {
+                peer.wait_receive_release(deadline);
+            }
+            Err(PeerError::Io(error))
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut

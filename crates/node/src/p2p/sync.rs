@@ -3777,6 +3777,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-02, SYNC-04
         #[test]
         fn cold_start_stall_hedges_front_without_reassigning_owner() -> TestResult {
             let budget = super::super::SyncBudget {
@@ -3856,6 +3857,23 @@ mod tests {
             for rx in &rxs[1..] {
                 assert_no_getdata(rx)?;
             }
+            let hash = Hash256::from_le_bytes(expected[0].as_bytes());
+            let owner_source = current_source(&peers, owner);
+            let alternate_source = current_source(&peers, alternate);
+            let item =
+                Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(*hash.as_byte_array()));
+            assert!(sync.block_dropped_locally(alternate_source, &item));
+            {
+                let scheduler = sync.scheduler.lock();
+                assert!(!scheduler.window.hedge_offered(alternate_source, &hash));
+                assert_eq!(scheduler.window.pending_owner(&hash), Some(owner_source));
+                assert!(!scheduler.body_unavailable.refuses(
+                    alternate_source,
+                    hash,
+                    Instant::now()
+                ));
+            }
+            assert!(!sync.block_dropped_locally(alternate_source, &item));
             Ok(())
         }
 
@@ -15392,6 +15410,47 @@ mod tests {
             x1,
             Instant::now()
         ));
+        Ok(())
+    }
+
+    // BUD-07, SYNC-04
+    #[test]
+    fn local_ingress_drop_releases_the_request_without_demoting_the_peer() -> TestResult {
+        let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;
+        let owner_source = current_source(&fixture.peers, fixture.owner);
+        let x1 = fixture.hash(0);
+
+        fixture.sync.tick();
+        assert_eq!(fixture.owner_getdata(), vec![fixture.inventory(0, true)]);
+        assert!(fixture.sync.owns_body_fetch(owner_source, x1));
+
+        assert!(
+            fixture
+                .sync
+                .block_dropped_locally(owner_source, &fixture.inventory(0, true))
+        );
+        assert!(!fixture.sync.owns_body_fetch(owner_source, x1));
+        assert!(
+            !fixture.sync.scheduler.lock().body_unavailable.refuses(
+                owner_source,
+                x1,
+                Instant::now()
+            ),
+            "a body this node dropped for local pressure is not the peer's refusal"
+        );
+        assert!(
+            !fixture
+                .sync
+                .block_dropped_locally(owner_source, &fixture.inventory(0, true)),
+            "an already released request is not released twice"
+        );
+
+        fixture.sync.tick();
+        assert_eq!(
+            fixture.owner_getdata(),
+            vec![fixture.inventory(0, true)],
+            "the peer that delivered the dropped body stays eligible for the retry"
+        );
         Ok(())
     }
 

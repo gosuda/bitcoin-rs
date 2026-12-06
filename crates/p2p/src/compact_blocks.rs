@@ -214,6 +214,17 @@ impl Reconstruction {
         Outcome::Complete(block)
     }
 
+    pub(crate) fn discard_pending(&mut self, hash: BlockHash, now: Instant) -> bool {
+        let was_live = self
+            .pending
+            .remove(&hash)
+            .is_some_and(|pending| now < pending.deadline);
+        if self.pending.is_empty() {
+            self.memory_credit = None;
+        }
+        was_live
+    }
+
     pub fn prune(&mut self, now: Instant) {
         self.pending.retain(|_, entry| now < entry.deadline);
         self.recent
@@ -700,6 +711,34 @@ mod tests {
         };
         let block = image.materialize();
         assert_eq!(block.txs, native.txs);
+    }
+
+    // BUD-07, P2P-01
+    #[test]
+    fn discarded_blocktxn_releases_only_a_matching_live_reconstruction()
+    -> Result<(), crate::test_support::TestError> {
+        let (native, cmpct) = sample_cmpct(vec![test_tx(1), test_tx(2)], 2, 0x77);
+        let hints = SetHints { txs: Vec::new() };
+        let hash = native.block_hash();
+        let start = now();
+        let memory = std::sync::Arc::new(crate::inbound::block_memory::BlockMemory::default());
+        let capacity = memory.ledger().capacity();
+        for (discarded_at, live) in [(start, true), (start + PENDING_DEADLINE, false)] {
+            let mut reconstruction = Reconstruction::new();
+            assert!(matches!(
+                reconstruction.receive_cmpctblock(&cmpct, COMPACT_BLOCK_VERSION, &hints, start),
+                Outcome::RequestMissing(_)
+            ));
+            reconstruction.memory_credit = Some(memory.try_reserve(capacity)?);
+            assert!(!reconstruction.discard_pending(BlockHash::default(), discarded_at));
+            assert_eq!(reconstruction.pending_len(), 1);
+            assert!(reconstruction.memory_credit.is_some());
+            assert_eq!(reconstruction.discard_pending(hash, discarded_at), live);
+            assert_eq!(reconstruction.pending_len(), 0);
+            drop(memory.try_reserve(capacity)?);
+            assert!(!reconstruction.discard_pending(hash, discarded_at));
+        }
+        Ok(())
     }
 
     #[test]

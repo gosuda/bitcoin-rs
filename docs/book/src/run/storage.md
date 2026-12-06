@@ -66,7 +66,7 @@ $ timeout 5 ./target/release/bitcoin-rs --network regtest --data-dir $DATA \
 "total_cache_bytes":1099511627776
 ```
 
-dbcache is a storage cache budget, not a process memory cap. Block staging has its own bounded wire budget, fixed at 256 blocks and 512 MiB in production. The signals that attribute staged bytes are backlog gauges, not an RSS reading; [`OBS-01`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md) owns that boundary.
+dbcache is a storage cache budget, not a process memory cap. The active block download window allows up to 256 blocks. The shared block-image ingress allowance is 384 MiB by default or 2,176 MiB with fast sync. The signals that attribute staged bytes are backlog gauges, not an RSS reading; [`OBS-01`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md) owns that boundary.
 
 ## Pruning
 

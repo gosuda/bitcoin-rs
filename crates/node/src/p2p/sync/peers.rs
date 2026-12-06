@@ -277,13 +277,8 @@ impl BlockSync {
         }
         if let BlockedDecision::HedgeColdFront { owner, front_hash } = decision
             && let Some(next_apply_height) = next_apply_height
-            && let Some(alternate) =
-                self.send_cold_front_hedge(owner, front_hash, next_apply_height, now)
         {
-            self.scheduler
-                .lock()
-                .window
-                .confirm_cold_front_hedge(owner, alternate, front_hash);
+            self.send_cold_front_hedge(owner, front_hash, next_apply_height, now);
         }
     }
 

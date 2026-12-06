@@ -3681,6 +3681,9 @@ impl BlockSyncObserver for sync::BlockSync {
     fn block_not_found(&self, source: PeerSource, items: &[Inventory]) -> bool {
         self.block_not_found(source, items)
     }
+    fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
+        self.block_dropped_locally(source, item)
+    }
     fn note_header_response_received(&self, source: PeerSource) {
         self.note_header_response_received(source);
     }
