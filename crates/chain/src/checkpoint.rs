@@ -446,6 +446,23 @@ fn inject_next_checkpoint_failpoint(failpoint: CheckpointFailpoint) {
     NEXT_CHECKPOINT_FAILPOINT.with(|slot| slot.set(Some(failpoint)));
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ENGINE_DIGEST_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn gate_next_engine_digest(gate: impl FnOnce() + 'static) {
+    ENGINE_DIGEST_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
+}
+
+#[cfg(test)]
+fn pass_engine_digest_gate() {
+    if let Some(gate) = ENGINE_DIGEST_GATE.with(|slot| slot.borrow_mut().take()) {
+        gate();
+    }
+}
+
 fn load_headers(
     generation_dir: &Dir,
     config: headers::HeaderCheckpointConfig,
@@ -808,7 +825,30 @@ pub(crate) fn write_checkpoint_with_store(
     applied_tip: Option<&TipSnapshot>,
     target: CheckpointStoreTarget<'_>,
 ) -> Result<CheckpointWrite, CheckpointError> {
-    write_checkpoint_from_dir_at_inner(
+    let Some(applied_tip) = applied_tip else {
+        return Ok(CheckpointWrite::SkippedNoAppliedTip);
+    };
+    let reference = capture_checkpoint_with_store(
+        data_dir,
+        config,
+        block_tree,
+        coin_stats,
+        applied_tip,
+        target,
+    )?
+    .publish()?;
+    Ok(CheckpointWrite::Published { reference })
+}
+
+pub(crate) fn capture_checkpoint_with_store(
+    data_dir: &Dir,
+    config: headers::HeaderCheckpointConfig,
+    block_tree: &RwLock<BlockTree>,
+    coin_stats: &CoinStatsListener,
+    applied_tip: &TipSnapshot,
+    target: CheckpointStoreTarget<'_>,
+) -> Result<CapturedCheckpoint, CheckpointError> {
+    capture_checkpoint(
         data_dir,
         config,
         block_tree,
@@ -989,17 +1029,24 @@ fn checkpoint_manifest(input: &ManifestInputs<'_>) -> CheckpointManifestV1 {
         engine: input.engine.clone(),
     }
 }
-fn write_checkpoint_from_dir_at_inner(
+pub(crate) struct CapturedCheckpoint {
+    stage: CheckpointStage,
+    config: headers::HeaderCheckpointConfig,
+    headers_meta: headers::HeaderCheckpointWrite,
+    headers_digest: ArtifactDigest,
+    chain_tx_count: ChainTxCount,
+    stats: CoinStats,
+    stats_digest: ArtifactDigest,
+}
+
+fn capture_checkpoint(
     data_dir: &Dir,
     config: headers::HeaderCheckpointConfig,
     block_tree: &RwLock<BlockTree>,
     coin_stats: &CoinStatsListener,
-    applied_tip: Option<&TipSnapshot>,
+    applied_tip: &TipSnapshot,
     options: CheckpointWriteOptions<'_>,
-) -> Result<CheckpointWrite, CheckpointError> {
-    let Some(applied_tip) = applied_tip else {
-        return Ok(CheckpointWrite::SkippedNoAppliedTip);
-    };
+) -> Result<CapturedCheckpoint, CheckpointError> {
     let chain_tx_count = applied_tip.chain_tx_count;
     let stage = begin_checkpoint_stage(data_dir, options.root_name, options.retention)?;
     options
@@ -1014,28 +1061,49 @@ fn write_checkpoint_from_dir_at_inner(
             options.target.store,
         )
         .map_err(CheckpointError::Store)?;
-    let engine_artifact = stage
-        .staged_engine_digest()
-        .map_err(CheckpointError::Store)?;
     let (headers_meta, headers_digest) =
         write_headers_artifact(&stage, block_tree, config, applied_tip)?;
-    let listener_stats = coin_stats.snapshot();
-    check_coinstats_listener(applied_tip, chain_tx_count, &listener_stats)?;
-    let stats_digest = write_coinstats_artifact(&stage, &listener_stats)?;
+    let stats = coin_stats.snapshot();
+    check_coinstats_listener(applied_tip, chain_tx_count, &stats)?;
+    let stats_digest = write_coinstats_artifact(&stage, &stats)?;
     check_best_tip_unchanged(block_tree, applied_tip, &headers_meta.metadata.best)?;
-    let manifest = checkpoint_manifest(&ManifestInputs {
+    Ok(CapturedCheckpoint {
+        stage,
         config,
-        generation: stage.generation(),
         headers_meta,
+        headers_digest,
         chain_tx_count,
-        headers_digest: &headers_digest,
-        stats: &listener_stats,
-        stats_digest: &stats_digest,
-        engine: Some(engine_artifact),
-    });
-    let reference = commit_publication(stage, &manifest)?;
-    Ok(CheckpointWrite::Published { reference })
+        stats,
+        stats_digest,
+    })
 }
+
+impl CapturedCheckpoint {
+    /// Reads only the staged generation, so it can run after the apply fence
+    /// opens: the engine image is an independent copy of the captured state.
+    pub(crate) fn publish(
+        self,
+    ) -> Result<bitcoin_rs_storage::checkpoint::CheckpointReference, CheckpointError> {
+        #[cfg(test)]
+        pass_engine_digest_gate();
+        let engine_artifact = self
+            .stage
+            .staged_engine_digest()
+            .map_err(CheckpointError::Store)?;
+        let manifest = checkpoint_manifest(&ManifestInputs {
+            config: self.config,
+            generation: self.stage.generation(),
+            headers_meta: self.headers_meta,
+            chain_tx_count: self.chain_tx_count,
+            headers_digest: &self.headers_digest,
+            stats: &self.stats,
+            stats_digest: &self.stats_digest,
+            engine: Some(engine_artifact),
+        });
+        Ok(commit_publication(self.stage, &manifest)?)
+    }
+}
+
 fn manifest_tip(tip: headers::HeaderCheckpointTip, chain_tx_count: u64) -> CheckpointTipV1 {
     let chainwork: [u8; 32] = tip.chainwork.to_be_bytes();
     CheckpointTipV1 {
