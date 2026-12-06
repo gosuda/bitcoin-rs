@@ -1642,20 +1642,26 @@ mod bip30_presence_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bitcoin_rs_consensus::primitives::{
-        BlockHash, BlockImage, CompactTarget, Hash256, Header, Network, Tx,
+        Amount, BlockHash, BlockImage, CompactTarget, Hash256, Header, LockTime, Network, OutPoint,
+        Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
     };
     use bitcoin_rs_consensus::script::VerifyFlags;
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
-    use bitcoin_rs_storage::utxo::UtxoSet;
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener, scan_coin_stats};
+    use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
     use bitcoin_rs_storage::{
-        BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
-        PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
+        BufferedWriteBatch, CoinKey, CoinStore, ColumnFamily, KvIter, KvSnapshot, KvStore,
+        PersistFault, PrefixScan, PrefixScanLimit, StorageError, WindowDelta, WriteCondition,
     };
 
     use crate::chain::NodeStatus;
-    use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
-    use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+    use crate::chain::regtest_fixture::{
+        coinbase, mined_block_with_prev_hash, mined_regtest_child_at,
+    };
+    use crate::test_fixtures::{
+        TestError, TestResult, apply_headers, handles_with_store, seed_genesis,
+    };
     use crate::{BlockValidationContext, Chainstate};
 
     #[derive(Default)]
@@ -1672,6 +1678,11 @@ mod bip30_presence_tests {
 
         fn coin_reads(&self) -> usize {
             self.coin_gets() + self.coin_multi_get_keys.load(Ordering::SeqCst)
+        }
+
+        fn reset(&self) {
+            self.coin_gets.store(0, Ordering::SeqCst);
+            self.coin_multi_get_keys.store(0, Ordering::SeqCst);
         }
     }
 
@@ -1982,6 +1993,230 @@ mod bip30_presence_tests {
                 assert_eq!(store.coin_reads(), 2);
             }
         }
+        Ok(())
+    }
+
+    fn spend(previous: &Tx, script_sig: Vec<u8>) -> Tx {
+        Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::new(previous.txid(), 0),
+                script_sig: script_sig.into(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(previous.outputs[0].value.to_sat() - 1_000),
+                script_pubkey: vec![0x51].into(),
+            }],
+        }
+    }
+
+    // SYNC-05, WIN-03
+    #[test]
+    fn window_commit_feeds_coin_stats_without_reading_new_coin_keys() -> TestResult {
+        let network = Network::Regtest;
+        let (chain, store) = counted_chain(network);
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
+        seed_genesis(&chain)?;
+        let mut parent = network.genesis_block().block_hash();
+        let mut funded = Vec::new();
+        for height in 1..=101 {
+            let block = mined_regtest_child_at(parent, height)?;
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+            funded.push(block.txs[0].clone());
+            parent = block.block_hash();
+        }
+
+        let first = spend(&funded[0], vec![0x51]);
+        let second = spend(&first, Vec::new());
+        let third = spend(&funded[1], vec![0x51]);
+        let b102 = mined_block_with_prev_hash(parent, 102, vec![coinbase(102), first])?;
+        let b103 =
+            mined_block_with_prev_hash(b102.block_hash(), 103, vec![coinbase(103), second, third])?;
+        let b104 = mined_block_with_prev_hash(b103.block_hash(), 104, vec![coinbase(104)])?;
+        apply_headers(&chain, &[&b102, &b103, &b104])?;
+        let images = [
+            BlockImage::from_local(b102),
+            BlockImage::from_local(b103),
+            BlockImage::from_local(b104),
+        ];
+        store.reset();
+        let outcomes = chain.apply_window(&[&images[0], &images[1], &images[2]])?;
+        assert_eq!(outcomes.len(), 3);
+
+        let rolling = chain.coin_stats.snapshot();
+        let scanned = chain
+            .utxo_reader()
+            .with_stable_view(|view| scan_coin_stats(view, rolling.height, true))??;
+        assert_eq!(
+            rolling.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
+        assert_eq!(
+            (rolling.total_amount, rolling.utxo_count, rolling.bogo_size),
+            (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
+        );
+        assert_eq!(
+            store.coin_gets(),
+            0,
+            "the window already proved which coin keys are new"
+        );
+        Ok(())
+    }
+
+    fn commit_delta(coins: &CoinStore, store: &dyn KvStore, delta: &WindowDelta) -> TestResult {
+        let feed = coins.plan_stats_feed(delta)?;
+        let mut batch = store.new_batch();
+        coins.append_window(&mut batch, delta)?;
+        store.write_durable(batch)?;
+        coins.install_committed(delta, feed);
+        Ok(())
+    }
+
+    fn tracked_coins() -> (Arc<MemoryKvStore>, Arc<CoinStore>, CoinStatsListener) {
+        let store = Arc::new(MemoryKvStore::default());
+        let dyn_store: Arc<dyn KvStore> = store.clone();
+        let coins = Arc::new(CoinStore::open(dyn_store, 64 * 1024 * 1024));
+        let listener = CoinStatsListener::new(CoinStats::new());
+        coins.track_coin_stats(listener.clone());
+        (store, coins, listener)
+    }
+
+    fn spend_outpoints(previous: &[OutPoint], value: u64) -> Tx {
+        Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: previous
+                .iter()
+                .map(|outpoint| TxIn {
+                    previous_output: *outpoint,
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            outputs: vec![
+                TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: vec![0x51].into(),
+                },
+                TxOut {
+                    value: Amount::from_sat(value / 2),
+                    script_pubkey: vec![0x52].into(),
+                },
+            ],
+        }
+    }
+
+    // WIN-03
+    #[test]
+    fn unprobed_window_flushes_feed_the_same_coin_stats_as_engine_reads() -> TestResult {
+        let (store, coins, listener) = tracked_coins();
+        let (reference_store, reference_coins, reference_listener) = tracked_coins();
+
+        let funding = Txid(Hash256::from_le_bytes(&[0xf1; 32]));
+        let funding_record = UtxoRecord::from_owned_outputs(
+            funding.0,
+            &[
+                OwnedUtxoOut {
+                    vout: 0,
+                    value: 70_000,
+                    script_pubkey: vec![0x51],
+                    coinbase: false,
+                    height: 7,
+                },
+                OwnedUtxoOut {
+                    vout: 1,
+                    value: 30_000,
+                    script_pubkey: vec![0x51],
+                    coinbase: false,
+                    height: 7,
+                },
+            ],
+        )?;
+        let funded = WindowDelta {
+            records: vec![(
+                CoinKey(funding.0.to_le_bytes()),
+                Some(bitcoin_rs_storage::Bytes::copy_from_slice(
+                    funding_record.bytes(),
+                )),
+            )],
+            ..WindowDelta::default()
+        };
+        commit_delta(&coins, store.as_ref(), &funded)?;
+        commit_delta(&reference_coins, reference_store.as_ref(), &funded)?;
+
+        let first = spend_outpoints(&[OutPoint::new(funding, 0)], 60_000);
+        let second = spend_outpoints(&[OutPoint::new(first.txid(), 0)], 50_000);
+        let third = spend_outpoints(
+            &[OutPoint::new(funding, 1), OutPoint::new(second.txid(), 0)],
+            40_000,
+        );
+        let base = Network::Testnet3.bip34_activation_height() + 10;
+        let b1 =
+            mined_block_with_prev_hash(BlockHash::default(), base, vec![coinbase(base), first])?;
+        let b2 = mined_block_with_prev_hash(
+            b1.block_hash(),
+            base + 1,
+            vec![coinbase(base + 1), second],
+        )?;
+        let b3 =
+            mined_block_with_prev_hash(b2.block_hash(), base + 2, vec![coinbase(base + 2), third])?;
+
+        let mut workspace =
+            crate::workspace::WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        for (height, block) in (base..).zip([&b1, &b2, &b3]) {
+            let external: Vec<OutPoint> = block
+                .txs
+                .iter()
+                .filter(|tx| !tx.is_coinbase())
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
+                .collect();
+            workspace
+                .resolve_external_batch(&coins, &external)
+                .map_err(|_| TestError::Missing("external prevouts resolve"))?;
+            let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
+            workspace
+                .advance(block, &txids, height, &hashbrown::HashSet::new())
+                .map_err(|_| TestError::Missing("block advances the workspace"))?;
+        }
+
+        for blocks in [1, 2] {
+            let delta = workspace.build_flush_delta(blocks)?;
+            let mut engine_absent = std::collections::HashSet::new();
+            for (key, _) in &delta.records {
+                if store.get(ColumnFamily::Coins, key.as_bytes())?.is_none() {
+                    engine_absent.insert(*key);
+                }
+            }
+            assert_eq!(delta.absent_before, engine_absent);
+            let reference = WindowDelta {
+                records: delta.records.clone(),
+                ..WindowDelta::default()
+            };
+            commit_delta(&coins, store.as_ref(), &delta)?;
+            commit_delta(&reference_coins, reference_store.as_ref(), &reference)?;
+            let (hinted, read) = (listener.snapshot(), reference_listener.snapshot());
+            assert_eq!(hinted.muhash.finalize_hash(), read.muhash.finalize_hash());
+            assert_eq!(
+                (hinted.total_amount, hinted.utxo_count, hinted.bogo_size),
+                (read.total_amount, read.utxo_count, read.bogo_size)
+            );
+        }
+
+        let rolling = listener.snapshot();
+        let scanned = UtxoReader::with_coin_store(Arc::new(UtxoSet::new()), Arc::clone(&coins))
+            .with_stable_view(|view| scan_coin_stats(view, rolling.height, true))??;
+        assert_eq!(
+            rolling.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
+        assert_eq!(
+            (rolling.total_amount, rolling.utxo_count, rolling.bogo_size),
+            (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
+        );
         Ok(())
     }
 }

@@ -91,9 +91,12 @@ impl CoinKey {
 ///
 /// Each key's last entry is its final image; `None` commits as a delete
 /// (create-and-spend txids never enter the store), `Some` as a replacement.
+/// `absent_before` holds only keys that have no engine record before the
+/// delta commits, so the coin statistics feed reads no prior image for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowDelta {
     pub records: Vec<(CoinKey, Option<Bytes>)>,
+    pub absent_before: HashSet<CoinKey>,
 }
 
 impl WindowDelta {
@@ -277,11 +280,14 @@ impl CoinStore {
             if !seen.insert(*key) {
                 continue;
             }
-            let old = self
-                .get(key)?
-                .as_ref()
-                .map(decode_stats_record)
-                .transpose()?;
+            let old = if delta.absent_before.contains(key) {
+                None
+            } else {
+                self.get(key)?
+                    .as_ref()
+                    .map(decode_stats_record)
+                    .transpose()?
+            };
             let new = record.as_ref().map(decode_stats_record).transpose()?;
             push_changed_record_ops(old.as_ref(), new.as_ref(), &mut ops);
         }

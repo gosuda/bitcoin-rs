@@ -168,7 +168,13 @@ impl WindowWorkspace {
         let start = self.flushed_transitions;
         let end = (start + pending_count).min(self.transitions.len());
         let prefix = &self.transitions[start..end];
-        let delta = Self::build_window_delta(prefix, &self.initial_records)?;
+        let mut delta = Self::build_window_delta(prefix, &self.initial_records)?;
+        delta.absent_before = delta
+            .records
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| self.engine_record_absent(Txid(Hash256::from_le_bytes(key.as_bytes()))))
+            .collect();
         merge_delta_records(&mut self.initial_records, delta.records.iter())?;
         self.flushed_transitions = end;
         self.coin_cursor = end;
@@ -177,6 +183,15 @@ impl WindowWorkspace {
         self.coin_states.clear();
         self.retained_working_bytes = 0;
         Ok(delta)
+    }
+
+    /// A txid with neither a resolved record nor a presence probe was created
+    /// in a block after a known BIP34 activation, where BIP34 makes every txid new.
+    fn engine_record_absent(&self, txid: Txid) -> bool {
+        match self.initial_records.get(&txid) {
+            Some(record) => record.is_none(),
+            None => self.engine_presence.get(&txid) != Some(&true),
+        }
     }
 
     pub(crate) fn staged_total_flush_bytes(
