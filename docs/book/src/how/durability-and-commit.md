@@ -39,7 +39,7 @@ validate -> append body frames (deferred locator rows)
 5. The returned `DurableReceipt` certifies the cumulative transaction count on the outgoing tip, so publication cannot carry a count the head did not commit.
 6. `publish_applied` swaps the applied tip and wakes waiters. Until this line, a concurrent reader sees the previous tip.
 
-IBD groups a verified prefix into one atomic commit. `DURABLE_HEAD_GROUP_BLOCKS` is 64 blocks and `DURABLE_HEAD_GROUP_MAX_BYTES` is 8 MiB of block data, whichever comes first. The group syncs the bodies once, then commits the whole prefix in one atomic batch.
+Verified blocks collect in one epoch. Their coin changes stay in memory as dirty coin records. The epoch commits when its retained bytes reach the epoch byte limit (the lower of the staged-image headroom and `EPOCH_MAX_BYTES`, 1 GiB), when it is `EPOCH_MAX_AGE` (600 seconds) old, when a block fails, or when its owner ends it: live sync ends one epoch per window, offline import one per import buffer. The epoch syncs the bodies once, then commits the whole prefix in one atomic batch. A crash loses only the blocks above the durable head; the node validates them again.
 
 ## What each crash window leaves
 
@@ -79,6 +79,6 @@ The full mapping is `classify_apply_error` (`crates/chain/src/window.rs`). A fai
 
 ## Boundaries
 
-`SIGKILL` is not power loss. The fault matrix injects lost, failed, and partial writes around apply, sync, and flush, but it runs in one process on one filesystem; device-cache behaviour is unmeasured here. No group-commit latency measurement backs the 64-block redo bound; that bound is a constant in `crates/chain/src/window_limits.rs`, not a measured figure.
+`SIGKILL` is not power loss. The fault matrix injects lost, failed, and partial writes around apply, sync, and flush, but it runs in one process on one filesystem; device-cache behaviour is unmeasured here. No measurement backs the epoch redo bound; the byte and age ceilings are constants in `crates/chain/src/window_limits.rs`, not measured figures.
 
 Pruning deletes the bodies and undo records this chapter leans on, so the next chapter is [Pruning](pruning.md).

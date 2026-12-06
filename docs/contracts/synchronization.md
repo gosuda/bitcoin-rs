@@ -83,6 +83,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - The selected header ancestry plus the chainstate's committed applied frontier decide what block must be applied next.
 - Download-window cursors, scheduled requests, peer claims, staged bodies, and cached snapshots are transient work.
 - Transient work MUST NOT act as a chain authority.
+- Verified blocks above the durable head are transient work. They do not publish progress.
 - `P2P-05` owns the rule that an unowned frontier becomes discoverable again after cancellation, peer replacement, rejection, rollback, or reorg.
 - A stalled or cancelled scheduler run never leaves the node without a discoverable next block.
 - No transient completed state is read back as chain progress.

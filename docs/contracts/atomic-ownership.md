@@ -113,7 +113,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-01`: Ordered transaction resolution
 
-- The execution owner must resolve transactions in consensus order against the published coin state plus window-local creations and spends.
+- The execution owner must resolve transactions in consensus order. It reads the window-local creations and spends, then the dirty coin records of the open epoch, then the committed coin state.
 - Input lookups must read through the bounded coin cache and batched engine coin lookups.
 
 ### `WIN-02`: Immutable input borrowing for script workers
@@ -125,15 +125,17 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - Window execution must produce two outputs: ordered block transitions, and one window delta for the valid prefix.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
+- The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
 ### `WIN-04`: Ephemeral output suppression
 
-- An output that is created and spent inside the valid prefix must appear in the ordered transitions.
-- An output that is created and spent inside the valid prefix must not enter the persistent coin store.
+- An output that is created and spent inside one epoch must appear in the ordered transitions.
+- An output that is created and spent inside one epoch must not enter the persistent coin store.
+- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when the read of its writer found no record in the dirty coin records or the engine.
 
 ### `WIN-05`: Packed coin record coalescing
 
-- Several changes to one packed coin record inside a window must produce one final replacement of that record.
+- Several changes to one packed coin record inside an epoch must produce one final record in the epoch batch.
 - Intermediate versions of the packed record must not write to persistent storage.
 
 ### `WIN-06`: Valid prefix delta bounds
@@ -149,6 +151,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `WIN-08`: Partial window prefix commitment
 
 - If block j of a window fails validation, the engine can commit the valid prefix that ends at block j-1.
+- The engine must commit the open epoch through block j-1 before it marks block j.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
 ### `CMT-01`: Single commit authority
@@ -159,11 +162,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `CMT-02`: Atomic commit sequence
 
 - The commit protocol must execute in this exact sequence:
-  1. Prepare the valid prefix and reserve cache installation capacity.
-  2. Append the block bytes and the recovery records to persistent files.
-  3. Flush and synchronize the referenced block files and directory entries.
-  4. Commit atomically in one write batch: net coin changes in the engine coins keyspace, the new chain head, the script attestation, recovery references, and body index records.
-  5. Install the matching resident coin cache records.
+  1. Verify each window and merge its valid prefix into the dirty coin records of the open epoch.
+  2. Append the block bytes to persistent files.
+  3. At epoch close, flush and synchronize the referenced block files and directory entries.
+  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head.
+  5. Mark the committed coin records clean in the resident coin cache.
   6. Publish the applied epoch.
 
 ### `CMT-03`: Durability before publication
@@ -411,7 +414,8 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 
 ### `BUD-06`: Unified retained memory budget
 
-- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, verification scratch, coin cache, projection buffers, query snapshots, and backend caches.
+- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, the epoch batch, verification scratch, coin cache, projection buffers, query snapshots, and backend caches.
+- The epoch byte limit is the lower of the staged-image headroom and 1 GiB. The epoch age limit is 600 seconds.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.
 - Local mining uses the same node `BlockMemory` owner. Generated and witness-rebuilt images reserve their conservative decode bound before serialization. Submitted images reserve their metadata and raw allocation before entering the commit transition. Metadata stays charged through the local image owner. A committed duplicate needs no new reservation.
@@ -429,6 +433,7 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 - A refused receive allocation must end the connection with a local resource error and release partial backing. It must not report a resumable socket poll timeout or blame the peer.
 - A completed receive frame that cannot reserve distinct decoder memory must be refused as terminal local resource exhaustion. It must not wait while holding raw memory, blame the peer, or report a resumable poll timeout after consuming the frame.
 - A refused coin-cache charge MUST release eligible resident records before one retry. Eviction MUST release their ledger charges before the retry.
+- Dirty coin records are not resident cache records. Eviction never removes a dirty coin record. The epoch byte limit bounds them.
 - An owner-cap refusal must reclaim only charges of that owner. If the owner cap has room, a shared background-ceiling refusal may reclaim background owners. A refusal caused only by the node total may reclaim any registered owner. A request above its applicable owner or background ceiling or unsupported by its backend must not reclaim queued work.
 - Receive-to-image transfer preserves the node total and must reclaim only staged images. Reclaim callbacks must run without the ledger lock, and the final reservation or transfer retry decides admission.
 - Staged-image reclamation must stop once the requested ledger release or attributed eviction work is reached. Attributed eviction bytes are not released credit; admission still requires the ledger's reservation retry.

@@ -39,7 +39,7 @@ A connect commits in this order:
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. When a batch reaches 64 blocks or 8 MiB, the group flushes as one head commit; the limits are `DURABLE_HEAD_GROUP_BLOCKS` and `DURABLE_HEAD_GROUP_MAX_BYTES` in `crates/chain/src/window_limits.rs`.
+Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch, and the epoch commits as one head commit when its retained bytes reach the epoch byte limit or it is 600 seconds old; the ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
 
 ## Undo and the atomic batch
 
