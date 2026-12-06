@@ -158,18 +158,14 @@ impl SnapshotControl {
         }
     }
 
-    pub(crate) fn chainstates(&self) -> Result<ChainstatesInfo, SnapshotControlError> {
-        let _transition = self
-            .chainstate
-            .lock_transition()
-            .map_err(|error| SnapshotControlError::Unavailable(error.to_string()))?;
+    pub(crate) fn chainstates(&self) -> ChainstatesInfo {
         let applied = self.chainstate.applied_tip_snapshot();
         let progress = self.chainstate.chain_progress_reader().progress_at(
             applied.as_deref(),
             self.network,
             unix_time_secs(),
         );
-        Ok(ChainstatesInfo {
+        ChainstatesInfo {
             headers: progress.headers,
             chainstates: vec![ChainstateInfo {
                 blocks: applied.as_ref().map_or(0, |tip| tip.height),
@@ -183,7 +179,7 @@ impl SnapshotControl {
                     .map(|_| progress.verification_progress),
                 validated: true,
             }],
-        })
+        }
     }
 
     pub(crate) fn export(
@@ -393,6 +389,28 @@ mod tests {
             state.apply_block(&BlockImage::from_local(block))?;
         }
         Ok(state)
+    }
+
+    // API-33
+    #[test]
+    fn reports_canonical_tip_when_apply_admission_is_closed() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let state = applied_fixture(dir.path())?;
+        let chain = state.chainstate();
+        chain.fail_closed_for_recovery();
+        assert!(chain.lock_transition().is_err());
+
+        let report = state.snapshots.chainstates();
+        assert_eq!(report.headers, 200);
+        assert_eq!(report.chainstates.len(), 1);
+        let tip = &report.chainstates[0];
+        assert_eq!(tip.blocks, 200);
+        assert_eq!(
+            tip.bestblockhash,
+            "385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9"
+        );
+        assert!(tip.validated);
+        Ok(())
     }
 
     fn entry_names(dir: &Path) -> Result<Vec<String>, TestError> {

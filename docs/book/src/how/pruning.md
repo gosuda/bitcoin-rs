@@ -66,7 +66,7 @@ The retention reservation also blocks readers: while a prune pass holds its rese
 
 The node refuses deletion when:
 
-- A height at or above the safe line, as described above.
+- A height above the safe line, as described above.
 
 ## What a pruned node advertises and refuses
 

@@ -8544,6 +8544,3 @@ mod recovery_tests {
         assert_answers_match_bulk(&h.store, &f, &winner, FORK + 1, TIP);
     }
 }
-
-#[cfg(test)]
-mod tests {}

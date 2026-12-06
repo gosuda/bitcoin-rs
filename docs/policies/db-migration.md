@@ -7,7 +7,10 @@
 | Empty directory | Create and sync the current epoch, then initialize the current schema |
 | Marker matches current epoch | Continue startup (no durable head yet starts cold) |
 | Missing marker (implicit epoch `0`), malformed marker, other epoch, or head referencing missing/corrupt bytes | Refuse open with `incompatible_schema`; never open, convert, reset, or repair in place |
+
 ## Removing AssumeUTXO without a schema change
+
+The removed `--assumeutxo-manifest` flag and `assumeutxo_manifest` TOML key are rejected. `BITCOIN_RS_ASSUMEUTXO_MANIFEST` is no longer read; a fresh node configured only by that variable uses normal initial block download.
 
 Epoch 6 and the durable-head v4 frame remain current. Ordinary datadirs start directly without conversion. The former 243-byte status area is reserved and ordinary heads write it as zeroes. Startup refuses unfinished or failed activation and any in-flight activation marker, even without a durable head.
 

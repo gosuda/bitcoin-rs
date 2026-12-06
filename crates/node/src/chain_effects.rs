@@ -200,7 +200,6 @@ impl ChainFollowers {
                     bitcoin_rs_mempool::ChainChangeError::AlreadyActive
                     | bitcoin_rs_mempool::ChainChangeError::GenerationMoved
                     | bitcoin_rs_mempool::ChainChangeError::ForeignGuard
-                    | bitcoin_rs_mempool::ChainChangeError::SnapshotMempoolNotEmpty
                     | bitcoin_rs_mempool::ChainChangeError::DeliveryQueueFull => {
                         bitcoin_rs_chain::ApplyError::ConcurrentChainChange
                     }

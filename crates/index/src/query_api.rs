@@ -155,10 +155,6 @@ pub struct CapabilityCoverage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationState {
     ChainVerified,
-    AssumedHistory {
-        verified_height: u32,
-        verified_hash: Hash256,
-    },
 }
 
 /// Why a request cannot produce a value (`QRY-05`, `QRY-06`).

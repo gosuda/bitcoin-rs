@@ -117,11 +117,9 @@ Distinguish, and never conflate:
   - `IDX-03` reports `TxQueryError::Unavailable`.
 - **Durable corruption**: fail closed with the owning recovery story (`RCV-01`).
 - **Unusable storage engine**: a failed undo, block-body, coin, or durable-head write, and a failed recovery checkpoint publication settle `Fatal`. `fail_closed_for_recovery` closes the chainstate admission latch, schedules no retry, and the event loop requests node shutdown; a supervisor restart replays the durable state with a clean engine (`SYNC-06`). Teardown of a closed chainstate publishes no checkpoint and saves no mempool snapshot, the process exits nonzero, and `getblockchaininfo` reports `is_apply_halted` until the process exits.
-- **Terminal validation failure**: the historical role stops; it never silently converts into successful synchronization.
 - Every outstanding work item ends in one of these outcomes or is retried under the owning mechanism (`RCV-08` reconnection, `RCV-07` reconstruction).
 - This is the recovery-closure obligation of `CONV-1`.
 - Failed validation publishes nothing.
-- Settlement failure closes admission for recovery and stays an error even when the anchor committed (`API-33`).
 
 ### `SYNC-05`: Validated/durable progress and coherent cross-consumer views
 

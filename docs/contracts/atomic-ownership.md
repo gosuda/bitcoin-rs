@@ -258,10 +258,10 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Filter construction must not consume only the window delta.
 - A create-and-spend pair that cancels in the delta must remain in the filter input set per BIP158.
 
-### `PRJ-13`: Three independent progress positions
+### `PRJ-13`: Two independent progress positions
 
 - Canonical chain application and derived projection coverage are distinct facts.
-- The node must report these as three independent positions.
+- The node must report these as two independent positions.
 - The node must not collapse these positions into one number.
 
 ### `PRJ-05`: Immutable sorted segments and mutable tail
