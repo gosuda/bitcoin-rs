@@ -3695,6 +3695,7 @@ mod tests {
         bitcoin_rs_p2p::PeerEndpoint::Ip(std::net::SocketAddr::from(([10, 0, 0, idx], 8333)))
     }
 
+    // SYNC-04
     #[test]
     fn uniform_slow_streaming_saturated_fanout_never_fires() {
         let t0 = Instant::now();
@@ -4646,6 +4647,7 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04
     #[test]
     fn anonymous_staller_cools_down_per_connection_not_globally() {
         let mut window = DownloadWindow::new(test_budget());
