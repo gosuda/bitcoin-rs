@@ -288,7 +288,7 @@ struct StallerStrikes {
 #[derive(Clone, Copy, Debug)]
 struct StalledFrontHedge {
     owner: PeerSource,
-    hash: Hash256,
+    episode_since: Instant,
     attempts: u8,
     last_attempt_at: Instant,
 }
@@ -841,7 +841,7 @@ impl DownloadWindow {
             return None;
         }
         let can_attempt = match self.stalled_front_hedge {
-            Some(state) if state.owner == episode.owner && state.hash == episode.front_hash => {
+            Some(state) if state.episode_since == episode.since => {
                 state.attempts < MAX_STALLED_FRONT_HEDGES_PER_EPISODE
                     && now.duration_since(state.last_attempt_at)
                         >= self.budget.stall_timeout_initial
@@ -857,14 +857,14 @@ impl DownloadWindow {
             since: episode.since,
         });
         match &mut self.stalled_front_hedge {
-            Some(state) if state.owner == episode.owner && state.hash == episode.front_hash => {
+            Some(state) if state.episode_since == episode.since => {
                 state.attempts = state.attempts.saturating_add(1);
                 state.last_attempt_at = now;
             }
             slot => {
                 *slot = Some(StalledFrontHedge {
                     owner: episode.owner,
-                    hash: episode.front_hash,
+                    episode_since: episode.since,
                     attempts: 1,
                     last_attempt_at: now,
                 });
@@ -5552,6 +5552,55 @@ mod tests {
             usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE),
             offers,
             "offers without an alternate must still count against the cap"
+        );
+    }
+
+    #[test]
+    fn new_stall_episode_on_same_front_rearms_hedge_budget() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let busy = super::BlockedContext {
+            apply_side_busy: true,
+            ..ctx
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let count_offers = |window: &mut DownloadWindow, start: Instant| {
+            (0..=12_u64)
+                .filter(|secs| {
+                    window.observe_blocked(ctx, &stager, &tree, start + Duration::from_secs(*secs))
+                        == hedge
+                })
+                .count()
+        };
+        let cap = usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE);
+        assert_eq!(count_offers(&mut window, t0), cap);
+
+        let reset_at = t0 + Duration::from_secs(13);
+        let _ = window.observe_blocked(busy, &stager, &tree, reset_at);
+        assert_eq!(
+            count_offers(&mut window, reset_at + Duration::from_secs(1)),
+            cap,
+            "a fresh stall episode must not inherit the previous episode's attempts"
         );
     }
 }
