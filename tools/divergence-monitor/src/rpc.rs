@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn a_request_that_was_sent_and_got_no_reply_byte_has_no_answer() -> Result<(), TestError> {
         for close in [true, false] {
-            let (reply, request) = call_that_gets_no_reply(close, Duration::from_millis(300))?;
+            let (reply, request) = call_that_gets_no_reply(close, DEADLINE)?;
             assert!(
                 request.contains("\"method\":\"setconsensusquarantine\""),
                 "close {close}: {request}"
@@ -596,10 +596,7 @@ mod tests {
     #[test]
     fn a_reply_that_began_is_an_answer_even_when_it_is_cut_short_or_refused()
     -> Result<(), TestError> {
-        let cut = call_after_sending(
-            b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(),
-            Duration::from_millis(300),
-        )?;
+        let cut = call_after_sending(b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(), DEADLINE)?;
         let refused = call_after_sending(
             b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec(),
             DEADLINE,
