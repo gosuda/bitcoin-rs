@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2acc2a8b495c5f53079ba64d671c4348d597d4fb6585ea2d38c056ee61b7e6be # shrinks to bounds = (3, 1), snapshot_base = None, steps = [Forward { group: Live, blocks: 4, fault: false }, Forward { group: Live, blocks: 2, fault: false }]
