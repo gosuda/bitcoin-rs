@@ -96,8 +96,6 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-## 3. Standalone Core vs `bitcoin-rs` comparators
+## 3. Corpus tooling
 
-- Offline full-validation comparator: `tools/benchmark-campaign/offline_full_validation.py`
-- Deterministic TCP P2P loopback comparator: `tools/benchmark-campaign/p2p_loopback.py`
 - Corpus index parity and conversion (`convert`, `build-index`, `verify`): `tools/campaign-corpus/corpus.py`

@@ -6,7 +6,7 @@ It succeeds the pre-refactor `hot-path-attribution.md` contract without prescrib
 Owners:
 - Contract clauses: this page (`IBD-01`..`IBD-06`)
 - In-process IBD harness and evidence schema: `crates/node/benches/sync_pipeline.rs`, `crates/node/benches/evidence.rs`, `tools/benchmark-support/disk_backed_tmpdir.rs`, `tools/benchmark-support/percentiles.rs`
-- Campaign runner, P2P loopback, offline comparator, and revision comparison: `tools/benchmark-campaign/ibd_bench.py`, `tools/benchmark-campaign/evidence.py`, `tools/benchmark-campaign/offline_full_validation.py`, `tools/benchmark-campaign/p2p_loopback.py`
+- Campaign runner, binary offline and TCP P2P loopback arms, and revision comparison: `tools/benchmark-campaign/ibd_bench.py`, `tools/benchmark-campaign/evidence.py`
 - Corpus manifest and verification: `tools/campaign-corpus/corpus.py`, `tools/campaign-corpus/products.json`
 
 Existing authoritative owners remain unchanged:
@@ -68,4 +68,4 @@ Existing authoritative owners remain unchanged:
 
 - `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence` validates six-identity enforcement, non-overlap interval summation, repeated-sample retention, and exact quantile statistics.
 - `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline` exercises the fast deterministic smoke pass across `local-no-index`, `local-indexed`, and `scheduler-replay`. `scheduler-replay` bypasses wire receive and decode, so it is never Controlled P2P IBD evidence; that arm is `ibd_bench.py run-binary`.
-- `tools/benchmark-campaign/` unit tests (`test_evidence.py`, `test_ibd_bench.py`, `test_offline_full_validation.py`, `test_p2p_loopback.py`) and `tools/campaign-corpus/test_corpus.py` validate canonical custody, corpus verification, P2P loopback framing, and revision comparison.
+- `tools/benchmark-campaign/` unit tests (`test_evidence.py`, `test_ibd_bench.py`) and `tools/campaign-corpus/test_corpus.py` validate canonical custody, corpus verification, P2P loopback framing, and revision comparison.
