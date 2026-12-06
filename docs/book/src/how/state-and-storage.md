@@ -26,7 +26,7 @@ Block bodies do not go through the key-value store. `FlatFileBlockStore` appends
 
 ## The durable head
 
-`DurableHead` carries the commit id, height, tip hash, cumulative transaction count, body extent, undo extent, and the assumeutxo disk status. It is one versioned, CRC-framed row in `UtxoMeta`.
+`DurableHead` carries the commit id, height, tip hash, cumulative transaction count, body extent, and undo extent. It is one versioned, CRC-framed row in `UtxoMeta`.
 
 A connect commits in this order:
 
@@ -52,28 +52,6 @@ The engine resolves an outstanding batch to the prior root or the wholly propose
 Startup picks the strongest available restore source and says which one it used. A matching durable head needs no replay: the stored tip and the head row agree, so the node opens at that tip. Otherwise it restores the newest complete checkpoint and replays the certified suffix from canonical block files and undo rows. With no complete checkpoint, it reports `restore_source=cold` and reconciles the durable head from the block bodies. Coins are read from the engine `Coins` keyspace.
 
 An accepted checkpoint is an accelerator, not proof. Replay still validates that the frontier body hashes to the head identity, and a mismatch is a replay gap rather than a silent resume. `committed_gap_body_must_hash_to_the_head_identity` pins that check.
-
-## Assumeutxo
-
-A snapshot-loaded node runs two chainstates:
-
-| Role | What it does |
-| --- | --- |
-| `Ordinary` | Fully validated chainstate |
-| `AssumedActive` | Snapshot-loaded chainstate driving the tip; keeps its base height and hash |
-| `Historical` | Background chainstate validating from genesis or an accepted checkpoint to the base height |
-
-Exactly one chainstate is active. Only the active one drives mempool admission, mining, RPC and ZMQ effects, indexing, and pruning. Historical events are detached.
-
-One entry point owns activation:
-
-- `loadtxoutset` reads Core's portable v2 file. Manifest bundles enter through the same Core v2 activation owner.
-
-Trust comes from the `hash_serialized_3` commitment over the imported coins matching the compiled `assume_utxo_for_height` anchor. Caller-supplied digests and file trailers do not establish trust. Mainnet anchors exist at heights 840,000, 880,000, 910,000, 935,000, and 965,000.
-
-The on-disk status is one of `Uninitialized`, `Validating`, `Finalized`, or `Failed`. The historical chainstate validates up to the base height and compares the reconstructed commitment and transaction count with the pinned metadata. On a match, the active role moves to `Ordinary`, the historical chainstate retires, and the status becomes `Finalized`. On a mismatch, the status becomes `Failed` and the active chainstate is marked permanently closed for recovery.
-
-Reorgs on `AssumedActive` cannot disconnect at or below the snapshot base. Prefix pruning is refused while either chainstate holds a snapshot role. The [architecture contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/architecture.md#arch-07b-assumeutxo-chainstate-roles-and-single-active-authority) owns the details (`ARCH-07b`).
 
 ## Attestation levels
 

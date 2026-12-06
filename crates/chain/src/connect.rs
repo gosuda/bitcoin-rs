@@ -1971,33 +1971,6 @@ fn application_predecessor(
     }
 }
 
-fn check_historical_target(
-    handles: &Chainstate,
-    height: u32,
-    block_hash: Hash256,
-) -> core::result::Result<(), ApplyError> {
-    if let crate::assumeutxo::ChainstateRole::Historical {
-        base_height,
-        base_hash,
-    } = handles.role()
-    {
-        if height > base_height {
-            return Err(ApplyError::ConnectPastHistoricalTarget {
-                height,
-                base_height,
-            });
-        }
-        if height == base_height && block_hash != base_hash {
-            return Err(ApplyError::HistoricalTargetHashMismatch {
-                base_height,
-                expected: base_hash,
-                found: block_hash,
-            });
-        }
-    }
-    Ok(())
-}
-
 fn check_contextual_header(
     handles: &Chainstate,
     header: &Header,
@@ -3056,7 +3029,6 @@ pub(super) fn apply_block_admitted<'b>(
     let block_hash = payload.block_hash().0;
     let prev_hash = header.prev_blockhash.0;
     let (prior, height) = application_predecessor(handles, block_hash, prev_hash, &publication)?;
-    check_historical_target(handles, height, block_hash)?;
     check_self_pow(handles, &header, block_hash, height, intent)?;
     if !matches!(publication, PublishMode::Replay { .. }) {
         check_contextual_header(handles, &header, height, prior.as_deref(), block_hash)?;
