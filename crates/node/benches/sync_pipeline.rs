@@ -1485,7 +1485,13 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
     let mut file = File::open(archive_path)
         .unwrap_or_else(|e| panic!("open archive {}: {e}", archive_path.display()));
     let mut blocks = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    for (position, entry) in entries.iter().enumerate() {
+        assert_eq!(
+            usize::try_from(entry.height).ok(),
+            Some(position),
+            "manifest entry {position} has height {}; only contiguous genesis-rooted corpora are supported",
+            entry.height
+        );
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr)
             .unwrap_or_else(|e| panic!("read record header at height {}: {e}", entry.height));

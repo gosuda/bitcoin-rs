@@ -152,9 +152,17 @@ def load_core_framed_corpus(archive_path: Path, manifest_path: Path) -> ArchiveC
     headers_by_height: list[bytes] = []
     heights_by_hash_le: dict[bytes, int] = {}
 
+    # The peer serves headers from genesis and indexes them by position, so
+    # the manifest must be the contiguous range 0..n-1. A non-genesis slice
+    # needs a seeded data directory and a height-aware peer; refuse it.
     with archive_path.open("rb") as f:
-        for entry in entries:
+        for position, entry in enumerate(entries):
             height = int(entry["height"])
+            if height != position:
+                raise ContractError(
+                    f"manifest entry {position} has height {height}; "
+                    "only contiguous genesis-rooted corpora are supported"
+                )
             hdr = f.read(8)
             if len(hdr) != 8 or hdr[:4] != magic:
                 raise ContractError(f"bad archive record header at height {height}")

@@ -169,6 +169,26 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertTrue(result["mismatches"])
         self.assertIn("DIAGNOSTIC-UNMATCHED", md)
 
+    def test_non_genesis_corpus_is_refused(self) -> None:
+        magic = bytes.fromhex("fabfb5da")
+        block = b"\x01\x00\x00\x00" + b"\x00" * 76 + b"\x01\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "corpus.dat"
+            manifest = Path(tmp) / "manifest.json"
+            archive.write_bytes(magic + struct.pack("<I", len(block)) + block)
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "network": "regtest",
+                        "network_magic": magic.hex(),
+                        "blocks": [{"height": 500, "payload_length": len(block)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ContractError):
+                load_core_framed_corpus(archive, manifest)
+
     def test_load_corpus_and_deterministic_peer_server(self) -> None:
         magic = bytes.fromhex("fabfb5da")
         header0 = b"\x01\x00\x00\x00" + b"\x00" * 76
