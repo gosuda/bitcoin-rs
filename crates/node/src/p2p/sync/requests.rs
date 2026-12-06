@@ -114,7 +114,8 @@ fn release_owned_body(
     now: Instant,
 ) -> bool {
     let owns_window_request = window.pending_owner(&hash) == Some(source);
-    if owns_window_request {
+    let offered_hedge = window.hedge_offered(source, &hash);
+    if owns_window_request || offered_hedge {
         window.reject_delivery(hash, Some(source), now);
     }
     let deferred = owned_body_fetches
@@ -123,7 +124,7 @@ fn release_owned_body(
     if let Some(index) = deferred {
         owned_body_fetches.remove(index);
     }
-    owns_window_request || deferred.is_some()
+    owns_window_request || offered_hedge || deferred.is_some()
 }
 
 impl BlockSync {
@@ -166,9 +167,6 @@ impl BlockSync {
         released > 0
     }
 
-    /// Releases a body request whose delivered frame this node dropped for
-    /// local ingress pressure. The peer did serve the body, so it is not
-    /// recorded as unable to serve it and stays eligible for the retry.
     pub(crate) fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
         let Some(hash) = not_found_block_hash(item) else {
             return false;
@@ -186,9 +184,9 @@ impl BlockSync {
         });
         if released {
             metrics::counter!("node.sync.body_local_drop_releases").increment(1);
-            tracing::debug!(
-                peer_addr = ?source.endpoint,
-                "block sync: delivered block dropped for local ingress pressure; released for replan"
+            log::debug!(
+                "block sync: released request for locally dropped block {hash} from {:?}",
+                source.endpoint
             );
             return true;
         }
@@ -481,7 +479,12 @@ impl BlockSync {
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
         )]);
         for source in candidates {
-            match self.peer_table.send(source, message) {
+            match self.peer_table.send_then(source, message, || {
+                self.scheduler
+                    .lock()
+                    .window
+                    .confirm_cold_front_hedge(owner, source, front_hash);
+            }) {
                 Ok(()) => {
                     tracing::info!(
                         owner = ?owner.endpoint,

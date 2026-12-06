@@ -44,12 +44,8 @@ impl From<IngressRefusal> for std::io::Error {
     }
 }
 
-/// Longest single wait for receive capacity before the caller re-checks
-/// cancellation, deadlines, and the socket.
 pub(crate) const RECEIVE_PRESSURE_POLL: Duration = Duration::from_millis(100);
 
-/// Blocks until the receive lane may have capacity again, at most
-/// [`RECEIVE_PRESSURE_POLL`] and never past `deadline`.
 pub(crate) fn wait_receive_release(memory: &BlockMemory, deadline: Instant) {
     let remaining = deadline.saturating_duration_since(Instant::now());
     memory
@@ -1418,8 +1414,10 @@ mod tests {
                 let genesis = Network::Regtest.genesis_block().block_hash();
                 assert_eq!(
                     dropped,
-                    Some(bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
-                        bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+                    Some(crate::peer::DroppedBlock::Body(
+                        bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
+                            bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+                        )
                     )),
                     "the dropped block names its hash so block sync can release the request"
                 );
@@ -1463,6 +1461,12 @@ mod tests {
             let memory = Arc::new(BlockMemory::new(ledger.clone()));
             assert!(ledger.try_take(ledger.capacity()));
             let mut peer = make_peer()?;
+            let ping = Message::Ping(1);
+            let mut sender = peer
+                .take_send_transport()
+                .ok_or(TestError::Missing("test frame sender"))?;
+            crate::wire::write_frame(peer.stream.bytes.get_mut(), &sender.encode(&ping)?)?;
+            peer.stream.pause_at = peer.stream.bytes.get_ref().len();
             let result = peer.read_message_bounded(&memory, || false)?;
             assert!(
                 result.is_none(),
@@ -1470,11 +1474,57 @@ mod tests {
             );
             assert_eq!(
                 peer.dropped_block.take(),
-                Some(expected_inv),
+                Some(crate::peer::DroppedBlock::Body(expected_inv)),
                 "raw image-lane refusal must record the block inventory for sync release"
             );
+            assert!(matches!(
+                peer.read_message_bounded(&memory, || false)?,
+                Some((Message::Ping(1), _, None))
+            ));
             assert_eq!(ledger.used.lock().0, ledger.capacity());
             assert_eq!(ledger.used.lock().1, 0);
+        }
+        Ok(())
+    }
+
+    // BUD-07, P2P-01
+    #[test]
+    fn compact_responses_dropped_at_decode_admission_report_their_block() -> TestResult {
+        use crate::peer::DroppedBlock;
+        use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds};
+        use bitcoin::p2p::message_blockdata::Inventory;
+        use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
+
+        let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let hash = block.block_hash();
+        let cases = [
+            (
+                Message::CmpctBlock(CmpctBlock {
+                    compact_block: HeaderAndShortIds::from_block(&block, 7, 2, &[0])
+                        .map_err(std::io::Error::other)?,
+                }),
+                DroppedBlock::Body(Inventory::CompactBlock(hash)),
+            ),
+            (
+                Message::BlockTxn(BlockTxn {
+                    transactions: BlockTransactions {
+                        block_hash: hash,
+                        transactions: block.txdata,
+                    },
+                }),
+                DroppedBlock::Transactions(hash),
+            ),
+        ];
+        for (message, expected) in cases {
+            let memory = Arc::new(BlockMemory::default());
+            let held = memory.reserve(memory.ledger().capacity(), || false)?;
+            let mut frame = Vec::new();
+            crate::wire::write_message(&mut frame, Magic::REGTEST, &message)?;
+            let mut peer = receive_peer(frame, crate::transport::Negotiated::v1(Magic::REGTEST));
+            assert!(peer.read_message_bounded(&memory, || false)?.is_none());
+            assert_eq!(peer.dropped_block.take(), Some(expected));
+            drop(held);
+            assert_eq!(*memory.used.lock(), 0);
         }
         Ok(())
     }

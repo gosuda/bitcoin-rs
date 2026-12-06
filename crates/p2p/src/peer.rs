@@ -223,10 +223,7 @@ pub struct Peer<S> {
     pub(crate) deferred_inbound: Option<Message>,
     pub(crate) pending_getdata: Vec<Inventory>,
     pub(crate) pending_notfound: Vec<Inventory>,
-    /// A completed `block` frame dropped after the decoder wait expired.
-    /// The message loop reports it to block sync so the request is
-    /// released for another peer instead of waiting for a timeout.
-    pub(crate) dropped_block: Option<Inventory>,
+    pub(crate) dropped_block: Option<DroppedBlock>,
     pub(crate) net_trace: Option<crate::net_trace::NetTrace>,
     /// Per-message byte accounting for this connection, when the connection
     /// has any: the same [`PeerCounters`] the `CountingStream` counts
@@ -343,13 +340,10 @@ impl<S> Peer<S> {
         self.remote_features.get(id).map(Vec::as_slice)
     }
 
-    /// Bytes of the frame in progress already read from the socket.
     pub(crate) fn received_len(&self) -> usize {
         self.recv.received_len()
     }
 
-    /// Waits briefly for the bound receive lane to release capacity, so a
-    /// caller retrying after receive pressure does not spin.
     pub(crate) fn wait_receive_release(&self, deadline: std::time::Instant) {
         if let Some(memory) = self.recv.memory() {
             crate::inbound::block_memory::wait_receive_release(memory, deadline);
@@ -482,18 +476,14 @@ impl<S: Read> Peer<S> {
                         memory
                             .reserve_peer_decode(distinct, &cancelled)
                             .inspect_err(|_| {
-                                if command == "block" {
-                                    dropped_block.set(block_inventory(payload));
-                                }
+                                dropped_block.set(DroppedBlock::from_payload(command, payload));
                             })?,
                     );
                 }
                 Ok(())
             },
             |command, payload| {
-                if command == "block" {
-                    dropped_block.set(block_inventory(payload));
-                }
+                dropped_block.set(DroppedBlock::from_payload(command, payload));
             },
         );
         let (message, raw) = match result {
@@ -524,15 +514,34 @@ impl<S: Read> Peer<S> {
     }
 }
 
-fn block_inventory(payload: &[u8]) -> Option<Inventory> {
-    use bitcoin::hashes::Hash as _;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DroppedBlock {
+    Body(Inventory),
+    Transactions(bitcoin::BlockHash),
+}
 
-    let header = payload.get(..80)?;
-    Some(Inventory::WitnessBlock(
-        bitcoin::BlockHash::from_byte_array(
-            bitcoin::hashes::sha256d::Hash::hash(header).to_byte_array(),
-        ),
-    ))
+impl DroppedBlock {
+    fn from_payload(command: &str, payload: &[u8]) -> Option<Self> {
+        use bitcoin::hashes::Hash as _;
+
+        match command {
+            "block" | "cmpctblock" => {
+                let header = payload.get(..bitcoin_rs_consensus::primitives::Header::LEN)?;
+                let hash =
+                    bitcoin::BlockHash::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(header));
+                let item = if command == "block" {
+                    Inventory::WitnessBlock(hash)
+                } else {
+                    Inventory::CompactBlock(hash)
+                };
+                Some(Self::Body(item))
+            }
+            "blocktxn" => Some(Self::Transactions(bitcoin::BlockHash::from_byte_array(
+                payload.first_chunk::<32>().copied()?,
+            ))),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

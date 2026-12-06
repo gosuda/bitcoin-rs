@@ -34,7 +34,6 @@ impl PacketReader {
         self.body.is_some()
     }
 
-    /// Bytes of the current packet already read from the socket.
     pub(crate) fn received_len(&self) -> usize {
         self.field_filled
             + self

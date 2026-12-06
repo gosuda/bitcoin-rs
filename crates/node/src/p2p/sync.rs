@@ -3777,6 +3777,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-02, SYNC-04
         #[test]
         fn cold_start_stall_hedges_front_without_reassigning_owner() -> TestResult {
             let budget = super::super::SyncBudget {
@@ -3856,6 +3857,23 @@ mod tests {
             for rx in &rxs[1..] {
                 assert_no_getdata(rx)?;
             }
+            let hash = Hash256::from_le_bytes(expected[0].as_bytes());
+            let owner_source = current_source(&peers, owner);
+            let alternate_source = current_source(&peers, alternate);
+            let item =
+                Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(*hash.as_byte_array()));
+            assert!(sync.block_dropped_locally(alternate_source, &item));
+            {
+                let scheduler = sync.scheduler.lock();
+                assert!(!scheduler.window.hedge_offered(alternate_source, &hash));
+                assert_eq!(scheduler.window.pending_owner(&hash), Some(owner_source));
+                assert!(!scheduler.body_unavailable.refuses(
+                    alternate_source,
+                    hash,
+                    Instant::now()
+                ));
+            }
+            assert!(!sync.block_dropped_locally(alternate_source, &item));
             Ok(())
         }
 

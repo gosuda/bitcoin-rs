@@ -58,7 +58,7 @@ Deployment state comes from `softfork_state` (`crates/chain/src/chain/deployment
 | `MIN_PEERS_FOR_FANOUT` | 8 (`policy.rs:36`) | peers needed before requests fan out |
 | `FAST_BLOCKS_IN_TRANSIT_PER_PEER` | 8, fanout at 2 (`policy.rs:40`) | `--fast-sync` profile |
 
-The window limits both the number of blocks and their bytes. Stall detection can start when the next block is still in flight, a later block is staged, and staging reaches half its count or retained byte limit. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
+The window limits both the number of blocks and their bytes. Stall detection can start when the next block is still in flight, a later block is staged, and staging reaches half its block-count limit or half its retained-byte limit. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
 
 The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, builds the frontier, and sends `getdata` per `frontier.plan()`.
 

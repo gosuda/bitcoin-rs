@@ -499,7 +499,6 @@ impl V1Receiver {
         self.body.is_some()
     }
 
-    /// Bytes of the current frame already read from the socket.
     pub(crate) fn received_len(&self) -> usize {
         self.header_filled
             + self
@@ -548,8 +547,6 @@ impl V1Receiver {
     /// image lane refused its backing: the untouched receive charge releases
     /// with the frame, the decode reservation (if any) releases with the
     /// caller, and the connection stays up to read the next frame.
-    /// Wait-free wrapper over [`Self::read_message_or_drop`] for callers that do
-    /// not need the payload of a budget-dropped frame.
     pub(crate) fn read_message_with<R: Read>(
         &mut self,
         reader: &mut R,

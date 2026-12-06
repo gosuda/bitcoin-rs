@@ -9,8 +9,6 @@ pub trait BlockSyncObserver: Send + Sync {
         source: crate::PeerSource,
         items: &[bitcoin::p2p::message_blockdata::Inventory],
     ) -> bool;
-    /// A delivered `block` frame was dropped for local ingress pressure.
-    /// Releases the request without treating the peer as unable to serve it.
     fn block_dropped_locally(
         &self,
         source: crate::PeerSource,
@@ -456,12 +454,24 @@ impl ConnectionShared {
     fn block_dropped_locally(
         &self,
         source: crate::PeerSource,
-        item: &bitcoin::p2p::message_blockdata::Inventory,
+        block: crate::peer::DroppedBlock,
+        reconstruction: &mut crate::compact_blocks::Reconstruction,
     ) {
+        let item = match block {
+            crate::peer::DroppedBlock::Body(item) => item,
+            crate::peer::DroppedBlock::Transactions(hash) => {
+                if !reconstruction
+                    .discard_pending(crate::inv::native_block_hash(hash), Instant::now())
+                {
+                    return;
+                }
+                bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(hash)
+            }
+        };
         let Some(sync) = self.block_sync.as_ref() else {
             return;
         };
-        if sync.block_dropped_locally(source, item) {
+        if sync.block_dropped_locally(source, &item) {
             wake_sync(self.wake_tx.as_ref());
         }
     }
@@ -1815,12 +1825,8 @@ impl Keepalive {
     }
 }
 
-/// Continuous receive refusal that ends a connection.
 const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Measures receive pressure that makes no progress. Each refusal reports
-/// how many bytes of the current frame are buffered; any growth restarts
-/// the clock, so a slow peer that still delivers bytes keeps its lane.
 #[derive(Debug, Default)]
 struct ReceivePressureClock {
     since: Option<(Instant, usize)>,
@@ -2508,7 +2514,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 continue;
             }
             if let Some(dropped) = peer.dropped_block.take() {
-                shared.block_dropped_locally(lease.source(endpoint), &dropped);
+                shared.block_dropped_locally(
+                    lease.source(endpoint),
+                    dropped,
+                    &mut compact_reconstruction,
+                );
             }
             match read_result {
                 Ok(None) => {
