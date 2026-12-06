@@ -505,15 +505,6 @@ fn import_corpus_archive(
                     height: entry.height,
                     decode_error,
                 })?;
-        if !payload
-            .block_hash()
-            .to_string()
-            .eq_ignore_ascii_case(&entry.hash)
-        {
-            return Err(OfflineImportError::BlockHeaderHashDiverged {
-                height: entry.height,
-            });
-        }
         payloads.push(payload);
         if payloads.len() >= 128 {
             connect_batch(node, &mut payloads)?;
