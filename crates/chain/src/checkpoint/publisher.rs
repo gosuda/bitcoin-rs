@@ -17,7 +17,7 @@ use crate::{
     events::ChainEventPublisher,
 };
 
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 
 use std::{
     path::PathBuf,
@@ -88,13 +88,13 @@ impl CheckpointPublisher {
         &self,
         retirement: DisconnectRetirement,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        let _exclusive_apply = self.admission.pause();
+        let exclusive_apply = self.admission.pause();
         let _publication = self.admission.publication.lock();
         if self.admission.is_closed() {
             return Err(CheckpointError::ClosedForRecovery);
         }
         let applied_tip = self.applied_tip.load_full();
-        self.publish_frozen(applied_tip.as_deref(), retirement)
+        self.publish_frozen(applied_tip.as_deref(), retirement, exclusive_apply)
     }
 
     pub(crate) fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
@@ -137,12 +137,17 @@ impl CheckpointPublisher {
     /// checkpoint — which freezes the published state — can never legitimately name a
     /// tip the head has not certified. The two authorities must not disagree about the
     /// durable tip.
+    ///
+    /// Apply resumes after the capture only when no disconnect marker can retire, so
+    /// the publication equals one at the captured tip followed by the later applies.
     fn publish_frozen(
         &self,
         applied_tip: Option<&TipSnapshot>,
         retirement: DisconnectRetirement,
+        exclusive_apply: RwLockWriteGuard<'_, ()>,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        if let Some(marker) = self.undo_store.load_disconnect_marker()?
+        let marker = self.undo_store.load_disconnect_marker()?;
+        if let Some(marker) = &marker
             && marker.phase == DisconnectPhase::InFlight
             && matches!(retirement, DisconnectRetirement::Ordinary)
         {
@@ -172,67 +177,283 @@ impl CheckpointPublisher {
         }
         self.block_body_store.sync()?;
         self.block_body_store.flush_index()?;
-        let header_config = checkpoint::headers::HeaderCheckpointConfig {
-            network: self.network,
-            genesis: self.genesis_hash,
+        let Some(tip) = applied_tip else {
+            self.durable_tip_height.store(0, Ordering::Release);
+            return Ok(CheckpointWrite::SkippedNoAppliedTip);
         };
-        let written = checkpoint::write_checkpoint_with_store(
+        let captured = checkpoint::capture_checkpoint(
             &self.checkpoint_data_dir,
-            header_config,
+            checkpoint::headers::HeaderCheckpointConfig {
+                network: self.network,
+                genesis: self.genesis_hash,
+            },
             &self.block_tree,
             &self.coin_stats,
-            applied_tip,
-            checkpoint::CheckpointStoreTarget {
-                store: self.store.as_ref(),
-                host_data_dir: &self.data_dir,
+            tip,
+            checkpoint::CheckpointWriteOptions {
+                root_name: bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
+                retention: bitcoin_rs_storage::checkpoint::CheckpointRetention::Replace,
+                target: checkpoint::CheckpointStoreTarget {
+                    store: self.store.as_ref(),
+                    host_data_dir: &self.data_dir,
+                },
             },
         )?;
-        if let CheckpointWrite::Published { .. } = written
-            && let Some(tip) = applied_tip
-        {
-            let genesis_hex = self.genesis_hash.to_string_be();
-            let witness = AppliedTipWitness::new(
-                genesis_hex,
-                self.chain_events.epoch(),
-                tip.height,
-                tip.hash.to_string_be(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-            );
-            write_witness(&self.data_dir, &witness).map_err(|e| {
-                CheckpointError::Store(bitcoin_rs_storage::checkpoint::CheckpointError::Invalid(
-                    e.to_string(),
-                ))
-            })?;
-        }
-        if matches!(written, CheckpointWrite::Published { .. })
-            && !matches!(retirement, DisconnectRetirement::RecoveryProgress)
-        {
+        let _exclusive_apply =
+            if marker.is_none() && matches!(retirement, DisconnectRetirement::Ordinary) {
+                drop(exclusive_apply);
+                None
+            } else {
+                Some(exclusive_apply)
+            };
+        let reference = captured.publish()?;
+        let witness = AppliedTipWitness::new(
+            self.genesis_hash.to_string_be(),
+            self.chain_events.epoch(),
+            tip.height,
+            tip.hash.to_string_be(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        );
+        write_witness(&self.data_dir, &witness).map_err(|e| {
+            CheckpointError::Store(bitcoin_rs_storage::checkpoint::CheckpointError::Invalid(
+                e.to_string(),
+            ))
+        })?;
+        if !matches!(retirement, DisconnectRetirement::RecoveryProgress) {
             retire_full_revalidation_marker(&self.data_dir)?;
             if let Err(error) = match retirement {
-                DisconnectRetirement::Ordinary => self.undo_store.disarm_disconnect(),
+                DisconnectRetirement::Ordinary if marker.is_some() => {
+                    self.undo_store.disarm_disconnect()
+                }
                 DisconnectRetirement::Recovered => self.undo_store.retire_disconnect_marker(),
-                DisconnectRetirement::RecoveryProgress => Ok(()),
+                DisconnectRetirement::Ordinary | DisconnectRetirement::RecoveryProgress => Ok(()),
             } {
                 return Err(CheckpointError::Store(
                     bitcoin_rs_storage::checkpoint::CheckpointError::Invalid(error.to_string()),
                 ));
             }
         }
-        self.durable_tip_height
-            .store(applied_tip.map_or(0, |tip| tip.height), Ordering::Release);
-        Ok(written)
+        self.durable_tip_height.store(tip.height, Ordering::Release);
+        Ok(CheckpointWrite::Published { reference })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::retire_full_revalidation_marker;
-    use crate::checkpoint::CheckpointError;
+    use crate::chain::regtest_fixture::mined_regtest_child_at;
+    use crate::checkpoint::{CheckpointError, CheckpointLoad};
+    use bitcoin_rs_consensus::primitives::{Block, BlockImage, Hash256, Network};
     use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
+    use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::{ColumnFamily, KvStore};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use crate::test_fixtures::{TestError, TestResult};
+
+    struct RocksChain {
+        _dir: tempfile::TempDir,
+        data_dir: std::path::PathBuf,
+        store: Arc<bitcoin_rs_storage::RocksDbStore>,
+        chain: crate::Chainstate,
+        blocks: Vec<Block>,
+    }
+
+    fn rocks_chain(applied_height: u32) -> TestResult<RocksChain> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().to_path_buf();
+        crate::events::initialize_data_dir(&data_dir)?;
+        let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open(
+            data_dir.join("live-engine"),
+        )?);
+        let mut chain = crate::test_fixtures::handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(&store),
+        );
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        let genesis = Network::Regtest.genesis_block();
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        let mut blocks = vec![genesis];
+        for height in 1..=applied_height + 1 {
+            let previous = blocks.last().ok_or(TestError::Missing("parent block"))?;
+            blocks.push(mined_regtest_child_at(previous.block_hash(), height)?);
+        }
+        for block in blocks.iter().skip(1).take(usize::try_from(applied_height)?) {
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+        }
+        chain.configure_checkpointing(&data_dir, Arc::new(AtomicU32::new(0)))?;
+        Ok(RocksChain {
+            _dir: dir,
+            data_dir,
+            store,
+            chain,
+            blocks,
+        })
+    }
+
+    struct GatedPublication {
+        publisher: std::thread::JoinHandle<Result<Option<u64>, CheckpointError>>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn publish_with_gated_digest(chain: &crate::Chainstate) -> TestResult<GatedPublication> {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let publishing = chain.clone();
+        let publisher = std::thread::spawn(move || {
+            crate::checkpoint::gate_next_engine_digest(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            publishing.publish_checkpoint()
+        });
+        if entered_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            let _ = release_tx.send(());
+            return Err(TestError::Missing(
+                "publication never reached the engine digest",
+            ));
+        }
+        Ok(GatedPublication {
+            publisher,
+            release: release_tx,
+        })
+    }
+
+    fn apply_in_background(
+        chain: &crate::Chainstate,
+        block: &Block,
+    ) -> (
+        std::thread::JoinHandle<Result<(), crate::ApplyError>>,
+        mpsc::Receiver<()>,
+    ) {
+        let applying = chain.clone();
+        let image = BlockImage::from_local(block.clone());
+        let (done_tx, done_rx) = mpsc::channel();
+        let applier = std::thread::spawn(move || {
+            let outcome = applying.apply_block(&image).map(|_| ());
+            let _ = done_tx.send(());
+            outcome
+        });
+        (applier, done_rx)
+    }
+
+    fn coinbase_key(block: &Block) -> TestResult<[u8; 32]> {
+        let coinbase = block.txs.first().ok_or(TestError::Missing("coinbase"))?;
+        Ok(coinbase.txid().0.to_le_bytes())
+    }
+
+    // RCV-10, RCV-14
+    #[test]
+    fn apply_proceeds_while_the_engine_image_digest_runs() -> TestResult {
+        let fixture = rocks_chain(1)?;
+        let captured = fixture.blocks[1].clone();
+        let next = fixture.blocks[2].clone();
+        let gated = publish_with_gated_digest(&fixture.chain)?;
+        let (applier, applied) = apply_in_background(&fixture.chain, &next);
+        let applied_during_digest = applied.recv_timeout(Duration::from_secs(10)).is_ok();
+        fixture.store.flush()?;
+        gated
+            .release
+            .send(())
+            .map_err(|_| TestError::Missing("gated publication"))?;
+        let published = gated
+            .publisher
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))??;
+        applier
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("apply thread panicked"))??;
+        assert!(
+            applied_during_digest,
+            "apply must not wait for the digest of the captured engine image"
+        );
+        assert!(published.is_some());
+        assert_eq!(
+            fixture.chain.applied_tip_snapshot().map(|tip| tip.height),
+            Some(2)
+        );
+
+        let config = crate::checkpoint::headers::HeaderCheckpointConfig {
+            network: Network::Regtest,
+            genesis: Network::Regtest.genesis_block_hash(),
+        };
+        let CheckpointLoad::Complete(restored) =
+            crate::checkpoint::load_checkpoint(&fixture.data_dir, config)?
+        else {
+            return Err(TestError::UnexpectedSuccess(
+                "published checkpoint did not load",
+            ));
+        };
+        assert_eq!(restored.applied_tip.height, 1);
+        assert_eq!(
+            restored.applied_tip.hash,
+            Hash256::from(captured.block_hash())
+        );
+        assert_eq!(restored.coin_stats.height, 1);
+        let engine = restored
+            .engine
+            .as_ref()
+            .ok_or(TestError::Missing("engine image"))?;
+        assert!(
+            engine
+                .get(ColumnFamily::Coins, &coinbase_key(&captured)?)?
+                .is_some()
+        );
+        assert!(
+            engine
+                .get(ColumnFamily::Coins, &coinbase_key(&next)?)?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .store
+                .get(ColumnFamily::Coins, &coinbase_key(&next)?)?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    // RCV-14, RCV-15
+    #[test]
+    fn a_captured_disconnect_marker_keeps_apply_paused_until_retirement() -> TestResult {
+        let fixture = rocks_chain(1)?;
+        let child = fixture.blocks[1].clone();
+        fixture.chain.disconnect_block(&child)?;
+        let hash = Hash256::from(child.block_hash());
+        fixture.chain.undo_store.arm_disconnect(1, hash)?;
+        fixture.chain.undo_store.complete_disconnect(1, hash)?;
+        let gated = publish_with_gated_digest(&fixture.chain)?;
+        let (applier, applied) = apply_in_background(&fixture.chain, &child);
+        let applied_during_digest = applied.recv_timeout(Duration::from_millis(300)).is_ok();
+        gated
+            .release
+            .send(())
+            .map_err(|_| TestError::Missing("gated publication"))?;
+        let published = gated
+            .publisher
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))??;
+        applier
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("apply thread panicked"))??;
+        assert!(
+            !applied_during_digest,
+            "a publication that retires a disconnect marker must hold the apply fence"
+        );
+        assert!(published.is_some());
+        assert!(fixture.chain.undo_store.load_disconnect_marker()?.is_none());
+        assert_eq!(
+            fixture.chain.applied_tip_snapshot().map(|tip| tip.height),
+            Some(1)
+        );
+        Ok(())
+    }
 
     #[test]
     fn full_revalidation_marker_clears_after_checkpoint_publication() -> TestResult {
