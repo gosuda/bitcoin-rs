@@ -326,22 +326,6 @@ impl ChainFollowers {
         }
     }
 
-    pub(crate) fn on_snapshot(
-        &self,
-        change: Option<&ChainChangeGuard>,
-    ) -> Result<(), bitcoin_rs_mempool::ChainChangeError> {
-        match (&self.mempool, change) {
-            (Some(gateway), Some(change)) => gateway.snapshot_changed(change)?,
-            (None, None) => {}
-            _ => return Err(bitcoin_rs_mempool::ChainChangeError::ForeignGuard),
-        }
-        self.blocks.write().clear();
-        self.epoch.reset();
-        self.wake_index();
-        self.mining.publish_generation();
-        Ok(())
-    }
-
     fn wake_index(&self) {
         if let Some(runtime) = &self.derived_index {
             runtime.wake();
@@ -716,137 +700,6 @@ mod tests {
             Arc::new(crate::mining::MiningGenerationSignal::new()),
             Some(Arc::clone(gateway)),
         )
-    }
-
-    // MPS-03
-    #[test]
-    fn snapshot_reconciles_empty_pool_and_index_without_fabricating_block_events()
-    -> Result<(), TestError> {
-        let gateway = Arc::new(MempoolGateway::new(
-            Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
-            None,
-            ValidationEngine::Native,
-            None,
-        ));
-        let publisher = Arc::new(RecordingPublisher::default());
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-        let followers = followers_with_gateway(&gateway)
-            .with_zmq_publisher(publisher.clone())
-            .with_tx_index(Some(DerivedIndexRuntime::new(wake_tx)));
-        let prior_commit = 19;
-        gateway.settle_block_facts(
-            AdmissionOrigin::Block,
-            &bitcoin_rs_mempool::TransitionFacts::empty(),
-            prior_commit,
-            0,
-            0,
-        )?;
-        assert_eq!(gateway.settled_at_commit(), prior_commit);
-        let fence = followers
-            .begin_mempool_change()?
-            .ok_or(TestError::Missing("fence"))?;
-        followers.on_snapshot(Some(&fence))?;
-        assert!(gateway.read().is_empty());
-        assert_eq!(gateway.settled_at_commit(), 0);
-        assert!(gateway.stable_generation().is_none());
-        assert!(wake_rx.try_recv().is_ok());
-        assert_eq!(publisher.events(), Vec::<String>::new());
-        assert!(followers.block_log().read().is_empty());
-        fence.finish()?;
-        assert!(gateway.stable_generation().is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn snapshot_retries_each_resident_orphan_once_after_settlement() -> Result<(), TestError> {
-        let gateway = Arc::new(MempoolGateway::new(
-            Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
-            None,
-            ValidationEngine::Native,
-            None,
-        ));
-        let followers = followers_with_gateway(&gateway);
-        let now = bitcoin_rs_consensus::primitives::unix_time_secs();
-        let parent = Network::Regtest.genesis_block().txs[0].txid();
-        let available = orphan_child(OutPoint::new(parent, 0));
-        let missing = orphan_child(OutPoint::new(Hash256::from_le_bytes(&[43; 32]).into(), 0));
-        let source = PeerToken {
-            endpoint: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into()),
-            addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into()),
-            connection_id: 7,
-        };
-        let replacement = PeerToken {
-            connection_id: 8,
-            ..source
-        };
-        let missing_source = PeerToken {
-            endpoint: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 18445)).into()),
-            addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 18445)).into()),
-            connection_id: 9,
-        };
-        let chain = AdmissionCoins::default();
-        for (orphan, announcer) in [
-            (&available, source),
-            (&available, replacement),
-            (&missing, missing_source),
-        ] {
-            assert!(matches!(
-                gateway.submit_transaction(
-                    Arc::clone(orphan),
-                    AdmissionOrigin::Peer(announcer),
-                    None,
-                    now,
-                    &chain,
-                ),
-                Ok(SubmitOutcome::Held { .. })
-            ));
-        }
-        assert!(gateway.read().is_empty());
-        assert_eq!(gateway.orphan_count(), 2);
-        assert!(!gateway.has_observer());
-        let fence = gateway.begin_chain_change()?;
-        gateway.chain_changed(&[missing.inputs[0].previous_output.txid]);
-        *chain.prevouts.write() = vec![(
-            available.inputs[0].previous_output,
-            TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: p2sh_true_output(),
-            },
-        )];
-        followers.on_snapshot(Some(&fence))?;
-        followers.on_snapshot(Some(&fence))?;
-        gateway.maintain_orphans(now, [replacement, missing_source]);
-        assert_eq!(gateway.retry_orphans(&chain, now), []);
-        assert!(gateway.read().is_empty());
-        assert_eq!(gateway.orphan_count(), 2);
-        assert_eq!(gateway.read().sequence_number(), 0);
-        fence.finish()?;
-
-        let retries = gateway.retry_orphans(&chain, now);
-        assert_eq!(retries.len(), 2, "one retry per resident witness identity");
-        let accepted = retries
-            .iter()
-            .find(|retry| retry.wtxid == available.wtxid())
-            .ok_or(TestError::Missing("funded orphan retry"))?;
-        assert_eq!(accepted.source, replacement);
-        assert!(matches!(accepted.result, Ok(SubmitOutcome::Committed(_))));
-        let retained = retries
-            .iter()
-            .find(|retry| retry.wtxid == missing.wtxid())
-            .ok_or(TestError::Missing("retained orphan retry"))?;
-        assert_eq!(retained.source, missing_source);
-        assert!(matches!(retained.result, Ok(SubmitOutcome::Held { .. })));
-        assert!(gateway.read().contains_txid(&available.txid()));
-        assert_eq!(gateway.orphan_count(), 1);
-        assert!(gateway.have_tx(Hash256::from(missing.wtxid()), true));
-        assert_eq!(
-            gateway.held_orphan(missing.wtxid()),
-            Some((*missing).clone())
-        );
-        assert_eq!(gateway.get_tx_by_wtxid(missing.wtxid()), None);
-        assert_eq!(gateway.read().sequence_number(), 1);
-        assert_eq!(gateway.retry_orphans(&chain, now), []);
-        Ok(())
     }
 
     fn assert_admission_followers_after_chain_change(connect: bool) -> Result<(), TestError> {
@@ -1385,25 +1238,6 @@ mod tests {
         assert!(
             followers.epoch().current().is_none(),
             "a refused settlement never advances the epoch"
-        );
-        Ok(())
-    }
-
-    // MPS-03
-    #[test]
-    fn snapshot_clears_the_cached_epoch_with_the_block_log() -> Result<(), TestError> {
-        let genesis = Network::Regtest.genesis_block();
-        let tip = genesis_tip(&genesis)?;
-        let followers = ChainFollowers::noop();
-        let image = BlockImage::from_local(genesis.clone());
-        followers.on_connect(&image, &connect_outcome(&tip, &image))?;
-        assert!(followers.epoch().current().is_some());
-        assert_eq!(followers.block_log().read().len(), 1);
-        followers.on_snapshot(None)?;
-        assert!(followers.block_log().read().is_empty());
-        assert!(
-            followers.epoch().current().is_none(),
-            "a snapshot replaces the tip, so no pre-snapshot epoch survives"
         );
         Ok(())
     }

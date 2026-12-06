@@ -7,8 +7,7 @@ use bytes::Bytes;
 use crate::block_file::BlockFilePosition;
 use crate::coins::{CoinStore, WindowDelta};
 use crate::durable_head::{
-    DURABLE_HEAD_KEY, DurableHead, SCRIPT_ATTESTATION_KEY, SCRIPT_ATTESTATION_SUFFIX_KEY,
-    ScriptAttestation,
+    DURABLE_HEAD_KEY, DurableHead, SCRIPT_ATTESTATION_KEY, ScriptAttestation,
 };
 use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
@@ -148,27 +147,6 @@ impl CommitAuthority {
         &self.store
     }
 
-    pub fn in_flight_snapshot_activation(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, StorageError> {
-        use crate::snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
-
-        let Some(marker_bytes) = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-        else {
-            return Ok(None);
-        };
-        SnapshotActivationMarker::decode(&marker_bytes)
-            .map(Some)
-            .ok_or_else(|| {
-                StorageError::IncompatibleData(
-                    "snapshot activation marker is unreadable; refusing to treat it as absent"
-                        .to_owned(),
-                )
-            })
-    }
-
     #[cfg(any(test, feature = "test-seam"))]
     pub fn set_fault(&self, fault: Arc<dyn CommitFault>) {
         *self.fault.lock() = Some(fault);
@@ -238,180 +216,6 @@ impl CommitAuthority {
         }
     }
 
-    /// Commit the snapshot-activation head and clear the activation marker in
-    /// the same atomic batch (CMT-01).
-    ///
-    /// The staged snapshot coins were ingested under marker protection; this
-    /// batch is the only step that publishes them, so a crash either leaves
-    /// the marker (recovery wipes the coins) or lands head and marker clear
-    /// together.
-    pub fn commit_snapshot_activation(
-        &self,
-        prefix: AcceptedPrefix,
-        marker: &crate::snapshot_activation::SnapshotActivationMarker,
-    ) -> Result<DurableReceipt, CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        if self.is_admission_closed() {
-            return Err(CommitError::AdmissionClosed);
-        }
-        #[cfg(any(test, feature = "test-seam"))]
-        self.check_fault(&prefix)?;
-
-        let marker_frame = marker.encode();
-        let stored_marker = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-            .ok_or(CommitError::PreconditionFailed)?;
-        if stored_marker.as_slice() != marker_frame.as_slice() {
-            return Err(CommitError::PreconditionFailed);
-        }
-
-        let mut batch = self.store.new_batch();
-        self.stage_commit_rows(&mut batch, &prefix)?;
-        let stats_feed = self.coins.plan_stats_feed(&prefix.coin_delta)?;
-        let fence = self.head_fence(prefix.expected_head.as_ref())?;
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            DURABLE_HEAD_KEY,
-            &prefix.next_head.encode(),
-        );
-        batch.delete(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY);
-
-        let conditions = [
-            fence.as_condition(),
-            WriteCondition::Equals {
-                cf: ColumnFamily::UtxoMeta,
-                key: SNAPSHOT_ACTIVATION_KEY,
-                expected: &marker_frame,
-            },
-        ];
-        let write_result = self.store.write_durable_if(&conditions, batch);
-        match write_result {
-            Ok(true) => {
-                #[cfg(any(test, feature = "test-seam"))]
-                self.notify_commit(&prefix);
-                self.coins.install_committed(&prefix.coin_delta, stats_feed);
-                Ok(DurableReceipt::from_head(&prefix.next_head))
-            }
-            Ok(false) => Err(CommitError::PreconditionFailed),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    /// Write the durable activation marker under the current-head fence.
-    ///
-    /// Must be called before any snapshot coin ingest so a restart can tell an
-    /// interrupted ingest from a completed activation.
-    pub fn begin_snapshot_activation(
-        &self,
-        expected: Option<&DurableHead>,
-        marker: &crate::snapshot_activation::SnapshotActivationMarker,
-    ) -> Result<(), CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        if self.is_admission_closed() {
-            return Err(CommitError::AdmissionClosed);
-        }
-        let fence = self.head_fence(expected)?;
-        let mut batch = self.store.new_batch();
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            SNAPSHOT_ACTIVATION_KEY,
-            &marker.encode(),
-        );
-        match self.store.write_durable_if(&[fence.as_condition()], batch) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(CommitError::PreconditionFailed),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    /// Reconcile an interrupted snapshot activation at boot (CMT-03).
-    ///
-    /// A marker without its activation head means the coin ingest was
-    /// interrupted: the staged coins are wiped before anything reads the
-    /// coins keyspace and the marker is handed back to the caller. The
-    /// caller clears the marker with [`Self::clear_snapshot_activation_marker`]
-    /// only after the out-of-band rollback cleanup (the orphan snapshot-base
-    /// checkpoint removal) succeeds, so a failed cleanup keeps the marker
-    /// durable and the next restart re-runs the rollback instead of adopting
-    /// an uncommitted checkpoint. Calling this again after a partial
-    /// rollback is idempotent: the coins are wiped again and the same marker
-    /// is returned. A marker whose base hash matches the durable head is
-    /// corruption, because the head commit clears the marker atomically.
-    pub fn recover_snapshot_activation(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, CommitError> {
-        let outcome = self.recover_snapshot_activation_inner();
-        if let Err(CommitError::Storage(_)) = &outcome {
-            self.close_admission();
-        }
-        outcome
-    }
-
-    /// Durably clear the activation marker after the rollback cleanup
-    /// succeeded. Absent-marker no-ops are fine: this runs only after
-    /// [`Self::recover_snapshot_activation`] returned a marker.
-    pub fn clear_snapshot_activation_marker(&self) -> Result<(), CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        let mut batch = self.store.new_batch();
-        batch.delete(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY);
-        match self.store.write_durable_if(&[], batch) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    fn recover_snapshot_activation_inner(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, CommitError> {
-        use crate::snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
-
-        let Some(marker_bytes) = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-        else {
-            return Ok(None);
-        };
-        let marker = SnapshotActivationMarker::decode(&marker_bytes).ok_or_else(|| {
-            CommitError::Storage(StorageError::IncompatibleData(
-                "snapshot activation marker is unreadable; refusing to treat it as absent"
-                    .to_owned(),
-            ))
-        })?;
-        let fence = self.head_fence(None)?;
-        if let HeadFence {
-            expected: Some(bytes),
-            ..
-        } = &fence
-        {
-            let stored_head = DurableHead::decode(bytes).ok_or_else(|| {
-                CommitError::Storage(StorageError::IncompatibleData(
-                    "durable head row is unreadable; refusing to treat it as absent".to_owned(),
-                ))
-            })?;
-            if stored_head.tip == marker.base_hash {
-                return Err(CommitError::Storage(StorageError::IncompatibleData(
-                    "activation marker survived its own head commit".to_owned(),
-                )));
-            }
-        }
-        self.coins.wipe()?;
-        Ok(Some(marker))
-    }
-
-    /// The stored head bytes as a write fence, refusing a stale caller view.
     fn head_fence(&self, expected: Option<&DurableHead>) -> Result<HeadFence, CommitError> {
         let stored = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
         match (stored, expected) {
@@ -503,15 +307,6 @@ impl CommitAuthority {
             SCRIPT_ATTESTATION_KEY,
             &attestation.row(next_head.commit_id),
         );
-        if let Some((level, commit_id)) =
-            self.suffix_row(expected_head, next_head, batch_attestation)?
-        {
-            batch.put(
-                ColumnFamily::UtxoMeta,
-                SCRIPT_ATTESTATION_SUFFIX_KEY,
-                &level.row(commit_id),
-            );
-        }
         Ok(())
     }
 
@@ -614,44 +409,6 @@ impl CommitAuthority {
                 ScriptAttestation::from_row(&row, head)
             })
     }
-
-    fn load_suffix_attestation(
-        &self,
-        head: &DurableHead,
-    ) -> Result<ScriptAttestation, StorageError> {
-        self.store
-            .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_SUFFIX_KEY)?
-            .map_or(Ok(ScriptAttestation::Unattested), |row| {
-                ScriptAttestation::from_row(&row, head)
-            })
-    }
-
-    fn suffix_row(
-        &self,
-        expected: Option<&DurableHead>,
-        next: &DurableHead,
-        attestation: Option<ScriptAttestation>,
-    ) -> Result<Option<(ScriptAttestation, u64)>, StorageError> {
-        if !matches!(
-            next.assumeutxo,
-            crate::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-        ) {
-            return Ok(None);
-        }
-        let level = match expected {
-            Some(current)
-                if matches!(
-                    current.assumeutxo,
-                    crate::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-                ) =>
-            {
-                let previous = self.load_suffix_attestation(current)?;
-                attestation.map_or(previous, |batch| previous.min(batch))
-            }
-            _ => ScriptAttestation::Full,
-        };
-        Ok(Some((level, next.commit_id)))
-    }
 }
 
 /// The stored durable-head bytes held as a compare-and-write fence.
@@ -686,7 +443,6 @@ mod tests {
         let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
         let authority = CommitAuthority::new(Arc::clone(&store), coins);
         let next = DurableHead {
-            assumeutxo: crate::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 5,
             tip: Hash256::from_le_bytes(&[7_u8; 32]),

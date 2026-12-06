@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_state_with_engine};
-use bitcoin_rs_consensus::primitives::{Hash256, Network, OutPoint, Txid};
+use bitcoin_rs_chain::recovery::ResumeSource;
+use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_storage::checkpoint::{CHECKPOINT_ROOT, CheckpointManifestV1, MANIFEST_FILE};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::snapshot::read_snapshot_strict_v4;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
@@ -208,8 +209,7 @@ fn epoch3_archive_source_retires_archive_and_reopens_published_checkpoint() -> T
         ));
     }
 
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
             "the converted datadir must resume from the published checkpoint".into(),

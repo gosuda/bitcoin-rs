@@ -2,11 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bitcoin_rs_chain::recovery::{
-    ConvertedCheckpoint, ConvertedCheckpointError, ResumeSource, prepare_initial_state_with_engine,
-    publish_converted_checkpoint,
+    ConvertedCheckpoint, ConvertedCheckpointError, ResumeSource, publish_converted_checkpoint,
 };
 use bitcoin_rs_consensus::primitives::{BlockHash, CompactTarget, Hash256, Header, Network};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::stats::CoinStatsAccumulator;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
@@ -134,8 +134,7 @@ fn converted_suffix_datadir_resumes_from_checkpoint_at_durable_head() -> TestRes
         )));
     }
 
-    let restored = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let restored = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if restored.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(format!(
             "converted suffix datadir must resume from the checkpoint, found {:?}",

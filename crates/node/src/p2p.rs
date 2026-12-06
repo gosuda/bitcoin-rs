@@ -1267,7 +1267,9 @@ mod dispatch_tests {
     };
     use bitcoin_rs_p2p::dispatch::{ChainQuery, TxInventory, dispatch_inbound_full, serve_getdata};
     use bitcoin_rs_p2p::peer::{Peer, PeerState};
-    use bitcoin_rs_p2p::wire::{Message, PeerError};
+    #[cfg(test)]
+    use bitcoin_rs_p2p::wire::Message;
+    use bitcoin_rs_p2p::wire::PeerError;
 
     use crate::p2p::RefTxInventory;
 
@@ -3390,11 +3392,13 @@ use bitcoin_rs_consensus::primitives::{Hash256, Header, Network, Tx, Txid, Wtxid
 use bitcoin_rs_p2p::compact_blocks::CompactBlockHints;
 use bitcoin_rs_p2p::connection::{PeerRemote, PeerSource};
 use bitcoin_rs_p2p::dispatch::TxInventory;
-use bitcoin_rs_p2p::inbound::{BlockMemoryCredit, InboundBlock};
+use bitcoin_rs_p2p::inbound::BlockMemoryCredit;
 use bitcoin_rs_p2p::listener::{
     BlockAnnounceObserver, BlockSyncObserver, IbdState, TxIngressObserver, TxPolicyObserver,
 };
-use bitcoin_rs_p2p::wire::{Message, PeerError};
+#[cfg(test)]
+use bitcoin_rs_p2p::wire::Message;
+use bitcoin_rs_p2p::wire::PeerError;
 use crossbeam_channel::Sender;
 use std::sync::Arc;
 pub fn peer_token(source: PeerSource) -> bitcoin_rs_mempool::PeerToken {

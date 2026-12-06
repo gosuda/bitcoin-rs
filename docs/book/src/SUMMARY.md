@@ -39,7 +39,7 @@
 - [Chain state and storage](how/state-and-storage.md)
 - [Atomic durability](how/durability-and-commit.md)
 - [Checkpoints and recovery](how/checkpoints-and-recovery.md)
-- [Snapshots and assumeutxo](how/snapshots-and-assumeutxo.md)
+- [UTXO snapshot export and offline block replay](how/snapshots-and-assumeutxo.md)
 - [Pruning](how/pruning.md)
 - [Peer-to-peer networking](how/p2p.md)
 - [BIP324 and peer management](how/bip324-and-peer-management.md)

@@ -2,10 +2,11 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_state_with_engine};
+use bitcoin_rs_chain::recovery::ResumeSource;
 use bitcoin_rs_consensus::primitives::{Header, Network, consensus_bytes, deserialize};
 use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::core_snapshot::{SnapshotLimits, read_and_verify};
 use bitcoin_rs_storage::utxo::snapshot::{V4Declaration, write_snapshot_records_v4};
 use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
@@ -194,12 +195,11 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
     let raw = store
         .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
         .ok_or_else(|| TestError::Assertion("converted durable head missing".into()))?;
-    let head = DurableHead::decode(&raw)
+    let _head = DurableHead::decode(&raw)
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
 
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
             "the converted datadir must resume from the published checkpoint".into(),
@@ -408,11 +408,10 @@ fn epoch4_checkpoint_compatible_source_drops_archive() -> TestResult<()> {
     let raw = store
         .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
         .ok_or_else(|| TestError::Assertion("converted durable head missing".into()))?;
-    let head = DurableHead::decode(&raw)
+    let _head = DurableHead::decode(&raw)
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
             "the converted datadir must resume from the checkpoint".into(),

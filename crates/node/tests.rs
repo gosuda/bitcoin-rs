@@ -930,18 +930,6 @@ mod embed {
 
         assert_embedded_node_readiness(&node, seed_tip_hash, first_block_hash, &first_block_bytes)?;
 
-        let before_import = node.snapshot();
-        let summary = node.chainstates_summary()?;
-        assert!(summary.active_chainstate.validated);
-        assert!(summary.historical_chainstate.is_none());
-        let invalid_snapshot = dir.path().join("invalid-snapshot.dat");
-        std::fs::write(&invalid_snapshot, b"not a UTXO snapshot")?;
-        assert!(matches!(
-            block_on(node.import_manifest(&invalid_snapshot)),
-            Err(NodeError::Snapshot(_))
-        ));
-        assert_eq!(node.snapshot(), before_import);
-
         assert_broadcast_and_lookups(&node)?;
 
         block_on(node.shutdown())?;
@@ -1437,7 +1425,6 @@ mod lease_registration_215 {
             inbound_headers_rx: headers_rx,
             inbound_blocks_rx: blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -6022,7 +6009,6 @@ mod overhaul_durable_head {
                 .block_position(1, hash_of(1))?
                 .ok_or_else(|| TestError::message("family lost its own locator"))?;
             let old_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 1,
                 tip: hash_of(1),
@@ -6050,7 +6036,6 @@ mod overhaul_durable_head {
                 .block_position(2, hash_of(2))?
                 .ok_or_else(|| TestError::message("family lost its own locator"))?;
             let new_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 2,
                 height: 2,
                 tip: hash_of(2),
@@ -6099,7 +6084,6 @@ mod overhaul_durable_head {
                 .persist_block_body(1, hash_of(1), b"committed-body")?;
             family.bodies.sync()?;
             let committed = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 1,
                 tip: hash_of(1),
@@ -6123,7 +6107,6 @@ mod overhaul_durable_head {
                 .map_err(|error| TestError::message(error.to_string()))?;
 
             let parent = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: committed.commit_id + 1,
                 height: 0,
                 tip: Hash256::from_le_bytes(&[0_u8; 32]),
@@ -7625,7 +7608,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -7693,7 +7675,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd: handles.ibd_latch(),
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -7839,7 +7820,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
