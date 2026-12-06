@@ -1,0 +1,341 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "network",
+    "rpc",
+    "persistence"
+  ],
+  "properties": {
+    "network": {
+      "description": "Bitcoin network. It selects the default P2P and RPC ports. Give each network its own release and volume.",
+      "type": "string",
+      "enum": [
+        "mainnet",
+        "testnet3",
+        "testnet4",
+        "signet",
+        "regtest"
+      ]
+    },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "description": "Image repository.",
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "description": "Image tag. Empty means the chart appVersion. Do not use edge or latest for a deployment.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "Image digest (sha256:...). A digest wins over the tag.",
+          "type": "string",
+          "pattern": "^(sha256:[a-f0-9]{64})?$"
+        },
+        "pullPolicy": {
+          "description": "Kubernetes image pull policy.",
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "description": "Pull secrets for a private registry.",
+      "type": "array"
+    },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
+    "ports": {
+      "description": "Listener ports. 0 means the default port of the network.",
+      "type": "object",
+      "properties": {
+        "p2p": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "rpc": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      }
+    },
+    "config": {
+      "description": "Flat node configuration keys, rendered to the TOML file that --config reads. The node refuses unknown keys at startup. The chart owns the listed keys and sets them from other values.",
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "integer",
+          "number",
+          "boolean",
+          "array"
+        ]
+      },
+      "properties": {
+        "network": false,
+        "data_dir": false,
+        "p2p_listen": false,
+        "rpc_bind": false,
+        "metrics_bind": false,
+        "public_bind": false,
+        "public_allowed_hosts": false,
+        "public_allowed_origins": false,
+        "rpc_user": false,
+        "rpc_password": false,
+        "rpc_cookie": false
+      }
+    },
+    "extraConfigToml": {
+      "description": "Raw TOML appended to the rendered configuration, for structured keys such as [[notifications.zmq]].",
+      "type": "string"
+    },
+    "extraArgs": {
+      "description": "Extra command-line flags. Command-line flags override every other configuration layer.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "extraEnv": {
+      "description": "Extra container environment entries.",
+      "type": "array"
+    },
+    "rpc": {
+      "type": "object",
+      "required": [
+        "existingSecret"
+      ],
+      "properties": {
+        "existingSecret": {
+          "description": "Name of a Secret that holds the RPC user and password. The chart never creates a credential.",
+          "type": "string",
+          "minLength": 1
+        },
+        "userKey": {
+          "description": "Secret key that holds the RPC user.",
+          "type": "string",
+          "minLength": 1
+        },
+        "passwordKey": {
+          "description": "Secret key that holds the RPC password.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "required": [
+        "size"
+      ],
+      "properties": {
+        "size": {
+          "description": "Size of the ReadWriteOnce data volume, for example 1Gi for regtest. Size it for the network and the indexes you turn on.",
+          "type": "string",
+          "minLength": 1
+        },
+        "storageClassName": {
+          "description": "StorageClass for the data volume. Empty means the cluster default.",
+          "type": "string"
+        },
+        "annotations": {
+          "type": "object"
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "p2p": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "description": "P2P Service type. Use LoadBalancer or NodePort to accept inbound peers.",
+              "type": "string",
+              "enum": [
+                "ClusterIP",
+                "NodePort",
+                "LoadBalancer"
+              ]
+            },
+            "annotations": {
+              "type": "object"
+            }
+          }
+        },
+        "rpc": {
+          "type": "object",
+          "properties": {
+            "annotations": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Serve Prometheus metrics. The endpoint has no authentication.",
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Add a ServiceMonitor. It needs the Prometheus Operator CRDs.",
+              "type": "boolean"
+            },
+            "interval": {
+              "type": "string"
+            },
+            "labels": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "publicApi": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Serve REST and Esplora reads on a second listener. The RPC listener then serves JSON-RPC only.",
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "allowedHosts": {
+          "description": "Host header values that the public listener accepts. Empty means all hosts.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowedOrigins": {
+          "description": "CORS origins. Empty means *.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Add an Ingress for the public API. It needs publicApi.enabled.",
+          "type": "boolean"
+        },
+        "className": {
+          "type": "string"
+        },
+        "annotations": {
+          "type": "object"
+        },
+        "hosts": {
+          "description": "Host names for the Ingress.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tls": {
+          "type": "array"
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Admit RPC traffic only from pods with the rpc-client label of the release. P2P and the public API stay open.",
+          "type": "boolean"
+        },
+        "metricsFrom": {
+          "description": "NetworkPolicy peers that can scrape metrics, for example the Prometheus namespace.",
+          "type": "array"
+        }
+      }
+    },
+    "podAnnotations": {
+      "type": "object"
+    },
+    "podLabels": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    },
+    "terminationGracePeriodSeconds": {
+      "description": "Time for the clean shutdown after SIGTERM. A kill after this time skips the checkpoint and the mempool snapshot.",
+      "type": "integer",
+      "minimum": 30
+    },
+    "resources": {
+      "description": "Container resources. dbcache_mb is a cache budget, not a memory cap.",
+      "type": "object"
+    },
+    "readinessProbe": {
+      "description": "Readiness runs getblockchaininfo with the RPC credentials. Ready does not mean synced.",
+      "type": "object",
+      "properties": {
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "livenessProbe": {
+      "description": "Full probe definition. Empty means no liveness probe. A restart does not make recovery replay faster.",
+      "type": "object"
+    },
+    "startupProbe": {
+      "description": "Full probe definition. Empty means no startup probe.",
+      "type": "object"
+    },
+    "nodeSelector": {
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "affinity": {
+      "type": "object"
+    }
+  }
+}

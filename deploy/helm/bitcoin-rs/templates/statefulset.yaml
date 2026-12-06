@@ -1,0 +1,154 @@
+{{- $p2pPort := include "bitcoin-rs.p2pPort" . -}}
+{{- $rpcPort := include "bitcoin-rs.rpcPort" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "bitcoin-rs.fullname" . }}-headless
+  selector:
+    matchLabels:
+      {{- include "bitcoin-rs.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "bitcoin-rs.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: bitcoin-rs
+          image: {{ include "bitcoin-rs.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/bitcoin-rs/chart/node.toml
+            - --data-dir
+            - /data
+            - --network
+            - {{ .Values.network }}
+            - --p2p-listen
+            - 0.0.0.0:{{ $p2pPort }}
+            - --rpc-bind
+            - 0.0.0.0:{{ $rpcPort }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind
+            - 0.0.0.0:{{ .Values.metrics.port }}
+            {{- end }}
+            {{- if .Values.publicApi.enabled }}
+            - --public-bind
+            - 0.0.0.0:{{ .Values.publicApi.port }}
+            {{- with .Values.publicApi.allowedHosts }}
+            - --public-allowed-hosts
+            - {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.publicApi.allowedOrigins }}
+            - --public-allowed-origins
+            - {{ join "," . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            {{- include "bitcoin-rs.rpcEnv" . | nindent 12 }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: p2p
+              containerPort: {{ $p2pPort }}
+            - name: rpc
+              containerPort: {{ $rpcPort }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
+            {{- if .Values.publicApi.enabled }}
+            - name: public
+              containerPort: {{ .Values.publicApi.port }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  curl --fail --silent --show-error --max-time {{ .Values.readinessProbe.timeoutSeconds }}
+                  --user "$BITCOIN_RS_RPC_USER:$BITCOIN_RS_RPC_PASSWORD"
+                  --header 'content-type: application/json'
+                  --data '{"jsonrpc":"1.0","id":"ready","method":"getblockchaininfo","params":[]}'
+                  http://127.0.0.1:{{ $rpcPort }}/ >/dev/null
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/bitcoin-rs/chart
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "bitcoin-rs.fullname" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

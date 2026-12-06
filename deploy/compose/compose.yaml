@@ -1,0 +1,66 @@
+name: bitcoin-rs-${BITCOIN_RS_NETWORK:?Set BITCOIN_RS_NETWORK in .env}
+
+services:
+  data-owner:
+    image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    user: "0:0"
+    command: ["chown", "10001:10001", "/data"]
+    volumes:
+      - data:/data
+    restart: "no"
+
+  bitcoin-rs:
+    image: ${NODE_IMAGE:-bitcoin-rs:local}
+    build:
+      context: ../..
+    init: true
+    depends_on:
+      data-owner:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: ${NODE_STOP_GRACE_PERIOD:-5m}
+    command:
+      - --config
+      - /etc/bitcoin-rs/default.toml
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - 0.0.0.0:${NODE_P2P_PORT:?Set NODE_P2P_PORT in .env}
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      BITCOIN_RS_RPC_BIND: 0.0.0.0:${NODE_RPC_PORT:?Set NODE_RPC_PORT in .env}
+      BITCOIN_RS_RPC_USER: ${BITCOIN_RS_RPC_USER:?Set BITCOIN_RS_RPC_USER in .env}
+      BITCOIN_RS_RPC_PASSWORD: ${BITCOIN_RS_RPC_PASSWORD:?Set BITCOIN_RS_RPC_PASSWORD in .env}
+    ports:
+      - "${NODE_P2P_HOST_IP:-0.0.0.0}:${NODE_P2P_PORT}:${NODE_P2P_PORT}"
+      - "127.0.0.1:${NODE_RPC_PORT}:${NODE_RPC_PORT}"
+    volumes:
+      - data:/data
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl --fail --silent --show-error --max-time 8
+          --user "$${BITCOIN_RS_RPC_USER}:$${BITCOIN_RS_RPC_PASSWORD}"
+          --header 'content-type: application/json'
+          --data '{"jsonrpc":"1.0","id":"health","method":"getblockchaininfo","params":[]}'
+          http://127.0.0.1:${NODE_RPC_PORT}/ >/dev/null
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 5m
+
+volumes:
+  data:

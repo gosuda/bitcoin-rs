@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}-test-rpc
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+    {{- include "bitcoin-rs.rpcClientLabel" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  enableServiceLinks: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: rpc
+      image: {{ include "bitcoin-rs.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command:
+        - sh
+        - -c
+        - >-
+          out=$(curl --fail --silent --show-error --max-time 10
+          --user "$BITCOIN_RS_RPC_USER:$BITCOIN_RS_RPC_PASSWORD"
+          --header 'content-type: application/json'
+          --data '{"jsonrpc":"1.0","id":"helm-test","method":"getblockchaininfo","params":[]}'
+          http://{{ include "bitcoin-rs.fullname" . }}-rpc:{{ include "bitcoin-rs.rpcPort" . }}/)
+          && echo "$out" | grep -o '"chain":"[^"]*"'
+      env:
+        {{- include "bitcoin-rs.rpcEnv" . | nindent 8 }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
