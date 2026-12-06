@@ -185,8 +185,10 @@ impl WindowWorkspace {
         Ok(delta)
     }
 
-    /// A txid with neither a resolved record nor a presence probe was created
-    /// in a block after a known BIP34 activation, where BIP34 makes every txid new.
+    /// A txid with neither a resolved record nor a presence probe comes from a
+    /// block where Bitcoin Core skips the BIP30 scan. Core skips it on the premise
+    /// that no earlier unspent coin has the same txid; under that premise the
+    /// engine has no record for the txid.
     fn engine_record_absent(&self, txid: Txid) -> bool {
         match self.initial_records.get(&txid) {
             Some(record) => record.is_none(),
