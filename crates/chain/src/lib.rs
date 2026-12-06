@@ -1006,6 +1006,11 @@ impl Chainstate {
         }
     }
 
+    #[must_use]
+    pub fn epoch_limits(&self) -> EpochLimits {
+        (self.epoch_limits)()
+    }
+
     pub fn set_prevout_charge(&mut self, charge: bitcoin_rs_storage::budget::ChargeHandle) {
         self.prevout_charge = Some(charge);
     }

@@ -486,7 +486,7 @@ fn import_corpus_archive(
     node: &crate::state::NodeState,
 ) -> Result<(), OfflineImportError> {
     let sync = node.sync();
-    let epoch_bytes = node.budget().epoch_limits().max_bytes;
+    let epoch_bytes = node.chainstate().epoch_limits().max_bytes;
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
