@@ -1065,42 +1065,202 @@ mod tests {
         Ok(())
     }
 
+    enum Arrival {
+        Node,
+        Stranger,
+        Pending,
+    }
+
+    fn classify_arrival(stream: &TcpStream, magic: bitcoin::p2p::Magic) -> Arrival {
+        let expected = magic.to_bytes();
+        let mut head = [0; 4];
+        match stream.peek(&mut head) {
+            Ok(0) => Arrival::Stranger,
+            Ok(seen) if head[..seen] != expected[..seen] => Arrival::Stranger,
+            Ok(4) => Arrival::Node,
+            Ok(_) => Arrival::Pending,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Arrival::Pending,
+            Err(_) => Arrival::Stranger,
+        }
+    }
+
     fn accept_node_peer(
         listener: &std::net::TcpListener,
         magic: bitcoin::p2p::Magic,
         lease: &bitcoin_rs_p2p::PeerLease,
         deadline: std::time::Instant,
     ) -> Result<bitcoin_rs_p2p::Peer<TcpStream>, TestError> {
-        let mut last_refusal = None;
+        let mut pending = Vec::new();
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    stream.set_read_timeout(Some(WITNESS_BOUND))?;
-                    stream.set_write_timeout(Some(WITNESS_BOUND))?;
-                    let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
-                    match bitcoin_rs_p2p::handshake::run_inbound_handshake(
-                        &mut peer,
-                        1,
-                        0,
-                        bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
-                        bitcoin_rs_consensus::primitives::USER_AGENT,
-                        lease,
-                        std::time::Instant::now() + WITNESS_BOUND,
-                    ) {
-                        Ok(()) => return Ok(peer),
-                        Err(error) => last_refusal = Some(error),
-                    }
+                    stream.set_nonblocking(true)?;
+                    pending.push(stream);
+                    continue;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(last_refusal
-                    .map_or(TestError::Timeout("startup outbound peer"), TestError::Peer));
+            let mut index = 0;
+            while let Some(stream) = pending.get(index) {
+                match classify_arrival(stream, magic) {
+                    Arrival::Stranger => drop(pending.remove(index)),
+                    Arrival::Pending => index += 1,
+                    Arrival::Node => {
+                        let stream = pending.remove(index);
+                        stream.set_nonblocking(false)?;
+                        stream.set_read_timeout(Some(WITNESS_BOUND))?;
+                        stream.set_write_timeout(Some(WITNESS_BOUND))?;
+                        let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
+                        bitcoin_rs_p2p::handshake::run_inbound_handshake(
+                            &mut peer,
+                            1,
+                            0,
+                            bitcoin::p2p::ServiceFlags::NETWORK
+                                | bitcoin::p2p::ServiceFlags::WITNESS,
+                            bitcoin_rs_consensus::primitives::USER_AGENT,
+                            lease,
+                            std::time::Instant::now() + WITNESS_BOUND,
+                        )?;
+                        return Ok(peer);
+                    }
+                }
             }
+            if std::time::Instant::now() >= deadline {
+                return Err(TestError::Timeout("startup outbound peer"));
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    const STRANGER_REQUEST: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    fn dial(address: SocketAddr, bytes: &[u8]) -> Result<TcpStream, TestError> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.write_all(bytes)?;
+        Ok(stream)
+    }
+
+    fn handshake_frames(
+        magic: bitcoin::p2p::Magic,
+        user_agent: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<Vec<u8>, TestError> {
+        use bitcoin_rs_p2p::wire::write_message;
+        use bitcoin_rs_p2p::{Message, PeerRole};
+
+        let mut version = bitcoin_rs_p2p::handshake::version_message(
+            7,
+            0,
+            PeerRole::FullRelay,
+            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+            user_agent,
+        );
+        if let Some(protocol_version) = protocol_version {
+            version.version = protocol_version;
+        }
+        let mut frames = Vec::new();
+        write_message(&mut frames, magic, &Message::Version(version))?;
+        write_message(&mut frames, magic, &Message::Verack)?;
+        Ok(frames)
+    }
+
+    fn loopback_listener() -> Result<std::net::TcpListener, TestError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    fn accept_regtest_peer(
+        listener: &std::net::TcpListener,
+        window: Duration,
+    ) -> Result<bitcoin_rs_p2p::Peer<TcpStream>, TestError> {
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        accept_node_peer(
+            listener,
+            bitcoin::p2p::Magic::REGTEST,
+            &lease,
+            std::time::Instant::now() + window,
+        )
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_peer_that_speaks_the_network_magic() -> Result<(), TestError>
+    {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let _strangers = [
+            dial(address, b"GET / HTTP/1.0\r\n\r\n")?,
+            dial(address, b"")?,
+            dial(address, STRANGER_REQUEST)?,
+        ];
+        drop(dial(address, b"")?);
+        let frames = handshake_frames(bitcoin::p2p::Magic::REGTEST, "/network-peer:1/", None)?;
+        let _node = dial(address, &frames)?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND)?;
+
+        assert_eq!(
+            peer.remote_version
+                .as_ref()
+                .map(|version| version.user_agent.as_str()),
+            Some("/network-peer:1/")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_handshake_failure_of_the_network_peer()
+    -> Result<(), TestError> {
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let mut obsolete = dial(
+            address,
+            &handshake_frames(magic, "/obsolete-peer:1/", Some(31_799))?,
+        )?;
+        obsolete.set_read_timeout(Some(WITNESS_BOUND))?;
+        let redial_frames = handshake_frames(magic, "/network-peer:1/", None)?;
+        let redial = BoundedThread::spawn("redial after the failed handshake", move || {
+            let _ = obsolete.read_to_end(&mut Vec::new());
+            dial(address, &redial_frames)
+        })?;
+
+        let error = accept_regtest_peer(&listener, WITNESS_BOUND).err().ok_or(
+            TestError::UnexpectedSuccess(
+                "a peer below the minimum protocol version completed the handshake",
+            ),
+        )?;
+
+        assert!(
+            matches!(
+                error,
+                TestError::Peer(bitcoin_rs_p2p::PeerError::ObsoleteVersion(31_799))
+            ),
+            "{error}"
+        );
+        drop(redial.finish()??);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_times_out_when_only_strangers_connect() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let _stranger = dial(listener.local_addr()?, STRANGER_REQUEST)?;
+
+        let error = accept_regtest_peer(&listener, Duration::from_millis(200))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "a stranger completed the handshake",
+            ))?;
+
+        assert!(
+            matches!(error, TestError::Timeout("startup outbound peer")),
+            "{error}"
+        );
+        Ok(())
     }
 
     // BUD-02, P2P-01
