@@ -782,18 +782,20 @@ mod tests {
     // IDX-05
     #[test]
     fn missing_canonical_block_names_its_height_and_the_frontier() {
-        let hashes: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
-        let archive_without = |missing: usize| BlockArchive {
+        let chain: [([u8; 32], [u8; 32], u32); 4] = [
+            ([1; 32], ZERO_HASH, 0),
+            ([2; 32], [1; 32], 1),
+            ([3; 32], [2; 32], 2),
+            ([4; 32], [3; 32], 3),
+        ];
+        let archive_without = |missing: Option<u32>| BlockArchive {
             files: Vec::new(),
-            records: (0..hashes.len())
-                .filter(|index| *index != missing)
-                .map(|index| {
-                    let parent = index
-                        .checked_sub(1)
-                        .map_or(ZERO_HASH, |below| hashes[below]);
-                    let height = u32::try_from(index).expect("fixture height fits u32");
+            records: chain
+                .iter()
+                .filter(|(_, _, height)| Some(*height) != missing)
+                .map(|&(hash, parent, height)| {
                     (
-                        hashes[index],
+                        hash,
                         RecordRef {
                             parent,
                             height,
@@ -808,26 +810,33 @@ mod tests {
         let head = DurableHead {
             commit_id: 1,
             height: 3,
-            tip: Hash256::from_le_bytes(&hashes[3]),
+            tip: Hash256::from_le_bytes(&chain[3].0),
             chain_tx_count: 4,
             body_extent: None,
             undo_extent: None,
         };
-        for (missing, floor) in [(1usize, 0u32), (2, 2), (3, 0)] {
-            let expected_height = u32::try_from(missing).expect("fixture height fits u32");
-            let refused = canonical_chain(&archive_without(missing), Some(head), floor);
+        for (missing, floor) in [(1u32, 0u32), (2, 2), (3, 0)] {
+            let refused = canonical_chain(&archive_without(Some(missing)), Some(head), floor);
+            let missing_hash = chain
+                .iter()
+                .find(|(_, _, height)| *height == missing)
+                .map(|(hash, _, _)| hex(hash));
             assert!(
                 matches!(
                     refused,
                     Err(ConvertError::MissingCanonicalBlock { height, ref hash, frontier })
-                        if height == expected_height && *hash == hex(&hashes[missing]) && frontier == floor
+                        if height == missing && Some(hash) == missing_hash.as_ref() && frontier == floor
                 ),
                 "block {missing} missing with frontier {floor}: {refused:?}"
             );
-            let walked = canonical_chain(&archive_without(hashes.len()), Some(head), floor);
+            let expected = chain
+                .iter()
+                .filter(|(_, _, height)| *height >= floor)
+                .map(|(hash, _, _)| *hash)
+                .collect::<Vec<_>>();
             assert_eq!(
-                walked.ok(),
-                Some(hashes[usize::try_from(floor).expect("fixture floor fits usize")..].to_vec())
+                canonical_chain(&archive_without(None), Some(head), floor).ok(),
+                Some(expected)
             );
         }
     }
