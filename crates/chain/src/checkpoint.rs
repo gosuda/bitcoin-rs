@@ -825,7 +825,30 @@ pub(crate) fn write_checkpoint_with_store(
     applied_tip: Option<&TipSnapshot>,
     target: CheckpointStoreTarget<'_>,
 ) -> Result<CheckpointWrite, CheckpointError> {
-    write_checkpoint_from_dir_at_inner(
+    let Some(applied_tip) = applied_tip else {
+        return Ok(CheckpointWrite::SkippedNoAppliedTip);
+    };
+    let reference = capture_checkpoint_with_store(
+        data_dir,
+        config,
+        block_tree,
+        coin_stats,
+        applied_tip,
+        target,
+    )?
+    .publish()?;
+    Ok(CheckpointWrite::Published { reference })
+}
+
+pub(crate) fn capture_checkpoint_with_store(
+    data_dir: &Dir,
+    config: headers::HeaderCheckpointConfig,
+    block_tree: &RwLock<BlockTree>,
+    coin_stats: &CoinStatsListener,
+    applied_tip: &TipSnapshot,
+    target: CheckpointStoreTarget<'_>,
+) -> Result<CapturedCheckpoint, CheckpointError> {
+    capture_checkpoint(
         data_dir,
         config,
         block_tree,
@@ -1016,7 +1039,7 @@ pub(crate) struct CapturedCheckpoint {
     stats_digest: ArtifactDigest,
 }
 
-pub(crate) fn capture_checkpoint(
+fn capture_checkpoint(
     data_dir: &Dir,
     config: headers::HeaderCheckpointConfig,
     block_tree: &RwLock<BlockTree>,
@@ -1081,28 +1104,6 @@ impl CapturedCheckpoint {
     }
 }
 
-fn write_checkpoint_from_dir_at_inner(
-    data_dir: &Dir,
-    config: headers::HeaderCheckpointConfig,
-    block_tree: &RwLock<BlockTree>,
-    coin_stats: &CoinStatsListener,
-    applied_tip: Option<&TipSnapshot>,
-    options: CheckpointWriteOptions<'_>,
-) -> Result<CheckpointWrite, CheckpointError> {
-    let Some(applied_tip) = applied_tip else {
-        return Ok(CheckpointWrite::SkippedNoAppliedTip);
-    };
-    let reference = capture_checkpoint(
-        data_dir,
-        config,
-        block_tree,
-        coin_stats,
-        applied_tip,
-        options,
-    )?
-    .publish()?;
-    Ok(CheckpointWrite::Published { reference })
-}
 fn manifest_tip(tip: headers::HeaderCheckpointTip, chain_tx_count: u64) -> CheckpointTipV1 {
     let chainwork: [u8; 32] = tip.chainwork.to_be_bytes();
     CheckpointTipV1 {

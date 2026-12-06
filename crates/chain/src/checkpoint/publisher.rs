@@ -181,7 +181,7 @@ impl CheckpointPublisher {
             self.durable_tip_height.store(0, Ordering::Release);
             return Ok(CheckpointWrite::SkippedNoAppliedTip);
         };
-        let captured = checkpoint::capture_checkpoint(
+        let captured = checkpoint::capture_checkpoint_with_store(
             &self.checkpoint_data_dir,
             checkpoint::headers::HeaderCheckpointConfig {
                 network: self.network,
@@ -190,13 +190,9 @@ impl CheckpointPublisher {
             &self.block_tree,
             &self.coin_stats,
             tip,
-            checkpoint::CheckpointWriteOptions {
-                root_name: bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
-                retention: bitcoin_rs_storage::checkpoint::CheckpointRetention::Replace,
-                target: checkpoint::CheckpointStoreTarget {
-                    store: self.store.as_ref(),
-                    host_data_dir: &self.data_dir,
-                },
+            checkpoint::CheckpointStoreTarget {
+                store: self.store.as_ref(),
+                host_data_dir: &self.data_dir,
             },
         )?;
         let _exclusive_apply =
