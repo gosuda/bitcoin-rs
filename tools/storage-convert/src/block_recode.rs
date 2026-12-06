@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::path::Path;
 
-use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY};
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::{
     BlockFilePosition, ColumnFamily, KvStore, encode_block_record, read_block_record,
 };

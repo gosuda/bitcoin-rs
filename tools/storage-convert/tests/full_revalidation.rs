@@ -1,11 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use bitcoin_rs_chain::recovery::{
-    ResumeSource, prepare_initial_state_with_engine, requires_full_revalidation,
-};
-use bitcoin_rs_consensus::primitives::Network;
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_chain::recovery::{ResumeSource, requires_full_revalidation};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
 use tempfile::tempdir;
@@ -91,12 +89,11 @@ fn converted_full_revalidation_marker_selects_cold_startup() -> TestResult {
     let raw = store
         .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
         .ok_or_else(|| TestError::Assertion("converted durable head missing".into()))?;
-    let head = DurableHead::decode(&raw)
+    let _head = DurableHead::decode(&raw)
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
 
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, Some(&head), None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Cold || state.engine.is_some() {
         return Err(TestError::Assertion(
             "the marked datadir must take the cold full-revalidation startup route".into(),

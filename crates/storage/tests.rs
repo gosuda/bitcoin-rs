@@ -2788,7 +2788,6 @@ mod durable_head_store {
 
     fn head(commit_id: u64, height: u32) -> DurableHead {
         DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id,
             height,
             tip: Hash256::from_le_bytes(&[0xB0; 32]),
@@ -3270,95 +3269,6 @@ mod durable_head_store {
         Ok(())
     }
 
-    fn validating_head(commit_id: u64, height: u32) -> DurableHead {
-        DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
-                base_height: 2,
-                base_hash: Hash256::from_le_bytes(&[0xB1; 32]),
-                expected_hash_serialized: Hash256::from_le_bytes(&[0xB2; 32]),
-                chain_tx_count: 3,
-                historical_height: 0,
-                historical_hash: Hash256::default(),
-                pending: None,
-                checkpoint: None,
-            },
-            commit_id,
-            height,
-            tip: Hash256::from_le_bytes(&[0xB0; 32]),
-            chain_tx_count: 10,
-            body_extent: None,
-            undo_extent: None,
-        }
-    }
-
-    #[test]
-    fn rocksdb_suffix_attestation_tracks_only_pending_validation_commits()
-    -> Result<(), StorageError> {
-        let temp = tempfile::tempdir()?;
-        let family = open_store(temp.path())?;
-        let base = validating_head(1, 2);
-        commit(&family.authority, None, &base, CommitRecords::default())?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&base)?,
-            ScriptAttestation::Full,
-            "installing the base leaves no suffix commit to distrust"
-        );
-        let skipped = validating_head(2, 3);
-        commit(
-            &family.authority,
-            Some(&base),
-            &skipped,
-            CommitRecords {
-                attestation: Some(ScriptAttestation::AssumeValid),
-                ..CommitRecords::default()
-            },
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&skipped)?,
-            ScriptAttestation::AssumeValid
-        );
-        let executed = validating_head(3, 4);
-        commit(
-            &family.authority,
-            Some(&skipped),
-            &executed,
-            CommitRecords {
-                attestation: Some(ScriptAttestation::Full),
-                ..CommitRecords::default()
-            },
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&executed)?,
-            ScriptAttestation::AssumeValid,
-            "a commit never raises the weakest suffix level"
-        );
-        let progress = validating_head(4, 4);
-        commit(
-            &family.authority,
-            Some(&executed),
-            &progress,
-            CommitRecords::default(),
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&progress)?,
-            ScriptAttestation::AssumeValid,
-            "a status-only commit keeps the suffix level"
-        );
-        let finalized = head(5, 4);
-        commit(
-            &family.authority,
-            Some(&progress),
-            &finalized,
-            CommitRecords::default(),
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&finalized)?,
-            ScriptAttestation::Unattested,
-            "the suffix row names only a pending-validation head"
-        );
-        Ok(())
-    }
-
     // RCV-02, RCV-08
     #[test]
     fn a_disconnect_carries_the_attestation_to_the_new_commit() -> Result<(), StorageError> {
@@ -3388,34 +3298,6 @@ mod durable_head_store {
             reopened.head.load_attestation(&back)?,
             ScriptAttestation::Full,
             "a disconnect re-labels the previous attestation under the new commit id"
-        );
-        Ok(())
-    }
-
-    // RCV-02, RCV-08
-    #[test]
-    fn a_disconnect_carries_the_suffix_attestation_to_the_new_commit() -> Result<(), StorageError> {
-        let temp = tempfile::tempdir()?;
-        let base = validating_head(1, 2);
-        let skipped = validating_head(2, 3);
-        let back = validating_head(3, 2);
-        {
-            let family = open_store(temp.path())?;
-            commit(&family.authority, None, &base, CommitRecords::default())?;
-            commit(
-                &family.authority,
-                Some(&base),
-                &skipped,
-                batch_of(ScriptAttestation::AssumeValid),
-            )?;
-            disconnect(&family.authority, &skipped, &back)?;
-        }
-        let reopened = open_store(temp.path())?;
-        assert_eq!(reopened.head.load()?, Some(back));
-        assert_eq!(
-            reopened.head.load_suffix_attestation(&back)?,
-            ScriptAttestation::AssumeValid,
-            "a disconnect re-labels the suffix level under the new commit id"
         );
         Ok(())
     }

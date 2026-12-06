@@ -162,7 +162,7 @@ The orphan pool defaults (`crates/mempool/src/orphan.rs:6`):
 
 A witness refresh for the same wtxid adds an announcer instead of a second body. Eviction removes the highest-scoring peer's oldest announcement first, so one noisy peer cannot evict another peer's work. `maintain` drops expired bodies and announcers from disconnected peers. A transaction-scoped rejection removes every witness variant of that txid and refunds their weight; a witness-scoped rejection removes only the matching body.
 
-Readiness is event-driven. A new block or pool snapshot calls `chain_changed(parent_txids)` or `snapshot_changed`, which marks the affected orphans ready. `retry_orphans` attempts ready entries under the current fence and re-marks them ready if the attempt exhausts retries. `tx_ingress` calls both every loop iteration.
+Readiness is event-driven. When the chain changes, `chain_changed(parent_txids)` marks affected orphans ready. The ingress loop calls `retry_orphans`, which attempts ready entries under the current fence and marks them ready again if the attempt exhausts retries.
 
 ## Peer ingress
 

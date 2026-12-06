@@ -1,14 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_chain::{AssumeUtxoManager, HistoricalCheckpointRef};
 use bitcoin_rs_consensus::primitives::{Hash256, Network, OutPoint, Txid};
 use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
+use bitcoin_rs_storage::assumeutxo::HistoricalCheckpointRef;
 use bitcoin_rs_storage::checkpoint::{
     COINSTATS_FILE, CURRENT_FILE, CheckpointManifestV1, CheckpointReference, CurrentV1,
     HEADERS_FILE, HISTORICAL_CHECKPOINT_ROOT, MANIFEST_FILE,
 };
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::snapshot::read_snapshot_strict_v4;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
@@ -228,12 +229,11 @@ fn converted_historical_generation_loads_epoch3_coins_through_assumeutxo() -> Te
     }
     assert_eq!(recursive_dir_digest(from)?, source_digest);
 
-    let engine =
-        AssumeUtxoManager::historical_checkpoint_engine(Network::Regtest, to.clone(), &reference)
-            .map_err(|error| TestError::Assertion(error.to_string()))?
-            .ok_or_else(|| {
-                TestError::Assertion("historical checkpoint must restore an engine".into())
-            })?;
+    let engine = RocksDbStore::open(
+        to.join(HISTORICAL_CHECKPOINT_ROOT)
+            .join(GENERATION)
+            .join("chainstate"),
+    )?;
 
     let source_generation = from.join(HISTORICAL_CHECKPOINT_ROOT).join(GENERATION);
     let mut snapshot_file = fs::File::open(source_generation.join(UTXO_FILE))?;

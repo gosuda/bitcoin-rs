@@ -23,7 +23,6 @@ In-process embedding fits tools that already own a Tokio runtime or an execution
 | Admission | `broadcast(tx)` | Same gateway as `sendrawtransaction` (`EMB-05`) |
 | Package admission | `broadcast_package(txs)` | Bounded child-with-independent-parents CPFP |
 | Mining control | `mining_control()` | Bounded to the node's lifetime |
-| Chainstates | `chainstates_summary()` | Active and historical roles |
 | Settled reads | `settled_snapshot()`, `subscribe_chain()`, `poll_chain()`, `pin_chain()`, `replay_chain()` | Replay is positional and bounded |
 | Historical index reads | `transaction_at_prefix()`, `script_history_at_prefix()`, `spender_at_prefix()` | Synchronous, server-selected covered prefix |
 

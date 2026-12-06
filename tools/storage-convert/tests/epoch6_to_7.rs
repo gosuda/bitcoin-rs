@@ -3,7 +3,6 @@ use std::io::Write as _;
 use std::path::Path;
 
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
 use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::pruning::block_body_key;
 use bitcoin_rs_storage::{
@@ -87,7 +86,6 @@ fn epoch6_blocks_are_recoded_and_every_position_follows_its_body() -> TestResult
         .open(from.join("blocks/blk00001.dat"))?
         .write_all(TORN_TAIL)?;
     let source_head = DurableHead {
-        assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
         commit_id: 9,
         height: 4,
         tip: Hash256::from_le_bytes(&[4; 32]),
@@ -186,7 +184,6 @@ fn epoch6_head_extent_inside_a_record_refuses_without_a_marker() -> TestResult<(
         ColumnFamily::UtxoMeta,
         DURABLE_HEAD_KEY,
         &DurableHead {
-            assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 1,
             tip: Hash256::from_le_bytes(&[1; 32]),
@@ -231,7 +228,6 @@ fn epoch6_head_extent_in_an_absent_block_file_refuses_without_a_marker() -> Test
         ColumnFamily::UtxoMeta,
         DURABLE_HEAD_KEY,
         &DurableHead {
-            assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 1,
             tip: Hash256::from_le_bytes(&[1; 32]),

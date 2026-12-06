@@ -91,7 +91,6 @@ impl Worker {
         watermark: Option<IndexWatermark>,
         capabilities: IndexCapabilities,
         pending: &mut Option<PendingForward>,
-        seed_lease: &mut Option<HistoryLease>,
     ) -> Result<ForwardLeg, DerivedIndexWorkerError> {
         if self.runtime.should_stop() {
             return Ok(ForwardLeg::Settled(ReconcileAction::Stalled));
@@ -99,23 +98,18 @@ impl Worker {
 
         let (mut state, start_height) =
             self.init_catch_up_state(pending, fence, watermarks, watermark, capabilities)?;
-        let seed_covering = seed_lease
-            .as_ref()
-            .is_some_and(|lease| lease.floor().is_some_and(|floor| floor <= start_height));
         let pass_history = match self.grant_leg_history(
             start_height,
             capabilities,
             target,
             &mut state,
             pending,
-            seed_lease,
         )? {
             ControlFlow::Continue(lease) => lease,
             ControlFlow::Break(leg) => return Ok(leg),
         };
-        let from_seed = seed_covering && seed_lease.is_none();
         if start_height > target.height {
-            return self.commit_past_target(state, pass_history, seed_lease, from_seed);
+            return self.commit_past_target(state, pass_history);
         }
 
         let chunk_end = start_height
@@ -123,7 +117,6 @@ impl Worker {
             .min(target.height);
         let identities = self.collect_target_chain(target, start_height, chunk_end)?;
         if self.runtime.should_stop() {
-            Self::park_unused_seed_lease(seed_lease, from_seed, pass_history);
             return Ok(ForwardLeg::Settled(ReconcileAction::Stalled));
         }
         let Some(body_store) = self.body_store.as_ref() else {
@@ -135,8 +128,6 @@ impl Worker {
         let scope = PrefetchScope {
             capabilities,
             pass_history,
-            seed_lease,
-            from_seed,
         };
         let (state, pass_history) = match self.process_prefetch_chunks(
             &identities,
@@ -150,26 +141,9 @@ impl Worker {
         };
 
         let action = self.finish_catch_up(state, chunk_end, target, &pass_history, pending)?;
-        if !matches!(
-            action,
-            ReconcileAction::Progressed | ReconcileAction::CaughtUp
-        ) || chunk_end < target.height
-            || pending.is_some()
-        {
-            Self::park_unused_seed_lease(seed_lease, from_seed, pass_history);
-        }
         Ok(ForwardLeg::Settled(action))
     }
 
-    fn park_unused_seed_lease(
-        seed_lease: &mut Option<HistoryLease>,
-        from_seed: bool,
-        pass_history: HistoryLease,
-    ) {
-        if from_seed && pass_history.floor().is_some() {
-            *seed_lease = Some(pass_history);
-        }
-    }
     fn grant_leg_history(
         &self,
         start_height: u32,
@@ -177,14 +151,9 @@ impl Worker {
         target: &TipSnapshot,
         state: &mut PendingForward,
         pending: &mut Option<PendingForward>,
-        seed_lease: &mut Option<HistoryLease>,
     ) -> Result<ControlFlow<ForwardLeg, HistoryLease>, DerivedIndexWorkerError> {
         if capabilities.contains(IndexCapability::ScriptLive) {
-            let mut grant_state = LiveGrantState {
-                state,
-                pending,
-                seed_lease,
-            };
+            let mut grant_state = LiveGrantState { state, pending };
             self.grant_live_history(start_height, capabilities, target, &mut grant_state)
         } else {
             self.grant_non_live_history(start_height, capabilities, target, state, pending)
@@ -318,7 +287,6 @@ impl Worker {
             history.advance(endpoint.height.saturating_add(1));
             if capabilities.contains(IndexCapability::ScriptLive) {
                 self.runtime.clear_script_live();
-                self.release_seed_lease_if_superseded(Some(*endpoint));
             }
         }
         Ok(durable)
@@ -478,9 +446,6 @@ impl Worker {
             if self.runtime.should_stop() {
                 break;
             }
-            if self.runtime.awaits_historical_facts(identity.height) {
-                return Ok((bodies, PrefixStop::MissingBody));
-            }
             let hash = Hash256::from_le_bytes(&identity.hash);
             let Some(body) = reader.load_block_body(identity.height, hash)? else {
                 return Ok((bodies, PrefixStop::MissingBody));
@@ -553,11 +518,9 @@ pub(super) enum BatchWait {
     Deadline,
     Stopped,
 }
-struct PrefetchScope<'a> {
+struct PrefetchScope {
     capabilities: IndexCapabilities,
     pass_history: HistoryLease,
-    seed_lease: &'a mut Option<HistoryLease>,
-    from_seed: bool,
 }
 
 enum PrefetchOutcome {
@@ -568,7 +531,6 @@ enum PrefetchOutcome {
 struct LiveGrantState<'a, 'b> {
     state: &'a mut PendingForward,
     pending: &'b mut Option<PendingForward>,
-    seed_lease: &'b mut Option<HistoryLease>,
 }
 
 impl Worker {
@@ -578,12 +540,11 @@ impl Worker {
         body_reader: &mut Box<dyn BlockBodyReader + '_>,
         mut state: PendingForward,
         pending: &mut Option<PendingForward>,
-        scope: PrefetchScope<'_>,
+        scope: PrefetchScope,
     ) -> Result<PrefetchOutcome, DerivedIndexWorkerError> {
         let mut requests = Vec::with_capacity(POSITION_PREFETCH_BLOCKS);
         for chunk in identities.chunks(POSITION_PREFETCH_BLOCKS) {
             if self.runtime.should_stop() {
-                Self::park_unused_seed_lease(scope.seed_lease, scope.from_seed, scope.pass_history);
                 return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
                     ReconcileAction::Stalled,
                 )));
@@ -610,11 +571,6 @@ impl Worker {
                 )? {
                     ChunkAction::Continue => {}
                     ChunkAction::Stalled => {
-                        Self::park_unused_seed_lease(
-                            scope.seed_lease,
-                            scope.from_seed,
-                            scope.pass_history,
-                        );
                         return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
                             ReconcileAction::Stalled,
                         )));
@@ -625,20 +581,10 @@ impl Worker {
                         )));
                     }
                     ChunkAction::MissingBody if state.batch.is_empty() => {
-                        Self::park_unused_seed_lease(
-                            scope.seed_lease,
-                            scope.from_seed,
-                            scope.pass_history,
-                        );
                         return Ok(PrefetchOutcome::Leg(ForwardLeg::BodyAbsent));
                     }
                     ChunkAction::MissingBody => {
                         *pending = Some(state);
-                        Self::park_unused_seed_lease(
-                            scope.seed_lease,
-                            scope.from_seed,
-                            scope.pass_history,
-                        );
                         return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
                             ReconcileAction::Buffered,
                         )));
@@ -698,22 +644,11 @@ impl Worker {
         target: &TipSnapshot,
         s: &mut LiveGrantState<'_, '_>,
     ) -> Result<ControlFlow<ForwardLeg, HistoryLease>, DerivedIndexWorkerError> {
-        let mut parked = None;
-        if let Some(lease) = s.seed_lease.take() {
-            if lease.floor().is_some_and(|floor| floor <= start_height) {
-                return Ok(ControlFlow::Continue(lease));
-            }
-            if lease.floor().is_some() {
-                parked = Some(lease);
-            }
-        }
         let action = match self.history.request_history(start_height) {
             Ok(lease) => {
-                drop(parked);
                 return Ok(ControlFlow::Continue(lease));
             }
             Err(HistoryUnavailable::Pruned { below }) => {
-                *s.seed_lease = parked;
                 tracing::warn!(
                     below,
                     start_height,
@@ -736,7 +671,6 @@ impl Worker {
                 }
             }
             Err(error) => {
-                *s.seed_lease = parked;
                 if !s.state.batch.is_empty() {
                     *s.pending = Some(s.state.take(self.batch_limits));
                 }
@@ -881,13 +815,10 @@ impl Worker {
         &self,
         state: PendingForward,
         pass_history: HistoryLease,
-        seed_lease: &mut Option<HistoryLease>,
-        from_seed: bool,
     ) -> Result<ForwardLeg, DerivedIndexWorkerError> {
         let action = if self.commit_forward(state, &pass_history)?.is_some() {
             ReconcileAction::CaughtUp
         } else {
-            Self::park_unused_seed_lease(seed_lease, from_seed, pass_history);
             ReconcileAction::Stalled
         };
         Ok(ForwardLeg::Settled(action))
