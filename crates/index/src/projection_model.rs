@@ -668,6 +668,10 @@ mod tests {
 
             for action in actions {
                 let next = handoff_step(&state, action);
+                if !matches!(action, HandoffAction::Reorganize { .. }) {
+                    assert!(next.applied_height >= state.applied_height);
+                    assert!(next.coverage_height >= state.coverage_height);
+                }
                 assert!(
                     handoff_safety(&next),
                     "safety violated at state {next:?} via {action:?}"

@@ -20,7 +20,7 @@ mod snapshot_admission;
 
 pub(super) struct NodeStorage {
     backend: StorageBackend,
-    pub(super) admitted_checkpoint: Option<bitcoin_rs_chain::recovery::RestoredState>,
+    pub(super) admitted_checkpoint: Option<Box<bitcoin_rs_chain::recovery::RestoredState>>,
     undo_store: Arc<dyn bitcoin_rs_chain::UndoStore>,
     durable_head: Arc<dyn bitcoin_rs_storage::DurableHeadStore>,
     block_body_store: Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
