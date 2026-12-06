@@ -927,6 +927,62 @@ mod tests {
             Ok(())
         }
 
+        struct CountingCharge(std::sync::atomic::AtomicU64);
+
+        impl BudgetCharge for CountingCharge {
+            fn reserve_bytes(&self, _owner: BudgetOwner, _bytes: u64) -> Result<(), BudgetError> {
+                Ok(())
+            }
+            fn allocate_bytes(&self, _owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+                self.0.fetch_add(bytes, Ordering::SeqCst);
+                Ok(())
+            }
+            fn release_bytes(&self, _owner: BudgetOwner, bytes: u64) {
+                self.0.fetch_sub(bytes, Ordering::SeqCst);
+            }
+            fn available_bytes(&self, _owner: BudgetOwner) -> u64 {
+                u64::MAX
+            }
+        }
+
+        // BUD-01
+        #[test]
+        fn charged_resolution_charges_each_distinct_coin_once_across_chunks() -> TestResult {
+            let store = Arc::new(CountingStore::default());
+            let mut chain = handles_with_store(
+                Network::Regtest,
+                Arc::new(UtxoSet::new()),
+                Arc::clone(&store),
+            );
+            let dyn_store: Arc<dyn KvStore> = store.clone();
+            chain.coins = Arc::new(CoinStore::open(dyn_store, 0));
+            let (funded, spent) = fund_many(&mut chain, crate::RESOLVE_TXIDS_PER_FETCH + 1)?;
+            let txs = vec![coinbase_tx(), spend_tx(&spent), spend_tx(&spent[..1])];
+            let txids: Vec<Txid> = txs.iter().map(Tx::txid).collect();
+            let image = BlockImage::from_local(local_block(txs));
+            let tx_plan = crate::prepare::plan_block_transactions(&image, &txids);
+            let per_entry = u64::try_from(
+                core::mem::size_of::<Option<TxOut>>() + core::mem::size_of::<OutPoint>(),
+            )?;
+            let mut expected = 0_u64;
+            for outpoint in &spent {
+                let coin = funded
+                    .iter()
+                    .find(|coin| coin.outpoint == *outpoint)
+                    .ok_or(TestError::Missing("every spent outpoint is funded"))?;
+                expected += per_entry + u64::try_from(coin.txout.script_pubkey.len())?;
+            }
+            let counter = Arc::new(CountingCharge(std::sync::atomic::AtomicU64::new(0)));
+            let handle = ChargeHandle::new(counter.clone(), BudgetOwner::StagedImages);
+            let source = ChainstateUtxoSource::new(&chain);
+            let resolved =
+                crate::ResolvedUtxoView::resolve_charged(&source, &image, &tx_plan, Some(handle))?;
+            assert_eq!(counter.0.load(Ordering::SeqCst), expected);
+            drop(resolved);
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+            Ok(())
+        }
+
         #[test]
         fn duplicate_outpoints_preserve_zip_association_and_first_seen_order() -> TestResult {
             let store = Arc::new(CountingStore::default());
