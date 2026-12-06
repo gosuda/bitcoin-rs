@@ -168,6 +168,7 @@ impl WindowWorkspace {
         pending_count: usize,
     ) -> Result<WindowDelta, UtxoError> {
         let end = (self.flushed_transitions + pending_count).min(self.transitions.len());
+        debug_assert!(self.coin_cursor <= end);
         self.staged_coin_bytes(pending_count)?;
         let mut delta = WindowDelta::default();
         for (txid, state) in self.coin_states.drain() {
@@ -250,6 +251,7 @@ impl WindowWorkspace {
         coin_store: &CoinStore,
         outpoints: &[OutPoint],
     ) -> Result<(), WindowReadError> {
+        debug_assert_eq!(self.coin_cursor, self.flushed_transitions);
         let needed_txids = unresolved_txids(self, outpoints);
         if !needed_txids.is_empty() {
             let coin_keys: Vec<CoinKey> = needed_txids
