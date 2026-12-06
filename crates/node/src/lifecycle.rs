@@ -951,7 +951,10 @@ fn final_payout_script(config: &NodeConfig) -> Vec<u8> {
 const GLOBAL_RAYON_THREADS: usize = 8;
 
 pub(crate) fn worker_shares() -> u32 {
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    worker_shares_for(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+
+fn worker_shares_for(available: usize) -> u32 {
     u32::try_from(available.min(GLOBAL_RAYON_THREADS)).unwrap_or(1)
 }
 
@@ -1012,6 +1015,14 @@ mod tests {
         config.p2p.listen.clear();
         config.observability.metrics_bind = None;
         config
+    }
+
+    // BUD-04
+    #[test]
+    fn worker_shares_are_the_lower_of_the_host_parallelism_and_8() {
+        for (available, expected) in [(1, 1), (4, 4), (5, 5), (8, 8), (9, 8), (80, 8)] {
+            assert_eq!(worker_shares_for(available), expected, "available parallelism {available}");
+        }
     }
 
     #[test]
