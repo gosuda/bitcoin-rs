@@ -2,12 +2,20 @@
 
 extern crate alloc;
 
+#[expect(
+    clippy::unnecessary_lazy_evaluations,
+    reason = "an eagerly built UtxoError is dropped out of line on every successful read"
+)]
 mod compress;
 pub mod contract;
 pub mod core_snapshot;
 mod key;
 
 pub(crate) use key::UtxoKey;
+#[expect(
+    clippy::unnecessary_lazy_evaluations,
+    reason = "an eagerly built UtxoError is dropped out of line on every successful read"
+)]
 pub mod record;
 pub mod scan;
 pub mod set;
