@@ -6026,6 +6026,7 @@ mod overhaul_durable_head {
                     body_rows: vec![(1, hash_of(1), position_one)],
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
+                    stats: None,
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 
@@ -6054,6 +6055,7 @@ mod overhaul_durable_head {
                     body_rows: vec![(2, hash_of(2), position_two)],
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
+                    stats: None,
                 });
             drop(family);
 
@@ -6103,6 +6105,7 @@ mod overhaul_durable_head {
                     body_rows: Vec::new(),
                     attestation: None,
                     coin_delta: created,
+                    stats: None,
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 
@@ -6117,9 +6120,12 @@ mod overhaul_durable_head {
             let mut removed = bitcoin_rs_storage::WindowDelta::default();
             removed.push_final(coin_key, None);
             family.store.arm_persist_fault(*fault);
-            let outcome = family
-                .authority
-                .commit_disconnect(&committed, &parent, removed);
+            let outcome = family.authority.commit_disconnect(
+                &committed,
+                &parent,
+                removed,
+                &bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
+            );
             drop(family);
 
             match fault {

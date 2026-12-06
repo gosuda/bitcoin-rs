@@ -22,6 +22,7 @@ pub(super) enum PublishMode<'a> {
 
 pub(super) struct PendingBlockCommit {
     pub outcome: ConnectOutcome,
+    pub undo: bitcoin_rs_storage::utxo::contract::UndoBatch,
     pub undo_record: bitcoin_rs_storage::utxo::contract::UndoRecord,
     pub prev_hash: Hash256,
     pub attestation: Option<bitcoin_rs_storage::ScriptAttestation>,
@@ -101,17 +102,31 @@ impl WindowGroup {
         if let (Some(staged), Some(hook)) = (staged_block, handles.tip_staged.get()) {
             hook(&last.outcome.tip, staged);
         }
-        let sync_started = quanta::Instant::now();
-        sync_appended_blocks(handles)?;
-        let group_sync_us = sync_started.elapsed().as_micros();
-
-        let coin_delta = if let Some(workspace) = workspace {
+        if let Some(workspace) = workspace.as_deref() {
             if !workspace.covers(self.pending.len()) {
                 return Err(ApplyError::WindowWorkspaceIncomplete {
                     staged: self.pending.len(),
                     covered: workspace.unflushed_transitions(),
                 });
             }
+        }
+        let transitions = workspace
+            .as_deref()
+            .map(|workspace| workspace.unflushed(self.pending.len()));
+        let pending = &self.pending;
+        let mut stats = Ok(bitcoin_rs_storage::utxo::stats::StatsDelta::default());
+        let sync_started = quanta::Instant::now();
+        let synced = rayon::in_place_scope(|scope| {
+            if let Some(transitions) = transitions {
+                scope.spawn(|_| stats = group_stats_delta(pending, transitions));
+            }
+            sync_appended_blocks(handles)
+        });
+        let group_sync_us = sync_started.elapsed().as_micros();
+        synced?;
+        let stats = stats?;
+
+        let coin_delta = if let Some(workspace) = workspace {
             workspace
                 .build_flush_delta(self.pending.len())
                 .map_err(ApplyError::UtxoCommit)?
@@ -181,6 +196,7 @@ impl WindowGroup {
                     .filter_map(|pending| pending.attestation)
                     .min(),
                 coin_delta,
+                stats: Some(stats),
             })
             .map_err(|error| match error {
                 bitcoin_rs_storage::CommitError::Storage(source) => {
@@ -235,6 +251,34 @@ impl WindowGroup {
         self.pending.clear();
         self.staged_bytes = 0;
     }
+}
+
+fn group_stats_delta(
+    pending: &[PendingBlockCommit],
+    transitions: &[super::workspace::BlockTransition],
+) -> core::result::Result<bitcoin_rs_storage::utxo::stats::StatsDelta, ApplyError> {
+    if transitions.len() != pending.len()
+        || transitions
+            .iter()
+            .zip(pending)
+            .any(|(transition, pending)| transition.hash != pending.outcome.hash)
+    {
+        return Err(ApplyError::WindowWorkspaceIncomplete {
+            staged: pending.len(),
+            covered: transitions.len(),
+        });
+    }
+    Ok(transitions
+        .par_iter()
+        .zip(pending)
+        .map(|(transition, pending)| transition.stats_delta(pending.undo.restores()))
+        .reduce(
+            bitcoin_rs_storage::utxo::stats::StatsDelta::default,
+            |mut folded, block| {
+                folded.combine(&block);
+                folded
+            },
+        ))
 }
 
 pub(crate) struct WindowPrevouts {
@@ -809,7 +853,14 @@ fn prepare_window<'a>(
                 }
             }
         }
-        if let Err(source) = workspace.resolve_external_batch(handles.coins.as_ref(), &external) {
+        let resolved_records =
+            if bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash) {
+                workspace.resolve_overwritten_records(handles.coins.as_ref(), view.txids())
+            } else {
+                Ok(())
+            }
+            .and_then(|()| workspace.resolve_external_batch(handles.coins.as_ref(), &external));
+        if let Err(source) = resolved_records {
             return Err(match source {
                 super::workspace::WindowReadError::Storage(source) => {
                     ApplyError::CoinStoreRead(source)
@@ -1448,6 +1499,7 @@ mod workspace_guard_tests {
                 body_rows: Vec::new(),
                 attestation: None,
                 coin_delta: WindowDelta::default(),
+                stats: None,
             })
             .expect("genesis head");
     }
@@ -1561,6 +1613,7 @@ mod workspace_guard_tests {
                 raw_txs: None,
                 committed_facts: None,
             },
+            undo: bitcoin_rs_storage::utxo::contract::UndoBatch::from_parts(Vec::new(), Vec::new()),
             undo_record: UndoRecord::new(Vec::new()),
             prev_hash: Hash256::from(genesis.block_hash()),
             attestation: None,
@@ -2089,6 +2142,87 @@ mod bip30_presence_tests {
             0,
             "a coin created in the window has no prior engine record to read"
         );
+        Ok(())
+    }
+
+    struct KillBeforeBatch;
+
+    impl bitcoin_rs_storage::commit::CommitFault for KillBeforeBatch {
+        fn before_commit(
+            &self,
+            _prefix: &bitcoin_rs_storage::AcceptedPrefix,
+        ) -> Result<(), bitcoin_rs_storage::CommitError> {
+            Err(bitcoin_rs_storage::CommitError::Storage(
+                StorageError::Backend("process killed before the batch".to_owned()),
+            ))
+        }
+    }
+
+    // RCV-19, SYNC-05
+    #[test]
+    fn reopened_coin_stats_equal_a_full_scan_at_the_durable_head() -> TestResult {
+        for killed_before_batch in [true, false] {
+            let network = Network::Regtest;
+            let store = Arc::new(MemoryKvStore::new());
+            let chain = handles_with_store(network, Arc::new(UtxoSet::new()), Arc::clone(&store));
+            chain.coins.track_coin_stats((*chain.coin_stats).clone());
+            seed_genesis(&chain)?;
+            chain.coin_stats.finish_block(0, 1);
+            let mut parent = network.genesis_block().block_hash();
+            let mut funded = Vec::new();
+            for height in 1..=101 {
+                let block = mined_regtest_child_at(parent, height)?;
+                chain.apply_block(&BlockImage::from_local(block.clone()))?;
+                funded.push(block.txs[0].clone());
+                parent = block.block_hash();
+            }
+            let first = spend(&funded[0], vec![0x51]);
+            let second = spend(&first, Vec::new());
+            let b102 = mined_block_with_prev_hash(parent, 102, vec![coinbase(102), first])?;
+            let b103 =
+                mined_block_with_prev_hash(b102.block_hash(), 103, vec![coinbase(103), second])?;
+            apply_headers(&chain, &[&b102, &b103])?;
+            if killed_before_batch {
+                chain.commit_authority.set_fault(Arc::new(KillBeforeBatch));
+            }
+            let images = [BlockImage::from_local(b102), BlockImage::from_local(b103)];
+            let applied = chain.apply_window(&[&images[0], &images[1]]);
+            assert_eq!(applied.is_err(), killed_before_batch);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, if killed_before_batch { 101 } else { 103 });
+
+            let reopened =
+                handles_with_store(network, Arc::new(UtxoSet::new()), Arc::clone(&store));
+            reopened
+                .coins
+                .track_coin_stats((*reopened.coin_stats).clone());
+            reopened.applied_tip.store(chain.applied_tip.load_full());
+            crate::recovery::settle_restored_coin_stats(&reopened, None)
+                .map_err(|_| TestError::Missing("coin statistics seed"))?;
+            assert!(
+                reopened.coins.committed_stats(&head)?.is_some(),
+                "the coin statistics row names the durable head"
+            );
+            let seeded = reopened.coin_stats.snapshot();
+            let scanned = reopened
+                .utxo_reader()
+                .with_stable_view(|view| scan_coin_stats(view, head.height, true))??;
+            assert_eq!(
+                seeded.muhash.finalize_hash(),
+                scanned.muhash.finalize_hash()
+            );
+            assert_eq!(
+                (seeded.total_amount, seeded.utxo_count, seeded.bogo_size),
+                (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
+            );
+            assert_eq!(
+                (seeded.height, seeded.tx_count),
+                (head.height, head.chain_tx_count)
+            );
+        }
         Ok(())
     }
 }
