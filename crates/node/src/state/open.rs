@@ -263,7 +263,7 @@ impl NodeState {
                     .is_some_and(|height| height > 0),
             )?;
             match storage.admitted_checkpoint.take() {
-                Some(checkpoint) => checkpoint,
+                Some(checkpoint) => *checkpoint,
                 None => bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
                     &config.data_dir,
                     config.network,

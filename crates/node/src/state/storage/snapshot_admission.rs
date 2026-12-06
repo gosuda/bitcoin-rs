@@ -16,7 +16,7 @@ const ACTIVATION_KEY: &[u8] = b"node:snapshot-activation";
 pub(super) struct PendingRetirement {
     raw: Vec<u8>,
     pub(super) head: DurableHead,
-    restored: RestoredState,
+    restored: Box<RestoredState>,
 }
 
 pub(super) fn admit(
@@ -47,7 +47,7 @@ pub(super) fn admit(
 }
 
 impl PendingRetirement {
-    pub(super) fn retire(self, store: &dyn KvStore) -> Result<RestoredState, StorageError> {
+    pub(super) fn retire(self, store: &dyn KvStore) -> Result<Box<RestoredState>, StorageError> {
         let Self {
             raw,
             head,
@@ -81,7 +81,7 @@ fn validate_finalized(
     legacy: LegacyDurableHead,
     head_store: &dyn DurableHeadStore,
     config: &NodeConfig,
-) -> Result<RestoredState, StorageError> {
+) -> Result<Box<RestoredState>, StorageError> {
     let AssumeUtxoDiskStatus::Finalized {
         base_height,
         base_hash,
@@ -143,7 +143,7 @@ fn validate_finalized(
             ));
         }
     }
-    Ok(restored)
+    Ok(Box::new(restored))
 }
 
 fn unsettled() -> StorageError {

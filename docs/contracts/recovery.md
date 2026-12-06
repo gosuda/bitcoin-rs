@@ -208,7 +208,7 @@ The crash and error points produce exactly these results:
 | Reorg stage 2: reconnect | Apply the new branch using ordinary connect; each connect advances `CommitId`. |
 | Index watermark commit failure | The failure does not block ordinary chain progress; the affected capability reconciles from canonical data. |
 | Incompatible `CURRENT_SCHEMA` | `incompatible_schema` error at open with migration guidance; existing datadirs stay untouched. |
-| Epoch 6 legacy AssumeUTXO status | Refused states leave the head untouched. After canonical recovery and attestation checks, finalized metadata retires through one guarded v4 head write (RCV-09). |
+| Epoch 6 legacy AssumeUTXO status | Refused states leave the head untouched. After canonical recovery and attestation checks, finalized metadata retires through one guarded v4 head write (RCV-09). A crash during this write leaves either the intact finalized legacy head or the retired canonical head. With the same verified checkpoint and attestation, restart can retry retirement or open the canonical head, respectively. |
 
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
