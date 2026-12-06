@@ -1,3 +1,4 @@
+#[path = "../../testdata/consensus/taproot_spend_cases.rs"]
 pub mod taproot;
 
 use std::time::Duration;

@@ -46,6 +46,7 @@ pub(crate) fn approved_layer(crate_name: &str) -> u8 {
         | "bitcoin-rs-storage-footprint"
         | "bitcoin-rs-snapshot"
         | "bitcoin-rs-p2pk-scan"
+        | "bitcoin-rs-exposure-census"
         | CONVERTER_CRATE
         | "contract-index" => 4,
         other => panic!("unclassified workspace crate `{other}`: add it to the layer table"),
@@ -60,7 +61,7 @@ struct FeatureDependency {
 }
 
 pub(crate) struct WorkspaceGraph {
-    normal_deps: BTreeMap<String, Vec<String>>,
+    layer_deps: BTreeMap<String, Vec<String>>,
     engine_deps: BTreeMap<String, Vec<String>>,
     zmq_deps: BTreeMap<String, Vec<String>>,
     features: BTreeMap<String, BTreeMap<String, Vec<String>>>,
@@ -110,7 +111,7 @@ impl WorkspaceGraph {
     }
 
     pub(crate) fn from_json(metadata: &sonic_rs::Value) -> Self {
-        let mut normal_deps = BTreeMap::new();
+        let mut layer_deps = BTreeMap::new();
         let mut engine_deps = BTreeMap::new();
         let mut zmq_deps = BTreeMap::new();
         let mut features = BTreeMap::new();
@@ -138,10 +139,11 @@ impl WorkspaceGraph {
                 if !dep_name.starts_with("bitcoin-rs") {
                     continue;
                 }
-                if matches!(
+                let production = matches!(
                     dependency["kind"].as_str().unwrap_or("normal"),
                     "normal" | "build"
-                ) {
+                );
+                if production {
                     feature_deps.push(FeatureDependency {
                         alias: dependency["rename"]
                             .as_str()
@@ -158,10 +160,18 @@ impl WorkspaceGraph {
                             .as_bool()
                             .expect("dependency default-features flag"),
                     });
+                }
+                if production
+                    || matches!(
+                        (name.as_str(), dep_name.as_str()),
+                        ("bitcoin-rs-consensus", "bitcoin-rs-e2e")
+                            | ("bitcoin-rs-e2e", SERVING_CRATE)
+                    )
+                {
                     edges.push(dep_name);
                 }
             }
-            normal_deps.insert(name.clone(), edges);
+            layer_deps.insert(name.clone(), edges);
             engine_deps.insert(name.clone(), engines);
             zmq_deps.insert(name.clone(), zmq);
             production_deps.insert(name.clone(), feature_deps);
@@ -180,7 +190,7 @@ impl WorkspaceGraph {
         }
 
         Self {
-            normal_deps,
+            layer_deps,
             engine_deps,
             zmq_deps,
             features,
@@ -193,7 +203,7 @@ impl WorkspaceGraph {
         let mut violations = Vec::new();
 
         let mut checked_edges = 0_usize;
-        for (name, edges) in &self.normal_deps {
+        for (name, edges) in &self.layer_deps {
             let layer = approved_layer(name);
             for dep in edges {
                 let dep_layer = approved_layer(dep);
@@ -202,14 +212,25 @@ impl WorkspaceGraph {
                         "dependency direction violation: `{name}` (layer {layer}) depends on \
                          `{dep}` (layer {dep_layer}); edges must point down the layer model"
                     ));
+                } else if matches!(
+                    (name.as_str(), dep.as_str()),
+                    ("bitcoin-rs-e2e", SERVING_CRATE) | ("bitcoin-rs-p2p", STORAGE_CRATE)
+                ) {
+                    violations.push(format!(
+                        "dependency direction violation: `{name}` must not depend on `{dep}`"
+                    ));
                 }
                 checked_edges += 1;
             }
         }
 
-        if let Some(mempool_edges) = self.normal_deps.get(MEMPOOL_CRATE) {
+        if let Some(mempool_edges) = self.layer_deps.get(MEMPOOL_CRATE) {
             for dep in mempool_edges {
-                if MEMPOOL_CONSUMER_CRATES.contains(&dep.as_str()) {
+                if dep == STORAGE_CRATE {
+                    violations.push(format!(
+                        "dependency direction violation: `{MEMPOOL_CRATE}` must not depend on `{STORAGE_CRATE}`"
+                    ));
+                } else if MEMPOOL_CONSUMER_CRATES.contains(&dep.as_str()) {
                     violations.push(format!(
                         "dependency direction violation: `{MEMPOOL_CRATE}` must not depend on \
                          its transaction consumer `{dep}`; consumers depend on the mempool"
@@ -218,13 +239,13 @@ impl WorkspaceGraph {
             }
         }
 
-        let execution_present = self.normal_deps.contains_key("bitcoin-rs-chain")
+        let execution_present = self.layer_deps.contains_key("bitcoin-rs-chain")
             || self
-                .normal_deps
+                .layer_deps
                 .values()
                 .any(|edges| edges.iter().any(|d| d == "bitcoin-rs-chain"));
         if execution_present {
-            for (name, edges) in &self.normal_deps {
+            for (name, edges) in &self.layer_deps {
                 let layer = approved_layer(name);
                 for dep in edges {
                     let dep_layer = approved_layer(dep);
@@ -268,7 +289,7 @@ impl WorkspaceGraph {
             }
         }
 
-        if let Some(serving_edges) = self.normal_deps.get(SERVING_CRATE) {
+        if let Some(serving_edges) = self.layer_deps.get(SERVING_CRATE) {
             for dep in serving_edges {
                 if ENGINE_CRATES.contains(&dep.as_str()) {
                     violations.push(format!(
@@ -474,7 +495,7 @@ impl WorkspaceGraph {
         ) {
             color.insert(node, 1);
             stack.push(node.to_owned());
-            for next in graph.normal_deps.get(node).into_iter().flatten() {
+            for next in graph.layer_deps.get(node).into_iter().flatten() {
                 match color.get(next.as_str()).copied().unwrap_or(0) {
                     0 => visit(graph, color, stack, violations, next),
                     1 => {
@@ -497,7 +518,7 @@ impl WorkspaceGraph {
             color.insert(node, 2);
         }
 
-        for node in self.normal_deps.keys() {
+        for node in self.layer_deps.keys() {
             if color.get(node.as_str()).copied().unwrap_or(0) == 0 {
                 visit(self, &mut color, &mut stack, violations, node);
             }

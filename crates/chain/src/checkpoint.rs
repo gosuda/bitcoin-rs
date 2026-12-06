@@ -75,7 +75,6 @@ pub(crate) enum CheckpointLoad {
 }
 
 pub(crate) struct RestoredChainstate {
-    pub(crate) generation: u64,
     pub(crate) tree: BlockTree,
     pub(crate) utxo: UtxoSet,
     pub(crate) coin_stats: CoinStats,
@@ -509,7 +508,6 @@ fn load_payloads(
         chain_tx_count: applied_node.chain_tx_count,
     };
     Ok(RestoredChainstate {
-        generation: manifest.generation,
         tree: headers.tree,
         utxo,
         coin_stats,
@@ -823,28 +821,6 @@ pub(crate) fn write_checkpoint_with_store(
         },
     )
 }
-pub(crate) fn write_historical_checkpoint_with_store(
-    data_dir: &Dir,
-    config: headers::HeaderCheckpointConfig,
-    block_tree: &RwLock<BlockTree>,
-    coin_stats: &CoinStatsListener,
-    applied_tip: Option<&TipSnapshot>,
-    target: CheckpointStoreTarget<'_>,
-) -> Result<CheckpointWrite, CheckpointError> {
-    write_checkpoint_from_dir_at_inner(
-        data_dir,
-        config,
-        block_tree,
-        coin_stats,
-        applied_tip,
-        CheckpointWriteOptions {
-            root_name: bitcoin_rs_storage::checkpoint::HISTORICAL_CHECKPOINT_ROOT,
-            retention: bitcoin_rs_storage::checkpoint::CheckpointRetention::UntilReferenced,
-            target,
-        },
-    )
-}
-
 macro_rules! write_stage_artifact {
     ($stage:expr, $name:expr, $write_fp:ident, $sync_fp:ident, $write:expr) => {{
         #[cfg(any(test, feature = "test-seam"))]
@@ -2388,7 +2364,7 @@ mod tests {
             };
             assert!(restored.engine.is_some());
             let Ok(runtime) =
-                crate::recovery::prepare_initial_state_with_engine(dir.path(), NETWORK, None, None)
+                crate::recovery::prepare_initial_state_with_engine(dir.path(), NETWORK)
             else {
                 return Err(TestError::UnexpectedSuccess(
                     "valid runtime checkpoint did not load",
@@ -2433,8 +2409,7 @@ mod tests {
             let manifest_before = fs::read(generation.join(MANIFEST_FILE))?;
             fs::remove_dir_all(&image)?;
 
-            let result =
-                crate::recovery::prepare_initial_state_with_engine(dir.path(), NETWORK, None, None);
+            let result = crate::recovery::prepare_initial_state_with_engine(dir.path(), NETWORK);
             assert!(matches!(
                 result,
                 Err(crate::recovery::RecoveryError::CheckpointEngineImageMissing)

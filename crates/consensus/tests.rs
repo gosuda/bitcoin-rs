@@ -6750,6 +6750,475 @@ mod script_ecdsa_encoding_order {
         );
     }
 }
+mod script_p2mr_spend_rules {
+    #![expect(clippy::expect_used, reason = "test assertions")]
+
+    use std::path::PathBuf;
+
+    use bitcoin::hex::FromHex as _;
+    use bitcoin_rs_consensus::primitives::{
+        Amount, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness, deserialize,
+    };
+    use bitcoin_rs_consensus::script::{
+        PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags,
+    };
+    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+
+    const P2MR_ACTIVE: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+    const TAPSCRIPT_LEAF: u8 = 0xc0;
+
+    fn load(name: &str) -> Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/consensus/vectors")
+            .join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        sonic_rs::from_str(&text)
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()))
+    }
+
+    fn bytes(value: &Value) -> Vec<u8> {
+        Vec::from_hex(value.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    fn script_error(code: ScriptErrCode) -> ScriptError {
+        ScriptError::Invalid { code }
+    }
+
+    #[derive(Clone)]
+    struct Spend {
+        tx: Tx,
+        prevouts: Vec<(OutPoint, TxOut)>,
+        input: usize,
+    }
+
+    impl Spend {
+        fn from_vector(tx_hex: &Value, utxos: &[&Value], input: usize) -> Self {
+            let tx: Tx = deserialize(&bytes(tx_hex)).expect("vector transaction decodes");
+            assert_eq!(tx.inputs.len(), utxos.len(), "one spent output per input");
+            let prevouts = tx
+                .inputs
+                .iter()
+                .zip(utxos)
+                .map(|(txin, utxo)| {
+                    let output = TxOut {
+                        value: Amount::from_sat(utxo["amountSats"].as_u64().expect("amountSats")),
+                        script_pubkey: Script::from_bytes(bytes(&utxo["scriptPubKey"])),
+                    };
+                    (txin.previous_output, output)
+                })
+                .collect();
+            Self {
+                tx,
+                prevouts,
+                input,
+            }
+        }
+
+        fn single(script_pubkey: Vec<u8>, witness: Vec<Vec<u8>>) -> Self {
+            let previous_output = OutPoint::new(Txid::default(), 0);
+            let tx = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output,
+                    script_sig: Script::new(),
+                    sequence: Sequence::from_consensus(0xffff_fffd),
+                    witness: Witness::from_stack(witness),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(90_000),
+                    script_pubkey: Script::new(),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let spent = TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(script_pubkey),
+            };
+            Self {
+                tx,
+                prevouts: vec![(previous_output, spent)],
+                input: 0,
+            }
+        }
+
+        fn verify(&self, flags: VerifyFlags) -> Result<bool, ScriptError> {
+            PreparedTransaction::new(&self.tx, &self.prevouts)
+                .expect("ordered complete prevouts")
+                .verify_input(self.input, flags, None)
+        }
+
+        fn witness(&self) -> Vec<Vec<u8>> {
+            self.tx.inputs[self.input]
+                .witness
+                .iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        }
+
+        fn with_witness(&self, stack: Vec<Vec<u8>>) -> Self {
+            let mut spend = self.clone();
+            spend.tx.inputs[spend.input].witness = Witness::from_stack(stack);
+            spend
+        }
+
+        fn script_pubkey(&self) -> Vec<u8> {
+            self.prevouts[self.input]
+                .1
+                .script_pubkey
+                .as_slice()
+                .to_vec()
+        }
+
+        fn with_script_pubkey(&self, script_pubkey: Vec<u8>) -> Self {
+            let mut spend = self.clone();
+            spend.prevouts[spend.input].1.script_pubkey = Script::from_bytes(script_pubkey);
+            spend
+        }
+
+        fn with_program_bit_flipped(&self) -> Self {
+            let mut script = self.script_pubkey();
+            script[2] ^= 0x01;
+            self.with_script_pubkey(script)
+        }
+
+        fn wrapped_in_p2sh(&self) -> Self {
+            let mut spend = self.clone();
+            let output = &mut spend.prevouts[spend.input].1;
+            let redeem = bitcoin::ScriptBuf::from_bytes(output.script_pubkey.as_slice().to_vec());
+            let push = u8::try_from(redeem.len()).expect("witness program is a direct push");
+            spend.tx.inputs[spend.input].script_sig =
+                Script::from_bytes([&[push][..], redeem.as_bytes()].concat());
+            output.script_pubkey = Script::from_bytes(redeem.to_p2sh().to_bytes());
+            spend
+        }
+    }
+
+    struct ValidInput {
+        name: String,
+        spend: Spend,
+        signed: bool,
+        annex: bool,
+    }
+
+    fn valid_inputs(vectors: &Value) -> Vec<ValidInput> {
+        let mut inputs = Vec::new();
+        for group in vectors["scriptPathSpending"]
+            .as_array()
+            .expect("scriptPathSpending")
+            .iter()
+        {
+            let utxos: Vec<&Value> = group["given"]["utxosSpent"]
+                .as_array()
+                .expect("utxosSpent")
+                .iter()
+                .collect();
+            for case in group["inputSpending"]
+                .as_array()
+                .expect("inputSpending")
+                .iter()
+            {
+                let given = &case["given"];
+                let index = usize::try_from(given["txinIndex"].as_u64().expect("txinIndex"))
+                    .expect("txinIndex fits usize");
+                let spend = Spend::from_vector(&group["auxiliary"]["fullySignedTx"], &utxos, index);
+                let name = format!(
+                    "input {index}: {}",
+                    case["comment"].as_str().expect("comment")
+                );
+                let published: Vec<Vec<u8>> = case["expected"]["witness"]
+                    .as_array()
+                    .expect("witness")
+                    .iter()
+                    .map(bytes)
+                    .collect();
+                assert_eq!(spend.witness(), published, "{name}");
+                inputs.push(ValidInput {
+                    name,
+                    spend,
+                    signed: !given["privkey"].is_null(),
+                    annex: !given["annex"].is_null(),
+                });
+            }
+        }
+        assert!(
+            !inputs.is_empty(),
+            "BIP360 spending vectors must not be vacuous"
+        );
+        inputs
+    }
+
+    fn expected_rejection(error: &str) -> ScriptError {
+        match error {
+            "invalid signature" => script_error(ScriptErrCode::SchnorrSig),
+            "invalid hash type" => script_error(ScriptErrCode::SchnorrSigHashtype),
+            "witness program mismatch" => script_error(ScriptErrCode::WitnessProgramMismatch),
+            "empty witness" => script_error(ScriptErrCode::WitnessProgramWitnessEmpty),
+            "fewer than two witness elements"
+            | "annex with fewer than two remaining witness elements" => {
+                ScriptError::P2mrWitnessTooShort
+            }
+            "invalid control block size" => ScriptError::P2mrWrongControlSize,
+            "invalid control byte" => ScriptError::P2mrControlByteLowBit,
+            other => panic!("unmapped BIP360 rejection class {other}"),
+        }
+    }
+
+    #[test]
+    fn spending_vectors_verify_exactly_where_bip360_allows() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let result = input.spend.verify(P2MR_ACTIVE);
+            if result != Ok(true) {
+                mismatches.push(format!("valid {}: {result:?}", input.name));
+            }
+        }
+        let invalid = vectors["invalidSpending"]
+            .as_array()
+            .expect("invalidSpending");
+        assert!(
+            !invalid.is_empty(),
+            "BIP360 invalid vectors must not be vacuous"
+        );
+        for case in invalid.iter() {
+            let id = case["id"].as_str().expect("id");
+            let spend =
+                Spend::from_vector(&case["given"]["rawTx"], &[&case["given"]["utxoSpent"]], 0);
+            let rejection = expected_rejection(case["expected"]["error"].as_str().expect("error"));
+            for (label, result, want) in [
+                (
+                    "without P2MR",
+                    spend.verify(VerifyFlags::MANDATORY),
+                    Ok(true),
+                ),
+                ("with P2MR", spend.verify(P2MR_ACTIVE), Err(rejection)),
+                (
+                    "P2SH-wrapped with P2MR",
+                    spend.wrapped_in_p2sh().verify(P2MR_ACTIVE),
+                    Ok(true),
+                ),
+            ] {
+                if result != want {
+                    mismatches.push(format!("{id} {label}: {result:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 spending mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn spec_mutations_of_valid_spends_are_rejected_with_p2mr() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let mismatch = || script_error(ScriptErrCode::WitnessProgramMismatch);
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let stack = input.spend.witness();
+            let control_at = stack.len() - 1 - usize::from(input.annex);
+            let control = &stack[control_at];
+            let depth = (control.len() - 1) / 32;
+            let mutated = |edit: &dyn Fn(&mut Vec<Vec<u8>>)| {
+                let mut stack = stack.clone();
+                edit(&mut stack);
+                input.spend.with_witness(stack).verify(P2MR_ACTIVE)
+            };
+            let mut cases = vec![
+                (
+                    "witness program bit flipped".to_owned(),
+                    input.spend.with_program_bit_flipped().verify(P2MR_ACTIVE),
+                    Err(mismatch()),
+                ),
+                (
+                    "control byte low bit cleared".to_owned(),
+                    mutated(&|stack| stack[control_at][0] &= 0xfe),
+                    Err(ScriptError::P2mrControlByteLowBit),
+                ),
+                (
+                    "control block one byte short".to_owned(),
+                    mutated(&|stack| {
+                        stack[control_at].pop();
+                    }),
+                    Err(ScriptError::P2mrWrongControlSize),
+                ),
+                (
+                    "control block one byte long".to_owned(),
+                    mutated(&|stack| stack[control_at].push(0)),
+                    Err(ScriptError::P2mrWrongControlSize),
+                ),
+            ];
+            for node in 0..depth {
+                cases.push((
+                    format!("path node {node} bit flipped"),
+                    mutated(&|stack| stack[control_at][1 + 32 * node] ^= 0x01),
+                    Err(mismatch()),
+                ));
+            }
+            if depth == 0 {
+                cases.push((
+                    "depth-zero spend with an unchecked signature element".to_owned(),
+                    mutated(&|stack| stack.insert(0, vec![0x01; 64])),
+                    Ok(true),
+                ));
+            } else if input.signed {
+                cases.push((
+                    "signature bit flipped".to_owned(),
+                    mutated(&|stack| stack[0][0] ^= 0x01),
+                    Err(script_error(ScriptErrCode::SchnorrSig)),
+                ));
+            }
+            if input.annex {
+                cases.push((
+                    "annex bit flipped".to_owned(),
+                    mutated(&|stack| {
+                        if let Some(annex) = stack.last_mut() {
+                            annex[1] ^= 0x01;
+                        }
+                    }),
+                    Err(script_error(ScriptErrCode::SchnorrSig)),
+                ));
+            }
+            if depth > 0 && control[0] & 0xfe != TAPSCRIPT_LEAF {
+                cases.push((
+                    "unknown leaf version under the upgradable leaf policy".to_owned(),
+                    input.spend.verify(
+                        P2MR_ACTIVE.union(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+                    ),
+                    Err(script_error(
+                        ScriptErrCode::DiscourageUpgradableTaprootVersion,
+                    )),
+                ));
+            }
+            for (label, result, want) in cases {
+                if result != want {
+                    mismatches.push(format!("{} {label}: {result:?}, want {want:?}", input.name));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 mutation mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    fn leaf_scripts(node: &Value, scripts: &mut Vec<Vec<u8>>) {
+        if let Some(children) = node.as_array() {
+            for child in children.iter() {
+                leaf_scripts(child, scripts);
+            }
+        } else {
+            scripts.push(bytes(&node["script"]));
+        }
+    }
+
+    #[test]
+    fn flag_changes_only_native_version_2_outputs_with_32_byte_programs() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let taproot_active = VerifyFlags::MANDATORY.union(VerifyFlags::TAPROOT);
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let script = input.spend.script_pubkey();
+            let program = &script[2..];
+            for (label, other) in [
+                (
+                    "version 1 with the same program",
+                    [&[0x51, 0x20][..], program].concat(),
+                ),
+                (
+                    "version 2 with a 20-byte program",
+                    [&[0x52, 0x14][..], &program[..20]].concat(),
+                ),
+                (
+                    "version 3 with the same program",
+                    [&[0x53, 0x20][..], program].concat(),
+                ),
+            ] {
+                let spend = input.spend.with_script_pubkey(other);
+                let without = spend.verify(taproot_active);
+                let with = spend.verify(taproot_active.union(VerifyFlags::P2MR));
+                if with != without {
+                    mismatches.push(format!(
+                        "{} {label}: {with:?} with P2MR, {without:?} without",
+                        input.name
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "the P2MR flag changed another output type:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn construction_vectors_commit_each_leaf_to_the_published_program() {
+        let mut mismatches = Vec::new();
+        let mut trees = 0_usize;
+        for name in [
+            "bip360-p2mr-construction.json",
+            "bip360-p2mr-pqc-construction.json",
+        ] {
+            for vector in load(name)["test_vectors"]
+                .as_array()
+                .expect("test_vectors")
+                .iter()
+            {
+                let expected = &vector["expected"];
+                if expected.get("error").is_some() {
+                    continue;
+                }
+                let id = vector["id"].as_str().expect("id");
+                let mut scripts = Vec::new();
+                leaf_scripts(&vector["given"]["scriptTree"], &mut scripts);
+                let program = bytes(&expected["scriptPubKey"]);
+                let controls: Vec<Vec<u8>> = expected["scriptPathControlBlocks"]
+                    .as_array()
+                    .expect("scriptPathControlBlocks")
+                    .iter()
+                    .map(bytes)
+                    .collect();
+                assert_eq!(
+                    controls.len(),
+                    scripts.len(),
+                    "{name} {id}: control block count"
+                );
+                for (leaf, (script, control)) in scripts.into_iter().zip(controls).enumerate() {
+                    let spend = Spend::single(program.clone(), vec![script, control]);
+                    let committed = spend.verify(P2MR_ACTIVE);
+                    if matches!(
+                        committed,
+                        Err(ScriptError::P2mrWitnessTooShort
+                            | ScriptError::P2mrWrongControlSize
+                            | ScriptError::P2mrControlByteLowBit
+                            | ScriptError::Invalid {
+                                code: ScriptErrCode::WitnessProgramMismatch
+                            })
+                    ) {
+                        mismatches.push(format!("{name} {id} leaf {leaf}: {committed:?}"));
+                    }
+                    let flipped = spend.with_program_bit_flipped().verify(P2MR_ACTIVE);
+                    if flipped != Err(script_error(ScriptErrCode::WitnessProgramMismatch)) {
+                        mismatches.push(format!(
+                            "{name} {id} leaf {leaf} under a flipped program: {flipped:?}"
+                        ));
+                    }
+                }
+                trees += 1;
+            }
+        }
+        assert!(trees > 0, "BIP360 construction vectors must not be vacuous");
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 construction mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+}
 mod script_proptest {
     use bitcoin::hashes::Hash as _;
     use bitcoin::script::Builder;
@@ -7790,10 +8259,17 @@ mod script_stack_limits {
         Ok(())
     }
 }
+#[path = "../../testdata/consensus/taproot_spend_cases.rs"]
+#[expect(
+    unreachable_pub,
+    reason = "the shared fixture also serves the public E2E test helper"
+)]
+mod taproot_spend_fixture;
+
 mod script_taproot_spend_rules {
     #![expect(clippy::expect_used)]
 
-    use bitcoin_rs_e2e::helpers::taproot as fixture;
+    use super::taproot_spend_fixture as fixture;
 
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::primitives::{Script, Tx, TxOut, Witness};

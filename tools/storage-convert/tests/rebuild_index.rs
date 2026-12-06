@@ -15,7 +15,6 @@ use bitcoin_rs_index::segment::{
     append_tail_block, meta_gen_key, seal_tail_generation,
 };
 use bitcoin_rs_index::{IndexCapability, IndexWatermark, IndexWriter};
-use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
@@ -681,7 +680,6 @@ fn write_chainstate(
             .map(|block| u64::try_from(block.facts.txs.len()).expect("fits"))
             .sum();
         let head = DurableHead {
-            assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: tip.height,
             tip: Hash256::from_le_bytes(&tip.hash),

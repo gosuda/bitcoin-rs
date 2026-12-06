@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.8** (2026-11-16)
+**Contract version: 1.9** (2026-12-06)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -27,13 +27,14 @@ Owners:
 - A wake MUST increment the runtime revision.
 - Wake notifications are coalesced.
 - At most one wake notification can wait in the queue.
-- A quiet wait MUST observe the latest revision, not the notification count.
+- A quiet wait ends after one quiet period. A wake during the wait MUST NOT extend it.
 - A shutdown request takes precedence over a quiet wait or an expired batch deadline.
 - A shutdown request MUST return the stopped result without waiting for a wake.
 - An expired batch deadline MUST return the deadline result without waiting for a wake.
-- A queued wake MUST interrupt an unexpired wait and return the woken result without changing the deadline.
+- A queued wake MUST interrupt an unexpired batch wait and return the woken result without changing the batch deadline.
 - These rules are behavioral requirements, not timing guarantees.
 - Test durations are only scheduling mechanics.
+- Proof: `crates/index/src/runtime.rs` (`quiet_wait_ends_after_one_period_while_wakes_continue`).
 
 ### `IDX-01`: Capability configuration and internal enablement
 
@@ -291,6 +292,7 @@ Owners:
 - Enabled capabilities whose next height is equal form one forward group.
 - Groups MUST never mix capabilities with different next heights.
 - The lowest group runs first.
+- A height that waits for historical facts (`SNP-08`) has an absent body.
 - A body can be absent from the next window (up to 256 bodies) of the group with no rows retained by that leg.
 - In that case, the same pass tries the next higher start height, at most once per distinct start.
 - The skipped leg wrote nothing, so the pass keeps the fence and captured watermarks.
@@ -306,7 +308,7 @@ Owners:
   - a pruned-history answer
   - an undo-anchor failure
 - When every group that still needs rows waits on an absent body, the pass reports `Stalled`.
-- The worker retries after one quiet period without needing a wake.
+- The worker retries after one quiet period (`IDX-08`) without needing a wake.
 - It MUST never report caught-up or publish the cursor, and does not loop on progress.
 - A group that reaches the tip while a lower group is owed rows keeps its rows and watermark.
 - Each capability query gates on its own watermark (`IDX-03`).
@@ -333,6 +335,7 @@ Owners:
 - Proof (all in `crates/index/src/runtime.rs`):
   - forward-group scheduling:
     - `absent_prefix_body_holds_back_only_its_own_group`
+    - `awaited_historical_facts_hold_back_only_their_own_group`
     - `shutdown_after_an_absent_body_does_not_run_a_higher_group`
     - `deferred_history_grant_does_not_run_a_higher_group`
     - `retained_prefix_commits_before_any_group_switch_and_never_outlives_a_fence_change`
