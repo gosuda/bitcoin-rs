@@ -296,6 +296,7 @@ pub(crate) fn append_legacy_block_record(
     })
 }
 
+#[cfg(any(feature = "mdbx", feature = "surrealkv"))]
 pub(crate) fn with_current_block_file(
     dir: &Path,
     mut files: Vec<(String, Vec<u8>)>,
