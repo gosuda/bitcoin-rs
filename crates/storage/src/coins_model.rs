@@ -158,11 +158,17 @@ impl CoinView {
             }) = self.entries[key]
             {
                 batch[key] = Some(record.map_or(Row::Delete, Row::Put));
-                self.engine[key] = record;
                 self.entries[key] = record.map(|record| Entry {
                     record: Some(record),
                     state: State::Clean,
                 });
+            }
+        }
+        for key in 0..KEYS {
+            match batch[key] {
+                Some(Row::Put(record)) => self.engine[key] = Some(record),
+                Some(Row::Delete) => self.engine[key] = None,
+                None => {}
             }
         }
         batch
@@ -345,7 +351,7 @@ mod tests {
                     }
                     Op::Spend { key, output } => {
                         undo.push((key, coins[key]));
-                        coins[key] = coins[key].and_then(|record| record.spend(output));
+                        coins[key] = coins[key].and_then(|record| spend_output(record, output));
                     }
                 }
             }
@@ -392,6 +398,14 @@ mod tests {
         usize::from(selector) % KEYS
     }
 
+    fn spend_output(record: Record, output: u8) -> Option<Record> {
+        let unspent = record.unspent - (1 << output);
+        (unspent != 0).then_some(Record {
+            tag: record.tag,
+            unspent,
+        })
+    }
+
     fn block(choices: &[(u8, u8, u8, u8)], mut coins: Coins) -> Vec<Op> {
         let mut ops = Vec::with_capacity(choices.len());
         for &(kind, a, tag, mask) in choices {
@@ -427,7 +441,7 @@ mod tests {
                     coins[key] = Some(record);
                 }
                 Op::Spend { key, output } => {
-                    coins[key] = coins[key].and_then(|record| record.spend(output));
+                    coins[key] = coins[key].and_then(|record| spend_output(record, output));
                 }
             }
             ops.push(op);
@@ -477,7 +491,7 @@ mod tests {
                 Step::CrashInCommit(lands) => {
                     let (old, new) = (node.head, node.tip);
                     node.crash_in_commit(*lands);
-                    assert!(node.head == old || node.head == new);
+                    assert_eq!(node.head, if *lands { new } else { old });
                     assert_eq!(node.tip, node.head);
                     oracle.truncate(node.head);
                 }
