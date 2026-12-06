@@ -1147,7 +1147,6 @@ mod compact_filter_artifact {
         );
     }
 
-    // SNP-02
     #[test]
     fn compact_filter_artifact_nonzero_floor_is_refused_without_rows() {
         let fixture = load_fixture();
@@ -6341,7 +6340,6 @@ mod live_handoff {
             Arc::clone(&lifecycle),
             Generation::new(1),
             tip_reader,
-            None,
             tree_reader,
             Some(body_store),
             HistoryAccess::new(
@@ -7496,7 +7494,6 @@ mod portable_bundle {
                 Arc::clone(&lifecycle),
                 Generation::new(epoch),
                 TipReader::new(Arc::new(ArcSwapOption::new(Some(Arc::clone(&fixture.tip))))),
-                None,
                 BlockTreeReader::new(Arc::clone(&fixture.tree)),
                 Some(body_store),
                 HistoryAccess::new(
@@ -8044,7 +8041,7 @@ mod portable_bundle {
         .expect("open receiver index")
     }
 
-    // SNP-03, SNP-04, SNP-05
+    // SNP-05
     #[test]
     fn manifest_artifact_attach_verifies_digest_header_and_base_before_ingest() {
         let fixture = ChainFixture::new(5, 30);
@@ -9286,7 +9283,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn forged_digest_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9319,7 +9315,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn foreign_base_hash_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9352,7 +9347,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn foreign_network_magic_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9383,7 +9377,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn truncated_payload_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -11029,7 +11022,7 @@ mod script_live {
                 .indexer()
                 .capability_watermark(IndexCapability::ScriptLive)?,
             None,
-            "SNP-07: staged rows stay unpublished until the seed tip commits"
+            "Staged rows stay unpublished until the seed tip commits"
         );
         writer.publish_script_live_seed(seed_tip)?;
         assert_eq!(
