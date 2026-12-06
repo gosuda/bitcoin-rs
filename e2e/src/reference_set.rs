@@ -1,5 +1,6 @@
 use bitcoin::hashes::{Hash as _, sha256};
-use bitcoin_rs_wire::manifest::MANIFEST_TOML;
+
+pub(crate) const MANIFEST_TOML: &str = include_str!("../../crates/wire/core-compat.toml");
 
 const REQUIRED_CORPORA: [&str; 2] = ["C150", "Cmodern"];
 
