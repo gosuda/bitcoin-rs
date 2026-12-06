@@ -1,6 +1,8 @@
 # pyright: strict
 """Shared benchmark evidence encoding, validation, custody, and publication."""
 
+from __future__ import annotations
+
 import ctypes
 import errno
 import hashlib
