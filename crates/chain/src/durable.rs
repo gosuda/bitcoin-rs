@@ -1876,7 +1876,7 @@ mod tests {
                     body_rows: Vec::new(),
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2021,7 +2021,7 @@ mod tests {
                 body_rows: Vec::new(),
                 attestation: None,
                 coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                stats: None,
+                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;

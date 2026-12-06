@@ -79,9 +79,9 @@ pub struct AcceptedPrefix {
     pub body_rows: Vec<(u32, Hash256, BlockFilePosition)>,
     pub attestation: Option<ScriptAttestation>,
     pub coin_delta: WindowDelta,
-    /// `None` keeps the coin statistics and their row: the batch rewrites
-    /// coin rows the engine already holds.
-    pub stats: Option<StatsDelta>,
+    /// A batch that keeps the durable head keeps the coin statistics and
+    /// their row, and ignores this change.
+    pub stats: StatsDelta,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,8 +170,9 @@ impl CommitAuthority {
         }
     }
 
-    /// One atomic engine batch: head, attestation, undo rows, body index, coins,
-    /// coin statistics (TLA `CommitBatch`, RCV-02, RCV-19, CMT-01, CMT-02 step 4).
+    /// One atomic engine batch: head, attestation, undo rows, body index, coins
+    /// (TLA `CommitBatch`, RCV-02, CMT-01, CMT-02 step 4), and the coin
+    /// statistics row of a new head (RCV-19).
     ///
     /// Cache install runs strictly after durable success (TLA `InstallCache`, CMT-02 step 5, CMT-03).
     /// Ambiguous storage failures close admission permanently (TLA `FailAmbiguous`, CMT-04).
@@ -196,10 +197,15 @@ impl CommitAuthority {
 
         let mut batch = self.store.new_batch();
         self.stage_commit_rows(&mut batch, &prefix)?;
-        let stats = prefix.stats.as_ref().and_then(|delta| {
-            self.coins
-                .append_stats(&mut batch, delta, prefix.next_head.commit_id)
-        });
+        let new_head = prefix.expected_head != Some(prefix.next_head);
+        if new_head {
+            self.coins.append_stats(
+                &mut batch,
+                &prefix.coin_delta,
+                &prefix.stats,
+                &prefix.next_head,
+            )?;
+        }
         let fence = self.head_fence(prefix.expected_head.as_ref())?;
         batch.put(
             ColumnFamily::UtxoMeta,
@@ -212,7 +218,8 @@ impl CommitAuthority {
             Ok(true) => {
                 #[cfg(any(test, feature = "test-seam"))]
                 self.notify_commit(&prefix);
-                self.coins.install_committed(&prefix.coin_delta, stats);
+                self.coins
+                    .install_committed(&prefix.coin_delta, new_head.then_some(&prefix.stats));
                 Ok(DurableReceipt::from_head(&prefix.next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -361,13 +368,12 @@ impl CommitAuthority {
             &next_head.encode(),
         );
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats = self
-            .coins
-            .append_stats(&mut batch, stats, next_head.commit_id);
+        self.coins
+            .append_stats(&mut batch, &coin_delta, stats, next_head)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(&coin_delta, stats);
+                self.coins.install_committed(&coin_delta, Some(stats));
                 Ok(DurableReceipt::from_head(next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -401,11 +407,12 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes);
         self.coins.append_window(&mut batch, coin_delta)?;
-        let stats = self.coins.stats_after(stats);
+        #[cfg(debug_assertions)]
+        self.coins.assert_stats_delta(coin_delta, stats)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(coin_delta, stats);
+                self.coins.install_committed(coin_delta, Some(stats));
                 Ok(())
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -472,7 +479,7 @@ mod tests {
                 body_rows: Vec::new(),
                 attestation: None,
                 coin_delta: WindowDelta::default(),
-                stats: None,
+                stats: StatsDelta::default(),
             })
             .unwrap_or_else(|error| panic!("first commit: {error}"));
         assert_eq!(receipt.commit_id(), 1);

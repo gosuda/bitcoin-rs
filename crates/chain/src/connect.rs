@@ -2620,7 +2620,7 @@ impl Publication<'_, '_, '_> {
                     .collect(),
                     attestation: None,
                     coin_delta: replay_coin_delta(handles, &changes)?,
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 };
                 let commit_id = handles
                     .commit_authority

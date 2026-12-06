@@ -243,8 +243,8 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// stored pre-image is already the post-image. When the restored base differs
 /// from the durable head, the listener is reseeded from the coin statistics row
 /// of the head, or from a full scan of the committed coin set at the head when
-/// no row names the head (RCV-19), before boot recovery publishes a checkpoint
-/// or the next commit advances it.
+/// recovery does not accept the row (RCV-19), before boot recovery publishes a
+/// checkpoint or the next commit advances it.
 pub fn settle_restored_coin_stats(
     chainstate: &crate::Chainstate,
     restored_tip: Option<&TipSnapshot>,

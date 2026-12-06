@@ -279,19 +279,9 @@ impl WindowWorkspace {
         outpoints: &[OutPoint],
     ) -> Result<(), WindowReadError> {
         let needed_txids = unresolved_txids(self, outpoints);
-        if !needed_txids.is_empty() {
-            let coin_keys: Vec<CoinKey> = needed_txids
-                .iter()
-                .map(|txid| CoinKey(txid.0.to_le_bytes()))
-                .collect();
-            let records = coin_store.multi_get(&coin_keys)?;
-            install_resolved_records(self, &needed_txids, records)?;
-        }
-        Ok(())
+        self.load_engine_records(coin_store, &needed_txids)
     }
 
-    /// Loads the engine records of a BIP30 exception block's txids, so that
-    /// `advance` names every coin the block overwrites.
     pub(crate) fn resolve_overwritten_records(
         &mut self,
         coin_store: &CoinStore,
@@ -304,13 +294,21 @@ impl WindowWorkspace {
                 !self.live.contains_key(txid) && !self.initial_records.contains_key(txid)
             })
             .collect();
-        if !needed.is_empty() {
-            let coin_keys: Vec<CoinKey> = needed
+        self.load_engine_records(coin_store, &needed)
+    }
+
+    fn load_engine_records(
+        &mut self,
+        coin_store: &CoinStore,
+        txids: &[Txid],
+    ) -> Result<(), WindowReadError> {
+        if !txids.is_empty() {
+            let coin_keys: Vec<CoinKey> = txids
                 .iter()
                 .map(|txid| CoinKey(txid.0.to_le_bytes()))
                 .collect();
             let records = coin_store.multi_get(&coin_keys)?;
-            install_resolved_records(self, &needed, records)?;
+            install_resolved_records(self, txids, records)?;
         }
         Ok(())
     }

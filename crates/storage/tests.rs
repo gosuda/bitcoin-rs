@@ -2812,7 +2812,7 @@ mod durable_head_store {
                 body_rows: records.body_rows,
                 attestation: records.attestation,
                 coin_delta: WindowDelta::default(),
-                stats: None,
+                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .map(|_receipt| ())
             .map_err(|error| match error {

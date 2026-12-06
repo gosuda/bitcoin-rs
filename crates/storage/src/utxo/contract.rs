@@ -105,6 +105,24 @@ impl UndoBatch {
     }
 
     #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let scripts: usize = self
+            .restores
+            .iter()
+            .map(|restore| restore.txout.script_pubkey.as_slice().len())
+            .sum();
+        self.restores
+            .capacity()
+            .saturating_mul(size_of::<UtxoAdd>())
+            .saturating_add(
+                self.removes
+                    .capacity()
+                    .saturating_mul(size_of::<OutPoint>()),
+            )
+            .saturating_add(scripts)
+    }
+
+    #[must_use]
     pub fn removes(&self) -> &[OutPoint] {
         &self.removes
     }
@@ -488,9 +506,8 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     delta.records.sort_by_key(|(k, _)| *k);
     let mut batch = coin_store.store().new_batch();
     coin_store.append_window(&mut batch, &delta)?;
-    let stats = coin_store.stats_after(&stats);
     coin_store.store().write_durable(batch)?;
-    coin_store.install_committed(&delta, stats);
+    coin_store.install_committed(&delta, Some(&stats));
     Ok(())
 }
 

@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use zerocopy::IntoBytes;
 
+use crate::durable_head::DurableHead;
 use crate::utxo::stats::MuHash3072;
 
 const OUTPOINT_BYTES: usize = 36;
@@ -163,20 +164,24 @@ impl CoinStats {
     #[must_use]
     pub fn with_delta(&self, delta: &StatsDelta) -> Self {
         let mut next = self.clone();
-        next.muhash.combine(&delta.muhash);
-        next.total_amount = next
+        next.apply_delta(delta);
+        next
+    }
+
+    fn apply_delta(&mut self, delta: &StatsDelta) {
+        self.muhash.combine(&delta.muhash);
+        self.total_amount = self
             .total_amount
             .saturating_add(delta.inserted.amount)
             .saturating_sub(delta.removed.amount);
-        next.bogo_size = next
+        self.bogo_size = self
             .bogo_size
             .saturating_add(delta.inserted.bogo_size)
             .saturating_sub(delta.removed.bogo_size);
-        next.utxo_count = next
+        self.utxo_count = self
             .utxo_count
             .saturating_add(delta.inserted.count)
             .saturating_sub(delta.removed.count);
-        next
     }
 
     pub(crate) fn row(&self, commit_id: u64) -> Vec<u8> {
@@ -187,15 +192,17 @@ impl CoinStats {
         row
     }
 
-    pub(crate) fn from_row(row: &[u8], commit_id: u64) -> Option<Self> {
+    pub(crate) fn from_row(row: &[u8], head: &DurableHead) -> Option<Self> {
         let (header, payload) = row.split_at_checked(COIN_STATS_ROW_HEADER_LEN)?;
         let (version, row_commit_id) = header.split_first()?;
         if *version != COIN_STATS_ROW_VERSION
-            || u64::from_le_bytes(row_commit_id.try_into().ok()?) != commit_id
+            || u64::from_le_bytes(row_commit_id.try_into().ok()?) != head.commit_id
         {
             return None;
         }
-        Self::from_bytes(payload).ok()
+        Self::from_bytes(payload)
+            .ok()
+            .filter(|stats| stats.height == head.height && stats.tx_count == head.chain_tx_count)
     }
 }
 
@@ -248,6 +255,19 @@ impl StatsDelta {
         self.muhash.combine(&other.muhash);
         self.inserted.combine(other.inserted);
         self.removed.combine(other.removed);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn same_change(&self, other: &Self) -> bool {
+        let net = |delta: &Self| {
+            [
+                (delta.inserted.amount, delta.removed.amount),
+                (delta.inserted.bogo_size, delta.removed.bogo_size),
+                (delta.inserted.count, delta.removed.count),
+            ]
+            .map(|(inserted, removed)| i128::from(inserted) - i128::from(removed))
+        };
+        self.muhash.finalize() == other.muhash.finalize() && net(self) == net(other)
     }
 }
 
@@ -509,6 +529,10 @@ impl CoinStatsListener {
     pub fn reset(&self, stats: CoinStats) {
         let mut guard = self.state.lock();
         guard.stats = stats;
+    }
+
+    pub fn apply_delta(&self, delta: &StatsDelta) {
+        self.state.lock().stats.apply_delta(delta);
     }
 
     pub fn insert_utxo(&self, op: &OutPoint, txout: &TxOut, height: u32, coinbase: bool) {
@@ -910,17 +934,37 @@ mod tests {
 
     // RCV-19
     #[test]
-    fn coin_stats_row_holds_the_statistics_of_its_commit_only() {
+    fn coin_stats_row_is_accepted_only_for_its_own_head() {
         let mut stats = CoinStats::new();
         for coin in &generated_coins(3, &[0, 25]) {
             let (outpoint, txout) = outpoint_and_txout(coin);
             stats.insert_utxo(&outpoint, &txout, coin.height, coin.coinbase);
         }
         stats.finish_block(12, 4);
-        let row = stats.row(41);
-        assert_eq!(CoinStats::from_row(&row, 41), Some(stats));
-        assert_eq!(CoinStats::from_row(&row, 42), None);
-        assert_eq!(CoinStats::from_row(&row[..row.len() - 1], 41), None);
+        let head = crate::DurableHead {
+            commit_id: 41,
+            height: 12,
+            tip: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3; 32]),
+            chain_tx_count: 4,
+            body_extent: None,
+            undo_extent: None,
+        };
+        let row = stats.row(head.commit_id);
+        assert_eq!(CoinStats::from_row(&row, &head), Some(stats));
+        for other in [
+            crate::DurableHead {
+                commit_id: 42,
+                ..head
+            },
+            crate::DurableHead { height: 11, ..head },
+            crate::DurableHead {
+                chain_tx_count: 5,
+                ..head
+            },
+        ] {
+            assert_eq!(CoinStats::from_row(&row, &other), None);
+        }
+        assert_eq!(CoinStats::from_row(&row[..row.len() - 1], &head), None);
     }
 
     fn proptest_config(default_cases: u32) -> ProptestConfig {
@@ -973,7 +1017,7 @@ mod tests {
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
         }
 
-        // BUD-04
+        // WIN-03
         #[test]
         fn permuted_block_deltas_fold_to_the_sequential_statistics(
             (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)

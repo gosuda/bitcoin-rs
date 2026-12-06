@@ -6026,7 +6026,7 @@ mod overhaul_durable_head {
                     body_rows: vec![(1, hash_of(1), position_one)],
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 
@@ -6055,7 +6055,7 @@ mod overhaul_durable_head {
                     body_rows: vec![(2, hash_of(2), position_two)],
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 });
             drop(family);
 
@@ -6105,7 +6105,7 @@ mod overhaul_durable_head {
                     body_rows: Vec::new(),
                     attestation: None,
                     coin_delta: created,
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 

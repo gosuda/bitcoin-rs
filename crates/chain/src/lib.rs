@@ -2071,7 +2071,7 @@ mod test_fixtures {
                 body_rows: Vec::new(),
                 attestation: None,
                 coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                stats: None,
+                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .map_err(|error| {
                 TestError::Storage(bitcoin_rs_storage::StorageError::backend(error.to_string()))
@@ -3341,7 +3341,7 @@ mod tests {
                     body_rows: Vec::new(),
                     attestation: None,
                     coin_delta: WindowDelta::default(),
-                    stats: None,
+                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 })
                 .map_err(|error| {
                     TestError::Missing(match error {
