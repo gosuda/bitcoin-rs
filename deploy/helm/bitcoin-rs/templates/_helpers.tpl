@@ -74,13 +74,46 @@ bitcoin-rs/rpc-client: {{ include "bitcoin-rs.fullname" . }}
 {{- end }}
 {{- else if or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "bool" $value) }}
 {{ $key }} = {{ $value }}
-{{- else if or (kindIs "string" $value) (kindIs "slice" $value) }}
+{{- else if kindIs "string" $value }}
+{{ $key }} = {{ $value | toJson }}
+{{- else if kindIs "slice" $value }}
+{{- range $value }}
+{{- if not (or (kindIs "string" .) (kindIs "float64" .) (kindIs "int" .) (kindIs "int64" .) (kindIs "bool" .)) }}
+{{- fail (printf "config.%s: a list holds only strings, numbers, and booleans; put structured values in extraConfigToml" $key) }}
+{{- end }}
+{{- end }}
 {{ $key }} = {{ $value | toJson }}
 {{- else }}
 {{- fail (printf "config.%s: put structured values in extraConfigToml" $key) }}
 {{- end }}
 {{- end }}
 {{- with .Values.extraConfigToml }}
+{{- range $key := include "bitcoin-rs.managedKeys" $ | splitList " " }}
+{{- if regexMatch (printf "(?m)^[ \t]*%s[ \t]*=" $key) $.Values.extraConfigToml }}
+{{- fail (printf "extraConfigToml: the chart sets %s itself; RPC credentials come only from rpc.existingSecret" $key) }}
+{{- end }}
+{{- end }}
 {{ . }}
 {{- end }}
+{{- end -}}
+
+{{/* Configuration keys that the chart sets from other values, from the Secret, or not at all. */}}
+{{- define "bitcoin-rs.managedKeys" -}}
+network data_dir p2p_listen rpc_bind metrics_bind public_bind public_allowed_hosts public_allowed_origins rpc_user rpc_password rpc_cookie
+{{- end -}}
+
+{{/* Fail when two listeners of the pod use one port. */}}
+{{- define "bitcoin-rs.checkPorts" -}}
+{{- $ports := dict -}}
+{{- $_ := set $ports (include "bitcoin-rs.p2pPort" .) "p2p" -}}
+{{- $listeners := list (list "rpc" (include "bitcoin-rs.rpcPort" .)) -}}
+{{- if .Values.metrics.enabled }}{{ $listeners = append $listeners (list "metrics.port" (toString .Values.metrics.port)) }}{{ end -}}
+{{- if .Values.publicApi.enabled }}{{ $listeners = append $listeners (list "publicApi.port" (toString .Values.publicApi.port)) }}{{ end -}}
+{{- range $listeners -}}
+{{- $name := index . 0 -}}{{- $port := index . 1 -}}
+{{- if hasKey $ports $port -}}
+{{- fail (printf "port %s is used by both %s and %s; give each listener its own port" $port (get $ports $port) $name) -}}
+{{- end -}}
+{{- $_ := set $ports $port $name -}}
+{{- end -}}
 {{- end -}}

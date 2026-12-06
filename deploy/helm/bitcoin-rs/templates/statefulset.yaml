@@ -1,5 +1,6 @@
 {{- $p2pPort := include "bitcoin-rs.p2pPort" . -}}
 {{- $rpcPort := include "bitcoin-rs.rpcPort" . -}}
+{{- include "bitcoin-rs.checkPorts" . -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

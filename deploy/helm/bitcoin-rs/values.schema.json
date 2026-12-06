@@ -44,7 +44,8 @@
             "Never"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "imagePullSecrets": {
       "description": "Pull secrets for a private registry.",
@@ -62,15 +63,30 @@
       "properties": {
         "p2p": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 65535
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 1024,
+              "maximum": 65535
+            }
+          ]
         },
         "rpc": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 65535
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 1024,
+              "maximum": 65535
+            }
+          ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "config": {
       "description": "Flat node configuration keys, rendered to the TOML file that --config reads. The node refuses unknown keys at startup. The chart owns the listed keys and sets them from other values.",
@@ -82,7 +98,15 @@
           "number",
           "boolean",
           "array"
-        ]
+        ],
+        "items": {
+          "type": [
+            "string",
+            "integer",
+            "number",
+            "boolean"
+          ]
+        }
       },
       "properties": {
         "network": false,
@@ -134,7 +158,8 @@
           "type": "string",
           "minLength": 1
         }
-      }
+      },
+      "additionalProperties": false
     },
     "persistence": {
       "type": "object",
@@ -145,7 +170,8 @@
         "size": {
           "description": "Size of the ReadWriteOnce data volume, for example 1Gi for regtest. Size it for the network and the indexes you turn on.",
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|[kMGTPE])?$"
         },
         "storageClassName": {
           "description": "StorageClass for the data volume. Empty means the cluster default.",
@@ -154,7 +180,8 @@
         "annotations": {
           "type": "object"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "service": {
       "type": "object",
@@ -174,7 +201,8 @@
             "annotations": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "rpc": {
           "type": "object",
@@ -182,9 +210,11 @@
             "annotations": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "metrics": {
       "type": "object",
@@ -195,7 +225,7 @@
         },
         "port": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 1024,
           "maximum": 65535
         },
         "serviceMonitor": {
@@ -211,9 +241,11 @@
             "labels": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "publicApi": {
       "type": "object",
@@ -224,7 +256,7 @@
         },
         "port": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 1024,
           "maximum": 65535
         },
         "allowedHosts": {
@@ -241,7 +273,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ingress": {
       "type": "object",
@@ -266,7 +299,8 @@
         "tls": {
           "type": "array"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "networkPolicy": {
       "type": "object",
@@ -279,7 +313,8 @@
           "description": "NetworkPolicy peers that can scrape metrics, for example the Prometheus namespace.",
           "type": "array"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "podAnnotations": {
       "type": "object"
@@ -318,7 +353,8 @@
           "type": "integer",
           "minimum": 1
         }
-      }
+      },
+      "additionalProperties": false
     },
     "livenessProbe": {
       "description": "Full probe definition. Empty means no liveness probe. A restart does not make recovery replay faster.",
@@ -336,6 +372,11 @@
     },
     "affinity": {
       "type": "object"
+    },
+    "global": {
+      "description": "Reserved by Helm for values shared with subcharts. The chart does not read it.",
+      "type": "object"
     }
-  }
+  },
+  "additionalProperties": false
 }

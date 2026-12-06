@@ -2,6 +2,9 @@
 {{- if not .Values.publicApi.enabled }}
 {{- fail "ingress.enabled needs publicApi.enabled: the Ingress serves the public REST and Esplora listener" }}
 {{- end }}
+{{- if not .Values.ingress.hosts }}
+{{- fail "ingress.enabled needs at least one host in ingress.hosts" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
