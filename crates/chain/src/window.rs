@@ -807,7 +807,7 @@ fn prepare_window<'a>(
         )?);
         if workspace
             .advance(
-                &payload.materialize(),
+                payload,
                 view.txids(),
                 context.height,
                 tx_plan.same_block_spent_set(),

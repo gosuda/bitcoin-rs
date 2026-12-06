@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use bitcoin_rs_consensus::primitives::{Amount, Block, Hash256, OutPoint, TxOut, Txid};
+use bitcoin_rs_consensus::primitives::{
+    Amount, BlockImage, Hash256, OutPoint, TransactionView, TxOut, Txid,
+};
 use bitcoin_rs_storage::utxo::contract::OutputSource;
 use bitcoin_rs_storage::utxo::record::{
     OutputSizeTracker, OwnedUtxoOut, RecordFraming, UtxoRecord,
@@ -262,14 +264,14 @@ impl WindowWorkspace {
 
     pub(crate) fn advance(
         &mut self,
-        block: &Block,
+        block: &BlockImage,
         txids: &[Txid],
         height: u32,
         same_block_spent: &HashSet<OutPoint>,
     ) -> Result<(), WindowWorkspaceError> {
-        if block.txs.len() != txids.len() {
+        if block.tx_count() != txids.len() {
             return Err(WindowWorkspaceError::TxidCountMismatch {
-                transactions: block.txs.len(),
+                transactions: block.tx_count(),
                 txids: txids.len(),
             });
         }
@@ -283,7 +285,9 @@ impl WindowWorkspace {
         let mut spent_outpoints = Vec::new();
         let mut bip30_overwrites = Vec::new();
 
-        for (tx, &txid) in block.txs.iter().zip(txids) {
+        for (index, &txid) in txids.iter().enumerate() {
+            let tx = block.tx(index);
+            let coinbase = tx.is_coinbase();
             if is_bip30 {
                 record_bip30_overwrites(
                     &mut self.live,
@@ -295,10 +299,10 @@ impl WindowWorkspace {
             }
 
             let live_outs = collect_created_outputs(
-                tx,
+                &tx,
                 txid,
                 height,
-                coinbase(tx),
+                coinbase,
                 self.max_script_size,
                 same_block_spent,
                 &mut created_owned,
@@ -310,9 +314,9 @@ impl WindowWorkspace {
                 self.live.insert(txid, live_outs);
             }
 
-            if !coinbase(tx) {
-                for input in &tx.inputs {
-                    let prev = input.previous_output;
+            if !coinbase {
+                for input_index in 0..tx.input_count() {
+                    let prev = tx.input_outpoint(input_index);
                     if same_block_spent.contains(&prev) {
                         continue;
                     }
@@ -326,7 +330,7 @@ impl WindowWorkspace {
         let transition = BlockTransition {
             height,
             hash,
-            prev_hash: block.header.prev_blockhash.into(),
+            prev_hash: block.header().prev_blockhash.into(),
             created: created_owned,
             spent_outpoints,
             bip30_overwrites,
@@ -487,12 +491,8 @@ impl WindowWorkspace {
     }
 }
 
-fn coinbase(tx: &bitcoin_rs_consensus::primitives::Tx) -> bool {
-    tx.is_coinbase()
-}
-
 fn collect_created_outputs(
-    tx: &bitcoin_rs_consensus::primitives::Tx,
+    tx: &TransactionView<'_>,
     txid: Txid,
     height: u32,
     coinbase: bool,
@@ -501,8 +501,8 @@ fn collect_created_outputs(
     created: &mut Vec<CreatedOwned>,
 ) -> Vec<LiveOut> {
     let mut live_outs = Vec::new();
-    for (vout, txout) in (0u32..).zip(&tx.outputs) {
-        let script = &txout.script_pubkey;
+    for (vout, index) in (0u32..).zip(0..tx.output_count()) {
+        let script = tx.output_script(index);
         let outpoint = OutPoint::new(txid, vout);
         if script.first() == Some(&0x6a)
             || script.len() > max_script_size
@@ -510,8 +510,8 @@ fn collect_created_outputs(
         {
             continue;
         }
-        let script_pubkey = Bytes::copy_from_slice(script.as_bytes());
-        let value = txout.value.to_sat();
+        let script_pubkey = Bytes::copy_from_slice(script);
+        let value = tx.output_value(index).to_sat();
         created.push(CreatedOwned {
             txid,
             vout,
@@ -784,8 +784,8 @@ mod tests {
     use bytes::Bytes;
 
     use super::{
-        Amount, BlockTransition, CoinKey, CreatedOwned, FOLD_VISITS, Hash256, HashMap, OutPoint,
-        OwnedUtxoOut, TxOut, Txid, UndoCoin, UtxoError, UtxoRecord, WindowWorkspace,
+        Amount, BlockImage, BlockTransition, CoinKey, CreatedOwned, FOLD_VISITS, Hash256, HashMap,
+        OutPoint, OwnedUtxoOut, TxOut, Txid, UndoCoin, UtxoError, UtxoRecord, WindowWorkspace,
     };
 
     type Outputs = std::collections::BTreeMap<u32, (u64, Vec<u8>, bool, u32)>;
@@ -1287,7 +1287,12 @@ mod tests {
             let txids = [tx.txid()];
             let block = mined_block_with_prev_hash(prev, height, vec![tx]).expect("fixture block");
             workspace
-                .advance(&block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
             prev = block.block_hash();
             if height == 101 {
@@ -1352,7 +1357,12 @@ mod tests {
         };
         let staged_undo = undo_for(&workspace);
         workspace
-            .advance(&block, &[spend_id], 202, &HashSet::new())
+            .advance(
+                &BlockImage::from_local(block.clone()),
+                &[spend_id],
+                202,
+                &HashSet::new(),
+            )
             .expect("spend replacement");
         assert_eq!(workspace.get_entry(&outpoint), None);
         let transition = workspace.transitions.last().expect("spend transition");
@@ -1388,7 +1398,12 @@ mod tests {
         let published_undo = undo_for(&next_workspace);
         assert_eq!(published_undo, staged_undo);
         next_workspace
-            .advance(&block, &[spend_id], 202, &HashSet::new())
+            .advance(
+                &BlockImage::from_local(block.clone()),
+                &[spend_id],
+                202,
+                &HashSet::new(),
+            )
             .expect("spend published replacement");
         assert_eq!(next_workspace.get_entry(&outpoint), None);
     }
@@ -1481,7 +1496,12 @@ mod tests {
             let txids = [txid_of(block)];
             let height = u32::try_from(index + 1).expect("height");
             workspace
-                .advance(block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
         }
 
@@ -1593,7 +1613,12 @@ mod tests {
             let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
             let height = u32::try_from(index + 1).expect("height");
             workspace
-                .advance(block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
         }
 
@@ -1673,7 +1698,12 @@ mod tests {
 
         let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
         workspace.resolve_external_batch(&coins, &[OutPoint::new(duplicated, 0)])?;
-        workspace.advance(&block, &txids, exception_height, &HashSet::new())?;
+        workspace.advance(
+            &BlockImage::from_local(block.clone()),
+            &txids,
+            exception_height,
+            &HashSet::new(),
+        )?;
 
         let overwritten = &workspace.transitions[0].bip30_overwrites;
         assert_eq!(overwritten.len(), 1);
@@ -1742,7 +1772,12 @@ mod tests {
         for (index, block) in corpus.blocks.iter().enumerate() {
             let txids: Vec<Txid> = block.txs.iter().map(|tx| tx.txid()).collect();
             let height = u32::try_from(corpus.prefix.len() + index + 1)?;
-            workspace.advance(block, &txids, height, &super::HashSet::new())?;
+            workspace.advance(
+                &BlockImage::from_local(block.clone()),
+                &txids,
+                height,
+                &super::HashSet::new(),
+            )?;
             let running = workspace.staged_coin_bytes(index + 1)?;
             let flushed =
                 window_delta(&workspace.transitions[..=index], &workspace.initial_records)?;
