@@ -17,6 +17,7 @@ pub mod dispatch;
 pub mod endpoint;
 pub mod eviction;
 pub mod feature;
+mod fs;
 pub mod fsm;
 pub mod handshake;
 pub mod inbound;
