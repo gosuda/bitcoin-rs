@@ -203,15 +203,15 @@ impl SyncChain for NodeSyncChain {
     }
 
     fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-        let transition = self
-            .handles
-            .begin_transition()
-            .map_err(|source| WindowCommitError {
-                applied: 0,
-                disposition: WindowApplyDisposition::Operational,
-                invalidated: Box::default(),
-                source: source.into(),
-            })?;
+        let mut transition =
+            self.handles
+                .begin_transition()
+                .map_err(|source| WindowCommitError {
+                    applied: 0,
+                    disposition: WindowApplyDisposition::Operational,
+                    invalidated: Box::default(),
+                    source: source.into(),
+                })?;
         let mempool_change =
             self.followers
                 .begin_mempool_change()
@@ -222,50 +222,23 @@ impl SyncChain for NodeSyncChain {
                     source: source.into(),
                 })?;
         let _foreground = self.budget.cpu().acquire_foreground();
-        match transition.connect_window(payloads) {
-            Ok(outcomes) => {
-                match settle_committed_followers(&self.followers, payloads, &outcomes) {
-                    Ok(()) => {
-                        settle_window_success(transition, mempool_change, outcomes.len(), outcomes)
-                            .map_err(window_commit_error)
-                    }
-                    Err(refusal) => Err(settle_window_refused(
-                        transition,
-                        mempool_change,
-                        WindowCommitError {
-                            applied: outcomes.len(),
-                            ..refused_window(refusal)
-                        },
-                    )),
-                }
-            }
-            Err(error) => {
-                let settled =
-                    settle_committed_followers(&self.followers, payloads, &error.committed);
-                match settled {
-                    Ok(()) => Err(window_commit_error(settle_window_failure(
-                        transition,
-                        mempool_change,
-                        error,
-                    ))),
-                    Err(refusal) => {
-                        tracing::error!(
-                            original = %error.source,
-                            refusal = %refusal,
-                            "window application failed before follower settlement was refused"
-                        );
-                        Err(settle_window_refused(
-                            transition,
-                            mempool_change,
-                            WindowCommitError {
-                                applied: error.applied,
-                                invalidated: error.invalidated,
-                                ..refused_window(refusal)
-                            },
-                        ))
-                    }
-                }
-            }
+        let stopped = self.connect_epoch(&mut transition, payloads);
+        match stopped {
+            Ok(applied) => settle_window_success(transition, mempool_change, applied, Vec::new())
+                .map_err(window_commit_error),
+            Err(EpochStop::Apply(error)) => Err(window_commit_error(settle_window_failure(
+                transition,
+                mempool_change,
+                error,
+            ))),
+            Err(EpochStop::Refused { applied, refusal }) => Err(settle_window_refused(
+                transition,
+                mempool_change,
+                WindowCommitError {
+                    applied,
+                    ..refused_window(refusal)
+                },
+            )),
         }
     }
 
@@ -287,6 +260,66 @@ impl SyncChain for NodeSyncChain {
                 self.handles.reevaluate_assume_valid();
             }
         })
+    }
+}
+
+enum EpochStop {
+    Apply(bitcoin_rs_chain::WindowApplyError),
+    Refused {
+        applied: usize,
+        refusal: bitcoin_rs_mempool::MempoolError,
+    },
+}
+
+impl NodeSyncChain {
+    /// Connects the payloads as one epoch, one script window at a time, and
+    /// settles the followers for each block in commit order. Returns the
+    /// number of payloads that are durable and settled.
+    fn connect_epoch(
+        &self,
+        transition: &mut bitcoin_rs_chain::ChainTransition<'_>,
+        payloads: &[&BlockImage],
+    ) -> Result<usize, EpochStop> {
+        let mut epoch = transition.open_epoch();
+        let mut settled = 0_usize;
+        let mut start = 0_usize;
+        while start < payloads.len() {
+            let end = start.saturating_add(
+                self.window_len(
+                    &mut payloads[start..]
+                        .iter()
+                        .map(|payload| payload.bytes().len()),
+                )
+                .max(1),
+            );
+            match epoch.connect_window(&payloads[start..end]) {
+                Ok(committed) => settled = self.settle(payloads, settled, &committed)?,
+                Err(mut error) => {
+                    error.applied = self.settle(payloads, settled, &error.committed)?;
+                    return Err(EpochStop::Apply(error));
+                }
+            }
+            start = end;
+        }
+        match epoch.close() {
+            Ok(committed) => self.settle(payloads, settled, &committed),
+            Err(mut error) => {
+                error.applied = self.settle(payloads, settled, &error.committed)?;
+                Err(EpochStop::Apply(error))
+            }
+        }
+    }
+
+    fn settle(
+        &self,
+        payloads: &[&BlockImage],
+        settled: usize,
+        committed: &[bitcoin_rs_chain::ConnectOutcome],
+    ) -> Result<usize, EpochStop> {
+        let applied = settled.saturating_add(committed.len());
+        settle_committed_followers(&self.followers, &payloads[settled..], committed)
+            .map_err(|refusal| EpochStop::Refused { applied, refusal })?;
+        Ok(applied)
     }
 }
 
@@ -822,7 +855,7 @@ mod tests {
                     capture_rawtx: false,
                     capture_block_bytes: true,
                     retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-                    window_limits: bitcoin_rs_chain::default_window_limits_source(),
+                    epoch_limits: bitcoin_rs_chain::default_epoch_limits_source(),
                     history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
@@ -1511,7 +1544,7 @@ mod tests {
                     capture_rawtx: false,
                     capture_block_bytes: true,
                     retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-                    window_limits: bitcoin_rs_chain::default_window_limits_source(),
+                    epoch_limits: bitcoin_rs_chain::default_epoch_limits_source(),
                     history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
@@ -1731,7 +1764,7 @@ mod tests {
                 capture_rawtx: false,
                 capture_block_bytes: false,
                 retention: MandatoryRetention::new(Arc::clone(&retention)),
-                window_limits: bitcoin_rs_chain::default_window_limits_source(),
+                epoch_limits: bitcoin_rs_chain::default_epoch_limits_source(),
                 history: HistoryAccess::new(retention, RetentionBudget::from_blocks(288)),
             }));
             handles

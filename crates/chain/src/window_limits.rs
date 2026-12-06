@@ -1,13 +1,14 @@
-//! Budget-driven window fill limits.
+//! Budget-driven window fill and epoch limits.
 //!
-//! The node injects a [`WindowLimitsSource`] built from the one resource
+//! The node injects an [`EpochLimitsSource`] built from the one resource
 //! budget; the constants here remain the hard ceilings (`BUD-06`), never
 //! the fill rule.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-pub const DURABLE_HEAD_GROUP_BLOCKS: usize = 64;
-pub const DURABLE_HEAD_GROUP_MAX_BYTES: usize = 8 << 20;
+pub const EPOCH_MAX_BYTES: usize = 1 << 30;
+pub const EPOCH_MAX_AGE: Duration = Duration::from_secs(600);
 pub const SCRIPT_BATCH_WINDOW: usize = 1024;
 pub const SCRIPT_BATCH_MAX_BYTES: usize = 64 << 20;
 
@@ -19,14 +20,6 @@ pub struct WindowLimits {
 
 impl WindowLimits {
     #[must_use]
-    pub const fn durable_head_defaults() -> Self {
-        Self {
-            max_blocks: DURABLE_HEAD_GROUP_BLOCKS,
-            max_bytes: DURABLE_HEAD_GROUP_MAX_BYTES,
-        }
-    }
-
-    #[must_use]
     pub const fn script_batch_defaults() -> Self {
         Self {
             max_blocks: SCRIPT_BATCH_WINDOW,
@@ -35,7 +28,25 @@ impl WindowLimits {
     }
 }
 
-pub type WindowLimitsSource = Arc<dyn Fn() -> WindowLimits + Send + Sync>;
+/// When an open epoch commits: its retained block and undo bytes plus its
+/// dirty coin bytes reach `max_bytes`, or its age reaches `max_age`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochLimits {
+    pub max_bytes: usize,
+    pub max_age: Duration,
+}
+
+impl EpochLimits {
+    #[must_use]
+    pub const fn ceilings() -> Self {
+        Self {
+            max_bytes: EPOCH_MAX_BYTES,
+            max_age: EPOCH_MAX_AGE,
+        }
+    }
+}
+
+pub type EpochLimitsSource = Arc<dyn Fn() -> EpochLimits + Send + Sync>;
 
 #[must_use]
 pub fn window_len_within(sizes: impl IntoIterator<Item = usize>, limits: WindowLimits) -> usize {
@@ -56,8 +67,8 @@ pub fn window_len_within(sizes: impl IntoIterator<Item = usize>, limits: WindowL
 }
 
 #[must_use]
-pub fn default_window_limits_source() -> WindowLimitsSource {
-    Arc::new(WindowLimits::durable_head_defaults)
+pub fn default_epoch_limits_source() -> EpochLimitsSource {
+    Arc::new(EpochLimits::ceilings)
 }
 
 #[cfg(test)]

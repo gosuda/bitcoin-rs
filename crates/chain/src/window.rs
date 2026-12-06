@@ -5,7 +5,7 @@ use super::{
     BlockProvenance, BlockValidationContext, BlockValidationProof, Chainstate, ConnectOutcome,
     PreparedApply, ProvenApply, ResolvedUtxoView, WindowApplyDisposition, WindowApplyError,
 };
-use crate::chain::NodeStatus;
+use crate::chain::{NodeStatus, TipSnapshot};
 use crate::error::ApplyError;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Txid};
 use rayon::prelude::*;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 pub(super) enum PublishMode<'a> {
     Now,
-    Grouped(&'a mut WindowGroup),
+    Epoch(&'a mut EpochState),
     Replay {
         receipt: super::durable::DurableReceipt,
         certify_head: bool,
@@ -27,25 +27,29 @@ pub(super) struct PendingBlockCommit {
     pub attestation: Option<bitcoin_rs_storage::ScriptAttestation>,
 }
 
-pub(super) struct WindowGroup {
-    limits: crate::window_limits::WindowLimits,
+/// The verified blocks above the durable head (RCV-02). Their coin changes
+/// are the dirty records of the coin store; one batch commits them all.
+#[derive(Default)]
+pub(super) struct EpochState {
     pending: Vec<PendingBlockCommit>,
-    staged_bytes: usize,
+    retained_bytes: usize,
+    opened: Option<quanta::Instant>,
+    newest: Option<BlockImage>,
 }
 
-impl WindowGroup {
-    pub(super) fn new(limits: crate::window_limits::WindowLimits) -> Self {
-        Self {
-            limits,
-            pending: Vec::new(),
-            staged_bytes: 0,
-        }
+impl EpochState {
+    pub(super) fn tip(&self) -> Option<&TipSnapshot> {
+        self.pending.last().map(|pending| &pending.outcome.tip)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
     }
 
     pub(super) fn predecessor(
         &self,
         prev_hash: Hash256,
-    ) -> core::result::Result<Option<(Arc<crate::chain::TipSnapshot>, u32)>, ApplyError> {
+    ) -> core::result::Result<Option<(Arc<TipSnapshot>, u32)>, ApplyError> {
         let Some(last) = self.pending.last() else {
             return Ok(None);
         };
@@ -64,69 +68,40 @@ impl WindowGroup {
     }
 
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
-        self.staged_bytes +=
+        self.opened.get_or_insert_with(quanta::Instant::now);
+        self.retained_bytes +=
             pending.outcome.block_bytes.len() + pending.undo_record.as_bytes().len();
         self.pending.push(pending);
     }
 
-    fn should_flush(
-        &self,
-        workspace: Option<&mut super::workspace::WindowWorkspace>,
-    ) -> core::result::Result<bool, ApplyError> {
-        if self.pending.len() >= self.limits.max_blocks
-            || self.staged_bytes >= self.limits.max_bytes
-        {
-            return Ok(true);
-        }
-        let coin_bytes = match workspace {
-            Some(workspace) => workspace
-                .staged_total_flush_bytes(self.pending.len())
-                .map_err(ApplyError::UtxoCommit)?,
-            None => 0,
-        };
-        Ok(self.staged_bytes.saturating_add(coin_bytes) >= self.limits.max_bytes)
+    fn is_full(&self, handles: &Chainstate) -> bool {
+        let limits = (handles.epoch_limits)();
+        self.retained_bytes
+            .saturating_add(handles.coins.dirty_bytes())
+            >= limits.max_bytes
+            || self
+                .opened
+                .is_some_and(|opened| opened.elapsed() >= limits.max_age)
     }
 
-    fn flush(
+    /// Commits the epoch: block files and directory entries sync first, then
+    /// one atomic batch names the new head, then the dirty records become
+    /// clean, then the head publishes block by block (CMT-02).
+    pub(super) fn commit(
         &mut self,
         handles: &Chainstate,
-        workspace: Option<&mut super::workspace::WindowWorkspace>,
-        staged_block: Option<&BlockImage>,
     ) -> core::result::Result<Vec<ConnectOutcome>, ApplyError> {
         let (first, last) = match (self.pending.first(), self.pending.last()) {
             (Some(first), Some(last)) => (first, last),
             _ => return Ok(Vec::new()),
         };
         let first_prev = first.prev_hash;
-        if let (Some(staged), Some(hook)) = (staged_block, handles.tip_staged.get()) {
-            hook(&last.outcome.tip, staged);
+        if let (Some(newest), Some(hook)) = (self.newest.as_ref(), handles.tip_staged.get()) {
+            hook(&last.outcome.tip, newest);
         }
         let sync_started = quanta::Instant::now();
         sync_appended_blocks(handles)?;
-        let group_sync_us = sync_started.elapsed().as_micros();
-
-        let coin_delta = if let Some(workspace) = workspace {
-            if !workspace.covers(self.pending.len()) {
-                return Err(ApplyError::WindowWorkspaceIncomplete {
-                    staged: self.pending.len(),
-                    covered: workspace.unflushed_transitions(),
-                });
-            }
-            workspace
-                .build_flush_delta(self.pending.len())
-                .map_err(ApplyError::UtxoCommit)?
-        } else if self
-            .pending
-            .iter()
-            .all(|pending| pending.outcome.height == 0)
-        {
-            bitcoin_rs_storage::WindowDelta::default()
-        } else {
-            return Err(ApplyError::WindowWorkspaceIncomplete {
-                staged: self.pending.len(),
-                covered: 0,
-            });
-        };
+        let sync_us = sync_started.elapsed().as_micros();
 
         let mut body_rows = Vec::with_capacity(self.pending.len());
         for pending in &self.pending {
@@ -160,6 +135,11 @@ impl WindowGroup {
                 .and_then(|store| store.append_cursor()),
             undo_extent: Some((last.outcome.height, last.outcome.hash)),
         };
+        let attestation = self
+            .pending
+            .iter()
+            .filter_map(|pending| pending.attestation)
+            .min();
         let undo_rows = self
             .pending
             .iter_mut()
@@ -184,41 +164,28 @@ impl WindowGroup {
                 next_head,
                 undo_rows,
                 body_rows,
-                attestation: self
-                    .pending
-                    .iter()
-                    .filter_map(|pending| pending.attestation)
-                    .min(),
-                coin_delta,
+                attestation,
             })
             .map_err(|error| match error {
                 bitcoin_rs_storage::CommitError::Storage(source) => {
                     ApplyError::DurableHeadCommit(source)
                 }
                 source @ (bitcoin_rs_storage::CommitError::AdmissionClosed
-                | bitcoin_rs_storage::CommitError::PreconditionFailed) => {
-                    ApplyError::DurableHeadCommit(bitcoin_rs_storage::StorageError::backend(
-                        source.to_string(),
-                    ))
-                }
+                | bitcoin_rs_storage::CommitError::PreconditionFailed
+                | bitcoin_rs_storage::CommitError::EpochOpen) => ApplyError::DurableHeadCommit(
+                    bitcoin_rs_storage::StorageError::backend(source.to_string()),
+                ),
             })?;
-        debug_assert!(
-            self.pending.last().is_some_and(
-                |last| last.outcome.tip.chain_tx_count.to_wire() == receipt.chain_tx_count()
-            ),
-            "the batch certifies the last staged prefix count"
-        );
-        let group_blocks = self.pending.len();
         tracing::debug!(
-            blocks = group_blocks,
-            sync_us = group_sync_us,
+            blocks = self.pending.len(),
+            sync_us,
             commit_us = commit_started.elapsed().as_micros(),
-            "durable_head: group commit"
+            "durable_head: epoch commit"
         );
-        Ok(self.finish_commit(handles, receipt.commit_id()))
+        Ok(self.publish(handles, receipt.commit_id()))
     }
 
-    fn finish_commit(&mut self, handles: &Chainstate, commit_id: u64) -> Vec<ConnectOutcome> {
+    fn publish(&mut self, handles: &Chainstate, commit_id: u64) -> Vec<ConnectOutcome> {
         for pending in &mut self.pending {
             pending.outcome.commit_id = commit_id;
             if let Some(facts) = &mut pending.outcome.committed_facts {
@@ -227,7 +194,6 @@ impl WindowGroup {
                 }
             }
         }
-        self.staged_bytes = 0;
         let published = self
             .pending
             .drain(..)
@@ -236,13 +202,23 @@ impl WindowGroup {
                 pending.outcome
             })
             .collect();
-        metrics::counter!("node.durable_head.group_flushes").increment(1);
+        self.reset();
+        metrics::counter!("node.durable_head.epoch_commits").increment(1);
         published
     }
 
-    fn abandon(&mut self) {
+    /// Drops the verified blocks above the durable head and the dirty coin
+    /// records. The node keeps the state at the durable head.
+    pub(super) fn abandon(&mut self, handles: &Chainstate) {
         self.pending.clear();
-        self.staged_bytes = 0;
+        self.reset();
+        handles.coins.discard_dirty();
+    }
+
+    fn reset(&mut self) {
+        self.retained_bytes = 0;
+        self.opened = None;
+        self.newest = None;
     }
 }
 
@@ -321,9 +297,10 @@ fn admit_window_headers(handles: &Chainstate, payloads: &[&BlockImage]) {
 
 fn proved_window<'a, 'h>(
     handles: &'h Chainstate,
+    epoch: &EpochState,
     payloads: &[&'a BlockImage],
 ) -> core::result::Result<ProvenWindow<'a, 'h>, WindowApplyError> {
-    prove_window(handles, payloads).map_err(|source| WindowApplyError {
+    prove_window(handles, epoch, payloads).map_err(|source| WindowApplyError {
         applied: 0,
         committed: Vec::new(),
         disposition: classify_apply_error(&source),
@@ -334,71 +311,60 @@ fn proved_window<'a, 'h>(
 
 pub(super) fn apply_window_admitted(
     handles: &Chainstate,
+    epoch: &mut EpochState,
     payloads: &[&BlockImage],
 ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
     if payloads.len() > 1
+        && epoch.is_empty()
         && handles.applied_tip.load_full().is_none()
         && payloads[0].block_hash().0 == handles.network.genesis_block_hash()
     {
-        let mut committed = apply_window_admitted(handles, &payloads[..1])?;
-        return match apply_window_admitted(handles, &payloads[1..]) {
+        let mut committed = apply_window_admitted(handles, epoch, &payloads[..1])?;
+        return match apply_window_admitted(handles, epoch, &payloads[1..]) {
             Ok(outcomes) => {
                 committed.extend(outcomes);
                 Ok(committed)
             }
             Err(mut error) => {
                 committed.append(&mut error.committed);
-                error.applied = committed.len();
+                error.applied += 1;
                 error.committed = committed;
                 Err(error)
             }
         };
     }
-    let mut window = proved_window(handles, payloads)?;
+    let mut window = proved_window(handles, epoch, payloads)?;
     if window.workspace.is_none() && !payloads.is_empty() {
         admit_window_headers(handles, payloads);
-        window = proved_window(handles, payloads)?;
+        window = proved_window(handles, epoch, payloads)?;
     }
     let covered = window.proven.len();
     let mut proven = window.proven.into_iter();
     let mut takes = window.takes;
     let take_starts = window.take_starts;
     let mut workspace = window.workspace;
-    let _window_prevouts = window.prevouts;
-    let mut group = WindowGroup::new((handles.window_limits)());
-    let mut committed: Vec<ConnectOutcome> = Vec::with_capacity(payloads.len());
+    let window_prevouts = window.prevouts;
+    let mut staged = 0_usize;
     for (index, &payload) in payloads.iter().enumerate() {
         if workspace.is_some() && index >= covered {
-            if let Err(error) = flush_group(
-                &mut group,
-                handles,
-                workspace.as_mut(),
-                &mut committed,
-                payloads,
-            ) {
-                restore_uncommitted_takes(takes.take(), &take_starts, error.applied);
-                return Err(error);
+            restore_uncommitted_takes(takes.take(), &take_starts, staged);
+            if let Err(source) = merge_window(handles, epoch, workspace.as_mut(), payloads, staged)
+            {
+                epoch.abandon(handles);
+                return Err(fatal_window_error(staged, source));
             }
-            restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
             drop(proven);
-            drop(_window_prevouts);
+            drop(window_prevouts);
             drop(workspace);
-            drop(group);
-            return match apply_window_admitted(handles, &payloads[index..]) {
-                Ok(outcomes) => {
-                    committed.extend(outcomes);
-                    Ok(committed)
-                }
-                Err(mut error) => {
-                    committed.append(&mut error.committed);
-                    error.applied = committed.len();
-                    error.committed = committed;
-                    Err(error)
-                }
-            };
+            return apply_window_admitted(handles, epoch, &payloads[index..]).map_err(
+                |mut error| {
+                    error.applied += index;
+                    error
+                },
+            );
         }
         let block_hash = payload.block_hash().0;
-        match apply_committed_block_admitted(
+        if let Err(source) = apply_committed_block_admitted(
             handles,
             payload,
             proven.next(),
@@ -406,144 +372,86 @@ pub(super) fn apply_window_admitted(
                 provenance: BlockProvenance::Network,
                 staged: workspace.as_ref(),
             },
-            PublishMode::Grouped(&mut group),
+            PublishMode::Epoch(epoch),
         ) {
-            Ok(_) => {}
-            Err(source) => {
-                let disposition = classify_apply_error(&source);
-                if disposition == WindowApplyDisposition::Fatal {
-                    restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
-                    group.abandon();
-                    return Err(WindowApplyError {
-                        applied: committed.len(),
-                        committed,
-                        source: Box::new(source),
-                        disposition: WindowApplyDisposition::Fatal,
-                        invalidated: Box::default(),
-                    });
-                }
-                let (invalidated, disposition) = if disposition == WindowApplyDisposition::Permanent
-                {
-                    invalidate_permanent_failure(handles, block_hash)
-                } else {
-                    (Box::default(), disposition)
-                };
-                if disposition == WindowApplyDisposition::Fatal {
-                    restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
-                    group.abandon();
-                    return Err(WindowApplyError {
-                        applied: committed.len(),
-                        committed,
-                        source: Box::new(source),
-                        disposition: WindowApplyDisposition::Fatal,
-                        invalidated,
-                    });
-                }
-                if let Err(error) = flush_group(
-                    &mut group,
-                    handles,
-                    workspace.as_mut(),
-                    &mut committed,
-                    payloads,
-                ) {
-                    restore_uncommitted_takes(takes.take(), &take_starts, error.applied);
-                    return Err(error);
-                }
-                restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
-                return Err(WindowApplyError {
-                    applied: committed.len(),
-                    committed,
-                    source: Box::new(source),
-                    disposition,
-                    invalidated,
-                });
+            restore_uncommitted_takes(takes.take(), &take_starts, staged);
+            let disposition = classify_apply_error(&source);
+            if disposition == WindowApplyDisposition::Fatal {
+                epoch.abandon(handles);
+                return Err(fatal_window_error(staged, source));
             }
+            let committed = match merge_window(handles, epoch, workspace.as_mut(), payloads, staged)
+                .and_then(|()| epoch.commit(handles))
+            {
+                Ok(committed) => committed,
+                Err(commit_error) => {
+                    epoch.abandon(handles);
+                    return Err(fatal_window_error(staged, commit_error));
+                }
+            };
+            let (invalidated, disposition) = if disposition == WindowApplyDisposition::Permanent {
+                invalidate_permanent_failure(handles, block_hash)
+            } else {
+                (Box::default(), disposition)
+            };
+            return Err(WindowApplyError {
+                applied: staged,
+                committed,
+                source: Box::new(source),
+                disposition,
+                invalidated,
+            });
         }
-        let flush_now = match group.should_flush(workspace.as_mut()) {
-            Ok(flush_now) => flush_now,
-            Err(source) => {
-                restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
-                group.abandon();
-                return Err(WindowApplyError {
-                    applied: committed.len(),
-                    committed,
-                    source: Box::new(source),
-                    disposition: WindowApplyDisposition::Fatal,
-                    invalidated: Box::default(),
-                });
-            }
-        };
-        if flush_now {
-            if let Err(error) = flush_group(
-                &mut group,
-                handles,
-                workspace.as_mut(),
-                &mut committed,
-                payloads,
-            ) {
-                restore_uncommitted_takes(takes.take(), &take_starts, error.applied);
-                return Err(error);
-            }
-        }
+        staged += 1;
     }
-    if let Err(error) = flush_group(
-        &mut group,
-        handles,
-        workspace.as_mut(),
-        &mut committed,
-        payloads,
-    ) {
-        restore_uncommitted_takes(takes.take(), &take_starts, error.applied);
-        return Err(error);
-    }
-    Ok(committed)
+    let closed =
+        merge_window(handles, epoch, workspace.as_mut(), payloads, staged).and_then(|()| {
+            if epoch.is_full(handles) {
+                epoch.commit(handles)
+            } else {
+                Ok(Vec::new())
+            }
+        });
+    closed.map_err(|source| {
+        epoch.abandon(handles);
+        fatal_window_error(staged, source)
+    })
 }
 
-/// Flushes the group's staged prefix into `committed`.
-///
-/// A flush failure is the ambiguous-batch case — the durable head may or may not name
-/// it — so the group is abandoned and the error is fatal, never retried.
-fn flush_group(
-    group: &mut WindowGroup,
+/// Merges the coin changes of the first `staged` blocks of the window into
+/// the dirty records of the epoch (WIN-03).
+fn merge_window(
     handles: &Chainstate,
+    epoch: &mut EpochState,
     workspace: Option<&mut super::workspace::WindowWorkspace>,
-    committed: &mut Vec<ConnectOutcome>,
     payloads: &[&BlockImage],
-) -> core::result::Result<(), WindowApplyError> {
-    if group.pending.is_empty() {
+    staged: usize,
+) -> core::result::Result<(), ApplyError> {
+    let Some(newest) = staged.checked_sub(1).and_then(|last| payloads.get(last)) else {
         return Ok(());
+    };
+    match workspace {
+        Some(workspace) => workspace
+            .stage_prefix(&handles.coins, staged)
+            .map_err(ApplyError::UtxoCommit)?,
+        None if payloads[..staged]
+            .iter()
+            .all(|payload| payload.block_hash().0 == handles.network.genesis_block_hash()) => {}
+        None => {
+            return Err(ApplyError::WindowWorkspaceIncomplete { staged, covered: 0 });
+        }
     }
+    epoch.newest = Some((*newest).clone());
+    Ok(())
+}
 
-    let flush_started = quanta::Instant::now();
-    let pending_blocks = group.pending.len();
-    let staged_block = (committed.len() + pending_blocks)
-        .checked_sub(1)
-        .and_then(|idx| payloads.get(idx))
-        .copied();
-    match group.flush(handles, workspace, staged_block) {
-        Ok(flushed) => {
-            let flush_wait_us = flush_started.elapsed().as_micros();
-            tracing::debug!(blocks = flushed.len(), flush_wait_us, "window: group flush");
-            committed.extend(flushed);
-            Ok(())
-        }
-        Err(flush_error) => {
-            let flush_wait_us = flush_started.elapsed().as_micros();
-            tracing::debug!(
-                blocks = pending_blocks,
-                flush_wait_us,
-                %flush_error,
-                "window: group flush failed"
-            );
-            group.abandon();
-            Err(WindowApplyError {
-                applied: committed.len(),
-                committed: std::mem::take(committed),
-                source: Box::new(flush_error),
-                disposition: WindowApplyDisposition::Fatal,
-                invalidated: Box::default(),
-            })
-        }
+fn fatal_window_error(applied: usize, source: ApplyError) -> WindowApplyError {
+    WindowApplyError {
+        applied,
+        committed: Vec::new(),
+        source: Box::new(source),
+        disposition: WindowApplyDisposition::Fatal,
+        invalidated: Box::default(),
     }
 }
 
@@ -963,12 +871,18 @@ fn prove_window_scripts<'a, 'h>(
 
 fn prove_window<'a, 'h>(
     handles: &'h Chainstate,
+    epoch: &EpochState,
     payloads: &[&'a BlockImage],
 ) -> core::result::Result<ProvenWindow<'a, 'h>, ApplyError> {
     if payloads.is_empty() {
         return Ok(ProvenWindow::default());
     }
-    let Some(applied) = handles.applied_tip.load_full() else {
+    let Some(applied) = epoch
+        .tip()
+        .cloned()
+        .map(Arc::new)
+        .or_else(|| handles.applied_tip.load_full())
+    else {
         return Ok(ProvenWindow::default());
     };
 
@@ -1210,7 +1124,7 @@ mod cache_tests {
         let first_payload = BlockImage::from_local(first);
         let second_payload = BlockImage::from_local(second);
         let payloads = [&first_payload, &second_payload];
-        let proven = super::prove_window(&handles, &payloads)
+        let proven = super::prove_window(&handles, &super::EpochState::default(), &payloads)
             .expect("coin reads succeed")
             .proven;
         assert!(
@@ -1411,15 +1325,13 @@ mod workspace_guard_tests {
 
     use crate::chain::regtest_fixture::mined_regtest_child_at;
     use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
+    use bitcoin_rs_storage::ColumnFamily;
     use bitcoin_rs_storage::commit::AcceptedPrefix;
     use bitcoin_rs_storage::durable_head::DurableHead;
     use bitcoin_rs_storage::utxo::UtxoSet;
-    use bitcoin_rs_storage::utxo::contract::UndoRecord;
-    use bitcoin_rs_storage::{ColumnFamily, WindowDelta};
 
-    use super::{PendingBlockCommit, WindowGroup};
     use crate::test_fixtures::{handles, seed_genesis};
-    use crate::{ApplyError, Chainstate, ConnectOutcome, WindowApplyDisposition};
+    use crate::{ApplyError, Chainstate, WindowApplyDisposition};
 
     fn commit_genesis_head(chain: &Chainstate) {
         let genesis = Network::Regtest.genesis_block();
@@ -1438,7 +1350,6 @@ mod workspace_guard_tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: WindowDelta::default(),
             })
             .expect("genesis head");
     }
@@ -1465,7 +1376,10 @@ mod workspace_guard_tests {
         assert_eq!(outcomes[0].hash, Network::Regtest.genesis_block_hash());
         assert_eq!(outcomes[1].height, 1);
         assert_eq!(outcomes[1].hash, child_hash);
-        assert!(outcomes[0].commit_id < outcomes[1].commit_id);
+        assert_eq!(
+            outcomes[0].commit_id, outcomes[1].commit_id,
+            "one window commits as one epoch batch"
+        );
         let head = chain.durable_head.load().expect("head read").expect("head");
         assert_eq!(head.height, 1);
         assert_eq!(head.tip, child_hash);
@@ -1520,59 +1434,6 @@ mod workspace_guard_tests {
         assert_eq!(applied.height, 0);
         assert_eq!(applied.hash, genesis_hash);
         assert!(chain.coins.get(&child_key).expect("child coin").is_none());
-    }
-
-    // CMT-02
-    #[test]
-    fn flush_refuses_a_staged_prefix_without_a_workspace() {
-        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-        seed_genesis(&chain).expect("genesis tip");
-        let genesis = Network::Regtest.genesis_block();
-        commit_genesis_head(&chain);
-
-        let b1 = mined_regtest_child_at(genesis.block_hash(), 1).expect("mine block 1");
-        let b1_image = BlockImage::from_local(b1.clone());
-        let tip = crate::connect::applied_header_tip(
-            &chain,
-            Hash256::from(b1.block_hash()),
-            &b1_image,
-            1,
-        )
-        .expect("header tip");
-
-        let mut group = WindowGroup::new(crate::window_limits::default_window_limits_source()());
-        group.stage(PendingBlockCommit {
-            outcome: ConnectOutcome {
-                tip: tip.clone(),
-                commit_id: 0,
-                height: 1,
-                hash: tip.hash,
-                txids: b1.txs.iter().map(|tx| tx.txid()).collect(),
-                block_bytes: Default::default(),
-                raw_txs: None,
-                committed_facts: None,
-            },
-            undo_record: UndoRecord::new(Vec::new()),
-            prev_hash: Hash256::from(genesis.block_hash()),
-            attestation: None,
-        });
-
-        match group.flush(&chain, None, None) {
-            Err(ApplyError::WindowWorkspaceIncomplete { .. }) => {}
-            Err(other) => panic!("expected the missing-workspace refusal, got: {other}"),
-            Ok(_) => {
-                let head = chain
-                    .durable_head
-                    .load()
-                    .expect("head read")
-                    .expect("head row");
-                panic!(
-                    "a staged prefix with no window workspace committed head at height {} \
-                     with an empty coin delta; the block's created coins never reached the engine",
-                    head.height
-                );
-            }
-        }
     }
 
     // CMT-02

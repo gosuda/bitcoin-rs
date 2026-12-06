@@ -486,10 +486,12 @@ fn import_corpus_archive(
     node: &crate::state::NodeState,
 ) -> Result<(), OfflineImportError> {
     let sync = node.sync();
+    let epoch_bytes = node.budget().epoch_limits().max_bytes;
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
     let mut payloads: Vec<bitcoin_rs_consensus::primitives::BlockImage> = Vec::new();
+    let mut buffered = 0_usize;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
         let record = read_record(&mut stream, task.expected_magic, entry)?;
         check_payload_against_entry(entry, &record.payload)?;
@@ -506,9 +508,11 @@ fn import_corpus_archive(
                     height: entry.height,
                     decode_error,
                 })?;
+        buffered = buffered.saturating_add(payload.bytes().len());
         payloads.push(payload);
-        if payloads.len() >= 128 {
+        if buffered >= epoch_bytes {
             connect_batch(sync.chain.as_ref(), &mut payloads)?;
+            buffered = 0;
         }
     }
     if !payloads.is_empty() {
@@ -606,23 +610,13 @@ fn connect_batch(
     chain: &dyn crate::p2p::sync::chain::SyncChain,
     batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
 ) -> Result<(), OfflineImportError> {
-    let mut start = 0_usize;
-    while start < batch.len() {
-        let end = start.saturating_add(
-            chain.window_len(&mut batch[start..].iter().map(|payload| payload.bytes().len())),
-        );
-        let window: Vec<&bitcoin_rs_consensus::primitives::BlockImage> =
-            batch[start..end].iter().collect();
-        if let Err(error) = chain.commit_window(&window) {
-            let blocker = &batch[start
-                .saturating_add(error.applied)
-                .min(end.saturating_sub(1))];
-            return Err(OfflineImportError::ConnectFailed {
-                hash: blocker.block_hash(),
-                connect_error: Box::new(error.source),
-            });
-        }
-        start = end;
+    let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
+    if let Err(error) = chain.commit_window(&epoch) {
+        let blocker = &batch[error.applied.min(batch.len().saturating_sub(1))];
+        return Err(OfflineImportError::ConnectFailed {
+            hash: blocker.block_hash(),
+            connect_error: Box::new(error.source),
+        });
     }
     batch.clear();
     Ok(())

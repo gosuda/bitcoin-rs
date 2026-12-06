@@ -2828,7 +2828,6 @@ mod durable_head_store {
                     .collect(),
                 body_rows: records.body_rows,
                 attestation: records.attestation,
-                coin_delta: WindowDelta::default(),
             })
             .map(|_receipt| ())
             .map_err(|error| match error {

@@ -2017,7 +2017,7 @@ fn application_predecessor(
     publication: &PublishMode<'_>,
 ) -> core::result::Result<(Option<Arc<TipSnapshot>>, u32), ApplyError> {
     match publication {
-        PublishMode::Grouped(group) => match group.predecessor(prev_hash)? {
+        PublishMode::Epoch(epoch) => match epoch.predecessor(prev_hash)? {
             Some((tip, height)) => Ok((Some(tip), height)),
             None => applied_predecessor(handles, block_hash, prev_hash),
         },
@@ -2648,6 +2648,11 @@ impl Publication<'_, '_, '_> {
                             "replay commit with no durable head",
                         ),
                     ))?;
+                for (key, record) in replay_coin_delta(handles, &changes)?.records {
+                    handles
+                        .coins
+                        .stage(key, record, bitcoin_rs_storage::PriorCoin::Present);
+                }
                 let prefix = bitcoin_rs_storage::AcceptedPrefix {
                     expected_head: Some(prior),
                     next_head: prior,
@@ -2664,7 +2669,6 @@ impl Publication<'_, '_, '_> {
                     .into_iter()
                     .collect(),
                     attestation: None,
-                    coin_delta: replay_coin_delta(handles, &changes)?,
                 };
                 let commit_id = handles
                     .commit_authority
@@ -2674,7 +2678,8 @@ impl Publication<'_, '_, '_> {
                             ApplyError::DurableHeadCommit(source)
                         }
                         source @ (bitcoin_rs_storage::CommitError::AdmissionClosed
-                        | bitcoin_rs_storage::CommitError::PreconditionFailed) => {
+                        | bitcoin_rs_storage::CommitError::PreconditionFailed
+                        | bitcoin_rs_storage::CommitError::EpochOpen) => {
                             ApplyError::DurableHeadCommit(
                                 bitcoin_rs_storage::StorageError::backend(source.to_string()),
                             )
@@ -2688,10 +2693,10 @@ impl Publication<'_, '_, '_> {
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
             }
-            PublishMode::Grouped(group) => {
+            PublishMode::Epoch(epoch) => {
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
-                group.stage(PendingBlockCommit {
+                epoch.stage(PendingBlockCommit {
                     outcome: outcome.clone(),
                     undo_record,
                     prev_hash,

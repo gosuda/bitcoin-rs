@@ -761,7 +761,7 @@ pub struct Chainstate {
     pub(crate) capture_block_bytes: bool,
     pub(crate) facts: Arc<FactsGate>,
     pub(crate) retention: bitcoin_rs_storage::MandatoryRetention,
-    pub(crate) window_limits: crate::window_limits::WindowLimitsSource,
+    pub(crate) epoch_limits: crate::window_limits::EpochLimitsSource,
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
@@ -794,7 +794,7 @@ pub struct ChainstateParts {
     pub capture_rawtx: bool,
     pub capture_block_bytes: bool,
     pub retention: bitcoin_rs_storage::MandatoryRetention,
-    pub window_limits: crate::window_limits::WindowLimitsSource,
+    pub epoch_limits: crate::window_limits::EpochLimitsSource,
     pub history: bitcoin_rs_storage::pruning::HistoryAccess,
 }
 
@@ -834,23 +834,115 @@ impl<'a> ChainTransition<'a> {
         result
     }
 
+    /// Connects one window as one epoch: the window is durable and
+    /// published when this returns `Ok`.
     pub fn connect_window(
         &self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
-        let mut result = apply_window_admitted(self.chainstate, payloads);
-        if let Err(error) = &mut result
-            && (error.disposition == WindowApplyDisposition::Fatal
-                || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal)
-        {
-            error.disposition = WindowApplyDisposition::Fatal;
-            self.chainstate.fail_closed_for_recovery();
+        let mut epoch = Epoch {
+            chainstate: self.chainstate,
+            state: window::EpochState::default(),
+        };
+        let mut committed = epoch.connect_window(payloads)?;
+        committed.extend(epoch.close()?);
+        Ok(committed)
+    }
+
+    /// Opens an epoch that collects several windows into one durable commit.
+    /// The epoch holds this transition until it closes.
+    pub fn open_epoch(&mut self) -> Epoch<'_> {
+        Epoch {
+            chainstate: self.chainstate,
+            state: window::EpochState::default(),
         }
-        result
     }
 
     pub fn chainstate(&self) -> &'a Chainstate {
         self.chainstate
+    }
+}
+
+/// Verified windows above the durable head. Their coin changes are dirty
+/// records; one batch commits them. Validated blocks above the durable head
+/// are transient work and publish nothing (SYNC-02).
+///
+/// Invariant: an epoch commits before its transition ends. Dropping an
+/// epoch that still holds verified blocks drops them and closes the
+/// chainstate for recovery.
+pub struct Epoch<'a> {
+    chainstate: &'a Chainstate,
+    state: window::EpochState,
+}
+
+impl Epoch<'_> {
+    /// Verifies one window and adds its valid prefix to the epoch. Returns
+    /// the outcomes that a commit made durable during this call: the epoch
+    /// commits when it reaches its limits, and before a failing block is
+    /// marked (WIN-08).
+    pub fn connect_window(
+        &mut self,
+        payloads: &[&BlockImage],
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let result = apply_window_admitted(self.chainstate, &mut self.state, payloads);
+        self.settle(result)
+    }
+
+    /// Commits the epoch and publishes its blocks in order.
+    pub fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let result = self.state.commit(self.chainstate).map_err(|source| {
+            self.state.abandon(self.chainstate);
+            WindowApplyError {
+                applied: 0,
+                committed: Vec::new(),
+                source: Box::new(source),
+                disposition: WindowApplyDisposition::Fatal,
+                invalidated: Box::default(),
+            }
+        });
+        self.settle(result)
+    }
+
+    fn settle(
+        &mut self,
+        mut result: core::result::Result<Vec<ConnectOutcome>, WindowApplyError>,
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        if let Err(error) = &mut result {
+            if error.disposition != WindowApplyDisposition::Fatal
+                && classify_apply_error(&error.source) != WindowApplyDisposition::Fatal
+            {
+                match self.state.commit(self.chainstate) {
+                    Ok(mut earlier) => {
+                        earlier.append(&mut error.committed);
+                        error.committed = earlier;
+                    }
+                    Err(source) => {
+                        self.state.abandon(self.chainstate);
+                        error.source = Box::new(source);
+                        error.disposition = WindowApplyDisposition::Fatal;
+                    }
+                }
+            }
+            if error.disposition == WindowApplyDisposition::Fatal
+                || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal
+            {
+                error.disposition = WindowApplyDisposition::Fatal;
+                self.chainstate.fail_closed_for_recovery();
+            }
+        }
+        result
+    }
+}
+
+impl Drop for Epoch<'_> {
+    fn drop(&mut self) {
+        if !self.state.is_empty() {
+            log::error!(
+                "an epoch with verified blocks ended without a commit; closing for recovery"
+            );
+            self.state.abandon(self.chainstate);
+            self.chainstate.fail_closed_for_recovery();
+        }
     }
 }
 
@@ -907,7 +999,7 @@ impl Chainstate {
             capture_block_bytes: parts.capture_block_bytes,
             facts: Arc::new(FactsGate::default()),
             retention: parts.retention,
-            window_limits: parts.window_limits,
+            epoch_limits: parts.epoch_limits,
             prevout_charge: None,
             history: parts.history,
             ibd,
@@ -1288,7 +1380,7 @@ impl Chainstate {
             capture_block_bytes: false,
             facts: Arc::new(FactsGate::default()),
             retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-            window_limits: crate::window_limits::default_window_limits_source(),
+            epoch_limits: crate::window_limits::default_epoch_limits_source(),
             prevout_charge: None,
             history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                 retention,
@@ -1458,7 +1550,7 @@ struct DisconnectPlan {
 }
 
 pub use crate::window_limits::{
-    WindowLimits, WindowLimitsSource, default_window_limits_source, window_len_within,
+    EpochLimits, EpochLimitsSource, WindowLimits, default_epoch_limits_source, window_len_within,
 };
 
 #[derive(Debug)]
@@ -2034,7 +2126,7 @@ mod test_fixtures {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            window_limits: crate::window_limits::default_window_limits_source(),
+            epoch_limits: crate::window_limits::default_epoch_limits_source(),
         })
     }
 
@@ -2065,7 +2157,6 @@ mod test_fixtures {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|error| {
                 TestError::Storage(bitcoin_rs_storage::StorageError::backend(error.to_string()))
@@ -2345,47 +2436,13 @@ mod test_fixtures {
         )
     }
 
-    const CHURN_PREFIX_BLOCKS: u32 = 200;
-    const CHURN_BLOCKS: u32 = 8;
-    const CHURN_SPENDS_PER_BLOCK: u32 = 12;
-
-    pub(crate) fn churn_corpus() -> TestResult<Corpus> {
-        let mut parent = Network::Regtest.genesis_block().block_hash();
-        let mut prefix = Vec::new();
-        for height in 1..=CHURN_PREFIX_BLOCKS {
-            let block = crate::chain::regtest_fixture::mined_regtest_child_at(parent, height)?;
-            parent = block.block_hash();
-            prefix.push(block);
-        }
-        let mut blocks = Vec::new();
-        for block_index in 0..CHURN_BLOCKS {
-            let height = CHURN_PREFIX_BLOCKS + 1 + block_index;
-            let mut block = crate::chain::regtest_fixture::mined_regtest_child_at(parent, height)?;
-            for spend in 0..CHURN_SPENDS_PER_BLOCK {
-                let funded = usize::try_from(block_index * CHURN_SPENDS_PER_BLOCK + spend)?;
-                let coinbase = prefix
-                    .get(funded)
-                    .ok_or(TestError::Missing("funded coinbase block"))?;
-                block
-                    .txs
-                    .push(corpus_spend_tx(OutPoint::new(coinbase.txs[0].txid(), 0)));
-            }
-            block.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&block.txs)
-                .ok_or(TestError::Missing("churn merkle root"))?;
-            crate::chain::regtest_fixture::mine_block_to_declared_target(&mut block)?;
-            parent = block.block_hash();
-            blocks.push(block);
-        }
-        Ok(Corpus { prefix, blocks })
-    }
-
     pub(crate) fn funded_chain(
         corpus: &Corpus,
-        limits: crate::window_limits::WindowLimits,
+        limits: crate::window_limits::EpochLimits,
     ) -> TestResult<Chainstate> {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         chain.set_capture_flags(false, true);
-        chain.window_limits = Arc::new(move || limits);
+        chain.epoch_limits = Arc::new(move || limits);
         seed_genesis(&chain)?;
         commit_genesis_head(&chain)?;
         for block in &corpus.prefix {
@@ -3107,7 +3164,7 @@ mod tests {
         use bitcoin_rs_storage::utxo::UtxoSet;
         use bitcoin_rs_storage::{
             BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
-            PrefixScan, PrefixScanLimit, StorageError, WindowDelta, WriteCondition,
+            PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
         };
         use parking_lot::Mutex;
 
@@ -3334,7 +3391,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: WindowDelta::default(),
                 })
                 .map_err(|error| {
                     TestError::Missing(match error {
@@ -3347,6 +3403,7 @@ mod tests {
                         bitcoin_rs_storage::CommitError::PreconditionFailed => {
                             "genesis head precondition"
                         }
+                        bitcoin_rs_storage::CommitError::EpochOpen => "genesis head epoch open",
                     })
                 })?;
             Ok(())
@@ -3920,7 +3977,7 @@ mod tests {
                 transition.connect_window(&payloads)?;
                 Ok(())
             })?;
-            for field in ["transition_held_us", "flush_wait_us"] {
+            for field in ["transition_held_us", "commit_us"] {
                 assert!(
                     fields.0.lock().contains(field),
                     "missing window diagnostic: {field}"
@@ -6456,9 +6513,7 @@ mod tests {
             apply_headers(&chain, &[&b2])?;
             let b2_payload = BlockImage::from_local(b2);
 
-            let mut group = crate::window::WindowGroup::new(
-                crate::window_limits::default_window_limits_source()(),
-            );
+            let mut epoch = crate::window::EpochState::default();
             let outcome = crate::connect::apply_block_admitted(
                 &chain,
                 &b2_payload,
@@ -6470,7 +6525,7 @@ mod tests {
                     staged: None,
                 },
                 crate::ApplyIntent::Commit,
-                crate::window::PublishMode::Grouped(&mut group),
+                crate::window::PublishMode::Epoch(&mut epoch),
             );
             assert!(
                 outcome.is_ok(),
@@ -7114,93 +7169,184 @@ mod tests {
             }
         }
     }
-    mod window_flush_budget_tests {
-        use std::sync::Arc;
+    mod epoch_commit_tests {
+        use std::time::Duration;
 
-        use bitcoin_rs_consensus::primitives::BlockImage;
-        use bitcoin_rs_storage::commit::{AcceptedPrefix, CommitError, CommitFault};
-        use parking_lot::Mutex;
+        use bitcoin_rs_consensus::primitives::{Amount, BlockImage};
+        use bitcoin_rs_storage::ColumnFamily;
 
-        use crate::test_fixtures::{TestResult, churn_corpus, funded_chain};
-        use crate::window_limits::WindowLimits;
+        use crate::test_fixtures::{
+            Corpus, CorpusBlockPlan, CorpusSpend, CorpusSpendPlan, TestError, TestResult,
+            apply_headers, coin_scan, funded_chain,
+        };
+        use crate::{Chainstate, EpochLimits, WindowApplyDisposition};
 
-        #[derive(Default)]
-        struct BatchRecorder {
-            carried: Mutex<Vec<usize>>,
-        }
+        const NEVER: EpochLimits = EpochLimits {
+            max_bytes: usize::MAX,
+            max_age: Duration::MAX,
+        };
+        const EVERY_WINDOW: EpochLimits = EpochLimits {
+            max_bytes: 0,
+            max_age: Duration::MAX,
+        };
 
-        impl CommitFault for BatchRecorder {
-            fn before_commit(&self, prefix: &AcceptedPrefix) -> Result<(), CommitError> {
-                self.carried.lock().push(carried_bytes(prefix));
-                Ok(())
-            }
-        }
-
-        fn carried_bytes(prefix: &AcceptedPrefix) -> usize {
-            let undo: usize = prefix
-                .undo_rows
-                .iter()
-                .map(|(_, _, bytes)| bytes.len())
-                .sum();
-            let coins: usize = prefix
-                .coin_delta
-                .records
-                .iter()
-                .map(|(key, record)| {
-                    key.as_bytes().len() + record.as_ref().map_or(0, bytes::Bytes::len)
+        fn chained_spends(blocks: u32) -> TestResult<Corpus> {
+            let plans: Vec<CorpusBlockPlan> = (0..blocks)
+                .map(|index| {
+                    let mut spends = vec![
+                        CorpusSpendPlan {
+                            spend: CorpusSpend::MatureCoinbase { height: index + 1 },
+                        },
+                        CorpusSpendPlan {
+                            spend: CorpusSpend::SameBlock { tx: 0 },
+                        },
+                    ];
+                    if index > 0 {
+                        spends.push(CorpusSpendPlan {
+                            spend: CorpusSpend::EarlierBlock {
+                                block: usize::try_from(index - 1).unwrap_or(usize::MAX),
+                                tx: 1,
+                            },
+                        });
+                    }
+                    CorpusBlockPlan { spends }
                 })
-                .sum();
-            undo + coins
+                .collect();
+            Corpus::build(&plans)
         }
 
-        // BUD-06
+        fn family(chain: &Chainstate, family: ColumnFamily) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            chain
+                .commit_authority
+                .store()
+                .iter_prefix(family, &[])?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(TestError::Storage)
+        }
+
+        fn connect_one_epoch(chain: &Chainstate, payloads: &[BlockImage]) -> TestResult {
+            let mut transition = chain.begin_transition()?;
+            let mut epoch = transition.open_epoch();
+            for payload in payloads {
+                epoch.connect_window(&[payload])?;
+            }
+            epoch.close()?;
+            Ok(())
+        }
+
+        fn durable_commit_id(chain: &Chainstate) -> TestResult<u64> {
+            Ok(chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?
+                .commit_id)
+        }
+
+        // WIN-04, WIN-05, RCV-03, CMT-02
         #[test]
-        fn window_batches_stay_within_ceiling_under_undo_and_coin_churn() -> TestResult {
-            let corpus = churn_corpus()?;
-            let payloads: Vec<BlockImage> = corpus.payloads();
-            let block_total: usize = payloads.iter().map(|payload| payload.bytes().len()).sum();
-            let limits = WindowLimits {
-                max_bytes: block_total + 1,
-                ..WindowLimits::durable_head_defaults()
-            };
+        fn one_epoch_and_one_epoch_per_window_leave_byte_equal_coins_and_undo() -> TestResult {
+            let corpus = chained_spends(12)?;
+            let payloads = corpus.payloads();
+            let per_window = funded_chain(&corpus, EVERY_WINDOW)?;
+            let single = funded_chain(&corpus, NEVER)?;
+            let start = durable_commit_id(&single)?;
 
-            let windowed = funded_chain(&corpus, limits)?;
-            let recorder = Arc::new(BatchRecorder::default());
-            windowed.set_commit_fault(recorder.clone());
-            let refs: Vec<&BlockImage> = payloads.iter().collect();
-            windowed.apply_window(&refs)?;
-            let batches = recorder.carried.lock().clone();
+            connect_one_epoch(&per_window, &payloads)?;
+            connect_one_epoch(&single, &payloads)?;
 
-            let oracle = funded_chain(&corpus, limits)?;
-            let single = Arc::new(BatchRecorder::default());
-            oracle.set_commit_fault(single.clone());
-            for payload in &payloads {
+            assert_eq!(
+                durable_commit_id(&per_window)? - start,
+                u64::try_from(payloads.len())?,
+                "a zero epoch limit commits every window"
+            );
+            assert_eq!(
+                durable_commit_id(&single)? - start,
+                1,
+                "an unbounded epoch commits once, when it closes"
+            );
+            assert_eq!(coin_scan(&single)?, coin_scan(&per_window)?);
+            assert_eq!(
+                family(&single, ColumnFamily::UndoData)?,
+                family(&per_window, ColumnFamily::UndoData)?
+            );
+
+            for block in corpus.blocks.iter().rev().take(3) {
+                per_window.disconnect_block(block)?;
+                single.disconnect_block(block)?;
+            }
+            assert_eq!(coin_scan(&single)?, coin_scan(&per_window)?);
+            assert_eq!(
+                family(&single, ColumnFamily::UndoData)?,
+                family(&per_window, ColumnFamily::UndoData)?
+            );
+            Ok(())
+        }
+
+        // WIN-08, RCV-02, SYNC-02
+        #[test]
+        fn a_failing_block_inside_an_open_epoch_commits_the_prefix_before_it() -> TestResult {
+            let corpus = chained_spends(5)?;
+            let mut payloads = corpus.payloads();
+            let mut invalid = corpus.blocks[3].clone();
+            invalid.txs[0].outputs[0].value = Amount::from_sat(500_000_000_000);
+            invalid.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&invalid.txs)
+                .ok_or(TestError::Missing("merkle root"))?;
+            crate::chain::regtest_fixture::mine_block_to_declared_target(&mut invalid)?;
+            payloads.truncate(3);
+            payloads.push(BlockImage::from_local(invalid.clone()));
+
+            let oracle = funded_chain(&corpus, EVERY_WINDOW)?;
+            apply_headers(&oracle, &[&invalid])?;
+            for payload in &payloads[..3] {
                 oracle.apply_window(&[payload])?;
             }
-            let single_batches = single.carried.lock().clone();
-            assert_eq!(
-                single_batches.len(),
-                payloads.len(),
-                "each single-block window must commit exactly one batch"
-            );
+            let Err(expected) = oracle.apply_window(&[&payloads[3]]) else {
+                return Err(TestError::UnexpectedSuccess(
+                    "the oracle connects the invalid block",
+                ));
+            };
 
-            let largest_block_charge = payloads
-                .iter()
-                .zip(&single_batches)
-                .map(|(payload, carried)| payload.bytes().len() + carried)
-                .max()
-                .unwrap_or(0);
-            let ceiling = limits.max_bytes + largest_block_charge;
-            assert!(
-                !batches.is_empty(),
-                "the window must commit at least one batch"
-            );
-            for (index, carried) in batches.iter().enumerate() {
+            let chain = funded_chain(&corpus, NEVER)?;
+            apply_headers(&chain, &[&invalid])?;
+            let before = durable_commit_id(&chain)?;
+            let error = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
                 assert!(
-                    *carried <= ceiling,
-                    "batch {index} carries {carried} undo and coin bytes, above the ceiling {ceiling}"
+                    epoch
+                        .connect_window(&[&payloads[0], &payloads[1]])?
+                        .is_empty()
                 );
-            }
+                assert!(epoch.connect_window(&[&payloads[2]])?.is_empty());
+                assert_eq!(
+                    durable_commit_id(&chain)?,
+                    before,
+                    "verified windows stay above the durable head while the epoch is open"
+                );
+                let Err(error) = epoch.connect_window(&[&payloads[3]]) else {
+                    return Err(TestError::UnexpectedSuccess(
+                        "the epoch connects the invalid block",
+                    ));
+                };
+                error
+            };
+
+            assert_eq!(error.source.to_string(), expected.source.to_string());
+            assert_eq!(error.disposition, expected.disposition);
+            assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
+            assert_eq!(error.applied, 0);
+            assert_eq!(error.committed.len(), 3);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.commit_id, before + 1);
+            assert_eq!(head.tip, payloads[2].block_hash().0);
+            assert_eq!(
+                chain.applied_tip.load_full().map(|tip| tip.hash),
+                Some(payloads[2].block_hash().0)
+            );
+            assert_eq!(coin_scan(&chain)?, coin_scan(&oracle)?);
             Ok(())
         }
     }
@@ -8162,9 +8308,9 @@ mod tests {
             Ok(())
         }
 
-        // RCV-02
+        // RCV-02, RCV-04
         #[test]
-        fn a_window_crash_at_a_group_commit_boundary_keeps_the_last_complete_group() -> TestResult {
+        fn a_failed_epoch_commit_keeps_the_last_committed_epoch() -> TestResult {
             let body_blocks = u32::try_from(GROUP_BLOCKS.saturating_add(1))?;
             let mut blocks = Vec::new();
             let mut parent = Network::Regtest.genesis_block().block_hash();
@@ -8174,9 +8320,21 @@ mod tests {
                 blocks.push(block);
             }
             let payloads = dump_payloads(&blocks);
+            let half = GROUP_BLOCKS / 2;
 
-            for (fail_on_commit, committed_blocks) in [(2_u64, 0_usize), (3, GROUP_BLOCKS)] {
-                let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            for (limits, fail_on_commit, committed_blocks) in [
+                (crate::EpochLimits::ceilings(), 2_u64, 0_usize),
+                (
+                    crate::EpochLimits {
+                        max_bytes: 0,
+                        max_age: crate::EpochLimits::ceilings().max_age,
+                    },
+                    3,
+                    half,
+                ),
+            ] {
+                let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+                chain.epoch_limits = Arc::new(move || limits);
                 seed_genesis(&chain)?;
                 chain
                     .commit_authority
@@ -8186,9 +8344,35 @@ mod tests {
                 apply_headers(&chain, &refs)?;
                 let window: Vec<&BlockImage> = payloads.iter().collect();
 
-                let error = chain.apply_window(&window).err().ok_or(TestError::Missing(
-                    "a failed durable head commit must abort the window",
-                ))?;
+                let error = {
+                    let mut transition = chain.begin_transition()?;
+                    let mut epoch = transition.open_epoch();
+                    let mut committed = Vec::new();
+                    let mut failure = None;
+                    for part in [
+                        &window[..half],
+                        &window[half..GROUP_BLOCKS],
+                        &window[GROUP_BLOCKS..],
+                    ] {
+                        match epoch.connect_window(part) {
+                            Ok(outcomes) => committed.extend(outcomes),
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    match failure {
+                        Some(error) => (committed, error),
+                        None => (
+                            committed,
+                            epoch.close().err().ok_or(TestError::Missing(
+                                "a failed durable head commit must abort the epoch",
+                            ))?,
+                        ),
+                    }
+                };
+                let (committed, error) = error;
 
                 assert_eq!(
                     error.disposition,
@@ -8196,13 +8380,9 @@ mod tests {
                     "a failed durable head commit is unrecoverable without restart"
                 );
                 assert_eq!(
-                    error.applied, committed_blocks,
-                    "a crash on commit {fail_on_commit} leaves exactly the groups committed before it"
-                );
-                assert_eq!(
-                    error.committed.len(),
+                    committed.len(),
                     committed_blocks,
-                    "only flushed groups count as committed after a crash on commit {fail_on_commit}"
+                    "a crash on commit {fail_on_commit} leaves exactly the epochs committed before it"
                 );
                 let head = chain
                     .durable_head
@@ -8222,12 +8402,16 @@ mod tests {
                 assert_eq!(
                     (head.height, head.tip),
                     (expected_height, expected_hash),
-                    "the durable head after a crash on commit {fail_on_commit} names the last complete group"
+                    "the durable head after a crash on commit {fail_on_commit} names the last committed epoch"
                 );
                 assert_eq!(
                     (applied.height, applied.hash),
                     (expected_height, expected_hash),
                     "the published tip after a crash on commit {fail_on_commit} agrees with the durable head"
+                );
+                assert!(
+                    !chain.coins.has_dirty(),
+                    "a failed epoch commit drops the dirty coin records"
                 );
             }
             Ok(())

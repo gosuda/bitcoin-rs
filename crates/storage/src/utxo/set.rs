@@ -391,7 +391,7 @@ impl UtxoReader {
 
     pub fn get_entry(&self, op: &OutPoint) -> Result<Option<UtxoCoin>, UtxoError> {
         let key = crate::CoinKey(op.txid.0.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(None);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
@@ -408,7 +408,7 @@ impl UtxoReader {
 
     pub fn has_live_outputs_for_txid(&self, txid: &Hash256) -> Result<bool, UtxoError> {
         let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(false);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
@@ -421,7 +421,7 @@ impl UtxoReader {
         output_limit: u32,
     ) -> Result<Option<u32>, UtxoError> {
         let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(None);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;

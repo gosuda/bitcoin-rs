@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parking_lot::RwLock;
+use hashbrown::HashMap;
+use parking_lot::{Mutex, RwLock};
 
 use crate::batch::BufferedWriteBatch;
 use crate::utxo::UtxoError;
@@ -100,6 +101,66 @@ impl WindowDelta {
     pub fn push_final(&mut self, key: CoinKey, record: Option<Bytes>) {
         self.records.push((key, record));
     }
+}
+
+/// What a writer's own read found for a key before its change.
+///
+/// `Absent` is a confirmed miss: neither the dirty records nor the engine
+/// hold the key. Only a confirmed miss lets a new record skip the engine
+/// when it is spent before the epoch commits (WIN-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorCoin {
+    Absent,
+    Present,
+}
+
+#[derive(Clone, Debug)]
+struct DirtyCoin {
+    record: Option<Bytes>,
+    fresh: bool,
+}
+
+const DIRTY_ENTRY_BYTES: usize = size_of::<CoinKey>() + size_of::<DirtyCoin>();
+
+#[derive(Default)]
+struct DirtyCoins {
+    entries: HashMap<CoinKey, DirtyCoin>,
+    bytes: usize,
+}
+
+impl DirtyCoins {
+    fn stage(&mut self, key: CoinKey, record: Option<Bytes>, prior: PriorCoin) {
+        let fresh = match (&record, self.entries.get(&key).map(|entry| entry.fresh)) {
+            (None, Some(true)) => {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.bytes -= entry_bytes(&removed);
+                }
+                return;
+            }
+            (None, _) => false,
+            (Some(_), None) => prior == PriorCoin::Absent,
+            (Some(_), Some(fresh)) => fresh,
+        };
+        let entry = DirtyCoin { record, fresh };
+        self.bytes += entry_bytes(&entry);
+        if let Some(previous) = self.entries.insert(key, entry) {
+            self.bytes -= entry_bytes(&previous);
+        }
+    }
+
+    fn delta(&self) -> WindowDelta {
+        let mut records: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.record.clone()))
+            .collect();
+        records.sort_unstable_by_key(|(key, _)| *key);
+        WindowDelta { records }
+    }
+}
+
+fn entry_bytes(entry: &DirtyCoin) -> usize {
+    DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
 #[derive(Debug, Default)]
@@ -240,9 +301,17 @@ fn push_record_difference(old: &UtxoRecord, new: &UtxoRecord, ops: &mut Vec<Coin
     }
 }
 
+/// The coin view of the apply owner: the engine at the durable head, a
+/// clean resident cache of engine rows, and the dirty records of the open
+/// epoch.
+///
+/// Invariant: a dirty record reaches the engine only in the batch that
+/// commits its epoch head (RCV-03). A dirty record marked fresh has no
+/// engine row. Committed readers never see a dirty record.
 pub struct CoinStore {
     store: Arc<dyn KvStore>,
     cache: CoinCache,
+    dirty: Mutex<DirtyCoins>,
     coin_stats: RwLock<Option<CoinStatsListener>>,
 }
 
@@ -259,6 +328,7 @@ impl CoinStore {
         Self {
             store,
             cache: CoinCache::with_charge(budget_bytes, charge),
+            dirty: Mutex::new(DirtyCoins::default()),
             coin_stats: RwLock::new(None),
         }
     }
@@ -278,7 +348,7 @@ impl CoinStore {
                 continue;
             }
             let old = self
-                .get(key)?
+                .get_committed(key)?
                 .as_ref()
                 .map(decode_stats_record)
                 .transpose()?;
@@ -296,7 +366,17 @@ impl CoinStore {
         self.store.snapshot()
     }
 
+    /// Reads the apply owner's view: the dirty record of the open epoch
+    /// first, then the committed state.
     pub fn get(&self, key: &CoinKey) -> Result<Option<Bytes>, StorageError> {
+        if let Some(entry) = self.dirty.lock().entries.get(key) {
+            return Ok(entry.record.clone());
+        }
+        self.get_committed(key)
+    }
+
+    /// Reads the committed state at the durable head.
+    pub fn get_committed(&self, key: &CoinKey) -> Result<Option<Bytes>, StorageError> {
         if let Some(cached) = self.cache.lookup(key) {
             return Ok(Some(cached));
         }
@@ -316,12 +396,19 @@ impl CoinStore {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut missed_keys: Vec<&[u8]> = Vec::new();
         let mut missed: Vec<(usize, u64)> = Vec::new();
-        for (position, key) in keys.iter().enumerate() {
-            match self.cache.lookup(key) {
-                Some(value) => results[position] = Some(value),
-                None => {
-                    missed_keys.push(key.as_bytes());
-                    missed.push((position, self.cache.epoch(key.shard())));
+        {
+            let dirty = self.dirty.lock();
+            for (position, key) in keys.iter().enumerate() {
+                if let Some(entry) = dirty.entries.get(key) {
+                    results[position].clone_from(&entry.record);
+                    continue;
+                }
+                match self.cache.lookup(key) {
+                    Some(value) => results[position] = Some(value),
+                    None => {
+                        missed_keys.push(key.as_bytes());
+                        missed.push((position, self.cache.epoch(key.shard())));
+                    }
                 }
             }
         }
@@ -373,6 +460,33 @@ impl CoinStore {
         for (key, record) in &delta.records {
             self.cache.install(key, record.clone());
         }
+    }
+
+    /// Merges one change into the dirty records of the open epoch, by the
+    /// rules of the epoch reference model (`coins_model`).
+    pub fn stage(&self, key: CoinKey, record: Option<Bytes>, prior: PriorCoin) {
+        self.dirty.lock().stage(key, record, prior);
+    }
+
+    #[must_use]
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty.lock().bytes
+    }
+
+    #[must_use]
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty.lock().entries.is_empty()
+    }
+
+    /// One final row for each dirty key, sorted by key.
+    pub(crate) fn dirty_delta(&self) -> WindowDelta {
+        self.dirty.lock().delta()
+    }
+
+    /// Drops the dirty records. The engine and the clean cache keep the
+    /// state at the durable head.
+    pub fn discard_dirty(&self) {
+        *self.dirty.lock() = DirtyCoins::default();
     }
 
     pub fn note_bytes(&self, shard: u8, bytes: usize) {

@@ -1595,7 +1595,7 @@ mod tests {
     #[test]
     fn wide_authenticated_gap_replays_to_durable_head() -> TestResult {
         let (mut handles, first) = restored_chainstate()?;
-        let width = crate::window_limits::DURABLE_HEAD_GROUP_BLOCKS + 1;
+        let width = 65_usize;
         let bodies = Arc::new(MemoryBodies::default());
         let mut tip_hash = Hash256::from(first.block_hash());
         bodies.persist_block_body(1, tip_hash, &consensus_bytes(&first))?;
@@ -1874,7 +1874,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2018,7 +2017,6 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;
