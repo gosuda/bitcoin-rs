@@ -161,7 +161,13 @@ impl WorkspaceGraph {
                             .expect("dependency default-features flag"),
                     });
                 }
-                if production || (name == "bitcoin-rs-consensus" && dep_name == "bitcoin-rs-e2e") {
+                if production
+                    || matches!(
+                        (name.as_str(), dep_name.as_str()),
+                        ("bitcoin-rs-consensus", "bitcoin-rs-e2e")
+                            | ("bitcoin-rs-e2e", SERVING_CRATE)
+                    )
+                {
                     edges.push(dep_name);
                 }
             }
@@ -205,6 +211,10 @@ impl WorkspaceGraph {
                     violations.push(format!(
                         "dependency direction violation: `{name}` (layer {layer}) depends on \
                          `{dep}` (layer {dep_layer}); edges must point down the layer model"
+                    ));
+                } else if name == "bitcoin-rs-e2e" && dep == SERVING_CRATE {
+                    violations.push(format!(
+                        "dependency direction violation: `{name}` must not depend on `{dep}`"
                     ));
                 }
                 checked_edges += 1;
