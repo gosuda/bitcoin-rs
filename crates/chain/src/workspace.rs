@@ -172,11 +172,16 @@ impl WindowWorkspace {
             let current_outputs: Vec<_> = state.outputs.into_values().collect();
             if let Some((key, record)) = txid_entry(&self.initial_records, txid, &current_outputs)?
             {
-                delta.push_final(key, record);
+                delta.push_final(
+                    key,
+                    record
+                        .as_ref()
+                        .map(|record| Bytes::copy_from_slice(record.bytes())),
+                );
+                self.initial_records.insert(txid, record);
             }
         }
         delta.records.sort_by_key(|(key, _)| *key);
-        merge_delta_records(&mut self.initial_records, delta.records.iter())?;
         self.flushed_transitions = end;
         self.coin_cursor = end;
         self.coin_entries.clear();
@@ -687,7 +692,7 @@ fn index_transition(
     }
 }
 
-type CoinEntry = (CoinKey, Option<Bytes>);
+type CoinEntry = (CoinKey, Option<UtxoRecord>);
 
 fn txid_entry(
     initial_records: &HashMap<Txid, Option<UtxoRecord>>,
@@ -707,29 +712,14 @@ fn txid_entry(
                 Hash256::from_le_bytes(&txid.0.to_le_bytes()),
                 current_outputs,
             )?;
-            Ok(Some((key, Some(Bytes::copy_from_slice(record.bytes())))))
+            Ok(Some((key, Some(record))))
         }
     }
 }
 
 #[cfg(test)]
-fn entry_encoded_len(entry: &CoinEntry) -> usize {
+fn entry_encoded_len(entry: &(CoinKey, Option<Bytes>)) -> usize {
     entry.0.as_bytes().len() + entry.1.as_ref().map_or(0, Bytes::len)
-}
-
-fn merge_delta_records<'r>(
-    initial_records: &mut HashMap<Txid, Option<UtxoRecord>>,
-    records: impl Iterator<Item = &'r (CoinKey, Option<Bytes>)>,
-) -> Result<(), UtxoError> {
-    for (key, record) in records {
-        let txid = Txid(Hash256::from_le_bytes(key.as_bytes()));
-        let decoded = match record {
-            Some(bytes) => Some(UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?),
-            None => None,
-        };
-        initial_records.insert(txid, decoded);
-    }
-    Ok(())
 }
 
 fn initial_coin_state(
@@ -796,7 +786,6 @@ mod tests {
     use super::{
         Amount, BlockTransition, CoinKey, CreatedOwned, FOLD_VISITS, Hash256, HashMap, OutPoint,
         OwnedUtxoOut, TxOut, Txid, UndoCoin, UtxoError, UtxoRecord, WindowWorkspace,
-        merge_delta_records,
     };
 
     type Outputs = std::collections::BTreeMap<u32, (u64, Vec<u8>, bool, u32)>;
@@ -966,6 +955,23 @@ mod tests {
         transition
     }
 
+    fn flushed_in_two_parts(
+        initial: &HashMap<Txid, Option<UtxoRecord>>,
+        transitions: &[BlockTransition],
+        split: usize,
+    ) -> HashMap<Txid, Option<UtxoRecord>> {
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial.clone();
+        workspace.transitions = transitions.to_vec();
+        workspace
+            .build_flush_delta(split)
+            .expect("first part delta");
+        workspace
+            .build_flush_delta(transitions.len() - split)
+            .expect("second part delta");
+        workspace.initial_records
+    }
+
     fn window_delta(
         prefix: &[BlockTransition],
         initial: &HashMap<Txid, Option<UtxoRecord>>,
@@ -1046,11 +1052,7 @@ mod tests {
             );
 
             let split = usize::try_from(rng.below(count + 1)).expect("split");
-            let mut state = initial.clone();
-            for part in [&transitions[..split], &transitions[split..]] {
-                let delta = window_delta(part, &state).expect("part delta");
-                merge_delta_records(&mut state, delta.records.iter()).expect("merge");
-            }
+            let state = flushed_in_two_parts(&initial, &transitions, split);
             for index in 0..POOL {
                 let held = state
                     .get(&indexed_txid(index))
@@ -1108,11 +1110,7 @@ mod tests {
         let transitions = [first, second, third, fourth, fifth];
 
         for split in 0..=transitions.len() {
-            let mut state = initial.clone();
-            for part in [&transitions[..split], &transitions[split..]] {
-                let delta = window_delta(part, &state).expect("part delta");
-                merge_delta_records(&mut state, delta.records.iter()).expect("merge");
-            }
+            let state = flushed_in_two_parts(&initial, &transitions, split);
             let held = state
                 .get(&indexed_txid(0))
                 .and_then(Option::as_ref)
@@ -1269,21 +1267,6 @@ mod tests {
             "every created, spent and overwrite entry is visited once, not once per touched txid"
         );
     }
-    // WIN-05
-    #[test]
-    fn corrupt_delta_record_is_a_typed_error() {
-        let mut initial_records = HashMap::new();
-        let records = [(CoinKey([0x11; 32]), Some(Bytes::from_static(&[0xff; 5])))];
-        assert!(matches!(
-            merge_delta_records(&mut initial_records, records.iter()),
-            Err(UtxoError::CorruptRecord)
-        ));
-        assert!(
-            initial_records.is_empty(),
-            "a corrupt record must not be stored as an absent coin"
-        );
-    }
-
     #[test]
     fn recreated_outpoint_is_readable_and_its_next_spend_undo_names_the_new_incarnation() {
         use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
