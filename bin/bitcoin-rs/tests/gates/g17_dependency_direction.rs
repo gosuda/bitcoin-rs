@@ -11,14 +11,13 @@ use std::sync::Arc;
 use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader, TipSnapshot};
 use bitcoin_rs_chain::{Chainstate, ChainstateSnapshot};
 use bitcoin_rs_node::p2p::sync::SyncChain;
-use bitcoin_rs_node::p2p::sync::chain::{ReorgError, HistoricalAdvance, WindowApplyDisposition};
+use bitcoin_rs_node::p2p::sync::chain::{ReorgError, WindowApplyDisposition};
 
 pub fn sync_outcomes(
     branch: bitcoin_rs_chain::reorg::ReorgError,
-    historical: bitcoin_rs_chain::assumeutxo::HistoricalAdvance,
     disposition: bitcoin_rs_chain::WindowApplyDisposition,
-) -> (ReorgError, HistoricalAdvance, WindowApplyDisposition) {
-    (branch, historical, disposition)
+) -> (ReorgError, WindowApplyDisposition) {
+    (branch, disposition)
 }
 
 pub fn observe(state: &Chainstate) -> (Option<Arc<TipSnapshot>>, usize) {

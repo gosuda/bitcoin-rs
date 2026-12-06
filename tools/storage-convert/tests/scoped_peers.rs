@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
@@ -30,10 +29,9 @@ fn path_str(path: &Path) -> TestResult<&str> {
 }
 
 fn cmp_equal(first: &Path, second: &Path) -> TestResult<()> {
-    let status = Command::new("cmp").arg(first).arg(second).status()?;
-    if !status.success() {
+    if fs::read(first)? != fs::read(second)? {
         return Err(TestError::Assertion(format!(
-            "external cmp mismatch: {} vs {}",
+            "file contents differ: {} vs {}",
             first.display(),
             second.display()
         )));

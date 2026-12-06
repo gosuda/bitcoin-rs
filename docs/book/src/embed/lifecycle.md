@@ -88,7 +88,6 @@ Fatal cases include a failed coin commit, a durable-head commit or lineage failu
 
 Startup failures follow a different rule. `start_node` rolls back through `TeardownMode::StartupAbort`, which never publishes a clean checkpoint, so the next open runs recovery rather than trusting a half-started node.
 
-An assumeutxo snapshot whose background validation fails is also settled closed: the manager persists `AssumeUtxoDiskStatus::Failed`, marks the active chainstate closed for recovery, and refuses later restarts to protect operator data. The [state and storage](../how/state-and-storage.md) chapter covers that path.
 
 The daemon log for a clean regtest start and `SIGTERM` shows both ends of the lifecycle:
 
