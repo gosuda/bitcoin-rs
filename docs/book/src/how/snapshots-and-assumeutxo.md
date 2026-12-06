@@ -38,7 +38,7 @@ Each chunk is at most 1 GiB. The transaction index is not in the snapshot: the i
 
 ### Export
 
-Stop the node cleanly first. A clean stop publishes a checkpoint at the tip. If you want indexes in the snapshot, run the node with `--txindex=true --scriptindex=full` until `getindexinfo` reports the index as synced, then stop it.
+Stop the node cleanly first. A clean stop publishes a checkpoint at the tip. If you want indexes in the snapshot, run the node with `--txindex=true --scriptindex=full` until both indexes reach the tip, then stop it. `getindexinfo` reports only the transaction index. The script indexes are at the tip when the `/api/scripthash/{hash}` and `/api/scripthash/{hash}/utxo` routes answer 200 instead of 503. If an index is behind the tip, the export refuses with `index_not_at_anchor`, and you can start the node again and wait.
 
 ```sh
 bitcoin-rs-storage-convert snapshot-export \

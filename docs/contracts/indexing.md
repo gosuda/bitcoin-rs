@@ -642,6 +642,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 
 ### `IDX-13`: Index coverage from a trusted state snapshot
 
+- This clause applies only to a snapshot that carries index coverage. A snapshot without index coverage attaches no index, seeds nothing, and `ScriptLive` follows `IDX-07`.
 - The snapshot import attaches `TxLookup` and `ScriptHistory` only after it binds the base hash, the chainwork and the chain transaction count to the assembled chain.
 - A snapshot carries no `TxLookup` artifact. The import builds it from the restored block bodies and attaches it. Thus each locator agrees with the restored layout.
 - The import seeds `ScriptLive` from the verified UTXO artifact at the anchor. This offline import is the only source that seeds `ScriptLive` from a snapshot. No live-UTXO fallback exists.
