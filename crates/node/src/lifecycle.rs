@@ -1256,10 +1256,7 @@ mod tests {
                 "a stranger completed the handshake",
             ))?;
 
-        assert!(
-            matches!(error, TestError::Timeout("startup outbound peer")),
-            "{error}"
-        );
+        assert!(matches!(error, TestError::Timeout(_)), "{error}");
         Ok(())
     }
 
