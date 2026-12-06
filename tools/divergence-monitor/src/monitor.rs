@@ -13,6 +13,8 @@ const MAX_REASON_BYTES: usize = 512;
 const MAX_DETAIL_BYTES: usize = 1024;
 const MAX_HEIGHT: u64 = 0x7fff_ffff;
 pub(crate) const SOURCE: &str = "divergence-monitor";
+const NO_ANSWER: &str = "no answer before the request deadline";
+const NOT_SENT: &str = "no request sent because an earlier request has no answer";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Status {
@@ -247,6 +249,7 @@ pub(crate) struct QuarantineRequest {
     pub(crate) quarantined: Option<bool>,
     pub(crate) unsaved_record: Option<String>,
     pub(crate) error: Option<String>,
+    pub(crate) unanswered: bool,
 }
 
 impl QuarantineRequest {
@@ -255,6 +258,7 @@ impl QuarantineRequest {
             quarantined: Some(status.quarantined),
             unsaved_record: status.unsaved_record,
             error,
+            unanswered: false,
         }
     }
 }
@@ -340,6 +344,7 @@ pub(crate) struct Monitor {
     references: Vec<Endpoint>,
     settings: Settings,
     heights: Vec<VecDeque<(u64, u64)>>,
+    unanswered_request: bool,
 }
 
 fn field<'a>(value: &'a Value, key: &'static str) -> Result<&'a Value, RpcError> {
@@ -748,6 +753,7 @@ impl Monitor {
             references,
             settings,
             heights,
+            unanswered_request: false,
         }
     }
 
@@ -769,6 +775,9 @@ impl Monitor {
                 };
             }
         };
+        if !local.quarantine.quarantined {
+            self.unanswered_request = false;
+        }
         let mut references = Vec::with_capacity(self.references.len());
         for (index, endpoint) in self.references.iter().enumerate() {
             let reference = endpoint.until(cutoff);
@@ -845,6 +854,9 @@ impl Monitor {
             && settings.set_quarantine
             && local.quarantine.needs_request())
         .then(|| self.request_quarantine(&local, &references));
+        if let Some(request) = &quarantine {
+            self.unanswered_request = request.unanswered;
+        }
         Report {
             status,
             time,
@@ -861,6 +873,12 @@ impl Monitor {
         local: &LocalView,
         references: &[ReferenceReport],
     ) -> QuarantineRequest {
+        if self.unanswered_request {
+            return QuarantineRequest {
+                unanswered: true,
+                ..QuarantineRequest::new(local.quarantine.clone(), Some(NOT_SENT.to_owned()))
+            };
+        }
         let evidence = references.iter().find_map(|reference| {
             reference
                 .findings
@@ -930,14 +948,26 @@ impl Monitor {
             .and_then(|reply| QuarantineStatus::parse(&reply))
         {
             Ok(status) => QuarantineRequest::new(status, None),
-            Err(error) => match read_quarantine(&self.local) {
-                Ok(status) => QuarantineRequest::new(status, Some(describe(&error))),
-                Err(_) => QuarantineRequest {
-                    quarantined: None,
-                    unsaved_record: None,
-                    error: Some(describe(&error)),
-                },
-            },
+            Err(error) => {
+                let unanswered = error.is_timeout();
+                let text = if unanswered {
+                    NO_ANSWER.to_owned()
+                } else {
+                    describe(&error)
+                };
+                match read_quarantine(&self.local) {
+                    Ok(status) => QuarantineRequest {
+                        unanswered,
+                        ..QuarantineRequest::new(status, Some(text))
+                    },
+                    Err(_) => QuarantineRequest {
+                        quarantined: None,
+                        unsaved_record: None,
+                        error: Some(text),
+                        unanswered,
+                    },
+                }
+            }
         }
     }
 }
@@ -949,7 +979,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use sonic_rs::{
         JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value, json,
@@ -1007,6 +1037,7 @@ mod tests {
         calls: Vec<String>,
         silent: bool,
         refuse_set: bool,
+        hold_set: bool,
         unreadable_after_set: bool,
         work_offset: u64,
         ibd: bool,
@@ -1245,6 +1276,13 @@ mod tests {
         worker: Option<JoinHandle<()>>,
     }
 
+    fn set_is_held(model: &Mutex<Model>) -> bool {
+        model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hold_set
+    }
+
     fn serve(stream: TcpStream, model: &Mutex<Model>) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut length = 0;
@@ -1312,6 +1350,12 @@ mod tests {
                 }
             }
         };
+        if method == "setconsensusquarantine" {
+            let patience = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < patience && set_is_held(model) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         std::thread::sleep(delay);
         let mut stream = stream;
         write!(
@@ -1337,7 +1381,10 @@ mod tests {
                             break;
                         }
                         if let Ok(stream) = stream {
-                            let _ignored = serve(stream, &model);
+                            let model = Arc::clone(&model);
+                            std::thread::spawn(move || {
+                                let _ignored = serve(stream, &model);
+                            });
                         }
                     }
                 })
@@ -1351,10 +1398,18 @@ mod tests {
         }
 
         fn endpoint(&self, auth: &tempfile::TempDir) -> Result<Endpoint, TestError> {
+            self.endpoint_within(auth, Duration::from_secs(5))
+        }
+
+        fn endpoint_within(
+            &self,
+            auth: &tempfile::TempDir,
+            timeout: Duration,
+        ) -> Result<Endpoint, TestError> {
             Ok(Endpoint::new(
                 &format!("http://{}", self.address),
                 &auth.path().join("auth"),
-                Duration::from_secs(5),
+                timeout,
             )?)
         }
 
@@ -1365,6 +1420,7 @@ mod tests {
 
     impl Drop for FakeNode {
         fn drop(&mut self) {
+            self.with(|model| model.hold_set = false);
             self.stop.store(true, Ordering::SeqCst);
             let _wake = TcpStream::connect(self.address);
             if let Some(worker) = self.worker.take() {
@@ -1829,6 +1885,70 @@ mod tests {
                 .for_each(assert_evidence_within_the_documented_limits);
             assert_eq!(model.unsaved_record, None);
         });
+        Ok(())
+    }
+
+    // CORE-09
+    #[test]
+    fn a_request_that_has_no_answer_is_read_back_and_not_repeated_while_the_node_is_quarantined()
+    -> Result<(), TestError> {
+        let (local, reference) = local_rejects(Some("consensus-invalid"))?;
+        local.with(|model| {
+            model.hold_set = true;
+            model.write_fault = true;
+        });
+        let auth = auth()?;
+        let mut monitor = Monitor::new(
+            local.endpoint_within(&auth, Duration::from_secs(1))?,
+            vec![reference.endpoint(&auth)?],
+            SETTINGS,
+        );
+        let first = monitor.poll(1);
+        assert_eq!(first.status, Status::Confirmed);
+        assert_eq!(
+            local.with(|model| model.calls.last().cloned()),
+            Some("getconsensusquarantine".to_owned())
+        );
+        let has_no_answer = |report: &Report| {
+            report
+                .quarantine
+                .as_ref()
+                .is_some_and(|request| request.unanswered)
+        };
+        let mut unanswered = vec![has_no_answer(&first)];
+        let mut status_lines = vec![first.json()];
+        for _ in 0..2 {
+            let report = monitor.poll(1);
+            assert_eq!(report.status, Status::Confirmed);
+            unanswered.push(has_no_answer(&report));
+            status_lines.push(report.json());
+        }
+        assert_eq!(quarantine_calls(&local), 1);
+        assert_eq!(unanswered, [true, true, true]);
+        for line in &status_lines {
+            assert_eq!(
+                line.get("quarantine")
+                    .and_then(|request| request.get("quarantined"))
+                    .and_then(|quarantined| quarantined.as_bool()),
+                Some(true)
+            );
+            assert!(is_text(line, "quarantine", "unsaved_record"));
+            assert!(is_text(line, "quarantine", "error"));
+        }
+        local.with(|model| {
+            model.hold_set = false;
+            model.write_fault = false;
+            model.quarantined = false;
+            model.unsaved_record = None;
+        });
+        let cleared = monitor.poll(1);
+        assert_eq!(quarantine_calls(&local), 2);
+        assert!(cleared.quarantine.is_some_and(|request| {
+            request.quarantined == Some(true)
+                && request.unsaved_record.is_none()
+                && request.error.is_none()
+                && !request.unanswered
+        }));
         Ok(())
     }
 

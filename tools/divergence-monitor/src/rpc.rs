@@ -66,6 +66,16 @@ impl RpcError {
     pub(crate) const fn is_not_found(&self) -> bool {
         matches!(self, Self::Rpc { code, .. } if *code == RPC_NOT_FOUND)
     }
+
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(error) if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        )
+    }
 }
 
 pub(crate) fn clamp(value: &str, limit: usize) -> String {
@@ -208,16 +218,12 @@ impl Bounded<'_> {
         let own = Instant::now() + self.endpoint.timeout;
         self.endpoint
             .exchange(own.min(self.cutoff), method, params)
-            .map_err(|error| match error {
-                RpcError::Io(ref io)
-                    if matches!(
-                        io.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) && Instant::now() >= self.cutoff =>
-                {
+            .map_err(|error| {
+                if error.is_timeout() && Instant::now() >= self.cutoff {
                     RpcError::BudgetEnded
+                } else {
+                    error
                 }
-                error => error,
             })
     }
 }
