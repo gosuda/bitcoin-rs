@@ -32,15 +32,6 @@ pub(super) fn plan_disconnect(
         });
     }
 
-    if let crate::assumeutxo::ChainstateRole::AssumedActive { base_height, .. } = handles.role() {
-        if height <= base_height {
-            return Err(ApplyError::DisconnectBelowSnapshotBase {
-                height,
-                base_height,
-            });
-        }
-    }
-
     let head = handles
         .durable_head
         .load()

@@ -27,7 +27,6 @@ The log line for a group flush is `durable_head: group commit` with `blocks`, `s
 `apply_block_admitted` in `crates/chain/src/connect.rs` runs the same sequence for every block regardless of intent. The order matters because the first failing check decides the error, and because later checks are more expensive.
 
 1. Locate the predecessor: `application_predecessor` in `crates/chain/src/connect.rs` resolves the parent tip and height, from the staged group when grouped.
-2. Historical-target guard in `crates/chain/src/connect.rs`: under the assumeutxo historical role, blocks past `base_height` fail with `ConnectPastHistoricalTarget` and a height-equal mismatch fails with `HistoricalTargetHashMismatch`.
 3. Contextual header check in `crates/chain/src/connect.rs`: median-time-past, nbits, version gates, reusing `validate_contextual_header` from the chain header-sync module (`crates/chain/src/chain/header_sync.rs`) (see the next chapter).
 4. Self proof of work in `crates/chain/src/connect.rs`.
 5. `BlockRules::check` in `crates/chain/src/connect.rs`: block rules from `verify_block_rules_precomputed` (merkle roots, size, weight, coinbase structure), signet solution, block finality (`check_block_finality`), an early BIP34 check, the optional pow-valid announce hook, and the combined BIP30/BIP34 scan (`check_bip30_and_bip34`).

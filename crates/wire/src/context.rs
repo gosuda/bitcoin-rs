@@ -147,15 +147,6 @@ pub trait PruneService: Send + Sync {
 }
 
 pub trait ChainControl: Send + Sync {
-    fn load_txoutset(
-        &self,
-        _path: &std::path::Path,
-    ) -> Result<SnapshotImport, SnapshotControlError> {
-        Err(SnapshotControlError::Unavailable(
-            "snapshot import is not attached to this chain control".to_owned(),
-        ))
-    }
-
     /// A relative `path` resolves below the node data directory.
     ///
     /// The file is created only if nothing exists at `path`; an existing entry is
@@ -196,14 +187,6 @@ pub trait ChainControl: Send + Sync {
 }
 
 #[derive(Debug, serde::Serialize)]
-pub struct SnapshotImport {
-    pub coins_loaded: u64,
-    pub tip_hash: String,
-    pub base_height: u32,
-    pub path: String,
-}
-
-#[derive(Debug, serde::Serialize)]
 pub struct SnapshotExport {
     pub coins_written: u64,
     pub base_hash: String,
@@ -225,8 +208,6 @@ pub struct ChainstateInfo {
     pub bestblockhash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verificationprogress: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot_blockhash: Option<String>,
     pub validated: bool,
 }
 
@@ -234,8 +215,6 @@ pub struct ChainstateInfo {
 pub enum SnapshotControlError {
     #[error("{0}")]
     File(String),
-    #[error("{0}")]
-    Invalid(String),
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]

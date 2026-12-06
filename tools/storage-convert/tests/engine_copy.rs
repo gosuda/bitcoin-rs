@@ -691,8 +691,8 @@ fn engine_copy_preserves_memory_checkpoint_for_historical_restore() -> TestResul
 }
 
 fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> {
-    use bitcoin_rs_chain::{AssumeUtxoManager, HistoricalCheckpointRef};
-    use bitcoin_rs_consensus::primitives::{Hash256, Network};
+    use bitcoin_rs_consensus::primitives::Hash256;
+    use bitcoin_rs_storage::assumeutxo::HistoricalCheckpointRef;
     use bitcoin_rs_storage::checkpoint::CheckpointReference;
     use bitcoin_rs_storage::memory_kv::{MEMORY_KV_FILE, MemoryKvStore};
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
@@ -872,17 +872,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
             .ok_or_else(|| TestError::Assertion("missing engine digest".into()))?,
     )
     .map_err(|error| TestError::Assertion(error.to_string()))?;
-    let reference = HistoricalCheckpointRef {
-        checkpoint: CheckpointReference {
-            manifest_sha256: Sha256::digest(&published_bytes).into(),
-            ..reference.checkpoint
-        },
-        ..reference
-    };
-    let restored =
-        AssumeUtxoManager::historical_checkpoint_engine(Network::Regtest, destination, &reference)
-            .map_err(|error| TestError::Assertion(error.to_string()))?
-            .ok_or_else(|| TestError::Assertion("memory checkpoint engine missing".into()))?;
+    let restored = MemoryKvStore::from_bytes(&fs::read(
+        restored_generation.join("chainstate").join(MEMORY_KV_FILE),
+    )?)?;
     for (family, key, value) in &rows {
         let expected = if *family == ColumnFamily::UndoData {
             target_undo.as_slice()
@@ -1522,7 +1514,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
         height: historical_manifest.applied_tip.height,
         hash: historical_hash,
     };
-    let head = bitcoin_rs_storage::durable_head::DurableHead {
+    let head = bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead {
         assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
             base_height: reference.height,
             base_hash: reference.hash,
@@ -1658,10 +1650,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
 }
 
 fn assert_root_marker_survives_conversion(source_epoch: u32) -> TestResult<()> {
-    use bitcoin_rs_chain::recovery::{
-        ResumeSource, prepare_initial_state_with_engine, requires_full_revalidation,
-    };
-    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_chain::recovery::{ResumeSource, requires_full_revalidation};
     use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
     let source = tempdir()?;
@@ -1693,8 +1682,7 @@ fn assert_root_marker_survives_conversion(source_epoch: u32) -> TestResult<()> {
         vec![FULL_REVALIDATION_MARKER]
     );
     assert!(requires_full_revalidation(&to));
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, None, None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     assert_eq!(state.initial.resume_source, ResumeSource::Cold);
     assert!(state.engine.is_none());
     Ok(())
