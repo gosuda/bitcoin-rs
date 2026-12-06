@@ -229,3 +229,20 @@ fn e2e_cannot_depend_on_wire() {
         assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
     }
 }
+
+// ARCH-01
+#[test]
+fn p2p_cannot_depend_on_storage() {
+    for kind in [None, Some("build")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-p2p",
+                "dependencies": [dependency("bitcoin-rs-storage", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
+}
