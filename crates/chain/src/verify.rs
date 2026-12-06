@@ -17,8 +17,8 @@ use bitcoin_rs_storage::{
     pruning::{HistoryLease, HistoryUnavailable},
 };
 
+use crate::Chainstate;
 use crate::block_spends::MAX_BLOCK_QUERY_BYTES;
-use crate::{Chainstate, ChainstateRole};
 
 pub const STARTUP_VERIFY_DEPTH: NonZeroU32 = match NonZeroU32::new(6) {
     Some(depth) => depth,
@@ -178,11 +178,7 @@ fn pin_window(
     requested: u32,
     tip_height: u32,
 ) -> Result<(HistoryLease, u32), u32> {
-    let role_floor = match chainstate.role() {
-        ChainstateRole::AssumedActive { base_height, .. } => base_height.saturating_add(1),
-        ChainstateRole::Ordinary | ChainstateRole::Historical { .. } => 0,
-    };
-    let mut start = requested.max(role_floor);
+    let mut start = requested;
     for _ in 0..PIN_ATTEMPTS {
         if start > tip_height {
             break;
@@ -459,8 +455,8 @@ mod tests {
         BodyDecodeError, CheckLevel, VerifyError, VerifyOutcome, VerifyRequest,
         verify_recent_blocks,
     };
+    use crate::Chainstate;
     use crate::test_fixtures::{TestError, TestResult, handles};
-    use crate::{Chainstate, ChainstateRole};
 
     type Result<T = ()> = TestResult<T>;
 
@@ -1027,54 +1023,6 @@ mod tests {
             f.outcome(CheckLevel::CheckUndo, None)?,
             VerifyOutcome::Passed { blocks: 5 },
             "an aborted pass deletes nothing"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn an_assumed_valid_base_is_never_checked() -> Result {
-        let f = fixture(5)?;
-        f.drop_body(1)?;
-        f.drop_body(2)?;
-        f.chain.set_role(ChainstateRole::AssumedActive {
-            base_height: 2,
-            base_hash: f.hash(2),
-        });
-        assert_eq!(
-            f.outcome(CheckLevel::CheckUndo, None)?,
-            VerifyOutcome::SkippedNoBlockData { height: 2 },
-            "the base and everything under it was never connected here"
-        );
-        f.drop_body(3)?;
-        let error = f.damage(CheckLevel::ReadBodies, None)?;
-        assert!(
-            matches!(error, VerifyError::BodyMissing { height: 3, .. }),
-            "{error}"
-        );
-        f.chain.set_role(ChainstateRole::AssumedActive {
-            base_height: 5,
-            base_hash: f.hash(5),
-        });
-        assert_eq!(
-            f.outcome(CheckLevel::CheckUndo, None)?,
-            VerifyOutcome::SkippedNoBlockData { height: 5 },
-            "a chain with no block above its snapshot base has nothing to check"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_historical_role_keeps_its_whole_window() -> Result {
-        let f = fixture(4)?;
-        f.chain.set_role(ChainstateRole::Historical {
-            base_height: 3,
-            base_hash: f.hash(3),
-        });
-        f.drop_body(1)?;
-        let error = f.damage(CheckLevel::ReadBodies, None)?;
-        assert!(
-            matches!(error, VerifyError::BodyMissing { height: 1, .. }),
-            "{error}"
         );
         Ok(())
     }

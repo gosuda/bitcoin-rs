@@ -6,7 +6,7 @@ The node commits a block when one atomic key-value batch writes the head, undo r
 
 ## The commit point is one atomic batch
 
-`DurableHead` carries `commit_id`, `height`, `tip`, `chain_tx_count`, an optional body extent, an optional undo extent, and the assumeutxo disk status (`crates/storage/src/durable_head.rs`). The stored form is a fixed frame: magic `BRSD`, format version 4, CRC32C over the payload, then big-endian fields with the tip hash in little-endian byte order. `KvDurableHeadStore::load` refuses a row it cannot decode with `StorageError::IncompatibleData`.
+`DurableHead` carries `commit_id`, `height`, `tip`, `chain_tx_count`, an optional body extent, and an optional undo extent (`crates/storage/src/durable_head.rs`). The stored form is a fixed frame: magic `BRSD`, format version 4, CRC32C over the payload, then big-endian fields with the tip hash in little-endian byte order. The former 243-byte snapshot status field is reserved and zeroed in ordinary records. `KvDurableHeadStore::load` refuses a row it cannot decode with `StorageError::IncompatibleData`.
 
 `CommitAuthority::commit_prefix` builds one atomic batch containing:
 

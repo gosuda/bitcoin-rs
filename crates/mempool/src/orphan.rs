@@ -242,17 +242,6 @@ impl OrphanPool {
         }
     }
 
-    pub(crate) fn mark_all_ready(&mut self) {
-        let claims: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(wtxid, held)| Some((*wtxid, Self::select_announcer(&held.announcers)?)))
-            .collect();
-        for (wtxid, announcer) in claims {
-            self.mark_ready(wtxid, announcer);
-        }
-    }
-
     pub(crate) fn take_ready(&mut self) -> Vec<(HeldOrphan, PeerToken)> {
         self.ready_ids.clear();
         self.ready
