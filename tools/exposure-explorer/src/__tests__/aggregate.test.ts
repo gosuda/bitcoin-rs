@@ -12,6 +12,11 @@ import { buildBreakdownCsv } from '../lib/export';
 import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from '../data/sampleSchemaDemo';
 
 describe('exposure aggregation and regtest fixture reconciliation', () => {
+  it('rejects non-mainnet reports at the live mainnet boundary', () => {
+    const fixture = BUILTIN_DATASETS[0].rawJson;
+    expect(parseOptionalLiveMainnet(JSON.stringify(fixture))).toBeNull();
+  });
+
   it('verifies actual Rust Core regtest-200 full vs snapshot classifications', () => {
     const full = BUILTIN_DATASETS.find((d) => d.id === 'regtest-200-full')!;
     const snapshot = BUILTIN_DATASETS.find(

@@ -48,10 +48,11 @@ export function ExposureTreemap({
   const [tableView, setTableView] = useState(false);
 
   const branches = buildTreemapData(rows, metric);
+  const showChart = !tableView && rows.length > 0 && branches.length > 0;
   const availableTypes = Array.from(new Set(allRows.map((r) => r.output_type))).sort();
 
   useEffect(() => {
-    if (tableView || !containerRef.current) {
+    if (!showChart || !containerRef.current) {
       onChartReady?.(null);
       return;
     }
@@ -69,7 +70,7 @@ export function ExposureTreemap({
       chart.dispose();
       chartRef.current = null;
     };
-  }, [tableView, onChartReady]);
+  }, [showChart, onChartReady]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -125,12 +126,12 @@ export function ExposureTreemap({
             };
           };
           if (!p.data?.outputs || !p.data?.sats) {
-            return p.data?.name ?? '';
+            return echarts.format.encodeHTML(p.data?.name ?? '');
           }
           const outputs = BigInt(p.data.outputs);
           const sats = BigInt(p.data.sats);
           const lines = [
-            `<strong>${p.data.name ?? ''}</strong>`,
+            `<strong>${echarts.format.encodeHTML(p.data.name ?? '')}</strong>`,
             `BTC: <span style="font-family:monospace">${formatBtcExact(sats)}</span> (${formatRatioPercent(sats, total.sats)})`,
             `UTXOs: <span style="font-family:monospace">${formatInteger(outputs)}</span> (${formatRatioPercent(outputs, total.outputs)})`,
           ];

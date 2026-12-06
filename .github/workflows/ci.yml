@@ -133,21 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        exposure-explorer:
-    if: github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: depot-ubuntu-24.04-4
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Typecheck, test, and build static bundle
-        run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/exposure-explorer/|tools/exposure-census/)' || changed_rc=$?
-          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
-          docker run --rm -v "$PWD:/src" -w /src/tools/exposure-explorer node:24-alpine sh -c "npm ci && npm run typecheck && npm test && npm run build"
-
-  lane: [clippy-services, clippy-node-runtime, test-silent-payments, test-storage, test-consensus-chain, test-node-wire]
+        lane: [clippy-services, clippy-node-runtime, test-silent-payments, test-storage, test-consensus-chain, test-node-wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

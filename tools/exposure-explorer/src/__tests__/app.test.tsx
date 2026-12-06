@@ -1,7 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('echarts', () => {
+vi.mock('echarts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('echarts')>();
   const mockChart = {
     setOption: vi.fn(),
     resize: vi.fn(),
@@ -11,19 +12,71 @@ vi.mock('echarts', () => {
     getDataURL: vi.fn(() => 'data:image/png;base64,ZmFrZQ=='),
   };
   return {
+    format: actual.format,
     init: vi.fn(() => mockChart),
   };
 });
 
 import App from '../App';
+import * as echarts from 'echarts';
+import regtestReport from '../data/regtest-200-full.json';
 
 describe('Bitcoin Exposure Map UI', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     window.history.replaceState(null, '', '/');
     vi.stubGlobal(
       'fetch',
       vi.fn().mockRejectedValue(new Error('no companion endpoints in unit test')),
     );
+  });
+
+  it('initializes the treemap after clearing an initially empty filter', () => {
+    window.history.replaceState(null, '', '/?level=NOT_EXPOSED');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Filters' }));
+    const container = screen.getByRole('img', {
+      name: 'Interactive BIP 362 UTXO exposure treemap',
+    });
+    expect(vi.mocked(echarts.init).mock.calls.some(([element]) => element === container)).toBe(true);
+  });
+
+  it('restores the requested live dataset after it loads', async () => {
+    window.history.replaceState(null, '', '/?dataset=live-mainnet-200&metric=outputs');
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      url === '/mainnet/census.json'
+        ? { ok: true, text: async () => JSON.stringify({ ...regtestReport, network: 'mainnet' }) }
+        : { ok: false },
+    ));
+    render(<App />);
+    expect(await screen.findByRole('tab', { name: /Mainnet 200/ })).toHaveAttribute('aria-selected', 'true');
+    expect(new URLSearchParams(window.location.search).get('dataset')).toBe('live-mainnet-200');
+  });
+
+  it('renders uploaded unknown script types as text in every tooltip path', async () => {
+    render(<App />);
+    const payload = '<img src=x onerror="&#97;&#108;&#101;&#114;&#116;(1)">';
+    const raw = { ...regtestReport, rows: regtestReport.rows.map((row) => ({ ...row, output_type: payload })) };
+    const file = new File([], 'unknown.json', { type: 'application/json' });
+    Object.defineProperty(file, 'text', { value: async () => JSON.stringify(raw) });
+    fireEvent.change(screen.getByLabelText('Load exposure-census JSON file'), { target: { files: [file] } });
+    await screen.findByRole('tab', { name: /unknown.json/ });
+    const chart = vi.mocked(echarts.init).mock.results[0].value;
+    type TooltipData = { name: string; children?: TooltipData[] };
+    type TreemapOption = {
+      series: { type: string; data: TooltipData[] }[];
+      tooltip: { formatter: (params: { data: TooltipData }) => string };
+    };
+    const calls = vi.mocked(chart.setOption).mock.calls as unknown[][];
+    const options = calls.map(([option]) => option) as TreemapOption[];
+    const option = options.filter((option) => option.series?.[0]?.type === 'treemap').at(-1)!;
+    const branch = option.series[0].data[0];
+    for (const data of [branch, branch.children![0], { name: branch.name }]) {
+      const tooltip = document.createElement('div');
+      tooltip.innerHTML = option.tooltip.formatter({ data });
+      expect(tooltip.querySelector('img')).toBeNull();
+      expect(tooltip.textContent).toContain(payload.toUpperCase());
+    }
   });
 
   it('renders Core regtest-200 fixture and switches between full history and snapshot-only', () => {

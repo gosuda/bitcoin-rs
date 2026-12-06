@@ -31,13 +31,7 @@ export default function App() {
 
   const [datasets, setDatasets] = useState<DatasetDescriptor[]>(BUILTIN_DATASETS);
   const [selectedId, setSelectedId] = useState<string>(() => {
-    if (
-      initialView.datasetId &&
-      BUILTIN_DATASETS.some((d) => d.id === initialView.datasetId)
-    ) {
-      return initialView.datasetId;
-    }
-    return BUILTIN_DATASETS[0].id;
+    return initialView.datasetId ?? BUILTIN_DATASETS[0].id;
   });
   const [metric, setMetric] = useState<MetricMode>(initialView.metric);
   const [filter, setFilter] = useState<FilterState>(initialView.filter);

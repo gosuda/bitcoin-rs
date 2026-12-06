@@ -63,6 +63,9 @@ export const BUILTIN_DATASETS: DatasetDescriptor[] = [
 export function parseOptionalLiveMainnet(text: string): DatasetDescriptor | null {
   try {
     const { report, rawJson } = parseCensusJsonText(text);
+    if (report.network !== 'mainnet') {
+      return null;
+    }
     const modeLabel = report.history_complete
       ? 'Full Archival History'
       : 'Snapshot-Only (Partial History)';
