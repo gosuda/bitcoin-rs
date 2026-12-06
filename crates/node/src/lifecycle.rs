@@ -1021,7 +1021,11 @@ mod tests {
     #[test]
     fn worker_shares_are_the_lower_of_the_host_parallelism_and_8() {
         for (available, expected) in [(1, 1), (4, 4), (5, 5), (8, 8), (9, 8), (80, 8)] {
-            assert_eq!(worker_shares_for(available), expected, "available parallelism {available}");
+            assert_eq!(
+                worker_shares_for(available),
+                expected,
+                "available parallelism {available}"
+            );
         }
     }
 
