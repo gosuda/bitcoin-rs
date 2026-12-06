@@ -301,7 +301,10 @@ fn admit_window_headers(handles: &Chainstate, payloads: &[&BlockImage]) {
         if tree.lookup(hash).is_some() {
             continue;
         }
-        if tree.insert_header(header, NodeStatus::HeaderValid).is_err() {
+        if tree
+            .insert_header_with_hash(header, hash, NodeStatus::HeaderValid)
+            .is_err()
+        {
             return;
         }
     }
