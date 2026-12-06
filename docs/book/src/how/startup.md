@@ -21,7 +21,7 @@ The binary parses the CLI, resolves config, opens the data directory under a loc
 2. `initialize_data_dir` (`open.rs`) creates the process epoch used by recovery evidence.
 3. Clamp the dbcache budget to `[16 MiB, 1 TiB]`, then split it between chainstate and derived indexes: when any derived index is enabled, the index allowance receives 20%, floored to whole bytes, and chainstate receives the remainder. With all derived indexes disabled, chainstate receives the whole budget. Split the chainstate allowance equally between the storage engine and the `CoinStore` cache. Round the engine half down to whole bytes and give coins the remainder, including any odd byte. Use these shares as the node ledger's engine and coin owner caps, then call `NodeStorage::open` (`open.rs`). The startup log's `chainstate_cache_bytes` still reports the full chainstate allowance before this split. `txindex_cache_bytes` names the derived-index allowance, and `total_cache_bytes` retains its meaning. These allowances and the ledger's resident accounting are not a process RSS limit.
 4. Bind ZMQ publisher sockets from `[[notifications.zmq]]` TOML endpoints (`open.rs`; key form in [reference/config-keys.md](../reference/config-keys.md)).
-5. The node checks the durable head script attestation and restores the selected ordinary checkpoint or starts cold.
+5. `require_full_script_attestation` then `prepare_initial_state_with_engine` (`open.rs`): check the durable head script attestation, then restore the selected ordinary checkpoint or start cold.
 
    ```
    INFO bitcoin_rs_node::state::open: restored chainstate checkpoint height=5 hash=0ef5cd...

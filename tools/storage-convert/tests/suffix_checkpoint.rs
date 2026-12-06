@@ -134,7 +134,7 @@ fn converted_suffix_datadir_resumes_from_checkpoint_at_durable_head() -> TestRes
         )));
     }
 
-    let restored = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
+    let (_stage, restored) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if restored.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(format!(
             "converted suffix datadir must resume from the checkpoint, found {:?}",

@@ -1142,12 +1142,22 @@ fn convert_epoch6_head(store: &dyn KvStore, root: &Dir) -> Result<bool, ConvertE
                 });
             if !anchored
                 || digest != reference.manifest_sha256
-                || manifest.engine.is_none()
                 || manifest.applied_tip.height < base_height
                 || manifest.applied_tip.height > head.height
             {
                 return Err(unsettled_epoch6());
             }
+            let engine = manifest.engine.as_ref().ok_or_else(unsettled_epoch6)?;
+            let engine_dir = match generation_dir.open_dir_nofollow(GENERATION_ENGINE_DIR) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(unsettled_epoch6());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            verify_engine_artifact(&engine_dir, engine).map_err(|error| {
+                ConvertError::IncompatibleData(format!("epoch 6 checkpoint engine image: {error}"))
+            })?;
         }
     }
     let mut batch = store.new_batch();

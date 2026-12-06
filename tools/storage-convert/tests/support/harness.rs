@@ -156,7 +156,7 @@ fn collect_files_recursive(
 // giving the current node its legacy live engine or accepting the old schema.
 pub(crate) fn read_legacy_checkpoint_fixture(
     old_target: &Path,
-) -> TestResult<bitcoin_rs_chain::recovery::RestoredState> {
+) -> TestResult<(tempfile::TempDir, bitcoin_rs_chain::recovery::RestoredState)> {
     use bitcoin_rs_consensus::primitives::Network;
     use bitcoin_rs_storage::checkpoint::{CHECKPOINT_ROOT, CURRENT_SCHEMA_VERSION};
     use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
@@ -189,6 +189,10 @@ pub(crate) fn read_legacy_checkpoint_fixture(
             stage.path().join(FULL_REVALIDATION_MARKER),
         )?;
     }
-    bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(stage.path(), Network::Regtest)
-        .map_err(|error| TestError::Assertion(error.to_string()))
+    let state = bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
+        stage.path(),
+        Network::Regtest,
+    )
+    .map_err(|error| TestError::Assertion(error.to_string()))?;
+    Ok((stage, state))
 }

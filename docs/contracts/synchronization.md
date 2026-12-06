@@ -91,10 +91,9 @@ These contracts remain authoritative. This page adds no second source of truth f
 
 ### `SYNC-03`: Foreground progress, resource, and failure isolation
 
-- Optional subsystems (historical validation, derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
+- Optional subsystems (derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
 - Optional components acquire no authority to publish active-chain transitions.
 - Optional components never route historical effects through live mempool, mining, RPC/ZMQ, or index-event publication.
-- The historical chainstate's events are detached (`ARCH-07b`).
 - Resource use and backpressure have an owner and a bound (`CONSTRAINTS.md`).
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
@@ -129,7 +128,6 @@ Distinguish, and never conflate:
 - Received, staged, and decoded bytes are not validated or committed progress.
 - Only authoritative validation plus durable commit publishes applied state and corresponding ordered events.
 - Durability precedes publication (`EVT-02` step 4–5: durability before publication).
-- Historical validated progress has its own durability authority and cannot advance the active tip (`ARCH-07b`).
 - **Status RPC** (`getblockchaininfo`, mining info, wait responses) retain one applied publication and answer from it.
 - A later commit behind the capture is not an error, and the response stays coherent at that snapshot.
 - **Generation-fenced reads** (wallet-facing/Esplora reads under `WF-02`) return the declared unavailable response when the chain generation moves between capture and read.
@@ -171,7 +169,7 @@ Distinguish, and never conflate:
 - New features, optional indexes, snapshots, or pruning MUST NOT discard block bodies, undo records, validated historical receipts, or other required history.
 - This rule protects that history while an authoritative, currently required synchronization/recovery operation still depends on it.
 - Retained bytes alone do not certify historical validity.
-- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07b`).
+- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07`).
 - A missing prerequisite is reported as unavailable/recoverable (`RCV-07` owns the missing-body rule), never as successful progress or a proven-absent object.
 - The retention/pruning authority stays in `ARCH-08`/storage; the index-specific consequences stay in `IDX-*`.
 - This clause owns only the system-level consequence: a feature MUST NOT destroy the prerequisites of already-supported sync, reorg, or authorized catch-up/recovery.

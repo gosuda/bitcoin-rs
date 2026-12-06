@@ -108,16 +108,12 @@ fn epoch6_to_7_only_publishes_settled_chainstate_and_preserves_attestation() -> 
     Ok(())
 }
 
-#[test]
-fn finalized_epoch6_checkpoint_enters_canonical_recovery() -> TestResult {
+fn finalized_epoch6_fixture() -> TestResult<tempfile::TempDir> {
     use super::epoch4_to_5::{regtest_pin, write_valid_epoch4_snapshot_source};
-    use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_state_with_engine};
-    use bitcoin_rs_consensus::primitives::Network;
 
     let source = tempfile::tempdir()?;
     let stages = tempfile::tempdir()?;
     let intermediate = stages.path().join("epoch6");
-    let target = stages.path().join("epoch7");
     write_valid_epoch4_snapshot_source(source.path())?;
     let old = run_converter(&[
         "--from",
@@ -147,6 +143,19 @@ fn finalized_epoch6_checkpoint_enters_canonical_recovery() -> TestResult {
     store.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode())?;
     store.flush()?;
     drop(store);
+    Ok(stages)
+}
+
+#[test]
+fn finalized_epoch6_checkpoint_enters_canonical_recovery() -> TestResult {
+    use super::epoch4_to_5::regtest_pin;
+    use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_state_with_engine};
+    use bitcoin_rs_consensus::primitives::Network;
+
+    let pin = regtest_pin()?;
+    let stages = finalized_epoch6_fixture()?;
+    let intermediate = stages.path().join("epoch6");
+    let target = stages.path().join("epoch7");
     let result = run_converter(&[
         "--from",
         &intermediate.to_string_lossy(),
@@ -165,5 +174,89 @@ fn finalized_epoch6_checkpoint_enters_canonical_recovery() -> TestResult {
     let tip = restored.initial.applied_tip.expect("canonical applied tip");
     assert_eq!((tip.height, tip.hash), (pin.height, pin.block_hash));
     assert!(restored.engine.is_some());
+    Ok(())
+}
+
+#[test]
+fn finalized_epoch6_refuses_unusable_selected_checkpoint_without_publishing() -> TestResult {
+    use super::epoch4_to_5::regtest_pin;
+    use super::support::error::TestError;
+    use bitcoin_rs_consensus::primitives::hex::hex_encode;
+    use bitcoin_rs_storage::checkpoint::{
+        CHECKPOINT_ROOT, CURRENT_FILE, CheckpointManifestV1, CurrentV1, MANIFEST_FILE,
+    };
+    use sha2::{Digest, Sha256};
+
+    for scenario in [
+        "missing-image",
+        "missing-engine-declaration",
+        "mismatched-anchor",
+        "below-base",
+        "above-head",
+    ] {
+        let stages = finalized_epoch6_fixture()?;
+        let from = stages.path().join("epoch6");
+        let to = stages.path().join("epoch7");
+        let root = from.join(CHECKPOINT_ROOT);
+        let current_path = root.join(CURRENT_FILE);
+        let mut current: CurrentV1 = sonic_rs::from_slice(&fs::read(&current_path)?)?;
+        let generation = root.join(&current.directory);
+        let manifest_path = generation.join(MANIFEST_FILE);
+        let mut manifest: CheckpointManifestV1 = sonic_rs::from_slice(&fs::read(&manifest_path)?)?;
+        assert!(manifest.engine.is_some());
+        match scenario {
+            "mismatched-anchor" => {
+                let store = RocksDbStore::open(from.join("chainstate"))?;
+                let raw = store
+                    .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
+                    .expect("legacy head");
+                let mut head = LegacyDurableHead::decode(&raw).expect("legacy head format");
+                let pin = regtest_pin()?;
+                head.assumeutxo = AssumeUtxoDiskStatus::Finalized {
+                    base_height: pin.height,
+                    base_hash: Hash256::default(),
+                    validated_hash_serialized: pin.hash_serialized,
+                };
+                store.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode())?;
+                store.flush()?;
+            }
+            "missing-image" | "missing-engine-declaration" => {
+                fs::rename(
+                    generation.join("chainstate"),
+                    stages.path().join("detached-image"),
+                )?;
+                if scenario == "missing-engine-declaration" {
+                    manifest.engine = None;
+                }
+            }
+            "below-base" => manifest.applied_tip.height -= 1,
+            "above-head" => manifest.applied_tip.height += 1,
+            _ => return Err(TestError::Assertion("unknown fixture scenario".into())),
+        }
+        if scenario != "missing-image" {
+            let bytes = sonic_rs::to_vec(&manifest)?;
+            current.manifest_sha256 = hex_encode(&Sha256::digest(&bytes));
+            fs::write(manifest_path, bytes)?;
+            fs::write(current_path, sonic_rs::to_vec(&current)?)?;
+        }
+        let before = recursive_dir_digest(&from)?;
+        let result = run_converter(&[
+            "--from",
+            &from.to_string_lossy(),
+            "--to",
+            &to.to_string_lossy(),
+        ])?;
+        assert!(
+            !result.status.success(),
+            "{scenario}: unexpectedly converted"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("not settled"),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!to.join("CURRENT_SCHEMA").exists(), "{scenario}");
+        assert_eq!(recursive_dir_digest(&from)?, before, "{scenario}");
+    }
     Ok(())
 }

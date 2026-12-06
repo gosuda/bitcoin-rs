@@ -199,7 +199,7 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
 
-    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
             "the converted datadir must resume from the published checkpoint".into(),
@@ -411,7 +411,7 @@ fn epoch4_checkpoint_compatible_source_drops_archive() -> TestResult<()> {
     let _head = DurableHead::decode(&raw)
         .ok_or_else(|| TestError::Assertion("converted durable head undecodable".into()))?;
     drop(store);
-    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
+    let (_stage, state) = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     if state.initial.resume_source != ResumeSource::Checkpoint {
         return Err(TestError::Assertion(
             "the converted datadir must resume from the checkpoint".into(),
