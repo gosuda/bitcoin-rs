@@ -876,11 +876,7 @@ fn bip22_reject_reason(error: &ApplyError) -> Result<CompactString, MiningContro
         | ApplyError::RecoveryPublication(_)
         | ApplyError::RecoveryCoinStats(_)
         | ApplyError::CoinStoreRead(_)
-        | ApplyError::CoinStatsRewind(_)
-        | ApplyError::DisconnectBelowSnapshotBase { .. }
-        | ApplyError::PruneDuringHistoricalValidation { .. }
-        | ApplyError::ConnectPastHistoricalTarget { .. }
-        | ApplyError::HistoricalTargetHashMismatch { .. } => {
+        | ApplyError::CoinStatsRewind(_) => {
             return Err(MiningControlError::Failed(CompactString::from(
                 error.to_string(),
             )));
@@ -1851,20 +1847,6 @@ mod tests {
         fn failures() -> Vec<ApplyError> {
             use bitcoin_rs_storage::StorageError;
             vec![
-                ApplyError::PruneDuringHistoricalValidation { base_height: 110 },
-                ApplyError::DisconnectBelowSnapshotBase {
-                    height: 110,
-                    base_height: 110,
-                },
-                ApplyError::ConnectPastHistoricalTarget {
-                    height: 111,
-                    base_height: 110,
-                },
-                ApplyError::HistoricalTargetHashMismatch {
-                    base_height: 110,
-                    expected: Hash256::default(),
-                    found: Hash256::from_le_bytes(&[1; 32]),
-                },
                 ApplyError::UtxoCommit(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord),
                 ApplyError::BlockBodyPersistence(StorageError::InvalidOperation(
                     "body write failed",

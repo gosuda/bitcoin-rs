@@ -37,7 +37,8 @@ pub(crate) const UTXO_FILE: &str = "utxo-v4.dat";
 const EPOCH3_JOURNAL_DIR: &str = "chainstate-journal";
 use crate::legacy_undo::decode_legacy_undo_record;
 use bitcoin_rs_storage::assumeutxo::{AssumeUtxoDiskStatus, HistoricalCheckpointRef};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::UtxoCoin;
 use bitcoin_rs_storage::utxo::contract::{
@@ -874,6 +875,7 @@ fn convert_generation_image(
         };
         if report.engine == "empty" {
             record_generation(ctx, root_name, old_reference, old_manifest_sha256, None)?;
+            drop(stage_dir);
             cleanup_scratch(&dst_gen)?;
             sync_dir(&dst_gen)?;
             return Ok(());
@@ -901,6 +903,8 @@ fn convert_generation_image(
         )?;
     }
     drop(store);
+    // Windows cannot remove the staging directory while this handle is open.
+    drop(stage_dir);
     cleanup_scratch(&dst_gen)?;
     sync_dir(&dst_gen)?;
     let chainstate_dir = dst_gen.open_dir_nofollow(GENERATION_ENGINE_DIR)?;
