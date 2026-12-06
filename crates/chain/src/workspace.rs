@@ -1267,6 +1267,42 @@ mod tests {
             "every created, spent and overwrite entry is visited once, not once per touched txid"
         );
     }
+    // WIN-03
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn flush_refuses_a_fold_that_ran_past_the_flushed_blocks() {
+        let mut first = empty_transition(10);
+        first.created.push(created_output(1, 0, 10, 10));
+        let mut second = empty_transition(11);
+        second.created.push(created_output(2, 0, 11, 11));
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.transitions = vec![first, second];
+        workspace
+            .staged_total_flush_bytes(2)
+            .expect("stage both blocks");
+        let _ = workspace.build_flush_delta(1);
+    }
+
+    // WIN-03
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn resolve_refuses_to_change_initial_records_under_a_staged_fold() {
+        let mut first = empty_transition(10);
+        first.created.push(created_output(1, 0, 10, 10));
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.transitions = vec![first];
+        workspace
+            .staged_total_flush_bytes(1)
+            .expect("stage the block");
+        let coins = super::CoinStore::open(
+            std::sync::Arc::new(bitcoin_rs_storage::MemoryKvStore::new()),
+            1 << 20,
+        );
+        let _ = workspace.resolve_external_batch(&coins, &[OutPoint::new(indexed_txid(2), 0)]);
+    }
+
     #[test]
     fn recreated_outpoint_is_readable_and_its_next_spend_undo_names_the_new_incarnation() {
         use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
