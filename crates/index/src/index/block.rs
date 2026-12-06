@@ -22,6 +22,11 @@ pub struct SpentCoin<'a> {
 
 pub trait SpentCoins {
     fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<SpentCoin<'_>>;
+
+    /// Gives the source the parsed block whose inputs the next `spent_coin` calls name.
+    ///
+    /// The preparation calls it one time for each parse, after the block hash matches.
+    fn bind_block(&self, _image: &BlockImage) {}
 }
 
 pub(crate) struct NoSpentScripts;

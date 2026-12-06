@@ -77,12 +77,14 @@ fn path_str(path: &Path) -> TestResult<&str> {
         .ok_or_else(|| TestError::Assertion("path is not UTF-8".into()))
 }
 
-#[test]
-fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> TestResult<()> {
-    let source = tempdir()?;
-    let target = tempdir()?;
-    let from = source.path();
-    let to = target.path().join("converted");
+struct Epoch6Source {
+    prev: [OutPoint; 2],
+    coins: [UtxoAdd; 2],
+    with_body: Hash256,
+    without_body: Hash256,
+}
+
+fn write_epoch6_source(from: &Path) -> TestResult<Epoch6Source> {
     write_schema_marker(from, 6)?;
 
     let prev = [
@@ -135,6 +137,26 @@ fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> Tes
     );
     store.write_durable(batch)?;
     drop(store);
+    Ok(Epoch6Source {
+        prev,
+        coins,
+        with_body,
+        without_body,
+    })
+}
+
+#[test]
+fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> TestResult<()> {
+    let source = tempdir()?;
+    let target = tempdir()?;
+    let from = source.path();
+    let to = target.path().join("converted");
+    let Epoch6Source {
+        prev,
+        coins,
+        with_body,
+        without_body,
+    } = write_epoch6_source(from)?;
 
     let report = parse_report(&run_converter(&[
         "--from",
@@ -182,5 +204,27 @@ fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> Tes
     let decoded = decode_undo_record(&explicit, without_body, &prev)
         .map_err(|error| TestError::Assertion(error.to_string()))?;
     assert_eq!(decoded.restores(), &coins);
+    Ok(())
+}
+
+#[test]
+fn epoch6_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> TestResult<()> {
+    let source = tempdir()?;
+    let target = tempdir()?;
+    let from = source.path();
+    let to = target.path().join("converted");
+    write_epoch6_source(from)?;
+
+    let block_file = from.join("blocks/blk00000.dat");
+    let mut bytes = fs::read(&block_file)?;
+    bytes[0] ^= 0xff;
+    fs::write(&block_file, &bytes)?;
+
+    let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("missing block or undo data at height 20")
+    );
+    assert!(!to.join("CURRENT_SCHEMA").exists());
     Ok(())
 }

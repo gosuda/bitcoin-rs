@@ -108,7 +108,7 @@ impl Worker {
         let body = self.load_body(watermark.height, watermark_hash, &lease)?;
         let anchor = capabilities
             .contains(IndexCapability::ScriptLive)
-            .then(|| self.live_anchor(watermark.height, watermark.hash, &body))
+            .then(|| self.live_anchor(watermark.height, watermark.hash))
             .transpose()?;
         lease.release();
 
@@ -118,16 +118,17 @@ impl Worker {
         let prev = if watermark.height == 0 {
             None
         } else {
-            let prepared = self
-                .writer
-                .prepare_block_with_spent_scripts(
-                    crate::index::rollback_prepare_capabilities(capabilities),
-                    watermark.height,
-                    watermark.hash,
-                    &body,
-                    spent,
-                )
-                .map_err(DerivedIndexWorkerError::Index)?;
+            let prepared = self.writer.prepare_block_with_spent_scripts(
+                crate::index::rollback_prepare_capabilities(capabilities),
+                watermark.height,
+                watermark.hash,
+                &body,
+                spent,
+            );
+            if let Some(anchor) = &anchor {
+                Self::require_readable_anchor(anchor, watermark.height, watermark.hash)?;
+            }
+            let prepared = prepared.map_err(DerivedIndexWorkerError::Index)?;
             Some(IndexWatermark {
                 height: watermark.height.saturating_sub(1),
                 hash: prepared.parent_hash,
@@ -176,12 +177,9 @@ impl Worker {
         &self,
         height: u32,
         hash_bytes: [u8; 32],
-        body: &[u8],
     ) -> Result<UndoScripts, DerivedIndexWorkerError> {
         if height == 0 {
-            return Ok(UndoScripts {
-                coins: hashbrown::HashMap::new(),
-            });
+            return Ok(UndoScripts::empty());
         }
         let hash = Hash256::from_le_bytes(&hash_bytes);
         let Some(store) = self.body_store.as_ref() else {
@@ -191,13 +189,20 @@ impl Worker {
             .undo_record(height, hash)
             .map_err(DerivedIndexWorkerError::Storage)?
             .ok_or(DerivedIndexWorkerError::UndoUnavailable { height, hash })?;
-        let Ok(inputs) = bitcoin_rs_storage::utxo::contract::block_bytes_input_outpoints(body)
-        else {
-            return Ok(UndoScripts {
-                coins: hashbrown::HashMap::new(),
+        Ok(UndoScripts::from_undo_record(bytes, hash))
+    }
+
+    pub(super) fn require_readable_anchor(
+        anchor: &UndoScripts,
+        height: u32,
+        hash_bytes: [u8; 32],
+    ) -> Result<(), DerivedIndexWorkerError> {
+        if anchor.is_unreadable() {
+            return Err(DerivedIndexWorkerError::UndoUnavailable {
+                height,
+                hash: Hash256::from_le_bytes(&hash_bytes),
             });
-        };
-        UndoScripts::from_undo_bytes(&bytes, hash, &inputs)
-            .map_err(|_| DerivedIndexWorkerError::UndoUnavailable { height, hash })
+        }
+        Ok(())
     }
 }

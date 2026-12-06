@@ -310,7 +310,11 @@ fn spending_tx(prev: ([u8; 32], u32), witness: Witness, outputs: &[(u64, Vec<u8>
     }
 }
 
-fn encode_undo(block_hash: [u8; 32], restores: &[RestoreSpec]) -> Vec<u8> {
+fn encode_undo(
+    block_hash: [u8; 32],
+    restores: &[RestoreSpec],
+    block_inputs: &[bitcoin_rs_consensus::primitives::OutPoint],
+) -> Vec<u8> {
     use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut};
     use bitcoin_rs_storage::utxo::contract::{UndoBatch, UtxoAdd, encode_undo_record};
     let adds = restores
@@ -330,7 +334,7 @@ fn encode_undo(block_hash: [u8; 32], restores: &[RestoreSpec]) -> Vec<u8> {
     encode_undo_record(
         &UndoBatch::from_parts(adds, Vec::new()),
         Hash256::from_le_bytes(&block_hash),
-        &[],
+        block_inputs,
     )
     .expect("fixture undo record encodes")
 }
@@ -390,6 +394,7 @@ fn assemble_block(spec: BlockSpec, ledger: &mut CoinLedger) -> FixtureBlock {
 
     let mut created: HashMap<([u8; 32], u32), CreatedCoin> = HashMap::new();
     let mut restores: Vec<RestoreSpec> = Vec::new();
+    let block_inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(&image);
     let mut facts_txs = Vec::with_capacity(txs.len());
     for (tx, (start, len)) in txs.iter().zip(spans.iter()) {
         let txid = tx.compute_txid().to_byte_array();
@@ -457,8 +462,8 @@ fn assemble_block(spec: BlockSpec, ledger: &mut CoinLedger) -> FixtureBlock {
         });
     }
 
-    let undo = encode_undo(hash, &restores);
-    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash), &[])
+    let undo = encode_undo(hash, &restores, &block_inputs);
+    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash), &block_inputs)
         .expect("fixture undo record decodes");
     assert_eq!(decoded.restores().len(), restores.len());
     assert!(decoded.removes().is_empty());

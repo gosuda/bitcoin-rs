@@ -18,7 +18,12 @@ const MIN_COIN_BYTES: usize = 3;
 const UNCOMPRESSED_KEY_CODES: core::ops::RangeInclusive<u64> = 4..=5;
 
 pub fn record_size_limit(block: &Block, max_spent_script: usize) -> usize {
-    let inputs = block_input_outpoints(block).len();
+    let inputs = block
+        .txs
+        .iter()
+        .filter(|tx| !tx.is_coinbase())
+        .map(|tx| tx.inputs.len())
+        .sum::<usize>();
     let outputs = block.txs.iter().map(|tx| tx.outputs.len()).sum::<usize>();
     HEADER_BYTES
         .saturating_add(2 * 10)

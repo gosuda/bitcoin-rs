@@ -188,7 +188,7 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
     }
     if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "7\n" {
         return Err(TestError::Assertion(
-            "destination marker must be epoch 6".into(),
+            "destination marker must be epoch 7".into(),
         ));
     }
     let store = RocksDbStore::open(to.join("chainstate"))?;

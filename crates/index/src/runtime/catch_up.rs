@@ -714,8 +714,10 @@ impl Worker {
             if !needs_anchor {
                 return Ok(prepare(&NoSpentScripts));
             }
-            let anchor = self.live_anchor(identity.height, identity.hash, body)?;
-            Ok(prepare(&anchor))
+            let anchor = self.live_anchor(identity.height, identity.hash)?;
+            let prepared = prepare(&anchor);
+            Self::require_readable_anchor(&anchor, identity.height, identity.hash)?;
+            Ok(prepared)
         };
         let outcomes: Vec<AnchoredPreparation> = if parallel {
             sub_chunk

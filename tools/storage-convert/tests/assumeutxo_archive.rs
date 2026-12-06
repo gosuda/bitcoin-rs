@@ -175,7 +175,7 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
     }
     if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "7\n" {
         return Err(TestError::Assertion(
-            "destination marker must be epoch 6".into(),
+            "destination marker must be epoch 7".into(),
         ));
     }
     let source_digest_after = recursive_dir_digest(from)?;

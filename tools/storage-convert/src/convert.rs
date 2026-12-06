@@ -481,6 +481,10 @@ fn recode_legacy_undo_row(
 
 /// Removes the outpoints from each undo row whose block body is present in
 /// `blocks_dir`. It reads the block files and changes none of them.
+///
+/// A row without a body position, or whose block file is absent, keeps the explicit
+/// form. A block record that is present but unreadable stops the run with
+/// `MissingBlockData`.
 fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), ConvertError> {
     let mut keys = Vec::new();
     for row in store.iter_prefix(ColumnFamily::UndoData, &[])? {
@@ -490,6 +494,7 @@ fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), Conve
         }
     }
     let mut writer = BatchWriter::new(store);
+    let mut blocks = bitcoin_rs_storage::BlockRecordReader::new(blocks_dir);
     for key in keys {
         let height = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
         let mut hash_bytes = [0_u8; 32];
@@ -502,15 +507,10 @@ fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), Conve
         else {
             continue;
         };
-        let block_file = blocks_dir.join(format!("blk{:05}.dat", position.file_no));
-        let Ok(Some(body)) = bitcoin_rs_storage::read_block_record(
-            &block_file,
-            position.offset,
-            position.len,
-            height,
-            hash_bytes,
-            None,
-        ) else {
+        let Some(body) = blocks
+            .read(position, height, hash_bytes, None)
+            .map_err(|_| ConvertError::MissingBlockData { height })?
+        else {
             continue;
         };
         let Some(value) = store.get(ColumnFamily::UndoData, &key)? else {

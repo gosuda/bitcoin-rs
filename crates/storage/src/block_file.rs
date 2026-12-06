@@ -648,40 +648,39 @@ impl FlatFileBlockReader {
     }
 }
 
-/// Reads up to `limit` body bytes of the record at `offset` in the block file `path`.
+/// Reads block records of one blocks directory without opening a store.
 ///
-/// The call opens the file read-only and changes no file. A missing file returns
-/// `Ok(None)`; a frame that is damaged or names another block is an error.
-pub fn read_block_record(
-    path: &Path,
-    offset: u64,
-    len: u32,
-    height: u32,
-    hash: [u8; 32],
-    limit: Option<u64>,
-) -> Result<Option<Vec<u8>>, StorageError> {
-    let file_no = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(parse_block_file_name);
-    let (Some(blocks_dir), Some(file_no)) = (path.parent(), file_no) else {
-        return Ok(None);
-    };
-    FlatFileBlockReader {
-        blocks_dir: blocks_dir.to_path_buf(),
-        state: None,
+/// The reader opens each block file read-only and changes no file. It keeps the last
+/// file open, so reads in file order open each file one time.
+pub struct BlockRecordReader {
+    reader: FlatFileBlockReader,
+}
+
+impl BlockRecordReader {
+    #[must_use]
+    pub fn new(blocks_dir: &Path) -> Self {
+        Self {
+            reader: FlatFileBlockReader {
+                blocks_dir: blocks_dir.to_path_buf(),
+                state: None,
+            },
+        }
     }
-    .load_frame_bytes(
-        BlockFilePosition {
-            file_no,
-            offset,
-            len,
-        },
-        height,
-        hash,
-        0,
-        limit,
-    )
+
+    /// Reads up to `limit` body bytes of the record at `position`.
+    ///
+    /// An absent block file returns `Ok(None)`. A frame that is damaged or names
+    /// another block is an error.
+    pub fn read(
+        &mut self,
+        position: BlockFilePosition,
+        height: u32,
+        hash: [u8; 32],
+        limit: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.reader
+            .load_frame_bytes(position, height, hash, 0, limit)
+    }
 }
 
 #[cfg(unix)]
