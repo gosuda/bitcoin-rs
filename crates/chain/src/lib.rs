@@ -927,6 +927,7 @@ impl Epoch<'_> {
                 || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal
             {
                 error.disposition = WindowApplyDisposition::Fatal;
+                self.state.abandon(self.chainstate);
                 self.chainstate.fail_closed_for_recovery();
             }
         }
