@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type * as echarts from 'echarts';
 import { EvidenceAndCoverage } from './components/EvidenceAndCoverage';
 import { ExposureTreemap } from './components/ExposureTreemap';
@@ -36,11 +36,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [metric, setMetric] = useState<MetricMode>(initialView.metric);
   const [filter, setFilter] = useState<FilterState>(initialView.filter);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadIssues, setUploadIssues] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadIssues, setLoadIssues] = useState<string[]>([]);
   const [liveStatus, setLiveStatus] = useState<NodeLiveStatus | null>(null);
   const [treemapChart, setTreemapChart] = useState<echarts.ECharts | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.id === selectedId) ?? datasets[0],
@@ -78,19 +77,35 @@ export default function App() {
         const res = await fetch('/mainnet/census.json', { cache: 'no-store' });
         if (res.ok) {
           const text = await res.text();
-          const mainnetDataset = parseOptionalLiveMainnet(text);
-          if (!cancelled && mainnetDataset) {
-            setDatasets((prev) => {
-              const withoutOld = prev.filter((d) => d.id !== mainnetDataset.id);
-              return [mainnetDataset, ...withoutOld];
-            });
-            if (!initialView.datasetId) {
-              setSelectedId(mainnetDataset.id);
+          if (text.trim().length > 0) {
+            const { report } = parseCensusJsonText(text);
+            if (report.network !== 'mainnet') {
+              throw new CensusContractError('Only mainnet reports are supported.');
+            }
+            const mainnetDataset = parseOptionalLiveMainnet(text);
+            if (!cancelled && mainnetDataset) {
+              setDatasets((prev) => {
+                const withoutOld = prev.filter((d) => d.id !== mainnetDataset.id);
+                return [mainnetDataset, ...withoutOld];
+              });
+              if (!initialView.datasetId) {
+                setSelectedId(mainnetDataset.id);
+              }
+              setLoadError(null);
+              setLoadIssues([]);
             }
           }
         }
-      } catch {
-        // Optional local mainnet dataset not mounted in pure static mode.
+      } catch (err) {
+        if (!cancelled) {
+          if (err instanceof CensusContractError) {
+            setLoadError(err.message);
+            setLoadIssues(err.issues);
+          } else if (err instanceof SyntaxError) {
+            setLoadError('Malformed census JSON.');
+            setLoadIssues([]);
+          }
+        }
       }
     }
 
@@ -131,51 +146,8 @@ export default function App() {
   const handleSelectDataset = (datasetId: string) => {
     setSelectedId(datasetId);
     setFilter({ level: 'ALL', scriptType: 'ALL', source: 'ALL' });
-    setUploadError(null);
-    setUploadIssues([]);
-  };
-
-  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
-    try {
-      const text = await file.text();
-      const { report, rawJson } = parseCensusJsonText(text);
-      if (report.network !== 'mainnet') {
-        throw new CensusContractError('Only mainnet reports are supported.');
-      }
-      const id = `upload-${file.name.replace(/[^a-zA-Z0-9_-]+/g, '-')}`;
-      const descriptor: DatasetDescriptor = {
-        id,
-        label: `Uploaded: ${file.name}`,
-        shortLabel: file.name,
-        provenanceKind: 'user_upload',
-        provenanceBadge: 'USER UPLOAD',
-        description: `User-selected report (${report.network} height ${report.height}) validated at the boundary.`,
-        reproduceCommand: `exposure-census --network ${report.network} --height ${report.height} --block-hash ${report.block_hash}`,
-        report,
-        rawJson,
-      };
-      setDatasets((prev) => [descriptor, ...prev.filter((d) => d.id !== id)]);
-      setSelectedId(id);
-      setFilter({ level: 'ALL', scriptType: 'ALL', source: 'ALL' });
-      setUploadError(null);
-      setUploadIssues([]);
-    } catch (err) {
-      if (err instanceof CensusContractError) {
-        setUploadError(err.message);
-        setUploadIssues(err.issues);
-      } else {
-        setUploadError(err instanceof Error ? err.message : String(err));
-        setUploadIssues([]);
-      }
-    } finally {
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-    }
+    setLoadError(null);
+    setLoadIssues([]);
   };
 
   const report = activeDataset?.report;
@@ -203,28 +175,16 @@ export default function App() {
               </option>
             ))}
           </select>
-          <label className="btn-secondary upload-button">
-            Load JSON
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json,application/json"
-              aria-label="Load exposure-census JSON file"
-              onChange={(event) => {
-                void handleFileChange(event);
-              }}
-            />
-          </label>
         </div>
       </header>
 
       <main>
-        {uploadError && (
+        {loadError && (
           <div className="callout callout-error" role="alert">
-            <strong>Rejected Census Report:</strong> {uploadError}
-            {uploadIssues.length > 0 && (
+            <strong>Rejected Census Report:</strong> {loadError}
+            {loadIssues.length > 0 && (
               <ul>
-                {uploadIssues.slice(0, 6).map((issue, index) => (
+                {loadIssues.slice(0, 6).map((issue, index) => (
                   <li key={index}>{issue}</li>
                 ))}
               </ul>
@@ -247,9 +207,6 @@ export default function App() {
               <span>{formatInteger(report.total.outputs)} UTXOs</span>
               <span>{formatBtcCompact(report.total.sats)}</span>
               <span>{report.history_complete ? 'Full history' : 'Partial history'}</span>
-              {activeDataset.provenanceKind === 'user_upload' && (
-                <span className="data-origin">User upload</span>
-              )}
             </div>
             {liveStatus && (
               <div className="node-status" role="status">
@@ -304,8 +261,10 @@ export default function App() {
         ) : (
           <section className="empty-state empty-report">
             <span className="network-label">Mainnet</span>
-            <h1>{loading ? 'Loading report…' : 'No mainnet report loaded'}</h1>
-            <p>Load a mainnet census JSON to explore public-key exposure.</p>
+            <h1>{loading ? 'Loading report…' : 'No mainnet report available'}</h1>
+            <p>
+              Waiting for the anchored mainnet census report at <code>/mainnet/census.json</code>.
+            </p>
           </section>
         )}
       </main>

@@ -22,12 +22,15 @@ import regtestReport from './fixtures/regtest-200-full.json';
 
 const mainnetReport = { ...regtestReport, network: 'mainnet' };
 
-function upload(payload: unknown) {
-  const file = new File([], 'report.json', { type: 'application/json' });
-  Object.defineProperty(file, 'text', { value: async () => JSON.stringify(payload) });
-  fireEvent.change(screen.getByLabelText('Load exposure-census JSON file'), {
-    target: { files: [file] },
-  });
+function mockCensusFetch(payload: unknown) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url === '/mainnet/census.json'
+        ? { ok: true, text: async () => JSON.stringify(payload) }
+        : { ok: false },
+    ),
+  );
 }
 
 async function renderReport() {
@@ -39,20 +42,14 @@ describe('Bitcoin Exposure Map UI', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.history.replaceState(null, '', '/');
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) =>
-        url === '/mainnet/census.json'
-          ? { ok: true, text: async () => JSON.stringify(mainnetReport) }
-          : { ok: false },
-      ),
-    );
+    mockCensusFetch(mainnetReport);
   });
 
-  it('shows only the loaded mainnet report and keeps research details collapsed', async () => {
+  it('shows only the loaded mainnet report without an external file upload control', async () => {
     await renderReport();
     expect(screen.getByLabelText('Census dataset')).toHaveValue('live-mainnet-200');
     expect(screen.getByLabelText('Census dataset').querySelectorAll('option')).toHaveLength(1);
+    expect(screen.queryByLabelText('Load exposure-census JSON file')).not.toBeInTheDocument();
     const summary = screen.getByText('About this data');
     expect(summary.closest('details')).not.toHaveAttribute('open');
     fireEvent.click(summary);
@@ -62,21 +59,24 @@ describe('Bitcoin Exposure Map UI', () => {
   it('shows an empty state when no mainnet report is available', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
     render(<App />);
-    await screen.findByRole('heading', { name: 'No mainnet report loaded' });
+    await screen.findByRole('heading', { name: 'No mainnet report available' });
     expect(screen.getByLabelText('Census dataset')).toBeDisabled();
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
-    upload(mainnetReport);
-    await screen.findByRole('heading', { name: 'Bitcoin Exposure Map' });
-    expect(screen.getByLabelText('Census dataset')).toHaveValue('upload-report-json');
   });
 
-  it.each(['regtest', 'testnet'])('rejects uploaded %s data', async (network) => {
-    await renderReport();
-    upload({ ...regtestReport, network });
+  it.each(['regtest', 'testnet'])('rejects %s census payloads', async (network) => {
+    mockCensusFetch({ ...regtestReport, network });
+    render(<App />);
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Only mainnet reports are supported.',
     );
-    expect(screen.getByLabelText('Census dataset')).toHaveValue('live-mainnet-200');
+    expect(screen.getByLabelText('Census dataset')).toBeDisabled();
+  });
+
+  it('rejects malformed census payloads with validation error', async () => {
+    mockCensusFetch({ network: 'mainnet' });
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Rejected Census Report');
   });
 
   it('initializes the treemap after clearing an initially empty filter', async () => {
@@ -98,15 +98,15 @@ describe('Bitcoin Exposure Map UI', () => {
     expect(new URLSearchParams(window.location.search).get('metric')).toBe('outputs');
   });
 
-  it('renders uploaded unknown script types as text in every tooltip path', async () => {
-    await renderReport();
+  it('renders unknown script types as text in every tooltip path', async () => {
     const payload = '<img src=x onerror="&#97;&#108;&#101;&#114;&#116;(1)">';
-    upload({
+    mockCensusFetch({
       ...mainnetReport,
       rows: mainnetReport.rows.map((row) => ({ ...row, output_type: payload })),
     });
+    await renderReport();
     await waitFor(() =>
-      expect(screen.getByLabelText('Census dataset')).toHaveValue('upload-report-json'),
+      expect(screen.getByLabelText('Census dataset')).toHaveValue('live-mainnet-200'),
     );
     const chart = vi.mocked(echarts.init).mock.results[0].value;
     type TooltipData = { name: string; children?: TooltipData[] };
@@ -125,7 +125,7 @@ describe('Bitcoin Exposure Map UI', () => {
     }
   });
 
-  it('switches chart views and rejects malformed uploads', async () => {
+  it('switches treemap, tabular view, and bar chart cleanly', async () => {
     await renderReport();
     fireEvent.click(screen.getByRole('button', { name: 'By UTXO Count' }));
     fireEvent.click(screen.getByRole('button', { name: 'Tabular View' }));
@@ -142,7 +142,5 @@ describe('Bitcoin Exposure Map UI', () => {
         name: 'Stacked bar chart of exposure by script type and disclosure source',
       }),
     ).toBeInTheDocument();
-    upload({ network: 'mainnet' });
-    expect(await screen.findByRole('alert')).toHaveTextContent('Rejected Census Report');
   });
 });

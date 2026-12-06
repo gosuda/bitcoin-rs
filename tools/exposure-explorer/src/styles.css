@@ -42,8 +42,7 @@ button {
 button:focus-visible,
 a:focus-visible,
 select:focus-visible,
-summary:focus-visible,
-.upload-button:focus-within {
+summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
 }
@@ -104,17 +103,6 @@ select {
   color: var(--text);
   padding: 7px 10px;
   max-width: 280px;
-}
-.upload-button {
-  position: relative;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.upload-button input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
 }
 main {
   max-width: 1280px;

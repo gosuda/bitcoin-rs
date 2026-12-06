@@ -4,7 +4,7 @@ A mainnet viewer for anchored reports from [exposure-census](../exposure-census/
 
 The dashboard shows exposure shares, a filterable treemap and a sortable script table. Open **About this data** for coverage, methodology, legacy comparisons and exports. The bar chart is optional.
 
-The app loads /mainnet/census.json on startup. Select **Load JSON** to open a local mainnet report. Without a report, the app shows an empty state. Regtest and testnet reports are rejected.
+The app loads /mainnet/census.json on startup. Without a report, the app shows an empty state. Regtest and testnet reports are rejected.
 
 For the container, mount a directory containing census.json at /srv/mainnet-census. The optional /api/node-status.json endpoint reads /srv/node-status/node-status.json.
 

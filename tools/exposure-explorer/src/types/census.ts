@@ -86,8 +86,7 @@ export interface CensusReport {
 export type DatasetProvenanceKind =
   | 'fixture'
   | 'sample'
-  | 'independent_mainnet'
-  | 'user_upload';
+  | 'independent_mainnet';
 
 export interface DatasetDescriptor {
   id: string;
