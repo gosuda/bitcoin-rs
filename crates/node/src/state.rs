@@ -518,103 +518,11 @@ fn index_bundle_directive(
         network: config.network,
     };
     match (&config.indexes.bundle_import, &config.indexes.bundle_export) {
-        (None, None) => match config.assumeutxo_manifest.as_deref() {
-            Some(path) => {
-                let path = config.data_dir.join(path);
-                Ok(manifest_attach_directive(
-                    &path,
-                    config.network,
-                    derived_index_capabilities(config),
-                ))
-            }
-            None => Ok(IndexBundleDirective::None),
-        },
+        (None, None) => Ok(IndexBundleDirective::None),
         (Some(dir), None) => Ok(IndexBundleDirective::Restore(request(dir))),
         (None, Some(dir)) => Ok(IndexBundleDirective::Export(request(dir))),
         (Some(_), Some(_)) => Err(ConfigError::IndexBundleImportExportExclusive),
     }
-}
-fn manifest_attach_directive(
-    manifest_path: &std::path::Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    enabled: bitcoin_rs_index::IndexCapabilities,
-) -> bitcoin_rs_index::portable::IndexBundleDirective {
-    use bitcoin_rs_chain::manifest::CapabilityTrust;
-    use bitcoin_rs_consensus::primitives::IndexArtifactCapability;
-    use bitcoin_rs_index::IndexCapability;
-    use bitcoin_rs_index::portable::{IndexBundleDirective, ManifestArtifactTarget};
-    let bytes = match crate::snapshot::read_bounded_manifest(manifest_path) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::debug!(path = %manifest_path.display(), %err, "could not read manifest for index directive");
-            return IndexBundleDirective::None;
-        }
-    };
-    let manifest = match bitcoin_rs_chain::manifest::SnapshotManifest::parse(&bytes) {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::debug!(path = %manifest_path.display(), %err, "could not parse manifest for index directive");
-            return IndexBundleDirective::None;
-        }
-    };
-    if manifest.schema != bitcoin_rs_index::index_format_version() {
-        tracing::debug!(
-            path = %manifest_path.display(),
-            manifest_schema = manifest.schema,
-            "manifest schema differs from the node index format; no index artifact attach"
-        );
-        return IndexBundleDirective::None;
-    }
-    let Some(anchor) = network.assume_utxo_for_height(manifest.base_height) else {
-        return IndexBundleDirective::None;
-    };
-    let genesis = network.genesis_block_hash().to_le_bytes();
-    let Ok(trust) = manifest.verify_against_anchor(network, genesis, anchor) else {
-        return IndexBundleDirective::None;
-    };
-    let dir = manifest_path.parent().unwrap_or(manifest_path);
-    let mut attachments = Vec::new();
-    for (index, cap_trust) in trust.capability_trust.iter().enumerate() {
-        let CapabilityTrust::Trusted(_) = cap_trust else {
-            continue;
-        };
-        let Some(capability) = IndexArtifactCapability::from_index(index) else {
-            continue;
-        };
-        let Ok(artifact_path) = manifest.artifact_path(dir, index + 1) else {
-            continue;
-        };
-        let target = Box::new(ManifestArtifactTarget {
-            artifact_path,
-            base_height: manifest.base_height,
-            base_hash: manifest.base_hash,
-            floor: manifest.coverage[index].unwrap_or(0),
-            network,
-            index_format: manifest.schema,
-            sha256: manifest.artifact_sha256(capability),
-            size_bytes: manifest.artifact_size(capability),
-            chain_tx_count: anchor.chain_tx_count,
-        });
-        let (projection, directive) = match capability {
-            IndexArtifactCapability::TxLookup => (
-                IndexCapability::TxLookup,
-                IndexBundleDirective::AttachManifestArtifact(target),
-            ),
-            IndexArtifactCapability::ScriptHistory => (
-                IndexCapability::ScriptHistory,
-                IndexBundleDirective::AttachManifestScriptHistory(target),
-            ),
-            IndexArtifactCapability::CompactFilters => (
-                IndexCapability::CompactFilters,
-                IndexBundleDirective::AttachManifestCompactFilters(target),
-            ),
-            IndexArtifactCapability::ScriptLive => continue,
-        };
-        if enabled.contains(projection) {
-            attachments.push(directive);
-        }
-    }
-    IndexBundleDirective::Manifest(attachments)
 }
 
 struct DerivedIndexComposer {

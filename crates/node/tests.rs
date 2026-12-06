@@ -780,6 +780,11 @@ p2p_noban = ["192.0.2.99/24", "::1"]
     }
 
     #[test]
+    fn retired_startup_snapshot_manifest_is_not_a_toml_setting() {
+        assert!(toml::from_str::<UserConfig>(r#"assumeutxo_manifest = "snapshot.json""#).is_err());
+    }
+
+    #[test]
     fn index_bundle_is_an_explicit_one_shot_request() -> Result<()> {
         let indexes = resolve(&[])?.indexes;
         assert_eq!((indexes.bundle_import, indexes.bundle_export), (None, None));
