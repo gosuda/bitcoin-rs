@@ -67,6 +67,22 @@ fn rpc_network_handles(state: &NodeState) -> NetworkHandles {
     }
 }
 
+fn quarantine_control_error(
+    error: bitcoin_rs_chain::quarantine::QuarantineError,
+) -> ChainControlError {
+    use bitcoin_rs_chain::quarantine::QuarantineError;
+    use bitcoin_rs_storage::recovery_evidence::EvidenceError;
+    match error {
+        QuarantineError::InvalidClearReason
+        | QuarantineError::Evidence(
+            EvidenceError::InvalidQuarantineField(_) | EvidenceError::TooLarge { .. },
+        ) => ChainControlError::InvalidRequest(error.to_string()),
+        QuarantineError::Evidence(_) | QuarantineError::Unsaved(_) => {
+            ChainControlError::Failed(error.to_string())
+        }
+    }
+}
+
 impl ChainControl for RpcChainControl {
     fn dump_txoutset(
         &self,
@@ -105,6 +121,24 @@ impl ChainControl for RpcChainControl {
             self.sync.record_demoted_tip(demoted);
         }
         Ok(())
+    }
+
+    fn set_consensus_quarantine(
+        &self,
+        evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        self.handles
+            .set_consensus_quarantine(evidence)
+            .map_err(quarantine_control_error)
+    }
+
+    fn clear_consensus_quarantine(
+        &self,
+        reason: &str,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        self.handles
+            .clear_consensus_quarantine(reason)
+            .map_err(quarantine_control_error)
     }
 
     fn verify_chain(
@@ -197,6 +231,7 @@ fn rpc_context_handles(
             block_undo_source: Some(chainstate.clone()),
             prune_service: state.prune_service(),
             closed_for_recovery: chainstate.closed_for_recovery_reader(),
+            consensus_quarantine: chainstate.consensus_quarantine_reader(),
             chain_control: Some(Arc::new(RpcChainControl {
                 handles: chainstate,
                 followers: state.chain_followers(),
@@ -413,6 +448,9 @@ impl NodeServices {
 
         self.join_core_services(state, &mut first_error);
         self.join_bootstrap_and_signal_workers(state, &mut first_error);
+        if let Some(state) = state {
+            state.chainstate().settle_consensus_quarantine_at_shutdown();
+        }
         run_before_recovery_recheck_hook();
         let closed_for_recovery =
             state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
@@ -906,6 +944,12 @@ fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Resu
     } else {
         None
     };
+    if services.metrics.is_some() {
+        state
+            .chainstate()
+            .consensus_quarantine_reader()
+            .publish_gauge();
+    }
     services.readiness_sampler = if services.metrics.is_some() {
         Some(crate::metrics::spawn_readiness_sampler(
             state.derived_index_status(),
@@ -1646,6 +1690,261 @@ mod tests {
         assert_eq!(
             resumed.resume_source(),
             crate::state::ResumeSource::Checkpoint
+        );
+        Ok(())
+    }
+
+    fn open_at_genesis(config: &NodeConfig) -> Result<NodeState, TestError> {
+        let state = NodeState::open(config.clone(), None)?;
+        state.apply_block(&BlockImage::from_local(
+            bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
+        ))?;
+        Ok(state)
+    }
+
+    fn reopen(mut state: NodeState, config: &NodeConfig) -> Result<NodeState, TestError> {
+        NodeServices::default().teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
+        drop(state);
+        Ok(NodeState::open(config.clone(), None)?)
+    }
+
+    fn state_of(state: &NodeState) -> bitcoin_rs_chain::quarantine::QuarantineState {
+        (*state.chainstate().consensus_quarantine_reader().state()).clone()
+    }
+
+    fn production_rpc(state: &NodeState) -> Result<bitcoin_rs_wire::Handler, TestError> {
+        let mining_control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(crate::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![0x51],
+                bitcoin_rs_wire::mining::CoinbaseReserve::default(),
+            ));
+        let handles = super::rpc_context_handles(
+            state,
+            &mining_control,
+            state.block_body_source()?,
+            bitcoin_rs_wire::context::PoolHandles::default(),
+        );
+        Ok(bitcoin_rs_wire::Handler::new(Arc::new(
+            bitcoin_rs_wire::context::Context::from_handles(handles),
+        )))
+    }
+
+    fn call(
+        rpc: &bitcoin_rs_wire::Handler,
+        method: &str,
+        params: &sonic_rs::Value,
+    ) -> Result<sonic_rs::Value, bitcoin_rs_wire::RpcError> {
+        rpc.dispatch(method, params)
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use bitcoin_rs_wire::RpcError;
+        use sonic_rs::{JsonValueTrait as _, json};
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine-unsaved"));
+        let state = open_at_genesis(&config)?;
+        let rpc = production_rpc(&state)?;
+        call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))?;
+        let staging = config.data_dir.join("consensus-quarantine.json.tmp");
+        std::fs::create_dir(&staging)?;
+
+        let rejected = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["monitor", "reason", "not-a-hash"]),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a malformed block hash is refused",
+        ))?;
+        assert!(matches!(rejected, RpcError::InvalidParameter(_)));
+        assert!(
+            !state
+                .chainstate()
+                .consensus_quarantine_reader()
+                .is_quarantined()
+        );
+
+        let unsaved = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["monitor", "reference rejects a local block"]),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a set that cannot be written reports it",
+        ))?;
+        assert_eq!(
+            unsaved.code(),
+            RpcError::INTERNAL_ERROR,
+            "set but not durable is not the invalid-parameter answer of a refused set"
+        );
+        let status = call(&rpc, "getconsensusquarantine", &json!([]))?;
+        assert_eq!(status["quarantined"], json!(true));
+        assert_eq!(status["record"]["source"], json!("monitor"));
+        assert!(status["unsaved_record"].is_str());
+        let refusal = call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))
+            .err()
+            .ok_or(TestError::ExpectationFailed(
+                "the gates close before the record is written",
+            ))?;
+        assert_eq!(refusal.code(), RpcError::INTERNAL_ERROR);
+
+        std::fs::remove_dir(&staging)?;
+        let written = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["operator", "second report"]),
+        )?;
+        assert_eq!(written["changed"], json!(false));
+        assert!(written["unsaved_record"].is_null());
+        assert_eq!(written["record"]["source"], json!("monitor"));
+        drop(rpc);
+
+        let reopened = reopen(state, &config)?;
+        assert!(
+            matches!(state_of(&reopened), QuarantineState::Set(_)),
+            "the retried write survives a restart"
+        );
+        Ok(())
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use sonic_rs::json;
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine-teardown"));
+        let state = open_at_genesis(&config)?;
+        let rpc = production_rpc(&state)?;
+        let staging = config.data_dir.join("consensus-quarantine.json.tmp");
+        std::fs::create_dir(&staging)?;
+        let hash = "cd".repeat(32);
+        call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!({
+                "source": "monitor",
+                "reason": "reference rejects a local block",
+                "blockhash": hash,
+                "height": 7,
+                "detail": "pair run 2",
+            }),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a set that cannot be written reports it",
+        ))?;
+        std::fs::remove_dir(&staging)?;
+        drop(rpc);
+
+        let reopened = reopen(state, &config)?;
+        let QuarantineState::Set(record) = state_of(&reopened) else {
+            return Err(TestError::ExpectationFailed(
+                "teardown writes the held record",
+            ));
+        };
+        assert_eq!(record.source, "monitor");
+        assert_eq!(record.reason, "reference rejects a local block");
+        assert_eq!(record.block_hash, Some(hash));
+        assert_eq!(record.block_height, Some(7));
+        assert_eq!(record.detail, "pair run 2");
+        Ok(())
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use bitcoin_rs_wire::RpcError;
+        use sonic_rs::{JsonValueTrait as _, json};
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine"));
+        let state = open_at_genesis(&config)?;
+        let set = call(
+            &production_rpc(&state)?,
+            "setconsensusquarantine",
+            &json!({
+                "source": "monitor",
+                "reason": "reference rejects a local block",
+                "blockhash": "cd".repeat(32),
+                "height": 7,
+                "detail": "pair run 1",
+            }),
+        )
+        .map_err(|_| TestError::ExpectationFailed("setconsensusquarantine"))?;
+        assert_eq!(set["changed"], json!(true));
+        let recorded = state_of(&state);
+        assert!(matches!(recorded, QuarantineState::Set(_)));
+
+        let reopened = reopen(state, &config)?;
+        assert_eq!(
+            state_of(&reopened),
+            recorded,
+            "restart keeps the same record"
+        );
+        let rpc = production_rpc(&reopened)?;
+        let refusal = call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))
+            .err()
+            .ok_or(TestError::ExpectationFailed(
+                "the first template after reopen is refused",
+            ))?;
+        assert_eq!(refusal.code(), RpcError::INTERNAL_ERROR);
+        let status = call(&rpc, "getconsensusquarantine", &json!([]))
+            .map_err(|_| TestError::ExpectationFailed("getconsensusquarantine"))?;
+        assert_eq!(status["record"]["detail"], json!("pair run 1"));
+        assert_eq!(
+            call(
+                &rpc,
+                "clearconsensusquarantine",
+                &json!(["reproduced and fixed"])
+            )
+            .map_err(|_| TestError::ExpectationFailed("clearconsensusquarantine"))?["changed"],
+            json!(true)
+        );
+        call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}])).map_err(|_| {
+            TestError::ExpectationFailed(
+                "the same request is answered once the quarantine is clear",
+            )
+        })?;
+        drop(rpc);
+
+        let cleared = reopen(reopened, &config)?;
+        assert_eq!(
+            state_of(&cleared),
+            QuarantineState::Clear,
+            "a clear is durable"
+        );
+
+        std::fs::write(
+            config.data_dir.join("consensus-quarantine.json"),
+            b"{\"format\":",
+        )?;
+        let corrupt = reopen(cleared, &config)?;
+        assert!(
+            matches!(state_of(&corrupt), QuarantineState::UnreadableRecord(_)),
+            "an unreadable record opens the node quarantined"
+        );
+        assert!(
+            call(&production_rpc(&corrupt)?, "getconsensusquarantine", &json!([]))
+                .map_err(|_| TestError::ExpectationFailed("status after a corrupt record"))?
+                ["unreadable_record"]
+                .is_str()
         );
         Ok(())
     }
