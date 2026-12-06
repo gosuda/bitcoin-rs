@@ -15,7 +15,8 @@ const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const COINS_BLOCK_SIZE: usize = 64 * 1024;
 pub const ROCKSDB_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const LEGACY_COLUMN_FAMILIES: [&str; 1] = ["coin_records"];
-const BLOOM_BITS_PER_KEY: f64 = 10.0;
+const FILTER_BITS_PER_KEY: f64 = 10.0;
+const BLOOM_BEFORE_LEVEL: i32 = 0;
 const WRITE_BUFFER_SIZE: usize = 128 << 20;
 
 const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
@@ -23,6 +24,24 @@ const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
         ColumnFamily::Coins => DBCompressionType::Lz4,
         _ => DBCompressionType::Zstd,
     }
+}
+
+const fn block_size(cf: ColumnFamily) -> usize {
+    match cf {
+        ColumnFamily::Coins => COINS_BLOCK_SIZE,
+        _ => DEFAULT_BLOCK_SIZE,
+    }
+}
+
+/// The table format of every SST file, from a flush, a compaction, or `ingest_sorted`.
+///
+/// A flush writes a Bloom filter. Each other file gets a Ribbon filter with the false
+/// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
+fn table_options(block_size: usize) -> BlockBasedOptions {
+    let mut table_options = BlockBasedOptions::default();
+    table_options.set_block_size(block_size);
+    table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
+    table_options
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,10 +112,8 @@ impl RocksDbStore {
 
         let cache = Cache::new_lru_cache(cache_bytes);
         let cf_options_for = |block_size: usize| {
-            let mut table_options = BlockBasedOptions::default();
-            table_options.set_block_size(block_size);
+            let mut table_options = table_options(block_size);
             table_options.set_block_cache(&cache);
-            table_options.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
             table_options.set_cache_index_and_filter_blocks(true);
             let mut cf_options = Options::default();
             cf_options.set_compression_type(DBCompressionType::Lz4);
@@ -105,7 +122,6 @@ impl RocksDbStore {
             cf_options
         };
         let default_cf_options = cf_options_for(DEFAULT_BLOCK_SIZE);
-        let coins_cf_options = cf_options_for(COINS_BLOCK_SIZE);
 
         let on_disk = rust_rocksdb::DB::list_cf(&db_options, path.as_ref()).unwrap_or_default();
         let legacy = LEGACY_COLUMN_FAMILIES
@@ -116,10 +132,7 @@ impl RocksDbStore {
             .iter()
             .copied()
             .map(|cf| {
-                let mut options = match cf {
-                    ColumnFamily::Coins => coins_cf_options.clone(),
-                    _ => default_cf_options.clone(),
-                };
+                let mut options = cf_options_for(block_size(cf));
                 options.set_bottommost_compression_type(bottommost_compression(cf));
                 ColumnFamilyDescriptor::new(cf.name(), options)
             })
@@ -396,6 +409,7 @@ impl KvStore for RocksDbStore {
         let mut writer_opts = Options::default();
         writer_opts.set_compression_type(DBCompressionType::Lz4);
         writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
+        writer_opts.set_block_based_table_factory(&table_options(block_size(cf)));
 
         let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
         let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
@@ -820,5 +834,76 @@ mod tests {
 
         assert_eq!(ingested, u64::from(ROWS));
         assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    const FILTER_KEYS: u32 = 200_000;
+
+    fn filter_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..FILTER_KEYS)
+            .map(|row| (row.to_be_bytes().to_vec(), vec![0]))
+            .collect()
+    }
+
+    fn table_property(store: &RocksDbStore, name: &str) -> Result<Option<u64>, StorageError> {
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        let properties = store
+            .db
+            .property_value_cf(cf, "rocksdb.aggregated-table-properties")
+            .map_err(StorageError::backend)?
+            .unwrap_or_default();
+        Ok(properties.split(';').find_map(|field| {
+            let (key, value) = field.trim().split_once('=')?;
+            (key == name).then(|| value.parse().ok())?
+        }))
+    }
+
+    fn assert_filter_below_one_byte_for_each_key(store: &RocksDbStore) -> Result<(), StorageError> {
+        let filter_bytes = table_property(store, "filter block size")?;
+        assert!(
+            filter_bytes.is_some_and(|bytes| bytes > 0 && bytes < u64::from(FILTER_KEYS)),
+            "{filter_bytes:?} filter bytes for {FILTER_KEYS} keys"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_file_filter_is_below_the_ten_bits_of_a_bloom_filter() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        for (key, value) in &filter_rows() {
+            store.put(ColumnFamily::UndoData, key, value)?;
+        }
+
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        store.db.flush_cf(cf).map_err(StorageError::backend)?;
+        let mut compact = CompactOptions::default();
+        compact.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        store
+            .db
+            .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+
+        assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[test]
+    fn ingested_sst_has_the_filter_and_the_block_size_of_its_family() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = filter_rows();
+        let row_bytes: usize = rows
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        assert!(row_bytes < super::DEFAULT_BLOCK_SIZE);
+
+        store.ingest_sorted(
+            ColumnFamily::UndoData,
+            &mut rows.into_iter(),
+            scratch.path(),
+        )?;
+
+        assert_eq!(table_property(&store, "# data blocks")?, Some(1));
+        assert_filter_below_one_byte_for_each_key(&store)
     }
 }
