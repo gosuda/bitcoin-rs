@@ -945,9 +945,9 @@ mod tests {
             }
         }
 
-        // BUD-01
+        // BUD-06
         #[test]
-        fn charged_resolution_charges_each_distinct_coin_once_across_chunks() -> TestResult {
+        fn charged_resolution_charges_each_distinct_coin_once() -> TestResult {
             let store = Arc::new(CountingStore::default());
             let mut chain = handles_with_store(
                 Network::Regtest,
