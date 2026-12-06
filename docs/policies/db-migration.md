@@ -8,7 +8,7 @@
 | Marker matches current epoch | Continue startup (no durable head yet starts cold) |
 | Missing marker (implicit epoch `0`), malformed marker, other epoch, or head referencing missing/corrupt bytes | Refuse open with `incompatible_schema`; never open, convert, reset, or repair in place |
 ## Rule profile marker
-`RULE_PROFILE` is an owner-local file in the datadir root. `initialize_data_dir` in `crates/chain/src/events.rs` owns it. It is not authoritative chainstate bytes, so it does not move `CURRENT_SCHEMA`. It records the consensus rule profile that validated the stored history. The node needs this record because a startup replay of blocks that the datadir already committed (`LocalReplay`) does not run scripts again. A cold replay (`ColdReplay`) runs scripts, but only under the configured profile.
+`RULE_PROFILE` is an owner-local file in the datadir root. `initialize_data_dir` in `crates/chain/src/events.rs` owns it. It is not authoritative chainstate bytes, so it does not move `CURRENT_SCHEMA`. It records the consensus rule profile that validated the stored history. Only regtest accepts the `bip360-p2mr-pqsig` profile. On each other network, startup refuses the profile before it opens the datadir. The node needs this record because a startup replay of blocks that the datadir already committed (`LocalReplay`) does not run scripts again. A cold replay (`ColdReplay`) runs scripts, but only under the configured profile.
 | Datadir state | Startup action |
 | --- | --- |
 | No `RULE_PROFILE` file | The datadir has the default `bitcoin` profile. Each datadir from before this marker has this state. |
