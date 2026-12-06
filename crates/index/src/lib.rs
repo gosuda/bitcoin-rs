@@ -34,9 +34,11 @@ pub use index::{
     IndexCapabilities, IndexCapability, IndexError, IndexReader, IndexWatermark, IndexWatermarks,
     IndexWriteFence, IndexWriter, Indexer, MAX_LIVE_SCRIPT_SIZE, PreparedBatch,
     PreparedBatchLimits, PreparedBlock, ScriptLiveScan, SpentCoin, SpentCoins, TxIndexPage,
-    TxIndexScan, TxIndexScanRow, TxIndexSnapshot, index_format_version,
+    TxIndexScan, TxIndexScanRow, TxIndexSnapshot, index_format_version, live_admission,
 };
-pub use offline::{IndexResetReport, reset_offline};
+pub use offline::{
+    IndexResetReport, record_snapshot_provenance, reset_offline, snapshot_provenance,
+};
 pub use query_api::{
     Answer, AppliedEpoch, CapabilityCoverage, CompactFilterQuery, CoveredPrefix, DerivedIndexInfo,
     DerivedIndexQuery, QueryMiss, RetryReason, RollbackWarningSource, SCRIPT_HISTORY_PAGE_MAX,
