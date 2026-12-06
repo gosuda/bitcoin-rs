@@ -164,11 +164,18 @@ impl WindowWorkspace {
     pub(crate) fn build_flush_delta(
         &mut self,
         pending_count: usize,
-    ) -> Result<bitcoin_rs_storage::WindowDelta, UtxoError> {
-        let start = self.flushed_transitions;
-        let end = (start + pending_count).min(self.transitions.len());
-        let prefix = &self.transitions[start..end];
-        let delta = Self::build_window_delta(prefix, &self.initial_records)?;
+    ) -> Result<WindowDelta, UtxoError> {
+        let end = (self.flushed_transitions + pending_count).min(self.transitions.len());
+        self.staged_coin_bytes(pending_count)?;
+        let mut delta = WindowDelta::default();
+        for (txid, state) in self.coin_states.drain() {
+            let current_outputs: Vec<_> = state.outputs.into_values().collect();
+            if let Some((key, record)) = txid_entry(&self.initial_records, txid, &current_outputs)?
+            {
+                delta.push_final(key, record);
+            }
+        }
+        delta.records.sort_by_key(|(key, _)| *key);
         merge_delta_records(&mut self.initial_records, delta.records.iter())?;
         self.flushed_transitions = end;
         self.coin_cursor = end;
@@ -395,25 +402,6 @@ impl WindowWorkspace {
     pub(crate) fn coin_presence_before(&self, txid: Txid, height: u32) -> Option<bool> {
         self.staged_coin_presence_before(txid, height)
             .or_else(|| self.resolved_engine_presence(txid))
-    }
-
-    pub(crate) fn build_window_delta(
-        prefix: &[BlockTransition],
-        initial_records: &HashMap<Txid, Option<UtxoRecord>>,
-    ) -> Result<WindowDelta, UtxoError> {
-        let mut states: HashMap<Txid, CoinState> = HashMap::new();
-        for transition in prefix {
-            Self::apply_transition(&mut states, initial_records, transition, None)?;
-        }
-        let mut delta = WindowDelta::default();
-        for (txid, state) in states {
-            let current_outputs: Vec<_> = state.outputs.into_values().collect();
-            if let Some((key, record)) = txid_entry(initial_records, txid, &current_outputs)? {
-                delta.push_final(key, record);
-            }
-        }
-        delta.records.sort_by_key(|(key, _)| *key);
-        Ok(delta)
     }
 
     fn apply_transition(
@@ -978,6 +966,16 @@ mod tests {
         transition
     }
 
+    fn window_delta(
+        prefix: &[BlockTransition],
+        initial: &HashMap<Txid, Option<UtxoRecord>>,
+    ) -> Result<super::WindowDelta, UtxoError> {
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial.clone();
+        workspace.transitions = prefix.to_vec();
+        workspace.build_flush_delta(prefix.len())
+    }
+
     fn touched_indexes(transitions: &[BlockTransition]) -> std::collections::BTreeSet<u32> {
         let mut touched = std::collections::BTreeSet::new();
         for transition in transitions {
@@ -1010,8 +1008,7 @@ mod tests {
                 model_apply(&mut model, transition);
             }
 
-            let delta =
-                WindowWorkspace::build_window_delta(&transitions, &initial).expect("window delta");
+            let delta = window_delta(&transitions, &initial).expect("window delta");
             assert!(
                 delta.records.windows(2).all(|pair| pair[0].0 < pair[1].0),
                 "round {round}: records must be strictly sorted by key"
@@ -1051,7 +1048,7 @@ mod tests {
             let split = usize::try_from(rng.below(count + 1)).expect("split");
             let mut state = initial.clone();
             for part in [&transitions[..split], &transitions[split..]] {
-                let delta = WindowWorkspace::build_window_delta(part, &state).expect("part delta");
+                let delta = window_delta(part, &state).expect("part delta");
                 merge_delta_records(&mut state, delta.records.iter()).expect("merge");
             }
             for index in 0..POOL {
@@ -1113,7 +1110,7 @@ mod tests {
         for split in 0..=transitions.len() {
             let mut state = initial.clone();
             for part in [&transitions[..split], &transitions[split..]] {
-                let delta = WindowWorkspace::build_window_delta(part, &state).expect("part delta");
+                let delta = window_delta(part, &state).expect("part delta");
                 merge_delta_records(&mut state, delta.records.iter()).expect("merge");
             }
             let held = state
@@ -1252,9 +1249,14 @@ mod tests {
             })
             .sum();
 
+        let blocks = transitions.len();
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.transitions = transitions;
         FOLD_VISITS.with(|visits| visits.set(0));
-        let delta = WindowWorkspace::build_window_delta(&transitions, &HashMap::new())
-            .expect("window delta");
+        workspace
+            .staged_total_flush_bytes(blocks)
+            .expect("stage the window");
+        let delta = workspace.build_flush_delta(blocks).expect("window delta");
 
         assert_eq!(
             delta.records.len(),
@@ -1427,8 +1429,7 @@ mod tests {
         third.bip30_overwrites.push(overwrite_of(2));
         third.created.push(created_output(2, 9, 9999, 12));
         let initial = HashMap::new();
-        let delta =
-            WindowWorkspace::build_window_delta(&[first, second, third], &initial).expect("delta");
+        let delta = window_delta(&[first, second, third], &initial).expect("delta");
         let mut expected = Outputs::new();
         for vout in 0..512 {
             if vout % 3 != 0 {
@@ -1760,10 +1761,8 @@ mod tests {
             let height = u32::try_from(corpus.prefix.len() + index + 1)?;
             workspace.advance(block, &txids, height, &super::HashSet::new())?;
             let running = workspace.staged_coin_bytes(index + 1)?;
-            let flushed = WindowWorkspace::build_window_delta(
-                &workspace.transitions[..=index],
-                &workspace.initial_records,
-            )?;
+            let flushed =
+                window_delta(&workspace.transitions[..=index], &workspace.initial_records)?;
             let encoder_bytes: usize = flushed.records.iter().map(super::entry_encoded_len).sum();
             assert_eq!(
                 running, encoder_bytes,
@@ -1934,7 +1933,7 @@ mod tests {
             })
             .sum();
         FOLD_EVENTS.with(|events| events.set(0));
-        let delta = WindowWorkspace::build_window_delta(&prefix, &initial_records)?;
+        let delta = window_delta(&prefix, &initial_records)?;
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), events_expected,);
         Ok(())
@@ -2015,7 +2014,7 @@ mod tests {
             .sum();
 
         FOLD_EVENTS.with(|events| events.set(0));
-        let delta = WindowWorkspace::build_window_delta(&prefix, &initial_records)?;
+        let delta = window_delta(&prefix, &initial_records)?;
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), 16 + 1);
         let mut workspace = WindowWorkspace::new(10_000);
@@ -2100,10 +2099,7 @@ mod tests {
         assert_eq!(total_1, encoded_1 + working_set_1);
         assert!(working_set_1 > 0, "working set must track retained outputs");
 
-        let delta_1 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..1],
-            &workspace.initial_records,
-        )?;
+        let delta_1 = window_delta(&workspace.transitions[..1], &workspace.initial_records)?;
         let oracle_1: usize = delta_1.records.iter().map(super::entry_encoded_len).sum();
         assert_eq!(
             encoded_1, oracle_1,
@@ -2123,10 +2119,7 @@ mod tests {
             "working set must remain positive for surviving outputs"
         );
 
-        let delta_2 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..2],
-            &workspace.initial_records,
-        )?;
+        let delta_2 = window_delta(&workspace.transitions[..2], &workspace.initial_records)?;
         let oracle_2: usize = delta_2.records.iter().map(super::entry_encoded_len).sum();
         assert_eq!(
             encoded_2, oracle_2,
@@ -2146,10 +2139,7 @@ mod tests {
             "empty coin state entries stay charged until flush"
         );
 
-        let delta_3 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..3],
-            &workspace.initial_records,
-        )?;
+        let delta_3 = window_delta(&workspace.transitions[..3], &workspace.initial_records)?;
         let oracle_3: usize = delta_3.records.iter().map(super::entry_encoded_len).sum();
         assert_eq!(
             encoded_3, oracle_3,
