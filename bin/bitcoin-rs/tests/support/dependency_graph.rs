@@ -210,7 +210,11 @@ impl WorkspaceGraph {
 
         if let Some(mempool_edges) = self.normal_deps.get(MEMPOOL_CRATE) {
             for dep in mempool_edges {
-                if MEMPOOL_CONSUMER_CRATES.contains(&dep.as_str()) {
+                if dep == STORAGE_CRATE {
+                    violations.push(format!(
+                        "dependency direction violation: `{MEMPOOL_CRATE}` must not depend on `{STORAGE_CRATE}`"
+                    ));
+                } else if MEMPOOL_CONSUMER_CRATES.contains(&dep.as_str()) {
                     violations.push(format!(
                         "dependency direction violation: `{MEMPOOL_CRATE}` must not depend on \
                          its transaction consumer `{dep}`; consumers depend on the mempool"
