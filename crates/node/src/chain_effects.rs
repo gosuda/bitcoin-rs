@@ -1,7 +1,7 @@
 use crate::facts_queue::FactsQueue;
 use std::sync::Arc;
 
-use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Hash256};
+use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Hash256, OutPoint, Txid};
 use bitcoin_rs_index::block_log::{BlockLog, BlockRecord};
 use parking_lot::RwLock;
 
@@ -11,6 +11,8 @@ use bitcoin_rs_mempool::AdmissionOrigin;
 use bitcoin_rs_mempool::ChainChangeGuard;
 use bitcoin_rs_mempool::MempoolGateway;
 use bitcoin_rs_mempool::MutationResult;
+use bitcoin_rs_mempool::TransitionFacts;
+use bitcoin_rs_storage::CommittedFacts;
 use bitcoin_rs_wire::zmq::{SequenceEvent, ZmqPublisher};
 
 #[derive(Debug, thiserror::Error)]
@@ -234,8 +236,8 @@ impl ChainFollowers {
         let on_connect_started = quanta::Instant::now();
         let block_removals = if let Some(gateway) = &self.mempool {
             let facts = match &outcome.committed_facts {
-                Some(committed) => bitcoin_rs_mempool::TransitionFacts::from_committed(committed),
-                None => bitcoin_rs_mempool::TransitionFacts::from_block(payload),
+                Some(committed) => mempool_facts_from_commit(committed),
+                None => TransitionFacts::from_block(payload),
             };
             gateway.settle_block_facts(
                 AdmissionOrigin::Block,
@@ -415,6 +417,29 @@ pub(crate) fn bootstrap_genesis(
     Ok(())
 }
 
+fn mempool_facts_from_commit(facts: &CommittedFacts) -> TransitionFacts {
+    let tx_count: usize = facts.blocks.iter().map(|block| block.txs.len()).sum();
+    let mut out = TransitionFacts {
+        confirmed: Vec::with_capacity(tx_count),
+        spent: Vec::with_capacity(tx_count),
+    };
+    for block in &facts.blocks {
+        for tx in &block.txs {
+            out.confirmed
+                .push(Txid::from(Hash256::from_le_bytes(&tx.txid)));
+            out.spent.push(
+                tx.inputs
+                    .iter()
+                    .map(|input| {
+                        OutPoint::new(Txid::from(Hash256::from_le_bytes(&input.txid)), input.vout)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,14 +447,104 @@ mod tests {
     use bitcoin_rs_chain::chain::{BlockTree, NodeStatus, TipSnapshot};
     use bitcoin_rs_consensus::ValidationEngine;
     use bitcoin_rs_consensus::primitives::{
-        Amount, BlockImage, LockTime, Network, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Witness,
+        Amount, Block, BlockImage, Header, LockTime, Network, OutPoint, Script, Sequence, Tx, TxIn,
+        TxOut, Witness,
     };
     use bitcoin_rs_mempool::{
         AdmissionChain, AdmissionOrigin, ChainAdmissionSnapshot, Mempool, MempoolLimits,
         MutationOutcome, PeerToken, SubmitError, SubmitOutcome,
     };
+    use bitcoin_rs_storage::committed_facts::{CommittedBlock, SpentPrevout, TxFacts};
     use bitcoin_rs_wire::mining::{BlockValidationResult, MiningControl};
     use parking_lot::Mutex;
+
+    fn coinbase_tx() -> Tx {
+        Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Script::from(vec![0x51]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from(vec![0x51]),
+            }],
+            lock_time: LockTime::ZERO,
+        }
+    }
+
+    fn spend_tx(prev_txid: Txid) -> Tx {
+        Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::new(prev_txid, 0),
+                script_sig: Script::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(49),
+                script_pubkey: Script::from(vec![0x52]),
+            }],
+            lock_time: LockTime::ZERO,
+        }
+    }
+
+    fn committed_facts(coinbase: &Tx, spend: &Tx) -> CommittedFacts {
+        CommittedFacts {
+            commit_id: 7,
+            blocks: vec![CommittedBlock {
+                height: 1,
+                hash: [0xAA; 32],
+                parent_hash: [0u8; 32],
+                header: [0u8; 80],
+                txs: vec![
+                    TxFacts {
+                        txid: *coinbase.txid().as_bytes(),
+                        offset: 0,
+                        len: 0,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                    },
+                    TxFacts {
+                        txid: *spend.txid().as_bytes(),
+                        offset: 0,
+                        len: 0,
+                        inputs: vec![SpentPrevout {
+                            txid: *coinbase.txid().as_bytes(),
+                            vout: 0,
+                            value: 50,
+                            script: bitcoin_rs_storage::FactsScript::copy_from_slice(&[0x51]),
+                            height: 1,
+                            coinbase: true,
+                        }],
+                        outputs: Vec::new(),
+                    },
+                ],
+            }],
+        }
+    }
+
+    // MPS-01
+    #[test]
+    fn settlement_facts_come_from_the_commit() {
+        let coinbase = coinbase_tx();
+        let spend = spend_tx(coinbase.txid());
+        let image = BlockImage::from_local(Block {
+            header: Header::default(),
+            txs: vec![coinbase.clone(), spend.clone()],
+        });
+        let committed = mempool_facts_from_commit(&committed_facts(&coinbase, &spend));
+        let from_image = TransitionFacts::from_block(&image);
+        assert_eq!(committed, from_image);
+        assert!(
+            committed.spent[0].is_empty(),
+            "a coinbase spends no prevout"
+        );
+        assert_eq!(committed.spent[1], vec![OutPoint::new(coinbase.txid(), 0)]);
+    }
 
     #[derive(Debug, Default)]
     struct RecordingPublisher {
