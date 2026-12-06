@@ -1573,6 +1573,14 @@ fn node_config_for(
     config
 }
 
+/// The config with its per-run random data directory replaced by a fixed
+/// placeholder, so identical runs share one `config_sha256`.
+fn semantic_config(config: &NodeConfig) -> NodeConfig {
+    let mut semantic = config.clone();
+    semantic.data_dir = PathBuf::from("<bench-data-dir>");
+    semantic
+}
+
 fn install_synthetic_peers(
     peer_table: &Arc<PeerTable>,
     peer_count: usize,
@@ -1753,7 +1761,7 @@ fn run_single_unit(
         blockfilterindex,
     );
     let enabled_indexes = enabled_index_capabilities(&config);
-    let mut identity = EvidenceIdentity::of_process(&config)
+    let mut identity = EvidenceIdentity::of_process(&semantic_config(&config))
         .unwrap_or_else(|e| panic!("identity capture failed: {e}"));
     identity.corpus = Some(CorpusIdentity {
         id: corpus.id.clone(),
