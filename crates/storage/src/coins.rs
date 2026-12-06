@@ -91,9 +91,12 @@ impl CoinKey {
 ///
 /// Each key's last entry is its final image; `None` commits as a delete
 /// (create-and-spend txids never enter the store), `Some` as a replacement.
+/// `absent_before` holds only keys that have no engine record before the
+/// delta commits, so the coin statistics feed reads no prior image for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowDelta {
     pub records: Vec<(CoinKey, Option<Bytes>)>,
+    pub absent_before: HashSet<CoinKey>,
 }
 
 impl WindowDelta {
@@ -268,6 +271,19 @@ impl CoinStore {
     }
 
     pub fn plan_stats_feed(&self, delta: &WindowDelta) -> Result<CoinStatsFeed, StorageError> {
+        #[cfg(debug_assertions)]
+        if !delta.absent_before.is_empty() {
+            let keys: Vec<&[u8]> = delta
+                .absent_before
+                .iter()
+                .map(|key| key.as_bytes().as_slice())
+                .collect();
+            let engine = self.store.multi_get(ColumnFamily::Coins, &keys)?;
+            assert!(
+                engine.iter().all(Option::is_none),
+                "absent_before names a key with an engine record"
+            );
+        }
         if self.coin_stats.read().is_none() {
             return Ok(CoinStatsFeed::default());
         }
@@ -277,11 +293,14 @@ impl CoinStore {
             if !seen.insert(*key) {
                 continue;
             }
-            let old = self
-                .get(key)?
-                .as_ref()
-                .map(decode_stats_record)
-                .transpose()?;
+            let old = if delta.absent_before.contains(key) {
+                None
+            } else {
+                self.get(key)?
+                    .as_ref()
+                    .map(decode_stats_record)
+                    .transpose()?
+            };
             let new = record.as_ref().map(decode_stats_record).transpose()?;
             push_changed_record_ops(old.as_ref(), new.as_ref(), &mut ops);
         }
@@ -494,6 +513,22 @@ mod commitment_tests {
         );
         coins.ingest_chunk(&delta).expect("ingest");
         coins
+    }
+
+    // WIN-03
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "absent_before names a key with an engine record")]
+    fn stats_feed_refuses_an_absent_hint_for_an_engine_coin() {
+        let record =
+            UtxoRecord::from_owned_outputs(Hash256::from_le_bytes(&[9_u8; 32]), &[output(0)])
+                .expect("record");
+        let coins = engine_with(&record);
+        let key = CoinKey(record.txid().to_le_bytes());
+        let mut delta = WindowDelta::default();
+        delta.push_final(key, None);
+        delta.absent_before.insert(key);
+        let _ = coins.plan_stats_feed(&delta);
     }
 
     #[test]
