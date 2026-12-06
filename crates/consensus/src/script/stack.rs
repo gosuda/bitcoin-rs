@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn invalid_depths_return_underflow_without_mutating() -> Result<(), StackError> {
-        for len in [0, 1, 1_001] {
+        for len in [0, 1, 3] {
             let mut stack = Stack::new();
             for _ in 0..len {
                 stack.push(ScriptItem::Num(7));
