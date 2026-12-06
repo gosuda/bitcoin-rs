@@ -669,7 +669,7 @@ mod tests {
             }
 
             fn authority(store: &Arc<MemoryKvStore>) -> CommitAuthority {
-                let engine: Arc<dyn KvStore> = Arc::clone(store) as Arc<dyn KvStore>;
+                let engine: Arc<dyn KvStore> = Arc::<MemoryKvStore>::clone(store);
                 let coins = Arc::new(CoinStore::open(Arc::clone(&engine), 1 << 20));
                 CommitAuthority::new(engine, coins)
             }

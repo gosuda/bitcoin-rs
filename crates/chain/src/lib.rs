@@ -918,7 +918,7 @@ impl Epoch<'_> {
                     }
                     Err(source) => {
                         self.state.abandon(self.chainstate);
-                        error.source = Box::new(source);
+                        *error.source = source;
                         error.disposition = WindowApplyDisposition::Fatal;
                     }
                 }
