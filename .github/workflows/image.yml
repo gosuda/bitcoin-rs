@@ -91,9 +91,13 @@ jobs:
             echo "Tags:"
             sed -e '/^$/d' -e 's/^/- `/' -e 's/$/`/' <<< "$TAGS"
           } >> "$GITHUB_STEP_SUMMARY"
-          docker logout ghcr.io
+      # The attestation upload to the registry reuses the docker login above,
+      # so the logout comes after it.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
