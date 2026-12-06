@@ -993,3 +993,49 @@ fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
     assert_eq!(info.str_field("hash_serialized_3")?, CORE_COMMITMENT);
     imported.stop()
 }
+
+// RCV-16, RCV-18
+#[test]
+fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()> {
+    let work = TempDir::new()?;
+    let (a_dir, exported) = export_settled(reference_node()?, &work.path().join("a"))?;
+    let digest = exported.str_field("manifest_sha256")?.to_owned();
+    let a_blocks = work.path().join("a-blocks");
+    copy_dir(&a_dir.path().join("node/blocks"), &a_blocks)?;
+
+    let mut a = spawn_at(a_dir, INDEXED)?;
+    let mut c = ProcessNode::spawn_with(
+        Kind::BitcoinRs,
+        &SpawnOptions {
+            extra_args: INDEXED,
+            timeout: Some(Duration::from_secs(180)),
+            ..SpawnOptions::default()
+        },
+    )?;
+    submit_genesis(&mut c)?;
+    for height in 1..=ANCHOR {
+        let hash = a.rpc("getblockhash", &json!([height]))?;
+        let raw = a.rpc("getblock", &json!([hash, 0]))?;
+        assert!(
+            c.rpc("submitblock", &json!([raw]))?.is_null(),
+            "block {height}"
+        );
+    }
+    wait_txindex(&mut c, ANCHOR)?;
+    let (_c_dir, c_exported) = export_settled(c.stop_keep_datadir()?, &work.path().join("c"))?;
+    assert_eq!(c_exported.str_field("manifest_sha256")?, digest);
+
+    let b_dir = TempDir::new()?;
+    succeeded(&import(&Import {
+        snapshot: &work.path().join("a"),
+        blocks: &a_blocks,
+        to: &b_dir.path().join("node"),
+        trust: Some(digest),
+        network: "regtest",
+    })?)?;
+    let mut b = spawn_at(b_dir, INDEXED)?;
+    b.wait_block_count(ANCHOR, Duration::from_secs(120))?;
+    assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
+    b.stop()?;
+    a.stop()
+}
