@@ -590,6 +590,14 @@ def _read_proc_metrics(pid: int) -> dict[str, int | None]:
     }
 
 
+def _log_tail(path: Path, limit: int = 8192) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    return data[-limit:].decode("utf-8", errors="replace")
+
+
 def _run_binary_p2p_arm(
     binary: Path,
     corpus: ArchiveCorpus,
@@ -650,8 +658,12 @@ def _run_binary_p2p_arm(
         if blockfilterindex:
             cmd.append("--blockfilterindex")
 
+        # The node logs to a file, never an undrained pipe: a full pipe buffer
+        # would block the node on its next write and time logging, not IBD.
+        log_path = Path(tmp) / "node.log"
+        log_file = log_path.open("wb")
         started_ns = time.monotonic_ns()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
         tip_wall_ns: int | None = None
         index_ready_wall_ns: int | None = None
         prom_metrics: dict[str, float] = {}
@@ -662,8 +674,9 @@ def _run_binary_p2p_arm(
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                    raise RuntimeError(f"bitcoin-rs exited prematurely ({proc.returncode}): {stderr}")
+                    raise RuntimeError(
+                        f"bitcoin-rs exited prematurely ({proc.returncode}): {_log_tail(log_path)}"
+                    )
                 try:
                     info = _rpc_call("127.0.0.1", rpc_port, rpc_user, rpc_pass, "getblockchaininfo")
                     blocks = int(info.get("blocks", -1))
@@ -700,6 +713,7 @@ def _run_binary_p2p_arm(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+            log_file.close()
             server.stop()
 
         storage_bytes = sum(

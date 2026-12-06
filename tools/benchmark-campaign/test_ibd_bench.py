@@ -29,8 +29,30 @@ from ibd_bench import (  # noqa: E402
     frame_p2p_message,
     load_core_framed_corpus,
     main as ibd_main,
+    _run_binary_p2p_arm,
     parse_prometheus_text,
 )
+
+_CHATTY_NODE = '''import http.server, json, sys
+args = sys.argv[1:]
+rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
+sys.stdout.write("x" * (4 << 20))
+sys.stdout.flush()
+
+class Rpc(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.dumps({"result": {"blocks": 0}, "error": None}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer((rpc[0], int(rpc[1])), Rpc).serve_forever()
+'''
 
 
 def _sample_report(
@@ -219,6 +241,37 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertEqual(server.stats.unique_blocks_served, 1)
         self.assertEqual(server.stats.blocks_served, 2)
         self.assertEqual(server.stats.duplicate_block_requests, 1)
+
+    def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
+        genesis = b"\x00" * 80
+        genesis_hash = double_sha256(genesis)
+        corpus = ArchiveCorpus(
+            network="regtest",
+            magic=bytes.fromhex("fabfb5da"),
+            genesis_hash_le=genesis_hash,
+            blocks_by_hash_le={genesis_hash: genesis},
+            ordered_hashes_le=[genesis_hash],
+            headers_by_height=[genesis],
+            heights_by_hash_le={genesis_hash: 0},
+            stop_height=0,
+            stop_hash_hex=genesis_hash[::-1].hex(),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / "chatty-node"
+            node.write_text(f"#!{sys.executable}\n" + _CHATTY_NODE, encoding="utf-8")
+            node.chmod(0o700)
+            run = _run_binary_p2p_arm(
+                node,
+                corpus,
+                dbcache_mb=16,
+                backend="rocksdb",
+                txindex=False,
+                scriptindex="off",
+                blockfilterindex=False,
+                seed_datadir=None,
+                timeout_s=20.0,
+            )
+        self.assertIsInstance(run["tip_wall_ns"], int)
 
     def test_compare_cli_publishes_json_and_markdown(self) -> None:
         base = _sample_report(tip_p50=200_000_000)
