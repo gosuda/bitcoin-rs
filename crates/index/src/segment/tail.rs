@@ -225,9 +225,53 @@ pub(crate) fn log_key(height: u32) -> Vec<u8> {
     key
 }
 
-fn log_height(key: &[u8]) -> Option<u32> {
+pub(crate) fn log_height(key: &[u8]) -> Option<u32> {
     let rest = key.strip_prefix(LOG_PREFIX)?;
     Some(u32::from_be_bytes(rest.try_into().ok()?))
+}
+
+/// Keys of orphan `Hash`-only undo logs left by `ScriptLive`-only forward
+/// commits outside the mutable tail. When a tail capability watermark exists,
+/// every `Hash`-only log strictly above `max_tail_height` is orphaned; when
+/// no tail watermark exists yet, only `Hash`-only logs past a height gap are
+/// treated as orphaned so standalone contiguous `ScriptLive` tails stay intact.
+pub(crate) fn orphan_script_live_log_keys(
+    snapshot: &dyn KvSnapshot,
+    max_tail_height: Option<u32>,
+) -> Result<Vec<Vec<u8>>, IndexError> {
+    let mut keys = Vec::new();
+    let mut prev_height: Option<u32> = None;
+    let mut past_gap = false;
+    for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
+        let (key, value) = item?;
+        let Some(height) = log_height(&key) else {
+            continue;
+        };
+        if let Some(max_h) = max_tail_height {
+            if height <= max_h {
+                continue;
+            }
+        } else {
+            if !past_gap {
+                if let Some(prev) = prev_height
+                    && height != prev.saturating_add(1)
+                {
+                    past_gap = true;
+                }
+                prev_height = Some(height);
+            }
+            if !past_gap {
+                continue;
+            }
+        }
+        let Some(ops) = value.get(LOG_HEADER_LEN..).and_then(parse_log) else {
+            continue;
+        };
+        if !ops.is_empty() && ops.iter().all(|op| matches!(op, LogOp::Hash { .. })) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// Upper bound on the tail bytes one block adds: row bytes plus its undo log

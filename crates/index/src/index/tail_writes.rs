@@ -219,7 +219,38 @@ impl<S: KvStore> IndexWriter<S> {
     }
 
     pub fn restore_tail_bounds(&mut self) -> Result<(), IndexError> {
-        let (_, watermarks) = self.fenced_watermarks()?;
+        let (fence, watermarks) = self.fenced_watermarks()?;
+        let max_tail_height = [
+            watermarks.tx_lookup,
+            watermarks.script_history,
+            watermarks.compact_filters,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|watermark| watermark.height)
+        .max();
+        let orphan_keys = {
+            let snapshot = self.indexer.store.snapshot()?;
+            tail::orphan_script_live_log_keys(snapshot.as_ref(), max_tail_height)?
+        };
+        if !orphan_keys.is_empty() {
+            let mut batch = self.indexer.store.new_batch();
+            for key in &orphan_keys {
+                batch.delete(ColumnFamily::IdxMeta, key);
+            }
+            super::state::commit_ordinary(
+                self.indexer.store.as_ref(),
+                self.generation,
+                &fence,
+                batch,
+            )?;
+            self.tail = None;
+            tracing::warn!(
+                removed = orphan_keys.len(),
+                max_tail_height = ?max_tail_height,
+                "pruned orphan ScriptLive hash-only tail logs above tail watermark"
+            );
+        }
         let state = self.tail_for(watermarks.tx_lookup)?;
         if !state.admits(0, 0) {
             let cut = state
@@ -1276,6 +1307,143 @@ mod rollback_retire_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn script_live_only_forward_commits_do_not_write_tail_logs()
+    -> Result<(), crate::portable::TestError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let (blocks, coins) = frontier_chain();
+
+        for (height, block) in blocks.iter().take(2).enumerate() {
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::HISTORICAL,
+                u32::try_from(height)?,
+                block,
+                &coins,
+            )?;
+        }
+
+        let mut live_batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        for (height, block) in blocks.iter().enumerate() {
+            let prepared = writer.prepare_block_with_spent_scripts(
+                IndexCapabilities::SCRIPT_LIVE,
+                u32::try_from(height)?,
+                *block.block_hash().as_bytes(),
+                &consensus_bytes(block),
+                &PriorFrontierCoins {
+                    coins: &coins,
+                    height,
+                },
+            )?;
+            live_batch
+                .try_push(prepared)
+                .map_err(|_| "ScriptLive batch must admit block")?;
+        }
+        writer.commit_forward(live_batch)?;
+
+        let (_, watermarks) = writer.fenced_watermarks()?;
+        assert_eq!(watermarks.tx_lookup.map(|w| w.height), Some(1));
+        assert_eq!(watermarks.script_live.map(|w| w.height), Some(2));
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(0))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(1))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(2))?
+                .is_none(),
+            "ScriptLive-only commits must never write tail/log entries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_tail_bounds_prunes_orphan_hash_only_logs_above_tail_watermark()
+    -> Result<(), crate::portable::TestError> {
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain();
+        for (height, block) in blocks.iter().take(2).enumerate() {
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::HISTORICAL,
+                u32::try_from(height)?,
+                block,
+                &coins,
+            )?;
+        }
+
+        let mut orphan_state = crate::segment::tail::TailWriterState::new();
+        let mut orphan_batch = store.new_batch();
+        for height in [100_u32, 101_u32] {
+            let orphan_block = super::CommittedBlock {
+                height,
+                hash: [u8::try_from(height).unwrap_or(0); 32],
+                parent_hash: [0; 32],
+                header: [0; 80],
+                txs: Vec::new(),
+            };
+            let prepared = crate::segment::tail::PreparedTail::for_capabilities(
+                &orphan_block,
+                IndexCapabilities::SCRIPT_LIVE,
+            );
+            crate::segment::tail::append_prepared_tail_block(
+                &mut orphan_batch,
+                &orphan_block,
+                &prepared,
+                &mut orphan_state,
+                None,
+            )?;
+        }
+        store.write_durable(orphan_batch)?;
+
+        let mut reopened = IndexWriter::open(Arc::clone(&store), 2)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        reopened.restore_tail_bounds()?;
+
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(0))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(1))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(100))?
+                .is_none()
+        );
+        assert!(
+            store
+                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(101))?
+                .is_none()
+        );
+
+        commit_frontier_block(
+            &mut reopened,
+            IndexCapabilities::HISTORICAL,
+            2,
+            &blocks[2],
+            &coins,
+        )?;
         Ok(())
     }
 }
