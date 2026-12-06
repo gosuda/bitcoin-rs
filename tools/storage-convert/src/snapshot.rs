@@ -94,10 +94,11 @@ pub(crate) fn staging_dir(target: &Path) -> Result<(PathBuf, String, PathBuf), B
 }
 
 pub(crate) fn publish_staging(
+    guard: StagingGuard,
     parent: &Path,
-    staging: &Path,
     name: &str,
 ) -> Result<(), BootstrapError> {
+    let staging = guard.path.as_path();
     sync_dir(staging)?;
     let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
         .map_err(BootstrapError::io(parent))?;
@@ -114,12 +115,13 @@ pub(crate) fn publish_staging(
             }
         },
     )?;
+    guard.disarm();
     sync_dir(parent)
 }
 
-pub(crate) fn sync_dir(path: &Path) -> Result<(), BootstrapError> {
-    std::fs::File::open(path)
-        .and_then(|dir| dir.sync_all())
+fn sync_dir(path: &Path) -> Result<(), BootstrapError> {
+    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+        .and_then(|dir| crate::fs_util::sync_dir(&dir))
         .map_err(BootstrapError::io(path))
 }
 
@@ -133,7 +135,7 @@ impl StagingGuard {
         Self { path, armed: true }
     }
 
-    pub(crate) fn disarm(mut self) {
+    fn disarm(mut self) {
         self.armed = false;
     }
 }

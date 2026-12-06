@@ -96,8 +96,7 @@ pub(crate) fn run_snapshot_import(
         bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION,
     )?;
     drop(dir);
-    publish_staging(&parent, &staging, &name)?;
-    guard.disarm();
+    publish_staging(guard, &parent, &name)?;
     Ok(ImportReport {
         manifest_sha256: hex(&verified.digest),
         trust_source: verified.trust.as_str(),

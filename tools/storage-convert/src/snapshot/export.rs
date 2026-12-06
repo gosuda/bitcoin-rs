@@ -261,8 +261,7 @@ pub(crate) fn run_snapshot_export(
         .and_then(|()| file.sync_all())
         .map_err(BootstrapError::io(&manifest_path))?;
     drop(file);
-    publish_staging(&parent, &staging, &out_name)?;
-    guard.disarm();
+    publish_staging(guard, &parent, &out_name)?;
     Ok(ExportReport {
         manifest_sha256: hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
         network: request.network.identity_name().to_owned(),
