@@ -1621,16 +1621,11 @@ impl Drop for PrevoutHold {
     }
 }
 
-fn resolved_view_bytes(view: &ResolvedUtxoView) -> u64 {
+fn resolved_entry_bytes(coin: &UtxoCoin) -> u64 {
     let slot = u64::try_from(core::mem::size_of::<Option<TxOut>>()).unwrap_or(u64::MAX);
     let outpoint = u64::try_from(core::mem::size_of::<OutPoint>()).unwrap_or(u64::MAX);
-    view.external
-        .values()
-        .map(|coin| {
-            let script = u64::try_from(coin.txout.script_pubkey.len()).unwrap_or(u64::MAX);
-            slot.saturating_add(outpoint).saturating_add(script)
-        })
-        .fold(0_u64, u64::saturating_add)
+    let script = u64::try_from(coin.txout.script_pubkey.len()).unwrap_or(u64::MAX);
+    slot.saturating_add(outpoint).saturating_add(script)
 }
 
 pub(crate) fn prevout_slot_and_script_bytes(script_len: usize) -> u64 {
@@ -1746,15 +1741,18 @@ impl ResolvedUtxoView {
                 }
             }
             let entries = utxo.get_entries(&chunk);
-            let probe = Self {
-                external: chunk
-                    .into_iter()
-                    .zip(entries)
-                    .filter_map(|(outpoint, entry)| entry.map(|entry| (outpoint, entry)))
-                    .collect(),
-                _hold: None,
-            };
-            let chunk_bytes = resolved_view_bytes(&probe);
+            let chunk_bytes = chunk
+                .into_iter()
+                .zip(entries)
+                .filter_map(|(outpoint, entry)| entry.map(|entry| (outpoint, entry)))
+                .filter_map(|(outpoint, entry)| {
+                    let entry_bytes = resolved_entry_bytes(&entry);
+                    external
+                        .insert(outpoint, entry)
+                        .is_none()
+                        .then_some(entry_bytes)
+                })
+                .fold(0_u64, u64::saturating_add);
             if let Some(handle) = charge.clone() {
                 match hold.as_mut() {
                     Some(held) => {
@@ -1768,7 +1766,6 @@ impl ResolvedUtxoView {
                     }
                 }
             }
-            external.extend(probe.external);
         }
         Ok(Self {
             external,
