@@ -829,11 +829,18 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "workloads": [
             {
                 "mode": "local-no-index",
+                "indexes": {"txindex": False, "scriptindex": "off", "blockfilterindex": False},
                 "summary": {"tip_wall_ns": summarize(offline_walls)},
                 "runs": offline_runs,
             },
             {
                 "mode": "p2p-loopback",
+                "indexes": {
+                    "txindex": args.txindex,
+                    "scriptindex": args.scriptindex,
+                    "blockfilterindex": args.blockfilterindex,
+                },
+                "starting_state": {"seed_datadir": bool(args.seed_datadir)},
                 "summary": {
                     "tip_wall_ns": summarize(p2p_walls),
                     "index_ready_wall_ns": summarize(p2p_idx_walls),
@@ -852,21 +859,33 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
     schema = doc.get("schema")
     if schema == CAMPAIGN_SCHEMA and "harness_result" in doc:
         inner = doc["harness_result"]
-    elif schema in (HARNESS_SCHEMA, CAMPAIGN_SCHEMA):
+        source = "harness"
+    elif schema == HARNESS_SCHEMA:
         inner = doc
+        source = "harness"
+    elif schema == CAMPAIGN_SCHEMA:
+        inner = doc
+        source = "binary"
     else:
         raise ContractError(f"unsupported benchmark result schema: {schema!r}")
 
     meta = {
+        "source": source,
         "backend": inner.get("backend"),
         "dbcache_mb": inner.get("dbcache_mb"),
         "revision": doc.get("revision"),
     }
+    doc_corpus = inner.get("corpus")
     by_mode: dict[str, dict[str, Any]] = {}
     for w in inner.get("workloads", []):
         mode = w.get("mode")
-        if isinstance(mode, str):
-            by_mode[mode] = w
+        if not isinstance(mode, str):
+            continue
+        if mode in by_mode:
+            raise ContractError(f"duplicate workload mode {mode!r}")
+        if "corpus" not in w and doc_corpus is not None:
+            w = {**w, "corpus": doc_corpus}
+        by_mode[mode] = w
     return meta, by_mode
 
 
@@ -874,6 +893,36 @@ def _ratio(cand: float | int | None, base: float | int | None) -> float | None:
     if cand is None or base is None or base == 0:
         return None
     return float(cand) / float(base)
+
+
+# Workload fields that must be identical for a matched comparison: the corpus
+# (archive/manifest digests or synthetic recipe, seed height, stop hash), the
+# enabled index configuration, and the starting-state recipe.
+_WORKLOAD_MATCH_FIELDS = ("corpus", "indexes", "starting_state")
+
+
+def _mismatches(base_meta: dict[str, Any], cand_meta: dict[str, Any],
+                base_modes: dict[str, dict[str, Any]],
+                cand_modes: dict[str, dict[str, Any]]) -> list[str]:
+    problems: list[str] = []
+    for key in ("source", "backend", "dbcache_mb"):
+        if base_meta.get(key) != cand_meta.get(key):
+            problems.append(
+                f"{key}: baseline={base_meta.get(key)!r} vs candidate={cand_meta.get(key)!r}"
+            )
+    if set(base_modes) != set(cand_modes):
+        problems.append(
+            f"workload set: baseline={sorted(base_modes)} vs candidate={sorted(cand_modes)}"
+        )
+    for mode in sorted(set(base_modes) & set(cand_modes)):
+        for key in _WORKLOAD_MATCH_FIELDS:
+            b = base_modes[mode].get(key)
+            c = cand_modes[mode].get(key)
+            if key == "corpus" and (not b or not c):
+                problems.append(f"{mode} {key}: missing identity")
+            elif b != c:
+                problems.append(f"{mode} {key}: baseline={b!r} vs candidate={c!r}")
+    return problems
 
 
 def compare_reports(
@@ -885,30 +934,25 @@ def compare_reports(
     base_meta, base_modes = _extract_workloads(baseline_doc)
     cand_meta, cand_modes = _extract_workloads(candidate_doc)
 
-    if not allow_unmatched:
-        for key in ("backend", "dbcache_mb"):
-            if base_meta.get(key) != cand_meta.get(key):
-                raise ContractError(
-                    f"unmatched {key}: baseline={base_meta.get(key)!r} vs candidate={cand_meta.get(key)!r}"
-                )
+    problems = _mismatches(base_meta, cand_meta, base_modes, cand_modes)
+    if problems and not allow_unmatched:
+        raise ContractError("unmatched comparison: " + "; ".join(problems))
+    matched = not problems
 
     comparisons: list[dict[str, Any]] = []
-    md_lines = [
+    md_lines: list[str] = []
+    if not matched:
+        md_lines.append("**DIAGNOSTIC-UNMATCHED comparison; not regression evidence.**")
+        md_lines.extend(f"- {problem}" for problem in problems)
+        md_lines.append("")
+    md_lines.extend([
         "| Workload | Tip p50 (ms) Base -> Cand | Tip Ratio | IdxReady p50 (ms) Base -> Cand | IdxRatio | Blocks/s Base -> Cand | Peak RSS (MiB) Base -> Cand |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
 
-    for mode, base_w in base_modes.items():
-        cand_w = cand_modes.get(mode)
-        if cand_w is None:
-            continue
-        if not allow_unmatched:
-            base_corpus = base_w.get("corpus", {}).get("id")
-            cand_corpus = cand_w.get("corpus", {}).get("id")
-            if base_corpus != cand_corpus:
-                raise ContractError(
-                    f"unmatched corpus for {mode}: {base_corpus!r} vs {cand_corpus!r}"
-                )
+    for mode in sorted(set(base_modes) & set(cand_modes)):
+        base_w = base_modes[mode]
+        cand_w = cand_modes[mode]
 
         b_sum = base_w.get("summary", {})
         c_sum = cand_w.get("summary", {})
@@ -957,6 +1001,8 @@ def compare_reports(
 
     result = {
         "schema": COMPARE_SCHEMA,
+        "matched": matched,
+        "mismatches": problems,
         "baseline": base_meta,
         "candidate": cand_meta,
         "comparisons": comparisons,

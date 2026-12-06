@@ -2041,11 +2041,17 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
         "identity": last_identity,
         "corpus": {
             "id": corpus.id,
-            "seed_blocks": corpus.seed_blocks.len(),
+            "manifest_sha256": corpus.manifest_sha256.to_string(),
+            "seed_height": corpus.seed_blocks.len(),
             "measured_blocks": corpus.measured_blocks.len(),
             "committed_txs": sample_txs,
             "committed_block_bytes": sample_bytes,
         },
+    let (def_tx, def_script, def_filter) = kind.default_indexes();
+    let stop_hash = corpus
+        .measured_blocks
+        .last()
+        .map_or_else(|| corpus.genesis.block_hash(), Block::block_hash);
         "summary": {
             "tip_wall_ns": quantiles_json(&tip_walls),
             "index_ready_wall_ns": quantiles_json(&index_walls),
@@ -2053,9 +2059,15 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
             "rss_peak_bytes": quantiles_json(&rss_peak),
             "storage_bytes": quantiles_json(&storage_bytes),
             "throughput_tip_p50": {
+            "stop_hash": stop_hash.to_string(),
                 "blocks_per_sec": rate_per_sec(sample_blocks, tip_q.p50),
                 "txs_per_sec": rate_per_sec(sample_txs, tip_q.p50),
                 "mib_per_sec": rate_per_sec(sample_bytes, tip_q.p50) / (1024.0 * 1024.0),
+        "indexes": {
+            "txindex": args.txindex.unwrap_or(def_tx),
+            "scriptindex": format!("{:?}", args.script_index.unwrap_or(def_script)),
+            "blockfilterindex": args.blockfilterindex.unwrap_or(def_filter),
+        },
             },
             "throughput_index_ready_p50": {
                 "blocks_per_sec": rate_per_sec(sample_blocks, idx_q.p50),

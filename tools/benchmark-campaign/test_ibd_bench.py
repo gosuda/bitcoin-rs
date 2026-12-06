@@ -116,6 +116,37 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         with self.assertRaises(ContractError):
             compare_reports(base, wrong_corpus)
 
+    def test_compare_refuses_a_missing_workload_mode(self) -> None:
+        base = _sample_report()
+        cand = _sample_report()
+        cand["harness_result"]["workloads"] = []  # type: ignore[index]
+        with self.assertRaises(ContractError):
+            compare_reports(base, cand)
+
+    def test_compare_reads_binary_corpus_identity_from_the_document(self) -> None:
+        def binary_doc(archive_sha256: str) -> dict[str, object]:
+            return {
+                "schema": CAMPAIGN_SCHEMA,
+                "backend": "rocksdb",
+                "dbcache_mb": 256,
+                "corpus": {"archive_sha256": archive_sha256, "stop_height": 10},
+                "workloads": [
+                    {"mode": "p2p-loopback", "summary": {"tip_wall_ns": {"p50_ns": 1}}},
+                ],
+            }
+
+        compare_reports(binary_doc("aa"), binary_doc("aa"))
+        with self.assertRaises(ContractError):
+            compare_reports(binary_doc("aa"), binary_doc("bb"))
+
+    def test_unmatched_comparison_is_labelled_diagnostic(self) -> None:
+        base = _sample_report()
+        cand = _sample_report(dbcache_mb=512)
+        result, md = compare_reports(base, cand, allow_unmatched=True)
+        self.assertFalse(result["matched"])
+        self.assertTrue(result["mismatches"])
+        self.assertIn("DIAGNOSTIC-UNMATCHED", md)
+
     def test_load_corpus_and_deterministic_peer_server(self) -> None:
         magic = bytes.fromhex("fabfb5da")
         header0 = b"\x01\x00\x00\x00" + b"\x00" * 76

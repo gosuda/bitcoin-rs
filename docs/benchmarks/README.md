@@ -18,4 +18,4 @@ Every benchmark sample records six identities enforced by `crates/node/benches/e
 - Retain raw per-run records beside every summary (`p50`, `p95`, `p99`, `max`).
 - Separate time to applied tip from time to fully ready enabled indexes (`CapabilityState::Ready`).
 - Never add nested stage histograms (`node.window.*`, `node.apply_block.*`) or parallel worker durations to wall time.
-- Compare only matched configurations (`tools/benchmark-campaign/ibd_bench.py` refuses mismatched backend, `dbcache_mb`, or corpus pairs).
+- Compare only matched configurations: `tools/benchmark-campaign/ibd_bench.py compare` refuses a different workload set, result source, backend, `dbcache_mb`, corpus identity, index set, or starting state. `--allow-unmatched` marks the report `DIAGNOSTIC-UNMATCHED`.
