@@ -97,9 +97,10 @@ For one block, or a bounded fully verified prefix during IBD:
    - Body locator records.
    - Block-file maximum-height rows.
    - Coin replacement records in the engine `coins` keyspace (`ColumnFamily::Coins = 11`) computed from the window delta.
+   - The coin statistics row (`RCV-19`), when the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
-5. Install the matching resident coin cache (`CoinCache`) records.
+5. Install the matching resident coin cache (`CoinCache`) records. When the batch wrote a new durable head, add its coin statistics change to the coin statistics listener.
 6. Publish the committed chain head and coin view (applied epoch).
 7. Feed the committed chain update into the mempool canonical lifecycle, update the fee estimator, and reconcile projections using committed facts.
 8. Dispatch notifications and relay in the declared observable order outside all domain locks.
@@ -371,13 +372,14 @@ The crash and error points produce exactly these results:
 ### `RCV-19`: Coin statistics row
 
 - The coin statistics row is derived data. It is not a chain authority.
-- A batch that writes a new durable head writes one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
-- The row holds a format version, the commit identifier of its head, and the coin statistics at that head.
-- A replay batch rewrites coin rows that the engine already holds. A coin rewind keeps the head. These batches do not write the row.
-- At open, when the restored state is not at the durable head, recovery reads the row.
-- A row with the commit identifier of the head gives the statistics.
-- Any other row, an unreadable row, or no row causes a full scan of the coins at the head.
-- A head writer that does not write the row leaves a row that names an older commit, so the next open does a full scan.
+- When the node tracks coin statistics, a batch that writes a new durable head MUST write one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
+- The row holds a format version, the `commit_id` of its head, and the coin statistics at that head.
+- The statistics in the row MUST be equal to a full scan of the committed coins at that head.
+- A replay batch writes coin rows that the engine already holds and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row.
+- Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.
+- Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
+- When recovery does not accept the row, or the row is missing or unreadable, recovery MUST do a full scan of the coins at the head.
+- An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
 
 ### Checkpoint header artifact and side branches
 

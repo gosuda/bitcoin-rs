@@ -15,27 +15,28 @@ The node commits a block when one atomic key-value batch writes the head, undo r
 - a `blkfile<file_no>` maximum-height row for every block file named by those locators;
 - the 9-byte `node:script-attestation` row, a commit id plus one level;
 - coin replacements for every touched txid in `Coins` (deletes for fully spent txids, serialized `UtxoRecord` for surviving outputs);
+- the `node:coin-stats` row: a format version, the new head's `commit_id`, and the coin statistics at the new head ([`RCV-19`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-19-coin-statistics-row));
 - the new `node:durable-head` row.
 
 The batch goes through `write_durable_if` with `WriteCondition::Equals` on the previous encoded head, or `Absent` for the first commit. If the condition fails, the commit returns `CommitError::PreconditionFailed` and writes nothing. Ambiguous storage failures permanently close admission (`CommitAuthority::close_admission`).
 
-The successful return of that atomic batch is the commit point: cache installation (`CoinStore::install_committed`) runs strictly after durable success. Every earlier write is preparation, and every later step is derived or publication.
+The successful return of that atomic batch is the commit point: cache installation and the coin statistics update (`CoinStore::install_committed`) run strictly after durable success. Every earlier write is preparation, and every later step is derived or publication.
 
 ## Write order for one connect
 
 ```text
 validate -> append body frames (deferred locator rows)
          -> sync block files and their directory
-         -> atomic batch: undo rows + locators + max heights + attestation + coins + head
-         -> install committed delta into coin cache
+         -> atomic batch: undo rows + locators + max heights + attestation + coins + coin statistics + head
+         -> install committed delta into coin cache and the statistics change into the listener
          -> receipt certifies the tip
          -> publish the applied tip to readers
 ```
 
 1. During validation, `IndexedBlockBodyStore::persist_block_body` appends a framed record to `blocks/blkNNNNN.dat` and writes the locator row with `write_deferred`. The frame is a 44-byte header (`BRSB`, length, height, hash) followed by the block bytes.
 2. `sync_appended_blocks` flushes the writer, calls `sync_data` on the active file, and syncs the `blocks` directory when it created a new file.
-3. `CommitAuthority::commit_prefix` executes the atomic batch with head, attestation, undo rows, body index, and coin replacements.
-4. On success, `CoinStore::install_committed` updates the byte-bounded `CoinCache`.
+3. `CommitAuthority::commit_prefix` executes the atomic batch with head, attestation, undo rows, body index, coin replacements, and the coin statistics row.
+4. On success, `CoinStore::install_committed` updates the byte-bounded `CoinCache` and adds the statistics change to the coin statistics listener.
 5. The returned `DurableReceipt` certifies the cumulative transaction count on the outgoing tip, so publication cannot carry a count the head did not commit.
 6. `publish_applied` swaps the applied tip and wakes waiters. Until this line, a concurrent reader sees the previous tip.
 

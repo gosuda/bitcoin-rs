@@ -12,15 +12,16 @@ A group flushes when it holds 64 blocks (`DURABLE_HEAD_GROUP_BLOCKS` in `crates/
 
 ```
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
+per-block coin statistics changes  --global pool, during the sync-->  one folded change
 window workspace  --build_flush_delta-->  final coin replacements
-undo rows + body locator rows + attestation + coin replacements + head
-  --commit_prefix--> durable batch, then coin-cache and stats-feed installation, then receipt
+undo rows + body locator rows + attestation + coin replacements + coin statistics row + head
+  --commit_prefix--> durable batch, then coin-cache install and the statistics change into the listener, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
 Each block in the group must continue the previous one: `WindowGroup::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for a group flush is `durable_head: group commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.group_flushes` increments per flush (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+The log line for a group flush is `durable_head: group commit` with `blocks`, `sync_us` (block-file sync only), `stats_wait_us` (the wait for the folded statistics change after the sync), and `commit_us` fields, and the counter `node.durable_head.group_flushes` increments per flush (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
 
 ## Per-block checks and their order
 
