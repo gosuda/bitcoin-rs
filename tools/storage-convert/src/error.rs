@@ -130,8 +130,14 @@ pub(crate) enum ConvertError {
     #[error("the executed prune frontier {frontier} is above the durable head at height {height}")]
     PruneFrontierAboveHead { frontier: u32, height: u32 },
 
-    #[error("the durable head block {hash} at height {height} is not in the block archive")]
-    MissingTipRecord { height: u32, hash: String },
+    #[error(
+        "canonical block {hash} at height {height} is not in the block archive, which must hold every canonical block from the executed prune frontier at height {frontier} to the durable head"
+    )]
+    MissingCanonicalBlock {
+        height: u32,
+        hash: String,
+        frontier: u32,
+    },
 
     #[error("block {hash} at height {height} is not connected to the canonical chain: {reason}")]
     CanonicalChainBroken {

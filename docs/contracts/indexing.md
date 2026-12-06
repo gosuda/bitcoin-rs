@@ -217,8 +217,8 @@ Owners:
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`.
 - Offline `rebuild-index` MUST NOT index an archived block below that frontier. The node treats the block as pruned, and the pruner can delete its undo row.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The archive in this test keeps the blocks below the frontier.
-- Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap.
-- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_missing_block_at_the_frontier`.
+- Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap. The refusal MUST name the height and hash of the missing block and the frontier height.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_missing_block_at_the_frontier`. `tools/storage-convert/src/rebuild.rs::missing_canonical_block_names_its_height_and_the_frontier` checks the refusal fields with and without a pruned prefix.
 - Offline `rebuild-index` MUST refuse a `chainstate` whose executed prune frontier is above the durable head. The frontier-to-head range is then empty, and a walk from the head would pass below the frontier.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_frontier_above_the_durable_head`.
 - Offline `rebuild-index` MUST publish `CompactFilters` only when the frontier is height zero. A pruned suffix has no trusted preceding filter header. For that suffix, the rebuild MUST omit filter rows, filter generation metadata, and the filter watermark.

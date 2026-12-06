@@ -516,16 +516,10 @@ fn canonical_chain(
     let mut height = head.height;
     loop {
         let Some(record) = archive.records.get(&cursor) else {
-            if chain.is_empty() {
-                return Err(ConvertError::MissingTipRecord {
-                    height,
-                    hash: hex(&cursor),
-                });
-            }
-            return Err(ConvertError::CanonicalChainBroken {
+            return Err(ConvertError::MissingCanonicalBlock {
                 height,
                 hash: hex(&cursor),
-                reason: "the archived parent is missing at or above the executed prune frontier",
+                frontier: floor,
             });
         };
         if record.height != height {
@@ -783,5 +777,58 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    // IDX-05
+    #[test]
+    fn missing_canonical_block_names_its_height_and_the_frontier() {
+        let hashes: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let archive_without = |missing: usize| BlockArchive {
+            files: Vec::new(),
+            records: (0..hashes.len())
+                .filter(|index| *index != missing)
+                .map(|index| {
+                    let parent = index
+                        .checked_sub(1)
+                        .map_or(ZERO_HASH, |below| hashes[below]);
+                    let height = u32::try_from(index).expect("fixture height fits u32");
+                    (
+                        hashes[index],
+                        RecordRef {
+                            parent,
+                            height,
+                            file: 0,
+                            offset: 0,
+                            len: 0,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let head = DurableHead {
+            commit_id: 1,
+            height: 3,
+            tip: Hash256::from_le_bytes(&hashes[3]),
+            chain_tx_count: 4,
+            body_extent: None,
+            undo_extent: None,
+        };
+        for (missing, floor) in [(1usize, 0u32), (2, 2), (3, 0)] {
+            let expected_height = u32::try_from(missing).expect("fixture height fits u32");
+            let refused = canonical_chain(&archive_without(missing), Some(head), floor);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConvertError::MissingCanonicalBlock { height, ref hash, frontier })
+                        if height == expected_height && *hash == hex(&hashes[missing]) && frontier == floor
+                ),
+                "block {missing} missing with frontier {floor}: {refused:?}"
+            );
+            let walked = canonical_chain(&archive_without(hashes.len()), Some(head), floor);
+            assert_eq!(
+                walked.ok(),
+                Some(hashes[usize::try_from(floor).expect("fixture floor fits usize")..].to_vec())
+            );
+        }
     }
 }
