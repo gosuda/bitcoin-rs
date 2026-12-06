@@ -16,6 +16,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from evidence import ContractError  # noqa: E402
+from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 from ibd_bench import (  # noqa: E402
     CAMPAIGN_SCHEMA,
     COMPARE_SCHEMA,
@@ -315,6 +316,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertIsInstance(run["tip_wall_ns"], int)
 
     def test_compare_cli_publishes_json_and_markdown(self) -> None:
+        skip_unless_tempdir_publishable(self)
         base = _sample_report(tip_p50=200_000_000)
         cand = _sample_report(tip_p50=150_000_000)
         with tempfile.TemporaryDirectory() as tmp:

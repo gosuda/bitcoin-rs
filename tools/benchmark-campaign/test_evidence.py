@@ -25,6 +25,21 @@ from evidence import (
 )
 
 
+def skip_unless_tempdir_publishable(case: unittest.TestCase) -> None:
+    """Skip publication tests when TMPDIR itself cannot pass the trust walk.
+
+    publish_result refuses any output whose ancestors allow untrusted
+    renames (group/other-writable without a root-owned sticky bit). That
+    refusal is the contract, so a host TMPDIR under such a directory is an
+    environment limit, not a test failure.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        try:
+            publish_result({"schema": "probe-v1"}, Path(temporary) / "probe.json")
+        except ContractError as error:
+            case.skipTest(f"TMPDIR {tempfile.gettempdir()} is not publishable: {error}")
+
+
 class CanonicalBytesTests(unittest.TestCase):
     def test_matches_json_oracle_for_documents_without_decimal(self) -> None:
         document: dict[str, object] = {
@@ -178,6 +193,9 @@ class HashRegularFileTests(unittest.TestCase):
 
 
 class PublishResultTests(unittest.TestCase):
+    def setUp(self) -> None:
+        skip_unless_tempdir_publishable(self)
+
     def test_shallow_result_publishes_atomically(self) -> None:
         result: dict[str, object] = {"schema": "test-v1", "samples": 3}
         with tempfile.TemporaryDirectory() as temporary:
@@ -221,6 +239,9 @@ class PublishResultTests(unittest.TestCase):
 
 
 class ResultModeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        skip_unless_tempdir_publishable(self)
+
     def _published_mode(self, mask: int) -> int:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "out.json"
