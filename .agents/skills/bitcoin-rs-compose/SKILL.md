@@ -30,6 +30,8 @@ Never do these actions:
 
 Each step ends with a check. Report the result to the operator with its evidence: the command and the relevant output line. If a check fails, stop and read [references/troubleshooting.md](references/troubleshooting.md).
 
+In the commands, `<skill>` is the absolute path of this skill's directory, for example `<checkout>/.agents/skills/bitcoin-rs-compose`.
+
 ## 1. Choose the network
 
 Use `regtest` for a first run or a test. If the operator names another network, use that network. For `mainnet`, apply the safety rules.
@@ -97,29 +99,29 @@ docker compose up --detach
 The health check calls RPC, and it allows 5 minutes for the start. Then make sure that these conditions are true:
 
 1. `docker compose ps` shows the node as `(healthy)`, and the RPC port starts with `127.0.0.1:`.
-2. `scripts/rpc.sh getblockchaininfo` from this skill prints a `chain` value for the intended network: `main`, `test`, `testnet4`, `signet`, or `regtest`. Run it from `deploy/compose`, or give the directory with `-C`.
+2. `<skill>/scripts/rpc.sh getblockchaininfo` prints a `chain` value for the intended network: `main`, `test`, `testnet4`, `signet`, or `regtest`. Run it from `deploy/compose`, or give that directory with `-C <checkout>/deploy/compose`.
 3. `docker compose logs bitcoin-rs | grep 'bitcoin-rs node booting'` shows the intended network and keys. The line shows the password as `<redacted>`.
 
 ## 6. Operate the node
 
 | Task | Command | Check |
 | --- | --- | --- |
-| Status | `scripts/rpc.sh getblockchaininfo` | `blocks`, `headers`, and `initialblockdownload` |
+| Status | `<skill>/scripts/rpc.sh getblockchaininfo` | `blocks`, `headers`, and `initialblockdownload` |
 | Logs | `docker compose logs --tail 200 bitcoin-rs` | One JSON object per line |
 | Clean stop | `docker compose stop` | Exit code `0` in `docker inspect`, and the log line `bitcoin-rs node exited cleanly` |
 | Start again | `docker compose up --detach` | The log line `restored chainstate checkpoint` |
 | Remove the containers | `docker compose down` | The volume `bitcoin-rs-<network>_data` stays |
 
-If the stack uses `compose.metrics.yaml` or `compose.public.yaml`, give the same `-f` list to every command, `stop` and `down` included. Metrics go to Prometheus on `127.0.0.1:9090`. The public API needs `BITCOIN_RS_PUBLIC_ALLOWED_HOSTS` in `.env`.
+If the stack uses `compose.metrics.yaml` or `compose.public.yaml`, give the same `-f` list to every command, `stop` and `down` included. Metrics go to Prometheus on `127.0.0.1:9090`. The public API needs `BITCOIN_RS_PUBLIC_ALLOWED_HOSTS` in `.env`. It serves the Esplora routes. REST needs `BITCOIN_RS_REST=true` in `.env`.
 
 For a backup, an upgrade, or a rollback, read [references/upgrade-and-recovery.md](references/upgrade-and-recovery.md).
 
 ## 7. RPC from another computer
 
-Keep RPC on `127.0.0.1`. Give the operator an SSH tunnel:
+Keep RPC on `127.0.0.1`. Give the operator an SSH tunnel. `<rpc-port>` is the `NODE_RPC_PORT` value of the network:
 
 ```sh
-ssh -N -L 18443:127.0.0.1:18443 <user>@<docker-host>
+ssh -N -L <rpc-port>:127.0.0.1:<rpc-port> <user>@<docker-host>
 ```
 
 Tell the operator that RPC uses HTTP Basic authentication without encryption. Any other exposure needs the operator's approval. Give the password to the operator only through `.env` on the host, never in your reply.

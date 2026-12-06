@@ -30,6 +30,8 @@ Never do these actions:
 
 Each step ends with a check. Report the result to the operator with its evidence: the command and the relevant output line. If a check fails, stop and read [references/troubleshooting.md](references/troubleshooting.md).
 
+`<skill>` is the absolute path of this skill's directory, for example `<checkout>/.agents/skills/bitcoin-rs-helm`.
+
 In the commands, `<ns>` is the namespace, `<release>` is the Helm release name, and `<fullname>` is `<release>-bitcoin-rs`. If the release name contains `bitcoin-rs`, `<fullname>` is the release name.
 
 ## 1. Choose the network
@@ -62,7 +64,7 @@ The `NetworkPolicy` of the chart has an effect only with a network plugin that e
 Use the published image, pinned by digest. Find the digest of a `sha-<commit>` or version tag:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/gosuda/bitcoin-rs:sha-<commit> --format '{{json .Manifest.Digest}}'
+docker buildx imagetools inspect ghcr.io/gosuda/bitcoin-rs:sha-<commit> --format '{{.Manifest.Digest}}'
 gh attestation verify oci://ghcr.io/gosuda/bitcoin-rs@sha256:<digest> -R gosuda/bitcoin-rs
 ```
 
@@ -106,7 +108,7 @@ helm test <release> -n <ns> --logs
 Then make sure that these conditions are true:
 
 1. `helm test` passes, and its log shows the intended chain.
-2. `scripts/rpc.sh -n <ns> -r <release> getblockchaininfo` from this skill prints a `chain` value for the intended network: `main`, `test`, `testnet4`, `signet`, or `regtest`.
+2. `<skill>/scripts/rpc.sh -n <ns> -r <release> getblockchaininfo` prints a `chain` value for the intended network: `main`, `test`, `testnet4`, `signet`, or `regtest`.
 3. `kubectl -n <ns> logs <fullname>-0 | grep 'bitcoin-rs node booting'` shows the intended network and keys. The line shows the password as `<redacted>`.
 4. `kubectl -n <ns> get svc <fullname>-rpc -o jsonpath='{.spec.type}'` prints `ClusterIP`.
 
@@ -116,16 +118,17 @@ Ready means that RPC answers. It does not mean that the initial sync is complete
 
 | Task | Command | Check |
 | --- | --- | --- |
-| Status | `scripts/rpc.sh -n <ns> -r <release> getblockchaininfo` | `blocks`, `headers`, and `initialblockdownload` |
+| Status | `<skill>/scripts/rpc.sh -n <ns> -r <release> getblockchaininfo` | `blocks`, `headers`, and `initialblockdownload` |
 | Logs | `kubectl -n <ns> logs <fullname>-0 --tail 200` | One JSON object per line |
-| Clean stop | `kubectl -n <ns> scale statefulset <fullname> --replicas=0` | Follow the log during the stop: it ends with `bitcoin-rs node exited cleanly` |
+| Clean stop | `kubectl -n <ns> scale statefulset <fullname> --replicas=0`, then `kubectl -n <ns> wait --for=delete pod/<fullname>-0 --timeout=10m` | Follow the log during the stop: it ends with `bitcoin-rs node exited cleanly` |
 | Start again | `kubectl -n <ns> scale statefulset <fullname> --replicas=1` | The log line `restored chainstate checkpoint` |
 | Change a value | `helm upgrade <release> <chart> -n <ns> --reuse-values --set <key>=<value> --wait` | The pod restarts, and the boot line shows the new value |
+| New RPC credentials | Change the Secret, then `kubectl -n <ns> rollout restart statefulset <fullname>` | The node reads the Secret only at startup. A restart of a node in service needs approval |
 | Uninstall | `helm uninstall <release> -n <ns>` | The claim `data-<fullname>-0` stays |
 
 The log of a stopped pod is gone with the pod. Before a stop, start `kubectl -n <ns> logs --follow <fullname>-0` to capture the clean-exit line.
 
-For metrics, set `metrics.enabled=true`, and add the Prometheus namespace or pods to `networkPolicy.metricsFrom`. For a backup, an upgrade, or a rollback, read [references/upgrade-and-recovery.md](references/upgrade-and-recovery.md).
+For metrics, set `metrics.enabled=true`, and add the Prometheus namespace or pods to `networkPolicy.metricsFrom`. The public API (`publicApi.enabled=true`) serves the Esplora routes. REST needs `config.rest: true`. For a backup, an upgrade, or a rollback, read [references/upgrade-and-recovery.md](references/upgrade-and-recovery.md).
 
 ## 7. RPC from another computer
 

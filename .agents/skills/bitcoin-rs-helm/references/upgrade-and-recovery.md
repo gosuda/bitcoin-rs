@@ -1,6 +1,6 @@
 # Upgrade, backup, and recovery of a Helm node
 
-In the commands, `<ns>` is the namespace, `<release>` is the Helm release, and `<fullname>` is `<release>-bitcoin-rs`. The data claim is `data-<fullname>-0`. The operator guide has the same procedures: [Run on Kubernetes with Helm](https://gosuda.github.io/bitcoin-rs/run/kubernetes.html#upgrade) and [Shutdown and upgrades](https://gosuda.github.io/bitcoin-rs/run/shutdown-and-upgrade.html).
+In the commands, `<ns>` is the namespace and `<release>` is the Helm release. `<fullname>` is `<release>-bitcoin-rs`, or only `<release>` if the release name contains `bitcoin-rs`. With `fullnameOverride`, it is that value. Read it with `kubectl -n <ns> get statefulset -l app.kubernetes.io/instance=<release>`. The data claim is `data-<fullname>-0`. The operator guide has the same procedures: [Run on Kubernetes with Helm](https://gosuda.github.io/bitcoin-rs/run/kubernetes.html#upgrade) and [Shutdown and upgrades](https://gosuda.github.io/bitcoin-rs/run/shutdown-and-upgrade.html).
 
 ## Clean stop
 
@@ -8,12 +8,14 @@ If the node serves other systems, ask the operator before the stop.
 
 ```sh
 kubectl -n <ns> logs --follow <fullname>-0 > stop.log &
+follower=$!
 kubectl -n <ns> scale statefulset <fullname> --replicas=0
 kubectl -n <ns> wait --for=delete pod/<fullname>-0 --timeout 10m
+wait "$follower"
 grep -c 'bitcoin-rs node exited cleanly' stop.log
 ```
 
-Check: the count is `1`. Without the clean-exit line, the next start replays from the durable head, and the mempool starts empty.
+Check: the count is `1`. Without the clean-exit line, the next start replays from the durable head. The mempool starts empty, unless an older snapshot exists.
 
 ## Backup
 
@@ -21,7 +23,13 @@ Make a backup only after a clean stop. A snapshot of a running node is no better
 
 ## Read the schema epoch
 
-Run this command after a clean stop. `$IMAGE` is the current image of the node:
+Run this command after a clean stop. Set `IMAGE` to the current image of the node first:
+
+```sh
+IMAGE="$(kubectl -n <ns> get statefulset <fullname> -o jsonpath='{.spec.template.spec.containers[0].image}')"
+```
+
+Then read the marker:
 
 ```sh
 kubectl -n <ns> run schema-check --rm --attach --quiet --restart=Never --image="$IMAGE" \
@@ -53,9 +61,11 @@ Check: `helm test <release> -n <ns>` passes, the log has `restored chainstate ch
 
 The pod is in `CrashLoopBackOff`, and the log shows `CURRENT_SCHEMA is not the current datadir schema epoch`. The node did not change the data.
 
-1. Roll back to the revision that you recorded: `helm rollback <release> <revision> -n <ns> --wait`.
-2. Do the checks of the upgrade again.
-3. Tell the operator that the new version needs a conversion or a resync into a new volume. Both need the operator's approval. The [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md) owns the procedure. Never convert or delete the old claim in place.
+1. Roll back to the revision that you recorded: `helm rollback <release> <revision> -n <ns>`. Do not add `--wait`.
+2. A StatefulSet does not replace a pod that never became Ready. Tell the operator, then delete the failed pod without `--force`: `kubectl -n <ns> delete pod <fullname>-0`. The data stays in the claim.
+3. Wait until the new pod with the old image is Ready: `kubectl -n <ns> wait --for=condition=Ready pod/<fullname>-0 --timeout 15m`.
+4. Do the checks of the upgrade again.
+5. Tell the operator that the new version needs a conversion or a resync into a new volume. Both need the operator's approval. The [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md) owns the procedure. Never convert or delete the old claim in place.
 
 ## Restore from a snapshot
 

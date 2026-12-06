@@ -8,8 +8,9 @@
 #   PARAMS_JSON  JSON array of parameters (default: [])
 #
 # The credentials stay inside the pod: the script reads them from the
-# container environment and gives them to curl on standard input, so they are
-# not in any command line, in the output, or in the shell history.
+# container environment and gives them to curl on standard input as a Basic
+# authorization header, so they are not in any command line, in the output,
+# or in the shell history, and any character in the password works.
 # The exit status is nonzero if the RPC call fails.
 set -euo pipefail
 
@@ -36,10 +37,11 @@ case "$params" in
   *) echo "rpc.sh: PARAMS_JSON must be a JSON array, for example '[\"<hash>\"]'" >&2; exit 2 ;;
 esac
 
-selector="app.kubernetes.io/instance=${release},app.kubernetes.io/name=bitcoin-rs"
+# Select by the release only: nameOverride changes app.kubernetes.io/name.
+selector="app.kubernetes.io/instance=${release}"
 sts="$(kubectl -n "$ns" get statefulset -l "$selector" -o jsonpath='{.items[*].metadata.name}')"
 sts="${sts%% *}"
-[ -n "$sts" ] || { echo "rpc.sh: no bitcoin-rs StatefulSet for release $release in $ns" >&2; exit 1; }
+[ -n "$sts" ] || { echo "rpc.sh: no StatefulSet for release $release in $ns" >&2; exit 1; }
 port="$(kubectl -n "$ns" get service -l "${selector},app.kubernetes.io/component=rpc" \
   -o jsonpath='{.items[*].spec.ports[?(@.name=="rpc")].port}')"
 port="${port%% *}"
@@ -47,7 +49,8 @@ port="${port%% *}"
 
 # shellcheck disable=SC2016 # expanded by the shell inside the container
 inner='
-printf "user = \"%s:%s\"\n" "$BITCOIN_RS_RPC_USER" "$BITCOIN_RS_RPC_PASSWORD" |
+auth="$(printf "%s:%s" "$BITCOIN_RS_RPC_USER" "$BITCOIN_RS_RPC_PASSWORD" | base64 | tr -d "\n")"
+printf "header = \"Authorization: Basic %s\"\n" "$auth" |
   curl --silent --show-error --fail-with-body --max-time 60 --config - \
     --header "content-type: application/json" \
     --data "{\"jsonrpc\":\"1.0\",\"id\":\"skill\",\"method\":\"$1\",\"params\":$2}" \

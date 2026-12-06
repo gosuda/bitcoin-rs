@@ -10,7 +10,7 @@ docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps --all --quiet
 docker compose logs bitcoin-rs | grep -c 'bitcoin-rs node exited cleanly'
 ```
 
-Check: the exit code is `0`, and the count is `1` or more. If the node serves other systems, ask the operator before the stop. Without the clean-exit line, the next start replays from the durable head, and the mempool starts empty.
+Check: the exit code is `0`, and the count is `1` or more. If the node serves other systems, ask the operator before the stop. Without the clean-exit line, the next start replays from the durable head. The mempool starts empty, unless an older snapshot exists.
 
 ## Backup
 
@@ -52,13 +52,21 @@ The log shows `CURRENT_SCHEMA is not the current datadir schema epoch`, and the 
 
 ## Restore from a backup
 
-Ask the operator before a restore, because it replaces the current data.
+Ask the operator before a restore, because it replaces the current data. The volume needs free space for one more copy of the data.
 
 ```sh
 docker compose stop
-docker run --rm -v bitcoin-rs-<network>_data:/data -v "$PWD":/backup debian:bookworm-slim \
-  sh -c 'find /data -mindepth 1 -delete && tar -C /data -xzf /backup/bitcoin-rs-<network>-data.tgz && chown -R 10001:10001 /data'
+docker run --rm -v bitcoin-rs-<network>_data:/data -v "$PWD":/backup:ro debian:bookworm-slim sh -euc '
+  rm -rf /data/.restore && mkdir /data/.restore
+  tar -C /data/.restore -xzf /backup/bitcoin-rs-<network>-data.tgz
+  test -s /data/.restore/CURRENT_SCHEMA
+  find /data -mindepth 1 -maxdepth 1 ! -name .restore -exec rm -rf {} +
+  find /data/.restore -mindepth 1 -maxdepth 1 -exec mv -t /data {} +
+  rmdir /data/.restore
+  chown -R 10001:10001 /data'
 docker compose up --detach
 ```
+
+The command extracts the archive next to the current data, and it deletes the current data only after the extraction succeeds and `CURRENT_SCHEMA` exists. If a step fails, the command stops, and the current data stays. Then remove `/data/.restore` and report the error. Do not start the node on a volume that has only part of the data.
 
 Check: the node becomes `(healthy)`, and the log has `restored chainstate checkpoint`.
