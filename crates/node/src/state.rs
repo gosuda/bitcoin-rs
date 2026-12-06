@@ -4724,44 +4724,6 @@ mod tests {
             Ok(())
         }
 
-        #[test]
-        fn startup_refuses_the_experiment_off_regtest_or_on_the_kernel_engine()
-        -> Result<(), TestError> {
-            let dir = tempfile::tempdir()?;
-            for network in [
-                crate::Network::Mainnet,
-                crate::Network::Testnet3,
-                crate::Network::Testnet4,
-                crate::Network::Signet,
-            ] {
-                let mut config = crate::NodeConfig::default_for_network(network);
-                config.data_dir = dir.path().join(network.identity_name());
-                config.p2p.listen.clear();
-                config.validation.bip360_p2mr_experiment = true;
-                assert!(matches!(
-                    NodeState::open(config.clone(), None),
-                    Err(NodeOpenError::Config(
-                        crate::config::ConfigError::ExperimentProfile(
-                            bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network { .. }
-                        )
-                    ))
-                ));
-                assert!(!config.data_dir.exists());
-            }
-            let mut kernel = config(dir.path(), true);
-            kernel.validation.engine = bitcoin_rs_consensus::ValidationEngine::Kernel;
-            assert!(matches!(
-                NodeState::open(kernel.clone(), None),
-                Err(NodeOpenError::Config(
-                    crate::config::ConfigError::ExperimentRequiresNativeEngine {
-                        engine: bitcoin_rs_consensus::ValidationEngine::Kernel,
-                    }
-                ))
-            ));
-            assert!(!kernel.data_dir.exists());
-            Ok(())
-        }
-
         const OP_CHECKMLSIG: u8 = 0xd0;
 
         fn ml_dsa_leaf(pubkey: &[u8]) -> Result<Vec<u8>, TestError> {
@@ -4935,6 +4897,48 @@ mod tests {
             assert!(!coin_exists(&default_state, &taproot_coin)?);
             Ok(())
         }
+    }
+
+    #[test]
+    fn startup_refuses_the_experiment_off_regtest_or_on_the_kernel_engine() -> Result<(), TestError>
+    {
+        use crate::state::open::NodeOpenError;
+        let dir = tempfile::tempdir()?;
+        for network in [
+            crate::Network::Mainnet,
+            crate::Network::Testnet3,
+            crate::Network::Testnet4,
+            crate::Network::Signet,
+        ] {
+            let mut config = crate::NodeConfig::default_for_network(network);
+            config.data_dir = dir.path().join(network.identity_name());
+            config.p2p.listen.clear();
+            config.validation.bip360_p2mr_experiment = true;
+            assert!(matches!(
+                NodeState::open(config.clone(), None),
+                Err(NodeOpenError::Config(
+                    crate::config::ConfigError::ExperimentProfile(
+                        bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network { .. }
+                    )
+                ))
+            ));
+            assert!(!config.data_dir.exists());
+        }
+        let mut kernel = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+        kernel.data_dir = dir.path().join("node");
+        kernel.p2p.listen.clear();
+        kernel.validation.bip360_p2mr_experiment = true;
+        kernel.validation.engine = bitcoin_rs_consensus::ValidationEngine::Kernel;
+        assert!(matches!(
+            NodeState::open(kernel.clone(), None),
+            Err(NodeOpenError::Config(
+                crate::config::ConfigError::ExperimentRequiresNativeEngine {
+                    engine: bitcoin_rs_consensus::ValidationEngine::Kernel,
+                }
+            ))
+        ));
+        assert!(!kernel.data_dir.exists());
+        Ok(())
     }
 
     use crate::test_support::TestError;

@@ -88,7 +88,7 @@ Proof: `scripts/check-dep-range.sh minimal` resolves the lower endpoint and chec
 
 ## License and source rules
 - Licenses are allow-listed in `deny.toml` `[licenses]` (MIT, Apache-2.0 including the LLVM exception, BSD-2-Clause, BSD-3-Clause, ISC, Unicode-3.0, Unicode-DFS-2016, Zlib, CC0-1.0, 0BSD, MPL-2.0).
-- Four version-scoped exceptions are approved: `hex_lit@0.1.1` (MITNFA), `xxhash-rust@0.8.19` (BSL-1.0), and `fn-dsa-vrfy@0.3.0` and `fn-dsa-comm@0.3.0` (Unlicense). The two `fn-dsa` crates compile only with the optional `p2mr-pqsig` feature of `bitcoin-rs-consensus`.
+- Four version-scoped exceptions are approved: `hex_lit@0.1.1` (MITNFA), `xxhash-rust@0.8.19` (BSL-1.0), and `fn-dsa-vrfy@0.3.0` and `fn-dsa-comm@0.3.0` (Unlicense). `fn-dsa-vrfy` compiles only with the optional `p2mr-pqsig` feature of `bitcoin-rs-consensus`. `fn-dsa-comm` also compiles without that feature, because the dev dependencies `fn-dsa-kgen@0.3.0` and `fn-dsa-sign@0.3.0` of `bitcoin-rs-consensus` use it. `cargo deny check licenses` does not encounter these two dev dependencies, so they have no exception.
 - Sources for the root workspace lockfile are restricted to the crates.io registry by `deny.toml` `[sources]`.
 - Unknown registries and git sources are denied.
 - The `deny` job in `ci.yml` owns the full `cargo deny check` (advisories, bans, licenses, sources).

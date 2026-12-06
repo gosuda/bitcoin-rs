@@ -1,5 +1,6 @@
 mod pq_signing;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -21,6 +22,10 @@ const FLAGS: VerifyFlags = VerifyFlags::MANDATORY
     .union(VerifyFlags::P2MR_PQSIG);
 const MAX_CHECKS_PER_INPUT: usize = 999;
 const SPEND_WEIGHT_LIMIT: usize = 4_000_000 - 2_000;
+const DEFAULT_ROUNDS: NonZeroUsize = match NonZeroUsize::new(7) {
+    Some(rounds) => rounds,
+    None => NonZeroUsize::MIN,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum BenchError {
@@ -366,7 +371,12 @@ fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchErro
 
 fn median(mut samples: Vec<Duration>) -> Duration {
     samples.sort_unstable();
-    samples.get(samples.len() / 2).copied().unwrap_or_default()
+    let middle = samples.len() / 2;
+    let high = samples.get(middle).copied().unwrap_or_default();
+    match middle.checked_sub(1).and_then(|index| samples.get(index)) {
+        Some(&low) if samples.len().is_multiple_of(2) => low + high.saturating_sub(low) / 2,
+        _ => high,
+    }
 }
 
 fn count(value: usize) -> Result<u32, BenchError> {
@@ -405,7 +415,7 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     let [block_path, prevouts_path, rounds, checks] = args else {
         return Err(BenchError::Usage(args.join(" ")));
     };
-    let rounds: usize = rounds
+    let rounds: NonZeroUsize = rounds
         .parse()
         .map_err(|_| BenchError::Usage(rounds.clone()))?;
     let checks: usize = checks
@@ -416,8 +426,8 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     rayon::broadcast(|_| ());
     reset_peak_rss()?;
     let start_rss = status_kib("VmRSS")?;
-    let mut samples = Vec::with_capacity(rounds);
-    for _ in 0..rounds {
+    let mut samples = Vec::with_capacity(rounds.get());
+    for _ in 0..rounds.get() {
         samples.push(verify_block(&block, &holder.outputs)?);
     }
     let peak_rss = status_kib("VmHWM")?;
@@ -438,9 +448,23 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     Ok(())
 }
 
-fn run(scheme: Scheme, rounds: usize, max_inputs: usize) -> Result<(), BenchError> {
+struct TempFiles([PathBuf; 2]);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cannot remove {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result<(), BenchError> {
     let mut signer = Signer::new(scheme)?;
-    let layout = packed_layout(&mut signer, max_inputs)?;
+    let layout = packed_layout(&mut signer, max_inputs.get())?;
     let built = shape(&mut signer, &layout, true)?;
     let checks: usize = layout.iter().sum();
     let shape = match layout.as_slice() {
@@ -486,11 +510,14 @@ fn run(scheme: Scheme, rounds: usize, max_inputs: usize) -> Result<(), BenchErro
     }
 
     let dir = std::env::temp_dir();
-    let block_path = dir.join(format!("pq-block-{}-{scheme:?}.block", std::process::id()));
-    let prevouts_path = dir.join(format!(
-        "pq-block-{}-{scheme:?}.prevouts",
-        std::process::id()
-    ));
+    let files = TempFiles([
+        dir.join(format!("pq-block-{}-{scheme:?}.block", std::process::id())),
+        dir.join(format!(
+            "pq-block-{}-{scheme:?}.prevouts",
+            std::process::id()
+        )),
+    ]);
+    let [block_path, prevouts_path] = &files.0;
     let holder = Tx {
         version: 2,
         inputs: vec![TxIn {
@@ -503,8 +530,8 @@ fn run(scheme: Scheme, rounds: usize, max_inputs: usize) -> Result<(), BenchErro
         lock_time: LockTime::ZERO,
     };
     for (path, bytes) in [
-        (&block_path, consensus_bytes(&block)),
-        (&prevouts_path, consensus_bytes(&holder)),
+        (block_path, consensus_bytes(&block)),
+        (prevouts_path, consensus_bytes(&holder)),
     ] {
         std::fs::write(path, bytes).map_err(|source| BenchError::Io {
             path: path.clone(),
@@ -518,18 +545,13 @@ fn run(scheme: Scheme, rounds: usize, max_inputs: usize) -> Result<(), BenchErro
     })?;
     let status = Command::new(&exe)
         .arg("measure")
-        .arg(&block_path)
-        .arg(&prevouts_path)
+        .arg(block_path)
+        .arg(prevouts_path)
         .arg(rounds.to_string())
         .arg(checks.to_string())
         .status()
         .map_err(|source| BenchError::Io { path: exe, source })?;
-    for path in [&block_path, &prevouts_path] {
-        std::fs::remove_file(path).map_err(|source| BenchError::Io {
-            path: path.clone(),
-            source,
-        })?;
-    }
+    drop(files);
     if !status.success() {
         return Err(BenchError::Child(status));
     }
@@ -544,8 +566,8 @@ fn main() -> Result<(), BenchError> {
     if let Some(("measure", rest)) = args.split_first().map(|(mode, rest)| (mode.as_str(), rest)) {
         return measure(rest);
     }
-    let mut rounds = 7;
-    let mut max_inputs = usize::MAX;
+    let mut rounds = DEFAULT_ROUNDS;
+    let mut max_inputs = NonZeroUsize::MAX;
     let mut schemes = Vec::new();
     for arg in &args {
         let usage = || BenchError::Usage(arg.clone());

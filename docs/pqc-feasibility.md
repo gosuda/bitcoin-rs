@@ -3,8 +3,11 @@
 ## Decision
 
 Bitcoin-RS can host an isolated experiment for a post-quantum (PQ) soft fork.
-The current implementation has the required consensus extension points.
-It does not yet provide PQ signature validation or a PQ migration deployment.
+At the assessment date, the implementation had the required consensus
+extension points, but no PQ signature validation and no PQ migration
+deployment. The regtest experiment of issue #1896 now adds draft PQ signature
+checks in P2MR leaves. It is not a migration deployment. Its status is in
+[the evidence section](#evidence-required-before-an-experimental-implementation-claim).
 
 Use an output commitment with no elliptic-curve-only spending path.
 Add a separately specified PQ authorization rule through a reserved extension.
@@ -59,7 +62,8 @@ evidence to reuse; they are not PQ results.
 
 ## What the repository already provides
 
-All code links in this table point to the reviewed revision.
+All code links in this table point to the reviewed revision. The table
+describes that revision, not the regtest experiment of issue #1896.
 
 | Boundary | Observed implementation | Consequence for PQ work |
 | --- | --- | --- |
