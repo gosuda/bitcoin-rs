@@ -329,6 +329,12 @@ The crash and error points produce exactly these results:
 ### `RCV-14`: Checkpoint reconcile against the durable head
 
 - Publication acquires the exclusive apply fence, then admission's publication mutex, and checks recovery closure before writing artifacts.
+- Under the fence, publication captures the state: the marker and head checks, the block-body sync, the engine image, the header artifact, and the `CoinStats` snapshot.
+- If the publication is ordinary and no disconnect marker exists, publication releases the fence after the capture. It keeps the publication mutex until it completes.
+- The engine image is a copy that the live engine does not change. Thus the digest, the manifest, the commit, and the evidence writes do not read live state.
+- The result is equal to a publication at the captured tip, followed by the applies and disconnects that ran after the capture.
+- A publication that can retire a disconnect marker keeps the fence until it completes.
+- Proof: `crates/chain/src/checkpoint/publisher.rs::apply_proceeds_while_the_engine_image_digest_runs` (apply during the digest) and `a_captured_disconnect_marker_keeps_apply_paused_until_retirement` (fence kept for retirement).
 - Recovery closure takes only the publication mutex, so it can run while its caller holds an apply permit. A publication admitted first completes before closure; closure that wins first refuses later publication.
 - Recovery closure triggers its latch and wakes waiters under the publication mutex. It releases that mutex before it runs cancellation hooks. A hook can call recovery closure again without a lock cycle.
 - Proof: `crates/chain/src/lib.rs::recovery_closure_waits_for_admitted_checkpoint_and_refuses_later_publication` (paused body sync), `checkpoint_refuses_a_closed_for_recovery_chainstate` (closure first), and `crates/chain/src/lib.rs::recovery_closure_does_not_upgrade_an_apply_permit` (lock order) and `recovery_closure_hooks_can_reenter_after_publication_unlocks` (cancellation hooks). The interleaving proof does not inject marker-retirement faults.
@@ -362,6 +368,7 @@ The crash and error points produce exactly these results:
 - Divergence MUST fail closed, retain the marker, and stop startup.
 - No partial success serves.
 - `InFlight` stays barred from ordinary checkpoint publication.
+- The bar applies when the publication captures the state. A disconnect that starts after the capture does not change the captured image (`RCV-14`).
 - Only the recovery transaction MAY publish over `InFlight`, and only after the replay succeeded.
 - Retirement is an unconditional clearing owned by that recovery path alone.
 - Core v31.1 reconstructs interrupted branch state the same way.
