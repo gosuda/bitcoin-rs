@@ -511,7 +511,21 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: Some(std::boxed::Box::new(
+                proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../testdata/storage/regressions/coins_model.txt"
+                )),
+            )),
+            ..(ProptestConfig {
+                cases: std::env::var("PROPTEST_CASES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2048),
+                ..ProptestConfig::default()
+            })
+        })]
 
         #[test]
         fn write_back_engine_equals_write_through_at_every_durable_head(
