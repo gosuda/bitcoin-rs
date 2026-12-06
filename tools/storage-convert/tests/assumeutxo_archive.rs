@@ -157,9 +157,9 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
 
     let source_digest_before = recursive_dir_digest(from)?;
     let report = convert(from, &to)?;
-    if report.source_epoch != 3 || report.target_epoch != 6 {
+    if report.source_epoch != 3 || report.target_epoch != 7 {
         return Err(TestError::Assertion(format!(
-            "expected report 3 -> 6, got {} -> {}",
+            "expected report 3 -> 7, got {} -> {}",
             report.source_epoch, report.target_epoch
         )));
     }
@@ -170,12 +170,12 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
     }
     if to.join("assumeutxo").exists() {
         return Err(TestError::Assertion(
-            "the epoch-6 target retires the archive consumer and must not copy assumeutxo/".into(),
+            "the epoch-7 target retires the archive consumer and must not copy assumeutxo/".into(),
         ));
     }
-    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "6\n" {
+    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "7\n" {
         return Err(TestError::Assertion(
-            "destination marker must be epoch 6".into(),
+            "destination marker must be epoch 7".into(),
         ));
     }
     let source_digest_after = recursive_dir_digest(from)?;

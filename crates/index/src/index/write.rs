@@ -515,7 +515,6 @@ impl<S: KvStore> IndexWriter<S> {
         }
         let image = parse_body(body)?;
         let header = image.header_bytes();
-        let mut rows = pending_rows_for_image(&image, height, capabilities, spent_scripts)?;
         let actual_hash = encode::double_sha256(header.as_slice()).to_le_bytes();
         if actual_hash != hash {
             return Err(IndexError::BlockIdentityMismatch {
@@ -524,6 +523,8 @@ impl<S: KvStore> IndexWriter<S> {
                 actual: actual_hash,
             });
         }
+        spent_scripts.bind_block(&image);
+        let mut rows = pending_rows_for_image(&image, height, capabilities, spent_scripts)?;
         let mut parent_hash = [0_u8; 32];
         parent_hash.copy_from_slice(&header[4..36]);
         rows.sort();

@@ -569,8 +569,15 @@ pub trait IndexAheadSink: Send + Sync {
     ) -> Result<(), IndexAheadError>;
 }
 
+type UndoCoins = hashbrown::HashMap<([u8; 32], u32), UndoCoin>;
+
+/// The spent coins of one block, decoded from its undo record.
+///
+/// A version 3 undo record names its coins by the inputs of the block. The record
+/// thus stays encoded until `bind_block` gives the parsed block.
 pub(crate) struct UndoScripts {
-    coins: hashbrown::HashMap<([u8; 32], u32), UndoCoin>,
+    record: Option<(Vec<u8>, Hash256)>,
+    coins: std::sync::OnceLock<Option<UndoCoins>>,
 }
 
 #[derive(Clone)]
@@ -582,11 +589,33 @@ pub(crate) struct UndoCoin {
 }
 
 impl UndoScripts {
-    pub(crate) fn from_undo_bytes(
+    pub(crate) fn empty() -> Self {
+        Self {
+            record: None,
+            coins: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn from_undo_record(bytes: Vec<u8>, hash: Hash256) -> Self {
+        Self {
+            record: Some((bytes, hash)),
+            coins: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// True if the record did not decode against the block that `bind_block` gave.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self.coins.get(), Some(None))
+    }
+
+    fn decode(
         bytes: &[u8],
         hash: Hash256,
-    ) -> Result<Self, bitcoin_rs_storage::utxo::contract::UndoCodecError> {
-        let batch = bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash)?;
+        image: &bitcoin_rs_consensus::primitives::BlockImage,
+    ) -> Option<UndoCoins> {
+        let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
+        let batch =
+            bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash, &inputs).ok()?;
         let mut coins = hashbrown::HashMap::with_capacity(batch.restores().len());
         for add in batch.restores() {
             coins.insert(
@@ -599,18 +628,25 @@ impl UndoScripts {
                 },
             );
         }
-        Ok(Self { coins })
+        Some(coins)
     }
 }
 
 impl crate::SpentCoins for UndoScripts {
     fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<crate::SpentCoin<'_>> {
-        self.coins.get(&(*txid, vout)).map(|coin| crate::SpentCoin {
+        let coin = self.coins.get()?.as_ref()?.get(&(*txid, vout))?;
+        Some(crate::SpentCoin {
             script: &coin.script[..],
             value: coin.value,
             height: coin.height,
             coinbase: coin.coinbase,
         })
+    }
+
+    fn bind_block(&self, image: &bitcoin_rs_consensus::primitives::BlockImage) {
+        if let Some((bytes, hash)) = &self.record {
+            self.coins.get_or_init(|| Self::decode(bytes, *hash, image));
+        }
     }
 }
 
@@ -6480,6 +6516,7 @@ mod recovery_tests {
                         height,
                         Hash256::from_le_bytes(&key.1),
                         &undo,
+                        &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(&image),
                     )
                     .expect("undo record");
                     self.bodies

@@ -321,7 +321,6 @@ pub(crate) fn decompress_script_into(
     }
 }
 
-#[cfg(test)]
 pub(crate) fn decompress_script(code: u64, data: &[u8]) -> Result<Vec<u8>, UtxoError> {
     let mut out = Vec::new();
     decompress_script_into(code, data, &mut out)?;

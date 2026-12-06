@@ -648,6 +648,41 @@ impl FlatFileBlockReader {
     }
 }
 
+/// Reads block records of one blocks directory without opening a store.
+///
+/// The reader opens each block file read-only and changes no file. It keeps the last
+/// file open, so reads in file order open each file one time.
+pub struct BlockRecordReader {
+    reader: FlatFileBlockReader,
+}
+
+impl BlockRecordReader {
+    #[must_use]
+    pub fn new(blocks_dir: &Path) -> Self {
+        Self {
+            reader: FlatFileBlockReader {
+                blocks_dir: blocks_dir.to_path_buf(),
+                state: None,
+            },
+        }
+    }
+
+    /// Reads up to `limit` body bytes of the record at `position`.
+    ///
+    /// An absent block file returns `Ok(None)`. A frame that is damaged or names
+    /// another block is an error.
+    pub fn read(
+        &mut self,
+        position: BlockFilePosition,
+        height: u32,
+        hash: [u8; 32],
+        limit: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.reader
+            .load_frame_bytes(position, height, hash, 0, limit)
+    }
+}
+
 #[cfg(unix)]
 fn sync_blocks_dir(blocks_dir: &Path) -> Result<(), StorageError> {
     File::open(blocks_dir)?.sync_all()?;

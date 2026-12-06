@@ -187,8 +187,12 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Recovery records MUST contain only spent coins.
 - Recovery records MUST NOT contain created outpoints.
 - The node MUST derive created outputs from block bytes.
-- The undo codec version MUST be 2.
-- The converter MUST recode version 1 rows to version 2 offline.
+- The undo codec version MUST be 3.
+- A version 3 record MUST NOT store the outpoint of a coin that an input of its block spends. The record holds one bit for each non-coinbase input of the block, in block order, and the coins of the set bits in the same order.
+- The decoder MUST take the outpoints from the block inputs. It MUST NOT compute a transaction id to decode a record.
+- A coin that is not an input of the block MUST keep its outpoint in the record.
+- A record with an input count of zero is the explicit form. Each coin in the explicit form keeps its outpoint. Only the offline converter writes the explicit form, for a record whose block body is absent.
+- The converter MUST recode version 1 and version 2 rows to version 3 offline.
 ### `CMT-07`: Publication protocol in configured engine
 
 - The block archive, the recovery records, and the index segments can live in separate physical streams.
