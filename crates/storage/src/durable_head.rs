@@ -67,11 +67,14 @@ impl ScriptAttestation {
     }
 }
 
-pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 5;
+pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
 
 const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
 
-const DURABLE_HEAD_PAYLOAD_LEN: usize = 102;
+// Epoch 6 keeps the former AssumeUTXO status area reserved, zeroed in ordinary heads.
+pub(crate) const CANONICAL_HEAD_PAYLOAD_LEN: usize = 102;
+const DURABLE_HEAD_PAYLOAD_LEN: usize =
+    CANONICAL_HEAD_PAYLOAD_LEN + crate::assumeutxo::AssumeUtxoDiskStatus::ENCODED_LEN;
 
 const DURABLE_HEAD_FRAME_LEN: usize = DURABLE_HEAD_MAGIC.len() + 1 + 4 + DURABLE_HEAD_PAYLOAD_LEN;
 
@@ -137,12 +140,18 @@ impl DurableHead {
         if crc32c(payload) != checksum {
             return None;
         }
-        parse_payload(payload)
+        if payload[CANONICAL_HEAD_PAYLOAD_LEN..]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        parse_payload(&payload[..CANONICAL_HEAD_PAYLOAD_LEN])
     }
 }
 
 pub(crate) fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
-    if payload.len() != DURABLE_HEAD_PAYLOAD_LEN {
+    if payload.len() != CANONICAL_HEAD_PAYLOAD_LEN {
         return None;
     }
     let commit_id = u64::from_be_bytes(payload[0..8].try_into().ok()?);

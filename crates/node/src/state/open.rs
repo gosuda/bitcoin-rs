@@ -224,7 +224,7 @@ impl NodeState {
             let budget = Arc::clone(&budget);
             Arc::new(move || budget.window_limits())
         };
-        let (storage, block_files) = NodeStorage::open(
+        let (mut storage, block_files) = NodeStorage::open(
             &config,
             cache_allocation,
             &data_dir_guard,
@@ -262,10 +262,13 @@ impl NodeState {
                     .stored_prune_height()
                     .is_some_and(|height| height > 0),
             )?;
-            bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
-                &config.data_dir,
-                config.network,
-            )?
+            match storage.admitted_checkpoint.take() {
+                Some(checkpoint) => checkpoint,
+                None => bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
+                    &config.data_dir,
+                    config.network,
+                )?,
+            }
         };
         let bitcoin_rs_chain::recovery::RestoredState {
             engine, initial, ..

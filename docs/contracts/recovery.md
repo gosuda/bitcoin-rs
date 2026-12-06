@@ -256,11 +256,13 @@ The crash and error points produce exactly these results:
 
 ### `RCV-09`: Fresh replay and schema refusal
 
-- The changed durable format requires a `CURRENT_SCHEMA` increment for the authoritative chainstate bytes.
+- An incompatible change to authoritative chainstate bytes requires a `CURRENT_SCHEMA` increment.
 - The node MUST keep no translator, legacy reader, or in-place converter.
-- The one approved exception is the version-1 checkpoint header artifact (see "Checkpoint header artifact and side branches").
+- The version-1 checkpoint header artifact is an approved exception (see "Checkpoint header artifact and side branches").
 - An incompatible datadir returns `incompatible_schema` at open.
-- Existing operator datadirs stay untouched.
+- Rejected authoritative data is not reset or upgraded in place.
+- Epoch 6 durable-head frame v4 keeps its length and checksum. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
+- A finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
 - A fresh replay uses a separately named directory with explicit resync instructions.
 - `CURRENT_SCHEMA` covers only authoritative chainstate bytes.
 - Estimator-only, discovery-only, and index-only format evolution keep `CURRENT_SCHEMA` unchanged.

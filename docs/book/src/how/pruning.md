@@ -64,7 +64,7 @@ The deletion rows and the frontier are in one batch, so a crash cannot leave row
 
 The retention reservation also blocks readers: while a prune pass holds its reservation, a history request below the reserved line returns `HistoryUnavailable::Reserved`, so a reader cannot start work on a row the pass is about to delete.
 
-The node refuses deletion in this case:
+The node refuses deletion when:
 
 - A height at or above the safe line, as described above.
 
@@ -141,7 +141,7 @@ Height 4 is gone, height 5 is the first retained block, and `size_on_disk` staye
 
 ## Where the invariant is proven
 
-- `ARCH-08` owns durable pruning and the executed frontier; `SYNC-07` owns required-history availability; `RCV-07` owns missing-body recovery; `ARCH-07b` owns the snapshot roles that refuse pruning.
+- `ARCH-08` owns durable pruning and the executed frontier; `SYNC-07` owns required-history availability; `RCV-07` owns missing-body recovery.
 - `crates/storage/tests.rs::prune_to_height_deletes_rows_below_the_line_and_persists_pruneheight` proves the exclusive boundary and the stored height. It ran on this checkout:
 
 ```text

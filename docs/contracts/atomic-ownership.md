@@ -260,7 +260,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `PRJ-13`: Three independent progress positions
 
-- Active-chain application, historical validation, and projection coverage are three distinct facts.
+- Canonical chain application and derived projection coverage are distinct facts.
 - The node must report these as three independent positions.
 - The node must not collapse these positions into one number.
 
@@ -393,7 +393,6 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
 - UTXO statistics MuHash lanes run on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
-- Historical validation holds one background permit while it runs, when one is free. Otherwise it runs without a permit.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
@@ -401,7 +400,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `BUD-05`: Reserved foreground progress
 
 - Foreground chain progress must have reserved execution capacity.
-- Historical validation and background projections receive bounded, fair service.
+- Background projections receive bounded, fair service.
 - Let `S` be the configured staged-images allocation. `PeerReceive` owns `R = min(64 MiB, S / 8)` and `StagedImages` owns `I = S - R`. This split must not increase the configured node total.
 - Image ingress must leave `F = min(foreground_reserve, I - R)` outside its admission ceiling. Its capacity is `I - F`. Global background exclusion continues to use the configured `foreground_reserve`.
 - The ingress check must use current `StagedImages` charges and reservations. The check and reservation must occur under one ledger lock.
