@@ -58,6 +58,12 @@ lint_stage() {
     --set publicApi.enabled=true --set 'publicApi.allowedHosts={node.example}' \
     --set ingress.enabled=true --set 'ingress.hosts={node.example}' |
     kubeconform -strict -summary -skip ServiceMonitor
+
+  step "helm template: object names for a release name of 53 characters"
+  out="$(helm template "$(printf 'r%.0s' $(seq 1 53))" "$chart" --values "$ci_values" \
+    --set metrics.enabled=true --set publicApi.enabled=true)"
+  out="$(awk '/^metadata:/ { m = 1; next } m && /^  name:/ { if (length($2) > 63) print $2; m = 0 }' <<<"$out")"
+  [ -z "$out" ] || fail "object names longer than 63 characters: $out"
   expect_render_failure "no rpc.existingSecret" --set network=regtest --set persistence.size=1Gi
   expect_render_failure "an unknown network" --values "$ci_values" --set network=moon
   expect_render_failure "a chart-managed config key" --values "$ci_values" --set config.rpc_bind=0.0.0.0:1

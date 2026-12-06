@@ -45,14 +45,14 @@ RPC is published on `127.0.0.1` only. In `.env.example`, `NODE_P2P_HOST_IP` also
 
 ## Call RPC
 
-Compose gives the node an RPC user and password, so the node does not write a cookie file. Use the user and password from `.env`:
+Compose gives the node an RPC user and password, so the node does not write a cookie file. Use the user and password from `.env`. The parentheses run the command in a subshell, so the values of `.env` do not stay in your shell:
 
 ```sh
-$ set -a; . ./.env; set +a
-$ curl -s --user "$BITCOIN_RS_RPC_USER:$BITCOIN_RS_RPC_PASSWORD" \
+$ ( set -a; . ./.env; set +a
+  curl -s --user "$BITCOIN_RS_RPC_USER:$BITCOIN_RS_RPC_PASSWORD" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"1.0","id":"1","method":"getblockchaininfo","params":[]}' \
-  http://127.0.0.1:18443/
+  http://127.0.0.1:18443/ )
 ```
 
 Trimmed to a few fields:
