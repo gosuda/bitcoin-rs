@@ -3,8 +3,11 @@
 ## Decision
 
 Bitcoin-RS can host an isolated experiment for a post-quantum (PQ) soft fork.
-The current implementation has the required consensus extension points.
-It does not yet provide PQ signature validation or a PQ migration deployment.
+At the assessment date, the implementation had the required consensus
+extension points, but no PQ signature validation and no PQ migration
+deployment. The regtest experiment of issue #1896 now adds draft PQ signature
+checks in P2MR leaves. It is not a migration deployment. Its status is in
+[the evidence section](#evidence-required-before-an-experimental-implementation-claim).
 
 Use an output commitment with no elliptic-curve-only spending path.
 Add a separately specified PQ authorization rule through a reserved extension.
@@ -59,7 +62,8 @@ evidence to reuse; they are not PQ results.
 
 ## What the repository already provides
 
-All code links in this table point to the reviewed revision.
+All code links in this table point to the reviewed revision. The table
+describes that revision, not the regtest experiment of issue #1896.
 
 | Boundary | Observed implementation | Consequence for PQ work |
 | --- | --- | --- |
@@ -349,6 +353,7 @@ of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
 validation had a peak of 12.0 MiB. The table gives the peak over seven
 validations.
 
+Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
 The Falcon-512 signatures come from `fn-dsa-sign` 0.3.0, a dev dependency.
 The measured path uses only the verifier. Before it measures a block, the
 harness changes one bit of the signature of the last input. It makes sure that
