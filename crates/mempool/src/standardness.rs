@@ -1368,7 +1368,7 @@ mod tests {
             ),
             (
                 "annex",
-                vec![leaf.clone(), control.clone(), vec![ANNEX_TAG]],
+                vec![leaf.clone(), control.clone(), vec![ANNEX_TAG, 0x00]],
                 P2MR_RULES,
                 Err(StandardnessError::NonStandardWitness),
             ),

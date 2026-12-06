@@ -260,8 +260,8 @@ particularly `SYNC-03`, `SYNC-04`, `SYNC-05`, and `SYNC-07`.
 
 Verification work must remain bounded. Invalid inputs must not publish state.
 Restart, replay, reorganization, and historical validation must apply the
-correct rules. AssumeValid and AssumeUTXO need an explicit review under the
-experimental rule schedule. They must not silently certify an incompatible
+correct rules. AssumeValid needs an explicit review under the
+experimental rule schedule. It must not silently certify an incompatible
 experimental history.
 
 Use a separate data directory and an explicit experiment identity.
