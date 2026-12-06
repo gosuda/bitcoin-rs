@@ -17,7 +17,6 @@ concurrency:
 
 jobs:
   package:
-    # A manual run publishes only from main, so it cannot use up a version.
     if: github.ref == 'refs/heads/main'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
@@ -61,9 +60,6 @@ jobs:
           version="$(helm show chart deploy/helm/bitcoin-rs | sed -n 's/^version: //p')"
           echo "$REGISTRY_TOKEN" | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
           trap 'helm registry logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          # Push only after a confirmed "not found". Any other error, such as
-          # a registry or authentication failure, stops the job, so a
-          # published version is never pushed again.
           if out="$(helm show chart "oci://ghcr.io/${OWNER}/charts/bitcoin-rs" --version "$version" 2>&1)"; then
             echo "Chart version ${version} exists. Change version in Chart.yaml to publish." >> "$GITHUB_STEP_SUMMARY"
           elif grep -qiE 'not found|name unknown|manifest unknown' <<< "$out"; then

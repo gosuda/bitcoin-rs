@@ -112,6 +112,8 @@ The health check calls RPC, and it allows 5 minutes for the start. Then make sur
 | Start again | `docker compose up --detach` | The log line `restored chainstate checkpoint` |
 | Remove the containers | `docker compose down` | The volume `bitcoin-rs-<network>_data` stays |
 
+`rpc.sh [-C <dir>] <method> ['<params>']` calls one RPC method. `<dir>` is the directory with `compose.yaml` and `.env`, and the default is the current directory. `<params>` is a JSON array, and the default is `[]`. The script reads the credentials inside the container and gives them to `curl` on standard input. They are thus not in a command line, in the output, or in the shell history. The exit status is nonzero if the call fails.
+
 If the stack uses `compose.metrics.yaml` or `compose.public.yaml`, give the same `-f` list to every command, `stop` and `down` included. Metrics go to Prometheus on `127.0.0.1:9090`. The public API needs `BITCOIN_RS_PUBLIC_ALLOWED_HOSTS` in `.env`. It serves the Esplora routes. REST needs `BITCOIN_RS_REST=true` in `.env`.
 
 For a backup, an upgrade, or a rollback, read [references/upgrade-and-recovery.md](references/upgrade-and-recovery.md).

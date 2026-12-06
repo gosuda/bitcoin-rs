@@ -126,6 +126,8 @@ Ready means that RPC answers. It does not mean that the initial sync is complete
 | New RPC credentials | Change the Secret, then `kubectl -n <ns> rollout restart statefulset <fullname>` | The node reads the Secret only at startup. A restart of a node in service needs approval |
 | Uninstall | `helm uninstall <release> -n <ns>` | The claim `data-<fullname>-0` stays |
 
+`rpc.sh -n <ns> -r <release> <method> ['<params>']` calls one RPC method. `<params>` is a JSON array, and the default is `[]`. The script reads the credentials inside the pod and gives them to `curl` on standard input. They are thus not in a command line, in the output, or in the shell history. The exit status is nonzero if the call fails.
+
 The log of a stopped pod is gone with the pod. Before a stop, start `kubectl -n <ns> logs --follow <fullname>-0` to capture the clean-exit line.
 
 For metrics, set `metrics.enabled=true`, and add the Prometheus namespace or pods to `networkPolicy.metricsFrom`. The public API (`publicApi.enabled=true`) serves the Esplora routes. REST needs `config.rest: true`. For a backup, an upgrade, or a rollback, read [references/upgrade-and-recovery.md](references/upgrade-and-recovery.md).

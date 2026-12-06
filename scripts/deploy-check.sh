@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Deployment checks for deploy/compose and deploy/helm, shared by CI, the
-# image publish workflow, and local runs. Each stage uses its own Compose
-# project, kind cluster, and kubeconfig, so it never touches an operator's
-# .env, volumes, or kubectl context.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,15 +12,12 @@ chart=deploy/helm/bitcoin-rs
 ci_values="$chart/ci/regtest-values.yaml"
 clean_exit='bitcoin-rs node exited cleanly'
 booting='bitcoin-rs node booting'
-# The helper image of deploy/compose/compose.yaml, pinned by digest.
 helper_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 restored='restored chainstate checkpoint'
 
 step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 
-# Match on captured output, not with `cmd | grep -q`: under pipefail, grep -q
-# can close the pipe early, and the writer then fails with SIGPIPE.
 contains() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
 
 rpc_request() {
@@ -46,11 +39,8 @@ expect_render_failure() {
 
 lint_stage() {
   local values
-  # TOML cases go in files, because --set-string treats a backslash as an escape.
-  # dir is global, as in the other stages, so the EXIT trap can still read it.
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' EXIT
-  # \134 is a backslash: the key is "rpc\u005fpassword", an escaped rpc_password.
   printf '"rpc\134u005fpassword" = "x"\n' >"$dir/escaped-key.toml"
   printf 'note = """\n"rpc_password" = "text in a string"\n"""\n' >"$dir/multi-line.toml"
   for values in "$chart"/ci/*.yaml "$chart"/examples/*.yaml; do
@@ -225,8 +215,6 @@ kind_stage() {
   out="$(kubectl -n "$ns" get endpointslices -l "kubernetes.io/service-name=${sts}-rpc" \
     -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\n"}{end}')"
   [ "$out" = "$pod" ] || fail "the RPC Service routes to more than the node pod: $out"
-  # The probe prints curl's exit code. Only a refused connection (7) or a
-  # timeout (28) counts as blocked; a DNS failure or a missing curl fails.
   out="$(run_pod rpc-outsider --image="$image" --command -- sh -c \
     "curl --silent --output /dev/null --max-time 5 http://${sts}-rpc:18443/; echo curl_exit=\$?")"
   code="$(sed -n 's/^curl_exit=//p' <<<"$out")"
@@ -240,8 +228,6 @@ kind_stage() {
   uid="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')"
   kubectl -n "$ns" logs --follow "$pod" >"$dir/first.log" 2>&1 &
   follower=$!
-  # The stream prints the existing log first. Wait for it, so that the
-  # stream is attached before the pod stops.
   for _ in $(seq 1 30); do contains "$(cat "$dir/first.log")" "$booting" && break; sleep 1; done
   contains "$(cat "$dir/first.log")" "$booting" || fail "the log stream did not attach"
   kubectl -n "$ns" delete pod "$pod" --wait=true
@@ -263,8 +249,6 @@ kind_stage() {
 
   step "kind: helm uninstall keeps the data volume"
   helm uninstall "$release" --namespace "$ns" --wait
-  # The uninstall deletes the pod in the background. Wait until the node is
-  # stopped before the volume is read.
   kubectl -n "$ns" wait --for=delete "pod/$pod" --timeout 10m
   kubectl -n "$ns" get pvc "data-${pod}" >/dev/null || fail "the data volume claim is gone"
 
@@ -274,8 +258,6 @@ kind_stage() {
   step "kind: CURRENT_SCHEMA is $out"
 }
 
-# Run a one-off pod to completion and print its log once. "kubectl run
-# --attach" can fall back to log streaming and print the output twice.
 run_pod() {
   local name="$1" phase=""
   shift
@@ -290,7 +272,6 @@ run_pod() {
   [ "$phase" = Succeeded ] || fail "pod $name ended in phase ${phase:-unknown}"
 }
 
-# Wait until the StatefulSet creates the pod again, with a UID other than $1.
 wait_new_pod() {
   local now
   for _ in $(seq 1 120); do

@@ -2,11 +2,6 @@
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/*
-The fullname has at most 52 characters. The Service names add up to nine
-characters ("-headless"), and the StatefulSet controller adds an 11-character
-revision hash to its name in a pod label, so both stay within 63.
-*/}}
 {{- define "bitcoin-rs.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 52 | trimSuffix "-" -}}
@@ -93,8 +88,6 @@ bitcoin-rs/rpc-client: {{ include "bitcoin-rs.fullname" . }}
 {{- end }}
 {{- end }}
 {{- with .Values.extraConfigToml }}
-{{- /* Check the parsed keys. A parse reads quoted and escaped keys as the
-       node does, and it skips the content of multi-line strings. */ -}}
 {{- $extra := fromToml . }}
 {{- if hasKey $extra "Error" }}
 {{- fail (printf "extraConfigToml is not valid TOML: %s" (get $extra "Error")) }}
@@ -113,12 +106,10 @@ bitcoin-rs/rpc-client: {{ include "bitcoin-rs.fullname" . }}
 {{- end }}
 {{- end -}}
 
-{{/* Configuration keys that the chart sets from other values, from the Secret, or not at all. */}}
 {{- define "bitcoin-rs.managedKeys" -}}
 network data_dir p2p_listen rpc_bind metrics_bind public_bind public_allowed_hosts public_allowed_origins rpc_user rpc_password rpc_cookie
 {{- end -}}
 
-{{/* Fail when two listeners of the pod use one port. */}}
 {{- define "bitcoin-rs.checkPorts" -}}
 {{- $ports := dict -}}
 {{- $_ := set $ports (include "bitcoin-rs.p2pPort" .) "p2p" -}}
