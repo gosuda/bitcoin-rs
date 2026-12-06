@@ -22,6 +22,7 @@ spec:
         - -c
         - >-
           out=$(curl --fail --silent --show-error --max-time 10
+          --retry 10 --retry-delay 3 --retry-connrefused
           --user "$BITCOIN_RS_RPC_USER:$BITCOIN_RS_RPC_PASSWORD"
           --header 'content-type: application/json'
           --data '{"jsonrpc":"1.0","id":"helm-test","method":"getblockchaininfo","params":[]}'
