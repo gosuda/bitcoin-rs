@@ -391,7 +391,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- UTXO statistics MuHash lanes run on the global pool for large batches.
+- Coin statistics deltas run on the global pool, one task for each block of a group. The tasks run while the apply thread synchronizes the block files of the group.
+- A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.

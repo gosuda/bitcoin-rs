@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One connect or disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the block undo row, its body locator row, and block-file maximum-height rows.
+- The `write_durable_if` receipt covers the head row, the block undo row, its body locator row, block-file maximum-height rows, and the coin statistics row (`RCV-19`).
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -367,6 +367,17 @@ The crash and error points produce exactly these results:
 - Core v31.1 reconstructs interrupted branch state the same way.
 - `Chainstate::ReplayBlocks` reads the two persisted heads, rolls restored coins back to the fork point, replays the active chain forward, and flushes the result (`bitcoin-core/src/validation.cpp`).
 - An interrupted disconnect is replayed, never deleted.
+
+### `RCV-19`: Coin statistics row
+
+- The coin statistics row is derived data. It is not a chain authority.
+- A batch that writes a new durable head writes one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
+- The row holds a format version, the commit identifier of its head, and the coin statistics at that head.
+- A replay batch rewrites coin rows that the engine already holds. A coin rewind keeps the head. These batches do not write the row.
+- At open, when the restored state is not at the durable head, recovery reads the row.
+- A row with the commit identifier of the head gives the statistics.
+- Any other row, an unreadable row, or no row causes a full scan of the coins at the head.
+- A head writer that does not write the row leaves a row that names an older commit, so the next open does a full scan.
 
 ### Checkpoint header artifact and side branches
 
