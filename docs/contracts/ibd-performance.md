@@ -59,7 +59,7 @@ Existing authoritative owners remain unchanged:
 
 ### `IBD-06`: Statistical repeatability and regression accountability
 
-- Average-only reporting is inadmissible; reports MUST compute exact order-statistic quantiles (`n`, `p50`, `p95`, `p99`, `max`) via `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py` and retain raw per-run samples beside summaries.
+- Average-only reporting is inadmissible; reports MUST compute exact nearest-rank order-statistic quantiles (`n`, `p50`, `p95`, `p99`, `max`; the value at rank `ceil(p * n)`) via `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py` and retain raw per-run samples beside summaries.
 - Repeated runs MUST stay attached to their cells; samples MUST NOT be collapsed or silently dropped (`crates/node/benches/evidence.rs`).
 - Establish measured baselines and host noise ranges before choosing numerical regression thresholds. Do not fabricate throughput targets or absolute wall-clock guarantees.
 - Material hot-path regressions or deliberate resource/performance trade-offs require matched baseline-vs-candidate measurements and an explicit explanation in review evidence.

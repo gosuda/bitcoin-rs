@@ -425,7 +425,7 @@ samples = []
         let spread = Quantiles::of(&[40, 10, 30, 20]).expect("four samples");
         assert_eq!(
             (spread.p50, spread.p95, spread.p99, spread.max),
-            (25, 39, 40, 40)
+            (20, 40, 40, 40)
         );
     }
 }

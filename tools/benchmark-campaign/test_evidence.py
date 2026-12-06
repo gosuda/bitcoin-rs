@@ -65,6 +65,20 @@ class NearestRankTests(unittest.TestCase):
         self.assertEqual(nearest_rank(hundred, 0.95), 95)
         self.assertEqual(nearest_rank(hundred, 1.0), 100)
 
+    def test_matches_the_rust_quantile_vectors(self) -> None:
+        # Same vectors as tools/benchmark-support/percentiles.rs and
+        # crates/node/benches/evidence.rs, so both sides share one rule.
+        self.assertEqual(nearest_rank([10, 20], 0.50), 10)
+        ranks = list(range(1, 101))
+        self.assertEqual(
+            [nearest_rank(ranks, p) for p in (0.50, 0.95, 0.99)], [50, 95, 99]
+        )
+        self.assertEqual(nearest_rank(ranks[:99], 0.99), 99)
+        spread = [40, 10, 30, 20]
+        self.assertEqual(
+            [nearest_rank(spread, p) for p in (0.50, 0.95, 0.99)], [20, 40, 40]
+        )
+
     def test_empty_and_out_of_range_percentiles_are_refused(self) -> None:
         with self.assertRaises(ContractError):
             nearest_rank([], 0.50)

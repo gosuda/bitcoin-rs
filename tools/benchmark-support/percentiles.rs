@@ -20,16 +20,12 @@ impl Quantiles {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();
         let max = sorted.last().copied().ok_or(PercentileError::Empty)?;
-        let at = |percent: u64| -> u64 {
-            let last_rank = u64::try_from(sorted.len() - 1).unwrap_or(u64::MAX);
-            let scaled = percent.saturating_mul(last_rank);
-            let lower = usize::try_from(scaled / 100).unwrap_or(usize::MAX);
-            let remainder = scaled % 100;
-            let low = sorted[lower];
-            let high = sorted.get(lower + 1).copied().unwrap_or(low);
-            let span = u128::from(high - low);
-            let step = span * u128::from(remainder);
-            low + u64::try_from((step + 50) / 100).unwrap_or(u64::MAX)
+        // Nearest rank, identical to `nearest_rank` in
+        // tools/benchmark-campaign/evidence.py: the value at rank
+        // ceil(percent * n / 100), so every quantile is an observed sample.
+        let at = |percent: usize| -> u64 {
+            let rank = (percent * sorted.len()).div_ceil(100);
+            sorted[rank.saturating_sub(1)]
         };
         Ok(Self {
             n: sorted.len(),
@@ -73,21 +69,16 @@ mod tests {
     }
 
     #[test]
-    fn two_samples_interpolate_with_half_up_rank_rounding() {
+    fn two_samples_report_observed_values_only() {
         assert_eq!(
             quantiles(&[10, 20]),
             Quantiles {
                 n: 2,
-                p50: 15,
+                p50: 10,
                 p95: 20,
                 p99: 20,
                 max: 20,
             }
-        );
-        assert_eq!(
-            quantiles(&[10, 11]).p50,
-            11,
-            "the halfway rank must round up"
         );
     }
 
@@ -112,7 +103,7 @@ mod tests {
             quantiles(&ranks),
             Quantiles {
                 n: 100,
-                p50: 51,
+                p50: 50,
                 p95: 95,
                 p99: 99,
                 max: 100,
@@ -120,7 +111,7 @@ mod tests {
         );
         assert!(quantiles(&ranks).p99_supported());
         let short = quantiles(&ranks[..99]);
-        assert_eq!(short.p99, 98);
+        assert_eq!(short.p99, 99);
         assert!(!short.p99_supported());
     }
 
