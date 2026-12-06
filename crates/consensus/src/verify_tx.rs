@@ -19,7 +19,7 @@ const MAX_COINBASE_SCRIPT_SIG_SIZE: usize = 100;
 
 pub(crate) const COINBASE_MATURITY: u32 = 100;
 
-const MIN_PARALLEL_SCRIPT_CHECKS: usize = 32;
+const MIN_PARALLEL_SCRIPT_CHECKS: usize = 16;
 
 #[must_use]
 pub fn is_final_tx_view(tx: TxView<'_>, block_height: u32, locktime_cutoff: u32) -> bool {

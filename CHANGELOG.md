@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Script checks of a block or window run on the global worker pool from 16 input checks instead of 32. Smaller batches still run on the calling thread.
 - The public Rust method `bitcoin_rs_mempool::TransitionFacts::from_committed` was removed. Callers with commit facts must construct `TransitionFacts` from ordered transaction IDs and spent outpoints.
 
 - BREAKING CHANGE: Removed AssumeUTXO activation and background validation, including `loadtxoutset`, `Node::import_manifest`, `--assumeutxo-manifest` and the `assumeutxo_manifest` TOML key. The `BITCOIN_RS_ASSUMEUTXO_MANIFEST` variable is ignored. The node uses one canonical chainstate and retains datadir schema 6. Ordinary schema-6 datadirs need no conversion. Previously finalized nodes require a verified canonical checkpoint at their durable tip and sufficient script attestation. UTXO export remains available. The removed runtime-only Rust interfaces include the index manifest startup directives, the AssumedHistory provenance variant, and the mempool snapshot-activation hook; explicit portable index bundle export, restore and artifact tools remain.

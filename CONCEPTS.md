@@ -265,7 +265,7 @@ The failure mode where a batched fast path recomputes the sequential path's prep
 A stage that is parallel in shape but serial in effect because each dispatch is too small to amortise waking the workers. Diagnose with a scaling sweep (1, 4, 32 threads), not a profiler. On the apply path, issuing fewer, larger dispatches (*Window script batching*) addresses it.
 
 ### Parallel granularity (per-item cost rule)
-Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 32, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
+Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 16, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
 
 ### Global rayon pool cap
 The process-wide rayon pool is capped at `GLOBAL_RAYON_THREADS` (4) by `cap_global_thread_pool` (`crates/node/src/lifecycle.rs`). It serves the apply-path parse, non-script checks, UTXO commit, coinstats, and index preparation fan-outs. `SCRIPT_VERIFY_POOL` separately holds up to 32 threads; uncapped, its workers oversubscribe a many-core host and spin. Rationale and the measurement table are at the constant's doc comment.
