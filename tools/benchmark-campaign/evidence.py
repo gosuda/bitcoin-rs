@@ -14,7 +14,10 @@ import sys
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import TypedDict, TypeIs
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:  # TypeIs is Python 3.13+; CI runs Python 3.12.
+    from typing import TypeIs
 
 type JsonObject = dict[str, object]
 MAX_JSON_DEPTH = 32
