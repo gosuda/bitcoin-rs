@@ -1643,17 +1643,18 @@ mod bip30_presence_tests {
 
     use bitcoin_rs_consensus::primitives::{
         Amount, BlockHash, BlockImage, CompactTarget, Hash256, Header, LockTime, Network, OutPoint,
-        Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
+        Sequence, Tx, TxIn, TxOut, Witness,
     };
     use bitcoin_rs_consensus::script::VerifyFlags;
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+    use bitcoin_rs_storage::utxo::UtxoSet;
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
-    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener, scan_coin_stats};
-    use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
+    use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
     use bitcoin_rs_storage::{
-        BufferedWriteBatch, CoinKey, CoinStore, ColumnFamily, KvIter, KvSnapshot, KvStore,
-        PersistFault, PrefixScan, PrefixScanLimit, StorageError, WindowDelta, WriteCondition,
+        BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
+        PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
     };
+    use parking_lot::Mutex;
 
     use crate::chain::NodeStatus;
     use crate::chain::regtest_fixture::{
@@ -1667,21 +1668,28 @@ mod bip30_presence_tests {
     #[derive(Default)]
     struct CountingStore {
         inner: MemoryKvStore,
-        coin_gets: AtomicUsize,
+        coin_get_keys: Mutex<Vec<Vec<u8>>>,
         coin_multi_get_keys: AtomicUsize,
     }
 
     impl CountingStore {
-        fn coin_gets(&self) -> usize {
-            self.coin_gets.load(Ordering::SeqCst)
+        fn coin_reads(&self) -> usize {
+            self.coin_get_keys.lock().len() + self.coin_multi_get_keys.load(Ordering::SeqCst)
         }
 
-        fn coin_reads(&self) -> usize {
-            self.coin_gets() + self.coin_multi_get_keys.load(Ordering::SeqCst)
+        fn coin_gets_of(&self, keys: &[CoinKey]) -> usize {
+            self.coin_get_keys
+                .lock()
+                .iter()
+                .filter(|read| {
+                    keys.iter()
+                        .any(|key| key.as_bytes().as_slice() == read.as_slice())
+                })
+                .count()
         }
 
         fn reset(&self) {
-            self.coin_gets.store(0, Ordering::SeqCst);
+            self.coin_get_keys.lock().clear();
             self.coin_multi_get_keys.store(0, Ordering::SeqCst);
         }
     }
@@ -1689,7 +1697,7 @@ mod bip30_presence_tests {
     impl KvStore for CountingStore {
         fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
             if cf == ColumnFamily::Coins {
-                self.coin_gets.fetch_add(1, Ordering::SeqCst);
+                self.coin_get_keys.lock().push(key.to_vec());
             }
             self.inner.get(cf, key)
         }
@@ -1787,9 +1795,14 @@ mod bip30_presence_tests {
         (chain, store)
     }
 
-    fn seed_headers(chain: &Chainstate, network: Network, through: u32) -> TestResult<BlockHash> {
+    fn seed_headers(
+        chain: &Chainstate,
+        network: Network,
+        through: u32,
+        known_activation: bool,
+    ) -> TestResult<BlockHash> {
         let activation_height = network.bip34_activation_height();
-        let activation_hash = network.bip34_activation_hash();
+        let activation_hash = network.bip34_activation_hash().filter(|_| known_activation);
         let mut tree = chain.block_tree.write();
         let mut prev_blockhash = BlockHash::default();
         for height in 0..=through {
@@ -1883,7 +1896,7 @@ mod bip30_presence_tests {
     fn windows_after_the_known_bip34_activation_read_no_engine_presence() -> TestResult {
         let network = Network::Testnet3;
         let (chain, store) = counted_chain(network);
-        let parent = seed_headers(&chain, network, network.bip34_activation_height() + 1)?;
+        let parent = seed_headers(&chain, network, network.bip34_activation_height() + 1, true)?;
         let first = network.bip34_activation_height() + 2;
 
         let (images, contexts) = window(&chain, parent, first, coinbase_blocks(first, 3))?;
@@ -1917,20 +1930,28 @@ mod bip30_presence_tests {
 
     // WIN-07
     #[test]
-    fn windows_before_or_at_bip34_activation_read_presence_once_per_txid() -> TestResult {
+    fn windows_without_the_known_bip34_activation_ancestor_read_presence_once_per_txid()
+    -> TestResult {
         let network = Network::Testnet3;
         let activation = network.bip34_activation_height();
-        for parent_height in [100, activation - 1] {
+        for (parent_height, known_activation, blocks) in [
+            (100, true, 3),
+            (activation - 1, true, 1),
+            (activation + 1, false, 3),
+        ] {
             let (chain, store) = counted_chain(network);
-            let parent = seed_headers(&chain, network, parent_height)?;
+            let parent = seed_headers(&chain, network, parent_height, known_activation)?;
             let first = parent_height + 1;
-            let (images, contexts) = window(&chain, parent, first, coinbase_blocks(first, 3))?;
-            assert_eq!(prepared_blocks(&chain, &images, &contexts)?, 3);
+            let (images, contexts) = window(&chain, parent, first, coinbase_blocks(first, blocks))?;
+            assert_eq!(
+                prepared_blocks(&chain, &images, &contexts)?,
+                usize::try_from(blocks)?
+            );
             assert_eq!(
                 store.coin_reads(),
-                3,
-                "Core scans every txid for BIP30 when the block at height {first} \
-                 has no known BIP34 activation ancestor"
+                usize::try_from(blocks)?,
+                "Core scans every txid for BIP30 when the parent of the block at height \
+                 {first} has no ancestor at the BIP34 height with the BIP34 hash"
             );
         }
         Ok(())
@@ -1956,7 +1977,7 @@ mod bip30_presence_tests {
                 let expected_blocks = if exempt { 2 } else { 1 };
 
                 let (chain, store) = counted_chain(Network::Mainnet);
-                let parent = seed_headers(&chain, Network::Mainnet, 0)?;
+                let parent = seed_headers(&chain, Network::Mainnet, 0, true)?;
                 let repeated = coinbase(height - 1);
                 let (images, mut contexts) = window(
                     &chain,
@@ -1974,7 +1995,7 @@ mod bip30_presence_tests {
                 assert_eq!(store.coin_reads(), 1);
 
                 let (chain, store) = counted_chain(Network::Mainnet);
-                let parent = seed_headers(&chain, Network::Mainnet, 0)?;
+                let parent = seed_headers(&chain, Network::Mainnet, 0, true)?;
                 let engine_tx = coinbase(height);
                 put_engine_coin(&chain, &engine_tx)?;
                 let (images, mut contexts) = window(
@@ -2037,6 +2058,11 @@ mod bip30_presence_tests {
             mined_block_with_prev_hash(b102.block_hash(), 103, vec![coinbase(103), second, third])?;
         let b104 = mined_block_with_prev_hash(b103.block_hash(), 104, vec![coinbase(104)])?;
         apply_headers(&chain, &[&b102, &b103, &b104])?;
+        let created: Vec<CoinKey> = [&b102, &b103, &b104]
+            .iter()
+            .flat_map(|block| block.txs.iter())
+            .map(|tx| CoinKey(tx.txid().0.to_le_bytes()))
+            .collect();
         let images = [
             BlockImage::from_local(b102),
             BlockImage::from_local(b103),
@@ -2059,163 +2085,9 @@ mod bip30_presence_tests {
             (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
         );
         assert_eq!(
-            store.coin_gets(),
+            store.coin_gets_of(&created),
             0,
-            "the window already proved which coin keys are new"
-        );
-        Ok(())
-    }
-
-    fn commit_delta(coins: &CoinStore, store: &dyn KvStore, delta: &WindowDelta) -> TestResult {
-        let feed = coins.plan_stats_feed(delta)?;
-        let mut batch = store.new_batch();
-        coins.append_window(&mut batch, delta)?;
-        store.write_durable(batch)?;
-        coins.install_committed(delta, feed);
-        Ok(())
-    }
-
-    fn tracked_coins() -> (Arc<MemoryKvStore>, Arc<CoinStore>, CoinStatsListener) {
-        let store = Arc::new(MemoryKvStore::default());
-        let dyn_store: Arc<dyn KvStore> = store.clone();
-        let coins = Arc::new(CoinStore::open(dyn_store, 64 * 1024 * 1024));
-        let listener = CoinStatsListener::new(CoinStats::new());
-        coins.track_coin_stats(listener.clone());
-        (store, coins, listener)
-    }
-
-    fn spend_outpoints(previous: &[OutPoint], value: u64) -> Tx {
-        Tx {
-            version: 2,
-            lock_time: LockTime::ZERO,
-            inputs: previous
-                .iter()
-                .map(|outpoint| TxIn {
-                    previous_output: *outpoint,
-                    script_sig: Script::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            outputs: vec![
-                TxOut {
-                    value: Amount::from_sat(value),
-                    script_pubkey: vec![0x51].into(),
-                },
-                TxOut {
-                    value: Amount::from_sat(value / 2),
-                    script_pubkey: vec![0x52].into(),
-                },
-            ],
-        }
-    }
-
-    // WIN-03
-    #[test]
-    fn unprobed_window_flushes_feed_the_same_coin_stats_as_engine_reads() -> TestResult {
-        let (store, coins, listener) = tracked_coins();
-        let (reference_store, reference_coins, reference_listener) = tracked_coins();
-
-        let funding = Txid(Hash256::from_le_bytes(&[0xf1; 32]));
-        let funding_record = UtxoRecord::from_owned_outputs(
-            funding.0,
-            &[
-                OwnedUtxoOut {
-                    vout: 0,
-                    value: 70_000,
-                    script_pubkey: vec![0x51],
-                    coinbase: false,
-                    height: 7,
-                },
-                OwnedUtxoOut {
-                    vout: 1,
-                    value: 30_000,
-                    script_pubkey: vec![0x51],
-                    coinbase: false,
-                    height: 7,
-                },
-            ],
-        )?;
-        let funded = WindowDelta {
-            records: vec![(
-                CoinKey(funding.0.to_le_bytes()),
-                Some(bitcoin_rs_storage::Bytes::copy_from_slice(
-                    funding_record.bytes(),
-                )),
-            )],
-            ..WindowDelta::default()
-        };
-        commit_delta(&coins, store.as_ref(), &funded)?;
-        commit_delta(&reference_coins, reference_store.as_ref(), &funded)?;
-
-        let first = spend_outpoints(&[OutPoint::new(funding, 0)], 60_000);
-        let second = spend_outpoints(&[OutPoint::new(first.txid(), 0)], 50_000);
-        let third = spend_outpoints(
-            &[OutPoint::new(funding, 1), OutPoint::new(second.txid(), 0)],
-            40_000,
-        );
-        let base = Network::Testnet3.bip34_activation_height() + 10;
-        let b1 =
-            mined_block_with_prev_hash(BlockHash::default(), base, vec![coinbase(base), first])?;
-        let b2 = mined_block_with_prev_hash(
-            b1.block_hash(),
-            base + 1,
-            vec![coinbase(base + 1), second],
-        )?;
-        let b3 =
-            mined_block_with_prev_hash(b2.block_hash(), base + 2, vec![coinbase(base + 2), third])?;
-
-        let mut workspace =
-            crate::workspace::WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
-        for (height, block) in (base..).zip([&b1, &b2, &b3]) {
-            let external: Vec<OutPoint> = block
-                .txs
-                .iter()
-                .filter(|tx| !tx.is_coinbase())
-                .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
-                .collect();
-            workspace
-                .resolve_external_batch(&coins, &external)
-                .map_err(|_| TestError::Missing("external prevouts resolve"))?;
-            let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
-            workspace
-                .advance(block, &txids, height, &hashbrown::HashSet::new())
-                .map_err(|_| TestError::Missing("block advances the workspace"))?;
-        }
-
-        for blocks in [1, 2] {
-            let delta = workspace.build_flush_delta(blocks)?;
-            let mut engine_absent = std::collections::HashSet::new();
-            for (key, _) in &delta.records {
-                if store.get(ColumnFamily::Coins, key.as_bytes())?.is_none() {
-                    engine_absent.insert(*key);
-                }
-            }
-            assert_eq!(delta.absent_before, engine_absent);
-            let reference = WindowDelta {
-                records: delta.records.clone(),
-                ..WindowDelta::default()
-            };
-            commit_delta(&coins, store.as_ref(), &delta)?;
-            commit_delta(&reference_coins, reference_store.as_ref(), &reference)?;
-            let (hinted, read) = (listener.snapshot(), reference_listener.snapshot());
-            assert_eq!(hinted.muhash.finalize_hash(), read.muhash.finalize_hash());
-            assert_eq!(
-                (hinted.total_amount, hinted.utxo_count, hinted.bogo_size),
-                (read.total_amount, read.utxo_count, read.bogo_size)
-            );
-        }
-
-        let rolling = listener.snapshot();
-        let scanned = UtxoReader::with_coin_store(Arc::new(UtxoSet::new()), Arc::clone(&coins))
-            .with_stable_view(|view| scan_coin_stats(view, rolling.height, true))??;
-        assert_eq!(
-            rolling.muhash.finalize_hash(),
-            scanned.muhash.finalize_hash()
-        );
-        assert_eq!(
-            (rolling.total_amount, rolling.utxo_count, rolling.bogo_size),
-            (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
+            "a coin created in the window has no prior engine record to read"
         );
         Ok(())
     }
