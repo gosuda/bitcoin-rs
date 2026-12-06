@@ -684,9 +684,10 @@ and signing in external processes.
    SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1
    accepts each block that the profile accepts. One of these blocks is built
    from a bitcoin-rs block template. Core connects a block with a forged
-   ML-DSA-44 signature. Core also accepts block proposals with a forged
-   ML-DSA-44 signature and with a forged SLH-DSA-SHA2-128s signature. The
-   profile refuses these blocks. No block in the file has a Falcon-512 spend.
+   ML-DSA-44 signature. Core and the default profile also accept block
+   proposals with a forged ML-DSA-44 signature and with a forged
+   SLH-DSA-SHA2-128s signature. The profile refuses these blocks. No block in
+   the file has a Falcon-512 spend.
    Core does not know witness version 2, so this result does not check the
    post-quantum rules (see item 1).
 3. There is no activation boundary to test. Regtest node tests cover

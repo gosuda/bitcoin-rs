@@ -361,12 +361,15 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     let (_, reforged_hex) = forged_block(&mut core, &ml_dsa_signed, 2_000)?;
     let slh_dsa_signed = chain.slh_dsa_spend(slh_dsa.0, &op_true())?;
     let (_, slh_dsa_forged_hex) = forged_block(&mut core, &slh_dsa_signed, 1_000)?;
-    for hex in [&reforged_hex, &slh_dsa_forged_hex] {
-        let proposal = core.rpc(
-            "getblocktemplate",
-            &json!([{"mode": "proposal", "data": hex}]),
-        )?;
-        assert!(proposal.is_null(), "Core block proposal: {proposal}");
+    let (_, slh_dsa_reforged_hex) = forged_block(&mut core, &slh_dsa_signed, 2_000)?;
+    for (name, process) in [("Core", &mut core), ("default", &mut default)] {
+        for hex in [&reforged_hex, &slh_dsa_forged_hex, &slh_dsa_reforged_hex] {
+            let proposal = process.rpc(
+                "getblocktemplate",
+                &json!([{"mode": "proposal", "data": hex}]),
+            )?;
+            assert!(proposal.is_null(), "{name} block proposal: {proposal}");
+        }
     }
     submit_everywhere(&mut [&mut core, &mut default], &forged_hash, &forged_hex)?;
     assert!(default.rpc("gettxout", &coin(&chain, ml_dsa.0))?.is_null());
@@ -378,6 +381,7 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
         ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &node_options(true), datadir)?;
     assert_eq!(best_hash(&mut enforcing)?, valid_hash);
     refuse(&mut enforcing, &reforged_hex, ml_dsa)?;
+    refuse(&mut enforcing, &slh_dsa_reforged_hex, slh_dsa)?;
 
     let mut datadir = enforcing.stop_keep_datadir()?;
     datadir.disable_cleanup(true);
