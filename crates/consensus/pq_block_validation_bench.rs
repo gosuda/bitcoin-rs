@@ -448,20 +448,6 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     Ok(())
 }
 
-struct TempFiles([PathBuf; 2]);
-
-impl Drop for TempFiles {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            if let Err(error) = std::fs::remove_file(path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("cannot remove {}: {error}", path.display());
-            }
-        }
-    }
-}
-
 fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result<(), BenchError> {
     let mut signer = Signer::new(scheme)?;
     let layout = packed_layout(&mut signer, max_inputs.get())?;
@@ -509,15 +495,12 @@ fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result
         }
     }
 
-    let dir = std::env::temp_dir();
-    let files = TempFiles([
-        dir.join(format!("pq-block-{}-{scheme:?}.block", std::process::id())),
-        dir.join(format!(
-            "pq-block-{}-{scheme:?}.prevouts",
-            std::process::id()
-        )),
-    ]);
-    let [block_path, prevouts_path] = &files.0;
+    let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+        path: std::env::temp_dir(),
+        source,
+    })?;
+    let block_path = dir.path().join("block");
+    let prevouts_path = dir.path().join("prevouts");
     let holder = Tx {
         version: 2,
         inputs: vec![TxIn {
@@ -530,8 +513,8 @@ fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result
         lock_time: LockTime::ZERO,
     };
     for (path, bytes) in [
-        (block_path, consensus_bytes(&block)),
-        (prevouts_path, consensus_bytes(&holder)),
+        (&block_path, consensus_bytes(&block)),
+        (&prevouts_path, consensus_bytes(&holder)),
     ] {
         std::fs::write(path, bytes).map_err(|source| BenchError::Io {
             path: path.clone(),
@@ -545,13 +528,13 @@ fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result
     })?;
     let status = Command::new(&exe)
         .arg("measure")
-        .arg(block_path)
-        .arg(prevouts_path)
+        .arg(&block_path)
+        .arg(&prevouts_path)
         .arg(rounds.to_string())
         .arg(checks.to_string())
         .status()
         .map_err(|source| BenchError::Io { path: exe, source })?;
-    drop(files);
+    drop(dir);
     if !status.success() {
         return Err(BenchError::Child(status));
     }

@@ -353,6 +353,7 @@ of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
 validation had a peak of 12.0 MiB. The table gives the peak over seven
 validations.
 
+Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
 The Falcon-512 signatures come from `fn-dsa-sign` 0.3.0, a dev dependency.
 The measured path uses only the verifier. Before it measures a block, the
 harness changes one bit of the signature of the last input. It makes sure that
