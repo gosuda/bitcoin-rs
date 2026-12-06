@@ -5,18 +5,18 @@ Normative requirements live in [`../contracts/ibd-performance.md`](../contracts/
 
 ## 1. In-process Rust harness (`crates/node/benches/sync_pipeline.rs`)
 
-Runs the local replay variants (`local-no-index`, `local-indexed`), a `scheduler-replay` arm, and `--window-attribution` using production `NodeState`, `BlockSync`, `apply_window`, `NodeBudget`, and `DerivedIndexWorker` without adding production runtime dependencies.
+Runs matched in-process replay workload variants (`local-no-index`, `local-indexed`, `scheduler-replay`) plus `--window-attribution` using production `NodeState`, `BlockSync`, `apply_window`, `NodeBudget`, and `DerivedIndexWorker` without adding production runtime dependencies.
 
-`scheduler-replay` injects decoded local blocks through the inbound block channel. It measures `BlockSync` scheduling and window application, not wire receive, decode, or request-driven delivery, so it is not P2P IBD evidence. Use `ibd_bench.py run-binary` (section 2) for the controlled P2P IBD arm.
+> Note: `scheduler-replay` injects decoded `InboundBlock` messages into `BlockSync` channels to exercise scheduler/stager/apply behavior. For full wire P2P loopback against `bitcoin-rs`, use `ibd_bench.py run-binary`.
 
 ### Fast deterministic smoke check (CI)
 
 ```bash
 cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence
-cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline
+cargo bench --locked -p bitcoin-rs-node --no-default-features --features test-seam,zmq --bench sync_pipeline -- --smoke --allow-volatile-tmp
 ```
 
-### Release measurement across the in-process variants (spend-heavy corpus)
+### Release measurement across all three IBD variants (spend-heavy corpus)
 
 Set `TMPDIR` to a disk-backed filesystem (the harness refuses `tmpfs`/`ramfs` on measured runs):
 
@@ -35,7 +35,7 @@ TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --
 
 ### Pinned Core-framed archive + prepared starting state
 
-To measure a modern mainnet interval or Core-framed corpus (`C150`, `Cmodern`, or a sliced interval), convert or verify the archive with `tools/campaign-corpus/corpus.py` and pass `--archive`, `--manifest`, and `--seed-blocks` (the prefix applied outside the timed interval to populate UTXO/chainstate):
+To measure a modern mainnet interval or Core-framed corpus (`C150`, `Cmodern`, or a sliced interval), prepare or verify the Core-framed archive with `tools/benchmark-campaign/ibd_bench.py prepare-corpus` / `verify-corpus` and pass `--archive`, `--manifest`, and `--seed-blocks` (the prefix applied from genesis outside the timed interval to populate UTXO/chainstate):
 
 ```bash
 TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline -- \
@@ -96,6 +96,16 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-## 3. Corpus tooling
+### Prepare and verify Core-framed corpora
 
-- Corpus index parity and conversion (`convert`, `build-index`, `verify`): `tools/campaign-corpus/corpus.py`
+```bash
+python3 tools/benchmark-campaign/ibd_bench.py prepare-corpus \
+  --network regtest \
+  --input /path/to/raw-blocks.dat \
+  --archive-out /path/to/corpus.dat \
+  --manifest-out /path/to/corpus.manifest.json
+
+python3 tools/benchmark-campaign/ibd_bench.py verify-corpus \
+  --archive /path/to/corpus.dat \
+  --manifest /path/to/corpus.manifest.json
+```

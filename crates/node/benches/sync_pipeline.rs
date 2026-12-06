@@ -22,7 +22,6 @@
 )]
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -49,7 +48,7 @@ use bitcoin_rs_consensus::primitives::{
 };
 use bitcoin_rs_consensus::script::push_int;
 use bitcoin_rs_consensus::verify_block::compute_merkle_root;
-use bitcoin_rs_index::{CapabilityState, IndexCapabilities, IndexCapability};
+use bitcoin_rs_index::CapabilityState;
 use bitcoin_rs_node::metrics::{CorpusIdentity, EvidenceIdentity, Sha256Hex};
 use bitcoin_rs_node::state::NodeState;
 use bitcoin_rs_node::{NodeConfig, ScriptIndexMode};
@@ -64,9 +63,7 @@ use tempfile::TempDir;
 
 pub mod evidence;
 
-#[path = "../../../tools/benchmark-support/disk_backed_tmpdir.rs"]
-mod disk_backed_tmpdir;
-
+use evidence::disk_backed_tmpdir;
 use evidence::{Cell, Interval, IntervalKind, LEDGER_SCHEMA, Ledger, Quantiles, Sample};
 
 const WITNESS_COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
@@ -76,9 +73,7 @@ const SPEND_PROXY_COINBASE_MATURITY: u32 = 100;
 const SPEND_PROXY_FANOUT: u32 = 64;
 
 const SYNC_PROXY_HEADER_EXTRA: u32 = 16;
-const SCHEDULER_REPLAY_TIMEOUT: Duration = Duration::from_secs(300);
 const WINDOW_GROUP_BLOCKS: usize = 64;
-const WINDOW_CPU_TICK_NS: u64 = 10_000_000;
 
 const HARNESS_SCHEMA: &str = "ibd-harness-result-v1";
 const WINDOW_ATTRIBUTION_SCHEMA: &str = "bitcoin-rs-window-attribution-v1";
@@ -302,14 +297,17 @@ fn print_usage_and_exit(code: i32) -> ! {
          \tsync_pipeline [--smoke]\n\
          \tsync_pipeline --mode <local-no-index|local-indexed|scheduler-replay|window-attribution|all> [options]\n\
          \tsync_pipeline --window-attribution <control|candidate> <single_group|multi_group|spend_heavy>\n\n\
+         note:\n\
+         \tscheduler-replay injects decoded InboundBlocks into BlockSync channels\n\
+         \t(scheduler/stager/apply replay; use ibd_bench.py p2p-loopback for wire P2P).\n\n\
          options:\n\
          \t--corpus-profile <coinbase|spend-heavy>   Synthetic corpus shape (default: spend-heavy)\n\
          \t--blocks <N>                              Measured blocks after seed (default: 64)\n\
          \t--seed-blocks <N>                         Starting-state blocks before timer (default: 100 for spend-heavy, 0 for coinbase)\n\
          \t--warmup <N>                              Warmup units excluded from stats (default: 1)\n\
          \t--runs <N>                                Measured units (default: 3)\n\
-         \t--peers <N>                               Synthetic peers for scheduler-replay (default: 4)\n\
-         \t--delivery <in-order|reverse>             Scheduler-replay delivery order (default: in-order)\n\
+         \t--peers <N>                               Synthetic peer count for scheduler-replay (default: 4)\n\
+         \t--delivery <in-order|reverse>             InboundBlock delivery order (default: in-order)\n\
          \t--backend <rocksdb|surrealkv|mdbx>        Storage backend (default: rocksdb)\n\
          \t--dbcache <MiB>                           Cache budget in MiB (default: 256)\n\
          \t--txindex <true|false>                    Override txindex\n\
@@ -873,6 +871,121 @@ fn proc_kib(path: &str, field: &str) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
+fn host_clk_tck_hz() -> u64 {
+    if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
+        const WORD: usize = std::mem::size_of::<usize>();
+        for pair in bytes.as_chunks::<{ WORD * 2 }>().0 {
+            let (k_slice, v_slice) = pair.split_at(WORD);
+            if let (Ok(k), Ok(v)) = (
+                <[u8; WORD]>::try_from(k_slice),
+                <[u8; WORD]>::try_from(v_slice),
+            ) {
+                let key = usize::from_ne_bytes(k);
+                let val = usize::from_ne_bytes(v);
+                if key == 0 {
+                    break;
+                }
+                if key == 17 && val > 0 {
+                    return u64::try_from(val).unwrap_or(100);
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        && out.status.success()
+        && let Ok(hz) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        && hz > 0
+    {
+        return hz;
+    }
+    100
+}
+
+fn ticks_to_ns(delta_ticks: u64) -> u64 {
+    let hz = host_clk_tck_hz().max(1);
+    u64::try_from((u128::from(delta_ticks) * 1_000_000_000) / u128::from(hz)).unwrap_or(u64::MAX)
+}
+
+fn mount_fstype_for_tempdir() -> String {
+    match disk_backed_tmpdir::require_disk_backed_temp_dir() {
+        Ok(mount) => mount.fstype,
+        Err(disk_backed_tmpdir::TempDirMountError::Volatile { fstype, .. }) => fstype,
+        Err(_) => "unknown".into(),
+    }
+}
+
+fn source_commit() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn rustc_version() -> String {
+    std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn compiled_features() -> String {
+    let mut feats = Vec::new();
+    if cfg!(feature = "test-seam") {
+        feats.push("test-seam");
+    }
+    if cfg!(feature = "kernel") {
+        feats.push("kernel");
+    }
+    if cfg!(feature = "zmq") {
+        feats.push("zmq");
+    }
+    if cfg!(feature = "silent-payments") {
+        feats.push("silent-payments");
+    }
+    if cfg!(feature = "pool") {
+        feats.push("pool");
+    }
+    if cfg!(feature = "pool-sv2") {
+        feats.push("pool-sv2");
+    }
+    if cfg!(feature = "surrealkv") {
+        feats.push("surrealkv");
+    }
+    if cfg!(feature = "mdbx") {
+        feats.push("mdbx");
+    }
+    if feats.is_empty() {
+        "none".into()
+    } else {
+        feats.join(",")
+    }
+}
+
+const fn validation_mode_label(mode: bitcoin_rs_chain::ValidationMode) -> &'static str {
+    match mode {
+        bitcoin_rs_chain::ValidationMode::Full => "full",
+        bitcoin_rs_chain::ValidationMode::AssumeValid => "assume-valid",
+    }
+}
+
+const fn script_index_label(mode: ScriptIndexMode) -> &'static str {
+    match mode {
+        ScriptIndexMode::Disabled => "off",
+        ScriptIndexMode::Utxo => "utxo",
+        ScriptIndexMode::Full => "full",
+    }
+}
+
 fn process_cpu_ticks() -> u64 {
     let Some(stat) = read_proc_text("/proc/self/stat") else {
         return 0;
@@ -1357,6 +1470,10 @@ struct CorpusData {
     network: Network,
     id: String,
     manifest_sha256: Sha256Hex,
+    archive_sha256: Option<Sha256Hex>,
+    start_height: u32,
+    stop_height: u32,
+    stop_hash: String,
     genesis: Block,
     seed_blocks: Vec<Block>,
     measured_blocks: Vec<Block>,
@@ -1413,6 +1530,12 @@ fn build_synthetic_corpus(
         digest_input.extend_from_slice(block.block_hash().as_bytes());
     }
     let manifest_sha256 = Sha256Hex::digest(&digest_input);
+    let start_height = u32::try_from(split).unwrap();
+    let stop_height = u32::try_from(split.saturating_add(measured_blocks.len())).unwrap();
+    let stop_hash = measured_blocks.last().map_or_else(
+        || format!("{}", genesis.block_hash()),
+        |b| format!("{}", b.block_hash()),
+    );
     CorpusData {
         network: Network::Regtest,
         id: format!(
@@ -1422,6 +1545,10 @@ fn build_synthetic_corpus(
             measured_blocks.len()
         ),
         manifest_sha256,
+        archive_sha256: None,
+        start_height,
+        stop_height,
+        stop_hash,
         genesis,
         seed_blocks,
         measured_blocks,
@@ -1434,11 +1561,23 @@ enum RawCorpusManifest {
     Framed {
         network: String,
         network_magic: String,
+        #[serde(default)]
+        start_height: Option<u32>,
+        #[serde(default)]
+        stop_height: Option<u32>,
+        #[serde(default)]
+        archive_sha256: Option<String>,
         blocks: Vec<RawManifestEntry>,
     },
     Corpus {
         network: String,
         network_magic: String,
+        #[serde(default)]
+        start_height: Option<u32>,
+        #[serde(default)]
+        stop_height: Option<u32>,
+        #[serde(default)]
+        archive_sha256: Option<String>,
         entries: Vec<RawManifestEntry>,
     },
 }
@@ -1447,28 +1586,58 @@ enum RawCorpusManifest {
 struct RawManifestEntry {
     height: u32,
     payload_length: usize,
+    hash: String,
 }
 
 fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u32) -> CorpusData {
     let manifest_bytes = std::fs::read(manifest_path)
         .unwrap_or_else(|e| panic!("read manifest {}: {e}", manifest_path.display()));
     let manifest_sha256 = Sha256Hex::digest(&manifest_bytes);
+    let archive_bytes = std::fs::read(archive_path)
+        .unwrap_or_else(|e| panic!("read archive {}: {e}", archive_path.display()));
+    let archive_sha256 = Sha256Hex::digest(&archive_bytes);
     let parsed: RawCorpusManifest = sonic_rs::from_slice(&manifest_bytes)
         .unwrap_or_else(|e| panic!("parse manifest {}: {e}", manifest_path.display()));
-    let (network_name, magic_hex, entries) = match parsed {
-        RawCorpusManifest::Framed {
-            network,
-            network_magic,
-            blocks,
-            ..
-        } => (network, network_magic, blocks),
-        RawCorpusManifest::Corpus {
-            network,
-            network_magic,
-            entries,
-            ..
-        } => (network, network_magic, entries),
-    };
+    let (network_name, magic_hex, declared_start, declared_stop, declared_archive_sha, entries) =
+        match parsed {
+            RawCorpusManifest::Framed {
+                network,
+                network_magic,
+                start_height,
+                stop_height,
+                archive_sha256,
+                blocks,
+            } => (
+                network,
+                network_magic,
+                start_height,
+                stop_height,
+                archive_sha256,
+                blocks,
+            ),
+            RawCorpusManifest::Corpus {
+                network,
+                network_magic,
+                start_height,
+                stop_height,
+                archive_sha256,
+                entries,
+            } => (
+                network,
+                network_magic,
+                start_height,
+                stop_height,
+                archive_sha256,
+                entries,
+            ),
+        };
+    if let Some(expected_sha) = declared_archive_sha {
+        assert_eq!(
+            archive_sha256.to_string(),
+            expected_sha.to_ascii_lowercase(),
+            "archive sha256 mismatch against manifest"
+        );
+    }
     let network = match network_name.as_str() {
         "mainnet" => Network::Mainnet,
         "testnet" | "testnet3" => Network::Testnet3,
@@ -1482,18 +1651,41 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
         .unwrap_or_else(|_| panic!("invalid network_magic {magic_hex:?}"));
     assert_eq!(parsed_magic, expected_magic, "manifest magic mismatch");
 
-    let mut file = File::open(archive_path)
-        .unwrap_or_else(|e| panic!("open archive {}: {e}", archive_path.display()));
-    let mut blocks = Vec::with_capacity(entries.len());
-    for (position, entry) in entries.iter().enumerate() {
+    assert!(
+        !entries.is_empty(),
+        "archive manifest must contain at least genesis"
+    );
+    let first_height = entries[0].height;
+    if let Some(declared) = declared_start {
         assert_eq!(
-            usize::try_from(entry.height).ok(),
-            Some(position),
-            "manifest entry {position} has height {}; only contiguous genesis-rooted corpora are supported",
+            declared, first_height,
+            "manifest start_height ({declared}) mismatches first entry height ({first_height})"
+        );
+    }
+    assert_eq!(
+        first_height, 0,
+        "sync_pipeline archive replay starts from genesis height 0; got start_height={first_height}"
+    );
+    let last_height = entries.last().unwrap().height;
+    if let Some(declared) = declared_stop {
+        assert_eq!(
+            declared, last_height,
+            "manifest stop_height ({declared}) mismatches last entry height ({last_height})"
+        );
+    }
+
+    let mut cursor = std::io::Cursor::new(&archive_bytes);
+    let mut blocks = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected_height = u32::try_from(idx).unwrap();
+        assert_eq!(
+            entry.height, expected_height,
+            "manifest height gap or out-of-order entry at index {idx}: expected {expected_height}, got {}",
             entry.height
         );
         let mut hdr = [0u8; 8];
-        file.read_exact(&mut hdr)
+        cursor
+            .read_exact(&mut hdr)
             .unwrap_or_else(|e| panic!("read record header at height {}: {e}", entry.height));
         assert_eq!(
             hdr[..4],
@@ -1508,15 +1700,24 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
             entry.height
         );
         let mut payload = vec![0u8; len];
-        file.read_exact(&mut payload)
+        cursor
+            .read_exact(&mut payload)
             .unwrap_or_else(|e| panic!("read payload at height {}: {e}", entry.height));
         let block: Block = deserialize(&payload)
             .unwrap_or_else(|e| panic!("decode block at height {}: {e}", entry.height));
+        let actual_hash = format!("{}", block.block_hash());
+        assert_eq!(
+            actual_hash,
+            entry.hash.to_ascii_lowercase(),
+            "archive block hash mismatch at height {}",
+            entry.height
+        );
         blocks.push(block);
     }
-    assert!(
-        !blocks.is_empty(),
-        "archive manifest must contain at least genesis"
+    assert_eq!(
+        usize::try_from(cursor.position()).unwrap(),
+        archive_bytes.len(),
+        "archive has trailing bytes beyond manifest entries"
     );
     let genesis = blocks.remove(0);
     let split = usize::try_from(seed_count).unwrap().min(blocks.len());
@@ -1526,6 +1727,10 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
         !measured_blocks.is_empty(),
         "archive must have at least one measured block after --seed-blocks {seed_count}"
     );
+    let start_height = u32::try_from(seed_blocks.len()).unwrap();
+    let stop_height =
+        u32::try_from(seed_blocks.len().saturating_add(measured_blocks.len())).unwrap();
+    let stop_hash = format!("{}", measured_blocks.last().unwrap().block_hash());
     CorpusData {
         network,
         id: format!(
@@ -1535,6 +1740,10 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
             measured_blocks.len()
         ),
         manifest_sha256,
+        archive_sha256: Some(archive_sha256),
+        start_height,
+        stop_height,
+        stop_hash,
         genesis,
         seed_blocks,
         measured_blocks,
@@ -1575,16 +1784,9 @@ fn node_config_for(
     config.indexes.script_index = script_index;
     config.indexes.blockfilterindex = blockfilterindex;
     config.validation.assume_valid_height = 0;
+    config.validation.mode = bitcoin_rs_chain::ValidationMode::Full;
     config.validation.engine = bench_engine();
     config
-}
-
-/// The config with its per-run random data directory replaced by a fixed
-/// placeholder, so identical runs share one `config_sha256`.
-fn semantic_config(config: &NodeConfig) -> NodeConfig {
-    let mut semantic = config.clone();
-    semantic.data_dir = PathBuf::from("<bench-data-dir>");
-    semantic
 }
 
 fn install_synthetic_peers(
@@ -1666,34 +1868,40 @@ fn apply_images_in_windows(state: &NodeState, images: &[BlockImage]) {
     }
 }
 
-fn enabled_index_capabilities(config: &NodeConfig) -> IndexCapabilities {
-    config
-        .indexes
-        .script_index
-        .enabled_capabilities(config.indexes.txindex)
-        .with_compact_filters(config.indexes.blockfilterindex)
-}
-
-fn wait_for_indexes_ready(state: &NodeState, enabled: IndexCapabilities, target_height: u32) {
+fn wait_for_indexes_ready(
+    state: &NodeState,
+    target_height: u32,
+    txindex: bool,
+    script_index: ScriptIndexMode,
+    blockfilterindex: bool,
+) {
     let status = state.derived_index_status();
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // Coverage order matches `IndexCapability::ALL`:
+    // [0] TxLookup, [1] ScriptHistory, [2] ScriptLive, [3] CompactFilters.
+    // Note: `ScriptIndexMode::Full` enables TxLookup, ScriptHistory, and ScriptLive.
+    let required = [
+        txindex || script_index == ScriptIndexMode::Full,
+        script_index == ScriptIndexMode::Full,
+        script_index.is_enabled(),
+        blockfilterindex,
+    ];
     loop {
         let cap = status.capability();
         if let CapabilityState::Failed { reason } = &cap.state {
             panic!("derived index worker failed: {reason}");
         }
         let coverages = status.capability_coverage();
-        let all_caught_up = IndexCapability::ALL
+        let all_caught_up = required
             .iter()
             .zip(coverages.iter())
-            .filter(|(capability, _)| enabled.contains(**capability))
-            .all(|(_, coverage)| coverage.is_some_and(|height| height >= target_height));
+            .all(|(&need, &cov)| !need || cov.is_some_and(|h| h >= target_height));
         if cap.state == CapabilityState::Ready && all_caught_up {
             return;
         }
         if std::time::Instant::now() >= deadline {
             panic!(
-                "timed out waiting for indexes at height {target_height}; state={:?}, coverage={coverages:?}",
+                "timed out waiting for indexes at height {target_height}; state={:?}, required={required:?}, coverage={coverages:?}",
                 cap.state
             );
         }
@@ -1741,6 +1949,16 @@ struct MeasuredUnit {
     committed_block_bytes: u64,
     requested_blocks: usize,
     final_height: u32,
+    txindex: bool,
+    script_index: ScriptIndexMode,
+    blockfilterindex: bool,
+    indexes_enabled: bool,
+    assume_valid_height: u32,
+    validation_mode: String,
+    validation_engine: String,
+    backend: String,
+    dbcache_mb: u64,
+    mount_fstype: String,
     metrics: MetricSnapshot,
 }
 
@@ -1766,8 +1984,16 @@ fn run_single_unit(
         script_index,
         blockfilterindex,
     );
-    let enabled_indexes = enabled_index_capabilities(&config);
-    let mut identity = EvidenceIdentity::of_process(&semantic_config(&config))
+    let assume_valid_height = config.validation.assume_valid_height;
+    let validation_mode = validation_mode_label(config.validation.mode).to_owned();
+    let validation_engine = config.validation.engine.to_string();
+    let backend = config.storage.backend.as_str().to_owned();
+    let dbcache_mb = config.storage.dbcache_mb;
+    let mount_fstype = mount_fstype_for_tempdir();
+
+    let mut normalized_config = config.clone();
+    normalized_config.data_dir = PathBuf::from("<data-dir>");
+    let mut identity = EvidenceIdentity::of_process(&normalized_config)
         .unwrap_or_else(|e| panic!("identity capture failed: {e}"));
     identity.corpus = Some(CorpusIdentity {
         id: corpus.id.clone(),
@@ -1783,7 +2009,7 @@ fn run_single_unit(
             .start_index_workers()
             .unwrap_or_else(|e| panic!("start_index_workers failed: {e}"));
         let seed_height = u32::try_from(corpus.seed_blocks.len()).unwrap();
-        wait_for_indexes_ready(&state, enabled_indexes, seed_height);
+        wait_for_indexes_ready(&state, seed_height, txindex, script_index, blockfilterindex);
     }
 
     let measured_headers: Vec<Header> = corpus.measured_blocks.iter().map(|b| b.header).collect();
@@ -1883,20 +2109,25 @@ fn run_single_unit(
                 sync.tick();
                 requested_blocks += drain_getdata_requests(&peer_rxs);
             }
-            let deadline = std::time::Instant::now() + SCHEDULER_REPLAY_TIMEOUT;
-            while state
-                .chainstate()
-                .applied_tip_snapshot()
-                .is_none_or(|tip| tip.height < target_height)
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "scheduler-replay did not reach height {target_height} within {SCHEDULER_REPLAY_TIMEOUT:?}; applied tip {:?}",
-                    state
-                        .chainstate()
-                        .applied_tip_snapshot()
-                        .map(|tip| tip.height)
-                );
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                if let Some(tip) = state.chainstate().applied_tip_snapshot()
+                    && tip.height >= target_height
+                {
+                    break;
+                }
+                if sync.closed_for_recovery() || state.chainstate().is_closed_for_recovery() {
+                    let cur = state.chainstate().applied_tip_snapshot().map(|t| t.height);
+                    panic!(
+                        "scheduler-replay closed for recovery at applied_tip={cur:?} before target_height={target_height}"
+                    );
+                }
+                if std::time::Instant::now() >= deadline {
+                    let cur = state.chainstate().applied_tip_snapshot().map(|t| t.height);
+                    panic!(
+                        "scheduler-replay stalled after 120s at applied_tip={cur:?} (target_height={target_height})"
+                    );
+                }
                 sync.tick();
                 requested_blocks += drain_getdata_requests(&peer_rxs);
                 std::thread::yield_now();
@@ -1906,7 +2137,13 @@ fn run_single_unit(
 
     let tip_wall_ns = started.elapsed().as_nanos() as u64;
     if indexes_enabled {
-        wait_for_indexes_ready(&state, enabled_indexes, target_height);
+        wait_for_indexes_ready(
+            &state,
+            target_height,
+            txindex,
+            script_index,
+            blockfilterindex,
+        );
     }
     let index_ready_wall_ns = started.elapsed().as_nanos() as u64;
     let metrics = GLOBAL_METRICS.snapshot();
@@ -1944,9 +2181,7 @@ fn run_single_unit(
     let unit = MeasuredUnit {
         tip_wall_ns,
         index_ready_wall_ns,
-        cpu_ns: cpu_after
-            .saturating_sub(cpu_before)
-            .saturating_mul(WINDOW_CPU_TICK_NS),
+        cpu_ns: ticks_to_ns(cpu_after.saturating_sub(cpu_before)),
         rss_start_bytes,
         rss_peak_bytes,
         rss_reset,
@@ -1958,6 +2193,16 @@ fn run_single_unit(
         committed_block_bytes: total_block_bytes,
         requested_blocks,
         final_height: applied_tip.height,
+        txindex,
+        script_index,
+        blockfilterindex,
+        indexes_enabled,
+        assume_valid_height,
+        validation_mode,
+        validation_engine,
+        backend,
+        dbcache_mb,
+        mount_fstype,
         metrics,
     };
     (unit, identity)
@@ -2063,27 +2308,38 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
         last.storage_bytes / 1024,
     );
 
-    let (def_tx, def_script, def_filter) = kind.default_indexes();
-    let stop_hash = corpus
-        .measured_blocks
-        .last()
-        .map_or_else(|| corpus.genesis.block_hash(), Block::block_hash);
+    let first = units.first().unwrap();
     json!({
         "mode": kind.label(),
+        "path_kind": if matches!(kind, UnitKind::SchedulerReplay) {
+            "scheduler-stager-apply"
+        } else {
+            "local-window-apply"
+        },
         "identity": last_identity,
+        "config": {
+            "backend": first.backend,
+            "dbcache_mb": first.dbcache_mb,
+            "txindex": first.txindex,
+            "scriptindex": script_index_label(first.script_index),
+            "blockfilterindex": first.blockfilterindex,
+            "indexes_enabled": first.indexes_enabled,
+            "assume_valid_height": first.assume_valid_height,
+            "validation_mode": first.validation_mode,
+            "validation_engine": first.validation_engine,
+            "mount_fstype": first.mount_fstype,
+        },
         "corpus": {
             "id": corpus.id,
-            "manifest_sha256": corpus.manifest_sha256.to_string(),
-            "seed_height": corpus.seed_blocks.len(),
+            "manifest_sha256": corpus.manifest_sha256,
+            "archive_sha256": corpus.archive_sha256,
+            "start_height": corpus.start_height,
+            "stop_height": corpus.stop_height,
+            "stop_hash": corpus.stop_hash,
+            "seed_blocks": corpus.seed_blocks.len(),
             "measured_blocks": corpus.measured_blocks.len(),
-            "stop_hash": stop_hash.to_string(),
             "committed_txs": sample_txs,
             "committed_block_bytes": sample_bytes,
-        },
-        "indexes": {
-            "txindex": args.txindex.unwrap_or(def_tx),
-            "scriptindex": format!("{:?}", args.script_index.unwrap_or(def_script)),
-            "blockfilterindex": args.blockfilterindex.unwrap_or(def_filter),
         },
         "summary": {
             "tip_wall_ns": quantiles_json(&tip_walls),
@@ -2151,6 +2407,13 @@ fn run_window_attribution(
     }
 
     let identity = last_identity.unwrap();
+    let commit = source_commit();
+    let features = compiled_features();
+    let build_profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     let cell = format!("window_attribution.{}.{}", scenario.id, arm.label());
     let out_dir = args
         .output
@@ -2183,6 +2446,20 @@ fn run_window_attribution(
                 Sample {
                     path: "cell.wall".into(),
                     owner: "node".into(),
+                    source_commit: commit.clone(),
+                    features: features.clone(),
+                    allocator: "system".into(),
+                    validation_mode: u.validation_mode.clone(),
+                    validation_engine: u.validation_engine.clone(),
+                    assume_valid_height: u.assume_valid_height,
+                    start_height: corpus.start_height,
+                    stop_height: corpus.stop_height,
+                    seed_blocks: u32::try_from(corpus.seed_blocks.len()).unwrap(),
+                    dbcache_mb: u.dbcache_mb,
+                    profile: build_profile.into(),
+                    mount_fstype: u.mount_fstype.clone(),
+                    indexes_enabled: u.indexes_enabled,
+                    index_ready_elapsed_ns: u.indexes_enabled.then_some(u.index_ready_wall_ns),
                     identity: identity.clone(),
                     interval: Interval {
                         kind: IntervalKind::Inside,
@@ -2237,9 +2514,15 @@ fn run_window_attribution(
 
 fn toolchain_identity() -> sonic_rs::Value {
     json!({
+        "rustc_version": rustc_version(),
         "edition": "2024",
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "features": compiled_features(),
+        "allocator": "system",
         "engine": std::env::var("BITCOIN_RS_VALIDATION_ENGINE").unwrap_or_else(|_| "native".into()),
+        "source_commit": source_commit(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
     })
 }
 

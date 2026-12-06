@@ -16,19 +16,18 @@ pub struct Quantiles {
 }
 
 impl Quantiles {
+    /// Nearest-rank order-statistic quantiles matching `tools/benchmark-campaign/evidence.py::nearest_rank`.
     pub fn of(samples: &[u64]) -> Result<Self, PercentileError> {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();
+        let n = sorted.len();
         let max = sorted.last().copied().ok_or(PercentileError::Empty)?;
-        // Nearest rank, identical to `nearest_rank` in
-        // tools/benchmark-campaign/evidence.py: the value at rank
-        // ceil(percent * n / 100), so every quantile is an observed sample.
         let at = |percent: usize| -> u64 {
-            let rank = (percent * sorted.len()).div_ceil(100);
-            sorted[rank.saturating_sub(1)]
+            let rank = percent.saturating_mul(n).div_ceil(100).saturating_sub(1);
+            sorted[rank.min(n - 1)]
         };
         Ok(Self {
-            n: sorted.len(),
+            n,
             p50: at(50),
             p95: at(95),
             p99: at(99),
@@ -69,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn two_samples_report_observed_values_only() {
+    fn two_samples_select_nearest_observed_rank() {
         assert_eq!(
             quantiles(&[10, 20]),
             Quantiles {
@@ -80,6 +79,7 @@ mod tests {
                 max: 20,
             }
         );
+        assert_eq!(quantiles(&[10, 11]).p50, 10);
     }
 
     #[test]

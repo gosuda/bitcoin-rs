@@ -336,6 +336,7 @@ impl NodeState {
         payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
     ) -> core::result::Result<usize, Box<crate::p2p::sync::chain::WindowCommitError>> {
         crate::sync::commit_window_with(&self.chainstate, &self.followers, &self.budget, payloads)
+            .map_err(Box::new)
     }
 
     pub fn publish_checkpoint(

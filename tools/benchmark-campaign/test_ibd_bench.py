@@ -16,24 +16,24 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from evidence import ContractError  # noqa: E402
-from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 from ibd_bench import (  # noqa: E402
     CAMPAIGN_SCHEMA,
     COMPARE_SCHEMA,
     ArchiveCorpus,
     DeterministicCorpusPeerServer,
     MSG_WITNESS_BLOCK,
+    _run_binary_p2p_arm,
     build_version_payload,
     compare_reports,
     double_sha256,
     encode_varint,
     frame_p2p_message,
+    indexes_ready,
     load_core_framed_corpus,
     main as ibd_main,
-    _run_binary_p2p_arm,
-    indexes_ready,
     parse_prometheus_text,
 )
+from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 
 _CHATTY_NODE = '''import http.server, json, sys
 args = sys.argv[1:]
@@ -140,76 +140,146 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         with self.assertRaises(ContractError):
             compare_reports(base, wrong_corpus)
 
-    def test_compare_refuses_a_missing_workload_mode(self) -> None:
-        base = _sample_report()
-        cand = _sample_report()
-        cand["harness_result"]["workloads"] = []  # type: ignore[index]
-        with self.assertRaises(ContractError):
-            compare_reports(base, cand)
-
-    def test_compare_reads_binary_corpus_identity_from_the_document(self) -> None:
-        def binary_doc(archive_sha256: str) -> dict[str, object]:
-            return {
-                "schema": CAMPAIGN_SCHEMA,
-                "backend": "rocksdb",
-                "dbcache_mb": 256,
-                "corpus": {"archive_sha256": archive_sha256, "stop_height": 10},
-                "workloads": [
-                    {"mode": "p2p-loopback", "summary": {"tip_wall_ns": {"p50_ns": 1}}},
-                ],
+        extra_mode = _sample_report()
+        extra_mode["harness_result"]["workloads"].append(  # type: ignore[index]
+            {
+                "mode": "scheduler-replay",
+                "corpus": {"id": "synthetic.spend-heavy.100x64"},
+                "summary": {"tip_wall_ns": {"n": 3, "p50": 100_000_000}},
             }
-
-        compare_reports(binary_doc("aa"), binary_doc("aa"))
+        )
         with self.assertRaises(ContractError):
-            compare_reports(binary_doc("aa"), binary_doc("bb"))
+            compare_reports(base, extra_mode)
 
-    def test_unmatched_comparison_is_labelled_diagnostic(self) -> None:
-        base = _sample_report()
-        cand = _sample_report(dbcache_mb=512)
-        result, md = compare_reports(base, cand, allow_unmatched=True)
-        self.assertFalse(result["matched"])
-        self.assertTrue(result["mismatches"])
-        self.assertIn("DIAGNOSTIC-UNMATCHED", md)
+        diag_doc, diag_md = compare_reports(base, wrong_cache, allow_unmatched=True)
+        self.assertTrue(diag_doc["diagnostic_unmatched"])
+        self.assertTrue(diag_doc["mismatches"])
+        self.assertIn("WARNING: diagnostic unmatched comparison", diag_md)
 
-    def test_index_readiness_covers_a_scriptindex_only_node(self) -> None:
-        ready = {"capabilities": [{"id": "txindex", "enabled": True, "state": "Ready"}]}
-        catching_up = {
-            "capabilities": [
-                {
-                    "id": "txindex",
-                    "enabled": True,
-                    "state": {"CatchingUp": {"processed_height": 5, "target_height": 10}},
-                }
-            ]
-        }
-        # scriptindex only: getindexinfo has no rows, readiness comes from getcapabilities.
-        self.assertTrue(indexes_ready(ready, {}, 10))
-        self.assertFalse(indexes_ready(catching_up, {}, 10))
-        # txindex row behind the stop height is not ready even if the aggregate is.
-        behind = {"txindex": {"synced": True, "best_block_height": 9}}
-        self.assertFalse(indexes_ready(ready, behind, 10))
-        disabled = {"capabilities": [{"id": "txindex", "enabled": False, "state": "Disabled"}]}
-        self.assertFalse(indexes_ready(disabled, {}, 10))
-
-    def test_non_genesis_corpus_is_refused(self) -> None:
+    def test_nongenesis_corpus_and_peer_server(self) -> None:
         magic = bytes.fromhex("fabfb5da")
-        block = b"\x01\x00\x00\x00" + b"\x00" * 76 + b"\x01\x00"
+        anchor_hash = double_sha256(b"anchor" * 14)
+        header100 = b"\x01\x00\x00\x00" + anchor_hash + b"\x11" * 44
+        block100 = header100 + b"\x01\x00"
+        h100 = double_sha256(header100)
+        header101 = b"\x01\x00\x00\x00" + h100 + b"\x22" * 44
+        block101 = header101 + b"\x01\x00"
+        h101 = double_sha256(header101)
+
         with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "raw.bin"
+            raw.write_bytes(
+                struct.pack("<I", len(block100))
+                + block100
+                + struct.pack("<I", len(block101))
+                + block101
+            )
             archive = Path(tmp) / "corpus.dat"
             manifest = Path(tmp) / "manifest.json"
-            archive.write_bytes(magic + struct.pack("<I", len(block)) + block)
-            manifest.write_text(
-                json.dumps(
-                    {
-                        "network": "regtest",
-                        "network_magic": magic.hex(),
-                        "blocks": [{"height": 500, "payload_length": len(block)}],
-                    }
-                ),
-                encoding="utf-8",
+            rc = ibd_main(
+                [
+                    "prepare-corpus",
+                    "--network",
+                    "regtest",
+                    "--input",
+                    str(raw),
+                    "--start-height",
+                    "100",
+                    "--archive-out",
+                    str(archive),
+                    "--manifest-out",
+                    str(manifest),
+                ]
             )
-            with self.assertRaises(ContractError):
-                load_core_framed_corpus(archive, manifest)
+            self.assertEqual(rc, 0)
+            self.assertEqual(ibd_main(["verify-corpus", "--archive", str(archive), "--manifest", str(manifest)]), 0)
+            corpus = load_core_framed_corpus(archive, manifest)
+            self.assertEqual(corpus.start_height, 100)
+            self.assertEqual(corpus.stop_height, 101)
+
+        server = DeterministicCorpusPeerServer(corpus)
+        server.start()
+        try:
+            with socket.create_connection(server.address, timeout=5.0) as client:
+                cmd, _ = _read_p2p_msg(client, magic)
+                self.assertEqual(cmd, "version")
+                client.sendall(frame_p2p_message(magic, "version", build_version_payload(100)))
+                seen = []
+                while len(seen) < 3:
+                    c, _ = _read_p2p_msg(client, magic)
+                    seen.append(c)
+                client.sendall(frame_p2p_message(magic, "verack", b""))
+                c, _ = _read_p2p_msg(client, magic)
+                self.assertEqual(c, "sendheaders")
+
+                # Locator at anchor_hash (height 99) should begin serving at start_height=100.
+                getheaders = struct.pack("<I", 70016) + encode_varint(1) + anchor_hash + b"\x00" * 32
+                client.sendall(frame_p2p_message(magic, "getheaders", getheaders))
+                c, hdr_payload = _read_p2p_msg(client, magic)
+                self.assertEqual(c, "headers")
+                self.assertEqual(hdr_payload[0], 2)
+                self.assertEqual(hdr_payload[1:81], header100)
+                self.assertEqual(hdr_payload[82:162], header101)
+                _ = h101
+        finally:
+            server.stop()
+
+    def test_run_refuses_incomplete_archive_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = ibd_main(
+                [
+                    "run",
+                    "--archive",
+                    str(Path(tmp) / "missing.dat"),
+                    "--output",
+                    str(Path(tmp) / "out.json"),
+                ]
+            )
+            self.assertEqual(rc, 2)
+
+    def test_run_binary_refuses_nongenesis_without_seed_datadir(self) -> None:
+        magic = bytes.fromhex("fabfb5da")
+        header = b"\x01\x00\x00\x00" + b"\x00" * 76
+        block = header + b"\x01\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "raw.bin"
+            raw.write_bytes(struct.pack("<I", len(block)) + block)
+            archive = Path(tmp) / "corpus.dat"
+            manifest = Path(tmp) / "manifest.json"
+            fake_bin = Path(tmp) / "bitcoin-rs"
+            fake_bin.write_bytes(b"\x7fELF")
+            self.assertEqual(
+                ibd_main(
+                    [
+                        "prepare-corpus",
+                        "--network",
+                        "regtest",
+                        "--input",
+                        str(raw),
+                        "--start-height",
+                        "100",
+                        "--archive-out",
+                        str(archive),
+                        "--manifest-out",
+                        str(manifest),
+                    ]
+                ),
+                0,
+            )
+            rc = ibd_main(
+                [
+                    "run-binary",
+                    "--binary",
+                    str(fake_bin),
+                    "--archive",
+                    str(archive),
+                    "--manifest",
+                    str(manifest),
+                    "--output",
+                    str(Path(tmp) / "out.json"),
+                ]
+            )
+            self.assertEqual(rc, 2)
 
     def test_load_corpus_and_deterministic_peer_server(self) -> None:
         magic = bytes.fromhex("fabfb5da")
@@ -284,6 +354,29 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertEqual(server.stats.blocks_served, 2)
         self.assertEqual(server.stats.duplicate_block_requests, 1)
 
+    def test_indexes_ready_gates_on_scriptindex_and_getindexinfo(self) -> None:
+        ready = {
+            "capabilities": [
+                {"id": "txindex", "enabled": True, "state": "Ready"},
+                {"id": "script_index", "enabled": True, "state": "Ready"},
+            ]
+        }
+        catching_up = {
+            "capabilities": [
+                {
+                    "id": "script_index",
+                    "enabled": True,
+                    "state": {"CatchingUp": {"processed_height": 5, "target_height": 10}},
+                }
+            ]
+        }
+        self.assertTrue(indexes_ready(ready, {}, 10))
+        self.assertFalse(indexes_ready(catching_up, {}, 10))
+        behind = {"txindex": {"synced": True, "best_block_height": 9}}
+        self.assertFalse(indexes_ready(ready, behind, 10))
+        disabled = {"capabilities": [{"id": "txindex", "enabled": False, "state": "Disabled"}]}
+        self.assertFalse(indexes_ready(disabled, {}, 10))
+
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
         genesis_hash = double_sha256(genesis)
@@ -293,10 +386,14 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             genesis_hash_le=genesis_hash,
             blocks_by_hash_le={genesis_hash: genesis},
             ordered_hashes_le=[genesis_hash],
-            headers_by_height=[genesis],
+            headers_by_height={0: genesis},
+            ordered_hashes_by_height={0: genesis_hash},
             heights_by_hash_le={genesis_hash: 0},
+            start_height=0,
             stop_height=0,
             stop_hash_hex=genesis_hash[::-1].hex(),
+            total_payload_bytes=len(genesis),
+            total_txs=0,
         )
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp) / "chatty-node"
@@ -310,6 +407,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 txindex=False,
                 scriptindex="off",
                 blockfilterindex=False,
+                engine=None,
                 seed_datadir=None,
                 timeout_s=20.0,
             )

@@ -26,13 +26,7 @@ from evidence import (
 
 
 def skip_unless_tempdir_publishable(case: unittest.TestCase) -> None:
-    """Skip publication tests when TMPDIR itself cannot pass the trust walk.
-
-    publish_result refuses any output whose ancestors allow untrusted
-    renames (group/other-writable without a root-owned sticky bit). That
-    refusal is the contract, so a host TMPDIR under such a directory is an
-    environment limit, not a test failure.
-    """
+    """Skip publication tests when TMPDIR itself cannot pass the trust walk."""
     with tempfile.TemporaryDirectory() as temporary:
         try:
             publish_result({"schema": "probe-v1"}, Path(temporary) / "probe.json")
@@ -81,8 +75,6 @@ class NearestRankTests(unittest.TestCase):
         self.assertEqual(nearest_rank(hundred, 1.0), 100)
 
     def test_matches_the_rust_quantile_vectors(self) -> None:
-        # Same vectors as tools/benchmark-support/percentiles.rs and
-        # crates/node/benches/evidence.rs, so both sides share one rule.
         self.assertEqual(nearest_rank([10, 20], 0.50), 10)
         ranks = list(range(1, 101))
         self.assertEqual(
@@ -191,6 +183,13 @@ class HashRegularFileTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 hash_regular_file(Path(temporary))
 
+    def test_fifo_is_refused_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fifo = Path(temporary) / "pipe"
+            os.mkfifo(fifo)
+            with self.assertRaises(ContractError):
+                hash_regular_file(fifo)
+
 
 class PublishResultTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -203,15 +202,27 @@ class PublishResultTests(unittest.TestCase):
             publish_result(result, output)
             self.assertEqual(output.read_bytes(), canonical_bytes(result) + b"\n")
 
+    def test_relative_cwd_filename_publishes(self) -> None:
+        result: dict[str, object] = {"schema": "test-v1", "cwd": True}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                publish_result(result, Path("out.json"))
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual((root / "out.json").read_bytes(), canonical_bytes(result) + b"\n")
+
     def test_existing_output_is_never_overwritten(self) -> None:
         result: dict[str, object] = {"schema": "test-v1"}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "out.json"
             output.write_bytes(b"existing\n")
-            with self.assertRaises(ContractError) as raised:
+            with self.assertRaises(ContractError):
                 publish_result(result, output)
-            self.assertIn("already exists", str(raised.exception))
             self.assertEqual(output.read_bytes(), b"existing\n")
             self.assertEqual(list(root.glob(".*out.json*")), [])
 

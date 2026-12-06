@@ -119,7 +119,6 @@ jobs:
             --warmup 1 \
             --runs 5 \
             --dbcache 256 \
-            --allow-volatile-tmp \
             --output target/benchmarks/ibd-scheduled.json
       - uses: actions/upload-artifact@b7c566a772e6b6a921dcdc71f063e3fd84f22e52 # v7.0.0
         with:

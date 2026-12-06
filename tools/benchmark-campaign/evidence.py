@@ -14,13 +14,15 @@ import sys
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import Protocol, TypedDict, TypeGuard
 
-if TYPE_CHECKING:  # TypeIs is Python 3.13+; CI runs Python 3.12.
-    from typing import TypeIs
-
-type JsonObject = dict[str, object]
+JsonObject = dict[str, object]
 MAX_JSON_DEPTH = 32
+
+
+class _HashDigest(Protocol):
+    def update(self, data: bytes, /) -> None: ...
+    def hexdigest(self) -> str: ...
 
 
 class ContractError(ValueError):
@@ -35,11 +37,11 @@ class Summary(TypedDict):
     max_ns: int
 
 
-def _is_array(value: object) -> TypeIs[list[object]]:
+def _is_array(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
-def _is_object(value: object) -> TypeIs[JsonObject]:
+def _is_object(value: object) -> TypeGuard[JsonObject]:
     return isinstance(value, dict) and all(isinstance(key, str) for key in value)
 
 
@@ -237,7 +239,7 @@ def _write_all(target: int, chunk: bytes) -> None:
         written += count
 
 
-def _copy_pinned_data(descriptor: int, target: int, digest: hashlib._Hash) -> None:
+def _copy_pinned_data(descriptor: int, target: int, digest: _HashDigest) -> None:
     while True:
         chunk = os.read(descriptor, 1024 * 1024)
         if not chunk:
@@ -255,7 +257,10 @@ def hash_regular_file(path: Path) -> str:
     try:
         descriptor = os.open(
             path,
-            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+            | os.O_NONBLOCK,
         )
     except OSError as error:
         raise ContractError(f"cannot open {path}") from error
@@ -328,12 +333,13 @@ def _link_tmpfile(descriptor: int, directory: int, name: str) -> None:
         ctypes.c_char_p,
         ctypes.c_int,
     )
+    proc_fd = f"/proc/self/fd/{descriptor}".encode("ascii")
     linked = linkat(
-        descriptor,
-        b"",
+        getattr(os, "AT_FDCWD", -100),
+        proc_fd,
         directory,
         os.fsencode(name),
-        getattr(os, "AT_EMPTY_PATH", 0x1000),
+        getattr(os, "AT_SYMLINK_FOLLOW", 0x400),
     )
     if linked != 0:
         failure = ctypes.get_errno()
@@ -503,14 +509,15 @@ def _link_and_fsync(descriptor: int, directory: int, name: str) -> None:
 
 
 def _publish_payload(payload: bytes, output: Path) -> None:
-    if output.name == str(output) or output.parent == output:
+    if not output.name or output.parent == output:
         raise ContractError("output path must name a file inside a directory")
-    directory = _open_trusted_dir(output.parent)
+    parent = output.parent if output.parent != Path("") else Path(".")
+    directory = _open_trusted_dir(parent)
     try:
         descriptor = _create_result_tmpfile(directory)
         try:
             _write_result(descriptor, payload)
-            _verify_parent(directory, output.parent)
+            _verify_parent(directory, parent)
             _link_and_fsync(descriptor, directory, output.name)
         finally:
             os.close(descriptor)

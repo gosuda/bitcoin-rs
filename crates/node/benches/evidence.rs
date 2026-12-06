@@ -40,9 +40,17 @@ pub enum EvidenceError {
     Schema(String),
     #[error("product sample carries no corpus identity")]
     MissingCorpus,
+    #[error("sample missing required identity field {0}")]
+    MissingIdentityField(&'static str),
+    #[error("sample range stop_height ({stop_height}) precedes start_height ({start_height})")]
+    InvalidRange { start_height: u32, stop_height: u32 },
+    #[error("full-validation sample cannot use nonzero assume_valid_height ({0})")]
+    NonZeroAssumeValid(u32),
+    #[error("indexed sample missing or inconsistent index_ready_elapsed_ns")]
+    MissingIndexReadyTime,
     #[error("interval {0:?} ends before it starts")]
     InvertedInterval(Interval),
-    #[error("samples differ in path, owner or identity")]
+    #[error("samples differ in path, owner, interval kind, or identity")]
     MismatchedTreatment,
     #[error("intervals {0:?} and {1:?} overlap; nested or concurrent work is not an addend")]
     OverlappingIntervals(Interval, Interval),
@@ -57,6 +65,20 @@ pub enum EvidenceError {
 pub struct Sample {
     pub path: String,
     pub owner: String,
+    pub source_commit: String,
+    pub features: String,
+    pub allocator: String,
+    pub validation_mode: String,
+    pub validation_engine: String,
+    pub assume_valid_height: u32,
+    pub start_height: u32,
+    pub stop_height: u32,
+    pub seed_blocks: u32,
+    pub dbcache_mb: u64,
+    pub profile: String,
+    pub mount_fstype: String,
+    pub indexes_enabled: bool,
+    pub index_ready_elapsed_ns: Option<u64>,
     pub identity: EvidenceIdentity,
     pub interval: Interval,
     pub cpu_ns: Option<u64>,
@@ -79,15 +101,66 @@ fn combine(
 }
 
 impl Sample {
-    fn check(&self) -> Result<(), EvidenceError> {
+    pub fn check(&self) -> Result<(), EvidenceError> {
         if self.identity.corpus.is_none() {
             return Err(EvidenceError::MissingCorpus);
+        }
+        for (name, value) in [
+            ("source_commit", self.source_commit.as_str()),
+            ("features", self.features.as_str()),
+            ("allocator", self.allocator.as_str()),
+            ("validation_mode", self.validation_mode.as_str()),
+            ("validation_engine", self.validation_engine.as_str()),
+            ("profile", self.profile.as_str()),
+            ("mount_fstype", self.mount_fstype.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(EvidenceError::MissingIdentityField(name));
+            }
+        }
+        if self.stop_height < self.start_height {
+            return Err(EvidenceError::InvalidRange {
+                start_height: self.start_height,
+                stop_height: self.stop_height,
+            });
+        }
+        if self.validation_mode == "full" && self.assume_valid_height != 0 {
+            return Err(EvidenceError::NonZeroAssumeValid(self.assume_valid_height));
+        }
+        if self.indexes_enabled
+            && !self
+                .index_ready_elapsed_ns
+                .is_some_and(|ready| ready >= self.elapsed_ns)
+        {
+            return Err(EvidenceError::MissingIndexReadyTime);
         }
         self.interval.check()
     }
 
+    fn same_treatment(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.owner == other.owner
+            && self.source_commit == other.source_commit
+            && self.features == other.features
+            && self.allocator == other.allocator
+            && self.validation_mode == other.validation_mode
+            && self.validation_engine == other.validation_engine
+            && self.assume_valid_height == other.assume_valid_height
+            && self.start_height == other.start_height
+            && self.stop_height == other.stop_height
+            && self.seed_blocks == other.seed_blocks
+            && self.dbcache_mb == other.dbcache_mb
+            && self.profile == other.profile
+            && self.mount_fstype == other.mount_fstype
+            && self.indexes_enabled == other.indexes_enabled
+            && self.identity == other.identity
+            && self.interval.kind == other.interval.kind
+    }
+
     pub fn sum(&self, other: &Self) -> Result<Self, EvidenceError> {
-        if self.path != other.path || self.owner != other.owner || self.identity != other.identity {
+        self.check()?;
+        other.check()?;
+        if !self.same_treatment(other) {
             return Err(EvidenceError::MismatchedTreatment);
         }
         if self.interval.overlaps(other.interval) {
@@ -99,6 +172,24 @@ impl Sample {
         Ok(Self {
             path: self.path.clone(),
             owner: self.owner.clone(),
+            source_commit: self.source_commit.clone(),
+            features: self.features.clone(),
+            allocator: self.allocator.clone(),
+            validation_mode: self.validation_mode.clone(),
+            validation_engine: self.validation_engine.clone(),
+            assume_valid_height: self.assume_valid_height,
+            start_height: self.start_height,
+            stop_height: self.stop_height,
+            seed_blocks: self.seed_blocks,
+            dbcache_mb: self.dbcache_mb,
+            profile: self.profile.clone(),
+            mount_fstype: self.mount_fstype.clone(),
+            indexes_enabled: self.indexes_enabled,
+            index_ready_elapsed_ns: combine(
+                self.index_ready_elapsed_ns,
+                other.index_ready_elapsed_ns,
+                u64::checked_add,
+            )?,
             identity: self.identity.clone(),
             interval: Interval {
                 kind: self.interval.kind,
@@ -172,6 +263,8 @@ impl Ledger {
     }
 }
 
+#[path = "../../../tools/benchmark-support/disk_backed_tmpdir.rs"]
+pub(crate) mod disk_backed_tmpdir;
 #[path = "../../../tools/benchmark-support/percentiles.rs"]
 mod percentiles;
 
@@ -187,18 +280,18 @@ mod tests {
 schema = "bitcoin-rs-ibd-ledger-v1"
 
 [[cells]]
-id = "local_no_index.c150.x86_64.rocksdb"
+id = "local_no_index.spend_heavy.x86_64.rocksdb"
 samples = []
 
 [[cells]]
-id = "local_indexed.c150.x86_64.rocksdb"
+id = "local_indexed.spend_heavy.x86_64.rocksdb"
 samples = []
 
 [[cells]]
-id = "p2p_sync.c150.x86_64.rocksdb"
+id = "p2p_loopback.spend_heavy.x86_64.rocksdb"
 samples = []
 "#;
-    const CELL: &str = "local_no_index.c150.x86_64.rocksdb";
+    const CELL: &str = "local_no_index.spend_heavy.x86_64.rocksdb";
 
     fn identity() -> EvidenceIdentity {
         EvidenceIdentity {
@@ -219,6 +312,20 @@ samples = []
         Sample {
             path: "cell.wall".into(),
             owner: "node".into(),
+            source_commit: "deadbeef".into(),
+            features: "zmq".into(),
+            allocator: "mimalloc".into(),
+            validation_mode: "full".into(),
+            validation_engine: "native".into(),
+            assume_valid_height: 0,
+            start_height: 101,
+            stop_height: 164,
+            seed_blocks: 100,
+            dbcache_mb: 256,
+            profile: "release".into(),
+            mount_fstype: "ext4".into(),
+            indexes_enabled: false,
+            index_ready_elapsed_ns: None,
             identity: identity(),
             interval: Interval {
                 kind: IntervalKind::Inside,
@@ -245,6 +352,19 @@ samples = []
         kept.join("\n")
     }
 
+    // IBD-01
+    #[test]
+    fn ledger_declares_all_three_matched_ibd_workload_domains() {
+        let ledger = Ledger::parse(LEDGER_TOML).expect("ledger fixture");
+        let ids: Vec<&str> = ledger.cells.iter().map(|cell| cell.id.as_str()).collect();
+        for prefix in ["local_no_index.", "local_indexed.", "p2p_loopback."] {
+            assert!(
+                ids.iter().any(|id| id.starts_with(prefix)),
+                "missing matched IBD workload domain {prefix}"
+            );
+        }
+    }
+
     // IBD-02
     #[test]
     fn evidence_without_an_identity_is_refused() {
@@ -256,6 +376,14 @@ samples = []
             "durability",
             "hardware",
             "manifest_sha256",
+            "source_commit",
+            "features",
+            "allocator",
+            "validation_mode",
+            "validation_engine",
+            "profile",
+            "mount_fstype",
+            "dbcache_mb",
         ] {
             let error = Ledger::parse(&ledger_without(field)).expect_err(field);
             assert!(
@@ -279,6 +407,19 @@ samples = []
             ledger.record(CELL, headless),
             Err(EvidenceError::MissingCorpus)
         );
+        let mut blank_commit = sample(0, 10);
+        blank_commit.source_commit = " ".into();
+        assert_eq!(
+            ledger.record(CELL, blank_commit),
+            Err(EvidenceError::MissingIdentityField("source_commit"))
+        );
+        let mut bad_range = sample(0, 10);
+        bad_range.start_height = 200;
+        bad_range.stop_height = 100;
+        assert!(matches!(
+            ledger.record(CELL, bad_range),
+            Err(EvidenceError::InvalidRange { .. })
+        ));
     }
 
     #[test]
@@ -326,6 +467,19 @@ samples = []
             outer.sum(&concurrent),
             Err(EvidenceError::OverlappingIntervals(..))
         ));
+        let mut different_kind = disjoint.clone();
+        different_kind.interval.kind = IntervalKind::Outside;
+        assert_eq!(
+            outer.sum(&different_kind),
+            Err(EvidenceError::MismatchedTreatment)
+        );
+        let mut invalid_operand = disjoint.clone();
+        invalid_operand.source_commit.clear();
+        assert_eq!(
+            outer.sum(&invalid_operand),
+            Err(EvidenceError::MissingIdentityField("source_commit"))
+        );
+
         let total = outer.sum(&disjoint).expect("disjoint intervals add");
         assert_eq!(total.elapsed_ns, 150);
         assert_eq!(total.cpu_ns, Some(150));
@@ -344,6 +498,42 @@ samples = []
             outer.sum(&other_build),
             Err(EvidenceError::MismatchedTreatment)
         );
+    }
+
+    // IBD-04
+    #[test]
+    fn full_validation_samples_reject_nonzero_assume_valid() {
+        let mut weakened = sample(0, 10);
+        weakened.assume_valid_height = 800_000;
+        assert_eq!(
+            weakened.check(),
+            Err(EvidenceError::NonZeroAssumeValid(800_000))
+        );
+    }
+
+    // IBD-05
+    #[test]
+    fn indexed_samples_require_both_tip_and_index_readiness() {
+        let mut missing_ready = sample(0, 100);
+        missing_ready.indexes_enabled = true;
+        missing_ready.index_ready_elapsed_ns = None;
+        assert_eq!(
+            missing_ready.check(),
+            Err(EvidenceError::MissingIndexReadyTime)
+        );
+
+        let mut early_ready = sample(0, 100);
+        early_ready.indexes_enabled = true;
+        early_ready.index_ready_elapsed_ns = Some(50);
+        assert_eq!(
+            early_ready.check(),
+            Err(EvidenceError::MissingIndexReadyTime)
+        );
+
+        let mut valid_indexed = sample(0, 100);
+        valid_indexed.indexes_enabled = true;
+        valid_indexed.index_ready_elapsed_ns = Some(140);
+        assert_eq!(valid_indexed.check(), Ok(()));
     }
 
     // IBD-02, IBD-06
@@ -409,11 +599,11 @@ samples = []
         );
         assert!(!single.p99_supported());
 
-        let ranks: Vec<u64> = (0..=100).rev().collect();
-        let exact = Quantiles::of(&ranks).expect("101 samples");
+        let ranks: Vec<u64> = (1..=100).rev().collect();
+        let exact = Quantiles::of(&ranks).expect("100 samples");
         assert_eq!(
             (exact.n, exact.p50, exact.p95, exact.p99, exact.max),
-            (101, 50, 95, 99, 100)
+            (100, 50, 95, 99, 100)
         );
         assert!(exact.p99_supported());
         assert!(
