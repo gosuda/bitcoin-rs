@@ -64,8 +64,10 @@ clippy_lane_services() {
 clippy_lane_node_runtime() {
   profile "clippy: node runtime and p2p" \
     cargo clippy --locked -p bitcoin-rs -p bitcoin-rs-e2e -p bitcoin-rs-p2p \
-      --features bitcoin-rs/silent-payments,bitcoin-rs-p2p/test-seam \
+      --features bitcoin-rs/silent-payments,bitcoin-rs/p2mr-pqsig,bitcoin-rs-p2p/test-seam \
       --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs process suite (default features)" \
+    cargo clippy --locked -p bitcoin-rs --test suite -- -D warnings
   profile "clippy: bitcoin-rs-consensus (native)" \
     cargo clippy --locked -p bitcoin-rs-consensus \
       --no-default-features --all-targets -- -D warnings
@@ -209,6 +211,8 @@ test_binary_profiles() {
   # Requires the pinned Core fixture. Formal checks have their own workflow.
   profile "test: bitcoin-rs binary" \
     cargo_test -p bitcoin-rs
+  profile "test: bitcoin-rs (bip360-p2mr-pqsig Core differential, p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs --features p2mr-pqsig --test suite bip360_p2mr::
 }
 
 test_workspace_profiles() {
