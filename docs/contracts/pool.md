@@ -64,6 +64,7 @@ Source owners in the table use repository-relative paths.
 - Per-connection limits stay in force.
 - The SV1 connection thread connects a found block and can run script validation of that block.
 - The stack of each SV1 connection thread MUST be at least 2 MiB, and the default is 2 MiB.
+- Proof: `crates/node/src/mining.rs` (`submit_block_on_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block`) checks the 2 MiB default and minimum. It connects a block with a maximum-depth tapscript spend through `MiningCoordinator::submit_block` on a thread with that stack. The test does not run an SV1 session. It does not measure the stack that the session frames use.
 - No single bound claims a total-process memory bound.
 ### `POOL-04`: Authority-key handling
 - The SV2 authority MUST be a matching BIP340 x-only public and secret pair.

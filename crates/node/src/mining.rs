@@ -1788,7 +1788,7 @@ mod tests {
     // POOL-03
     #[cfg(feature = "pool")]
     #[test]
-    fn sv1_connection_stack_connects_a_consensus_limit_tapscript_block()
+    fn submit_block_on_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block()
     -> Result<(), crate::test_support::TestError> {
         use crate::test_support::TestError;
         use bitcoin::hashes::Hash as _;
