@@ -492,8 +492,9 @@ fn import_corpus_archive(
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
         let record = read_record(&mut stream, task.expected_magic, entry)?;
         check_payload_against_entry(entry, &record.payload)?;
-        hasher.update(&record.framed);
-        total += u64::try_from(record.framed.len())
+        hasher.update(record.header);
+        hasher.update(&record.payload);
+        total += u64::try_from(record.header.len() + record.payload.len())
             .map_err(|source| OfflineImportError::RecordLengthDoesNotFit { source })?;
         if index < task.skip {
             continue;
@@ -543,7 +544,7 @@ fn import_corpus_archive(
 }
 
 struct FramedRecord {
-    framed: Vec<u8>,
+    header: [u8; 8],
     payload: Vec<u8>,
 }
 
@@ -606,10 +607,7 @@ fn read_record(
             source,
         }
     })?;
-    let mut framed = Vec::with_capacity(8 + length);
-    framed.extend_from_slice(&header);
-    framed.extend_from_slice(&payload);
-    Ok(FramedRecord { framed, payload })
+    Ok(FramedRecord { header, payload })
 }
 
 fn connect_batch(
