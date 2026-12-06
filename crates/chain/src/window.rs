@@ -731,9 +731,25 @@ fn prepare_window<'a>(
     let prepare_started = quanta::Instant::now();
     let mut workspace =
         super::workspace::WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+    let scan_required: Vec<bool> = {
+        let tree = handles.block_tree.read();
+        contexts
+            .iter()
+            .map(|context| {
+                crate::chain::bip30_duplicate_scan_required(
+                    &tree,
+                    handles.network,
+                    context.height,
+                    tree.lookup(context.parent),
+                )
+            })
+            .collect()
+    };
     let mut window_txids: Vec<Txid> = parsed
         .iter()
-        .filter_map(|parsed| parsed.as_ref().ok())
+        .zip(&scan_required)
+        .filter(|(_, required)| **required)
+        .filter_map(|(parsed, _)| parsed.as_ref().ok())
         .flat_map(|(_, facts)| facts.txids().iter().copied())
         .collect();
     window_txids.sort_unstable();
@@ -742,8 +758,12 @@ fn prepare_window<'a>(
         .resolve_engine_presence(handles.coins.as_ref(), &window_txids)
         .map_err(ApplyError::CoinStoreRead)?;
     let mut prepared = Vec::with_capacity(payloads.len());
-    for (index, ((&payload, parsed), context)) in
-        payloads.iter().zip(parsed).zip(contexts).enumerate()
+    for (index, (((&payload, parsed), context), scan_required)) in payloads
+        .iter()
+        .zip(parsed)
+        .zip(contexts)
+        .zip(scan_required)
+        .enumerate()
     {
         let Ok((script_source, facts)) = parsed else {
             return Ok(None);
@@ -753,14 +773,15 @@ fn prepare_window<'a>(
         let mut duplicates_visible = false;
         for txid in view.txids() {
             let present = workspace.has_live_outputs(*txid)
-                || match workspace.resolved_engine_presence(*txid) {
-                    Some(present) => present,
-                    None => handles
-                        .coins
-                        .get(&bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes()))
-                        .map_err(ApplyError::CoinStoreRead)?
-                        .is_some(),
-                };
+                || (scan_required
+                    && match workspace.resolved_engine_presence(*txid) {
+                        Some(present) => present,
+                        None => handles
+                            .coins
+                            .get(&bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes()))
+                            .map_err(ApplyError::CoinStoreRead)?
+                            .is_some(),
+                    });
             if present {
                 duplicates_visible = true;
                 break;
@@ -1612,5 +1633,355 @@ mod workspace_guard_tests {
             rows.next().is_none(),
             "no coin row of the refused prefix may reach the engine"
         );
+    }
+}
+
+#[cfg(test)]
+mod bip30_presence_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bitcoin_rs_consensus::primitives::{
+        BlockHash, BlockImage, CompactTarget, Hash256, Header, Network, Tx,
+    };
+    use bitcoin_rs_consensus::script::VerifyFlags;
+    use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+    use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+    use bitcoin_rs_storage::{
+        BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
+        PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
+    };
+
+    use crate::chain::NodeStatus;
+    use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
+    use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+    use crate::{BlockValidationContext, Chainstate};
+
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryKvStore,
+        coin_gets: AtomicUsize,
+        coin_multi_get_keys: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn coin_gets(&self) -> usize {
+            self.coin_gets.load(Ordering::SeqCst)
+        }
+
+        fn coin_reads(&self) -> usize {
+            self.coin_gets() + self.coin_multi_get_keys.load(Ordering::SeqCst)
+        }
+    }
+
+    impl KvStore for CountingStore {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            if cf == ColumnFamily::Coins {
+                self.coin_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bitcoin_rs_storage::Bytes>>, StorageError> {
+            if cf == ColumnFamily::Coins {
+                self.coin_multi_get_keys
+                    .fetch_add(keys.len(), Ordering::SeqCst);
+            }
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &std::path::Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &std::path::Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        #[cfg(any(test, feature = "test-seam"))]
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    fn counted_chain(network: Network) -> (Chainstate, Arc<CountingStore>) {
+        let store = Arc::new(CountingStore::default());
+        let chain = handles_with_store(network, Arc::new(UtxoSet::new()), Arc::clone(&store));
+        (chain, store)
+    }
+
+    fn seed_headers(chain: &Chainstate, network: Network, through: u32) -> TestResult<BlockHash> {
+        let activation_height = network.bip34_activation_height();
+        let activation_hash = network.bip34_activation_hash();
+        let mut tree = chain.block_tree.write();
+        let mut prev_blockhash = BlockHash::default();
+        for height in 0..=through {
+            let header = Header {
+                version: 1,
+                prev_blockhash,
+                merkle_root: Hash256::default(),
+                time: height,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: height,
+            };
+            let id = match activation_hash {
+                Some(hash) if height == activation_height => {
+                    tree.insert_header_with_hash(header, hash, NodeStatus::HeaderValid)?
+                        .id
+                }
+                _ => tree.insert_header(header, NodeStatus::HeaderValid)?,
+            };
+            prev_blockhash = BlockHash::from(tree.node(id)?.hash);
+        }
+        Ok(prev_blockhash)
+    }
+
+    fn window(
+        chain: &Chainstate,
+        parent: BlockHash,
+        first_height: u32,
+        blocks: Vec<Vec<Tx>>,
+    ) -> TestResult<(Vec<BlockImage>, Vec<BlockValidationContext>)> {
+        let mut prev = parent;
+        let mut images = Vec::new();
+        let mut contexts = Vec::new();
+        for (height, txs) in (first_height..).zip(blocks) {
+            let block = mined_block_with_prev_hash(prev, height, txs)?;
+            chain
+                .block_tree
+                .write()
+                .insert_header(block.header, NodeStatus::HeaderValid)?;
+            contexts.push(BlockValidationContext {
+                hash: block.block_hash().0,
+                parent: prev.0,
+                height,
+                flags: VerifyFlags::NONE,
+                locktime_cutoff: 0,
+            });
+            prev = block.block_hash();
+            images.push(BlockImage::from_local(block));
+        }
+        Ok((images, contexts))
+    }
+
+    fn prepared_blocks(
+        chain: &Chainstate,
+        images: &[BlockImage],
+        contexts: &[BlockValidationContext],
+    ) -> TestResult<usize> {
+        let payloads: Vec<&BlockImage> = images.iter().collect();
+        let (prepared, _) = super::prepare_window(chain, &payloads, contexts)?
+            .ok_or(TestError::Missing("the window must prepare"))?;
+        Ok(prepared.len())
+    }
+
+    fn coinbase_blocks(first_height: u32, count: u32) -> Vec<Vec<Tx>> {
+        (first_height..first_height + count)
+            .map(|height| vec![coinbase(height)])
+            .collect()
+    }
+
+    fn put_engine_coin(chain: &Chainstate, tx: &Tx) -> TestResult {
+        let txid = tx.txid();
+        let record = UtxoRecord::from_owned_outputs(
+            txid.0,
+            &[OwnedUtxoOut {
+                vout: 0,
+                value: 50_000,
+                script_pubkey: vec![0x51],
+                coinbase: true,
+                height: 1,
+            }],
+        )?;
+        chain.commit_authority.store().put(
+            ColumnFamily::Coins,
+            CoinKey(txid.0.to_le_bytes()).as_bytes(),
+            record.bytes(),
+        )?;
+        Ok(())
+    }
+
+    // WIN-07
+    #[test]
+    fn windows_after_the_known_bip34_activation_read_no_engine_presence() -> TestResult {
+        let network = Network::Testnet3;
+        let (chain, store) = counted_chain(network);
+        let parent = seed_headers(&chain, network, network.bip34_activation_height() + 1)?;
+        let first = network.bip34_activation_height() + 2;
+
+        let (images, contexts) = window(&chain, parent, first, coinbase_blocks(first, 3))?;
+        assert_eq!(prepared_blocks(&chain, &images, &contexts)?, 3);
+        assert_eq!(
+            store.coin_reads(),
+            0,
+            "Core skips the BIP30 coin scan above a known BIP34 activation"
+        );
+
+        let tail = images
+            .last()
+            .ok_or(TestError::Missing("window tail"))?
+            .block_hash();
+        let next = first + 3;
+        let repeated = coinbase(next);
+        let (images, contexts) = window(
+            &chain,
+            tail,
+            next,
+            vec![vec![repeated.clone()], vec![repeated]],
+        )?;
+        assert_eq!(
+            prepared_blocks(&chain, &images, &contexts)?,
+            1,
+            "a txid that is live inside the window still splits the window"
+        );
+        assert_eq!(store.coin_reads(), 0);
+        Ok(())
+    }
+
+    // WIN-07
+    #[test]
+    fn windows_before_or_at_bip34_activation_read_presence_once_per_txid() -> TestResult {
+        let network = Network::Testnet3;
+        let activation = network.bip34_activation_height();
+        for parent_height in [100, activation - 1] {
+            let (chain, store) = counted_chain(network);
+            let parent = seed_headers(&chain, network, parent_height)?;
+            let first = parent_height + 1;
+            let (images, contexts) = window(&chain, parent, first, coinbase_blocks(first, 3))?;
+            assert_eq!(prepared_blocks(&chain, &images, &contexts)?, 3);
+            assert_eq!(
+                store.coin_reads(),
+                3,
+                "Core scans every txid for BIP30 when the block at height {first} \
+                 has no known BIP34 activation ancestor"
+            );
+        }
+        Ok(())
+    }
+
+    // WIN-07
+    #[test]
+    fn mainnet_bip30_exception_blocks_keep_their_duplicate_split() -> TestResult {
+        let exceptions = [
+            (
+                91_842,
+                "00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec",
+            ),
+            (
+                91_880,
+                "00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721",
+            ),
+        ];
+        for (height, exception_hex) in exceptions {
+            let exception_hash = Hash256::from_str_be(exception_hex)
+                .map_err(|_| TestError::Missing("exception block hash"))?;
+            for exempt in [true, false] {
+                let expected_blocks = if exempt { 2 } else { 1 };
+
+                let (chain, store) = counted_chain(Network::Mainnet);
+                let parent = seed_headers(&chain, Network::Mainnet, 0)?;
+                let repeated = coinbase(height - 1);
+                let (images, mut contexts) = window(
+                    &chain,
+                    parent,
+                    height - 1,
+                    vec![vec![repeated.clone()], vec![repeated]],
+                )?;
+                if exempt {
+                    contexts[1].hash = exception_hash;
+                }
+                assert_eq!(
+                    prepared_blocks(&chain, &images, &contexts)?,
+                    expected_blocks
+                );
+                assert_eq!(store.coin_reads(), 1);
+
+                let (chain, store) = counted_chain(Network::Mainnet);
+                let parent = seed_headers(&chain, Network::Mainnet, 0)?;
+                let engine_tx = coinbase(height);
+                put_engine_coin(&chain, &engine_tx)?;
+                let (images, mut contexts) = window(
+                    &chain,
+                    parent,
+                    height - 1,
+                    vec![vec![coinbase(height - 1)], vec![engine_tx]],
+                )?;
+                if exempt {
+                    contexts[1].hash = exception_hash;
+                }
+                assert_eq!(
+                    prepared_blocks(&chain, &images, &contexts)?,
+                    expected_blocks
+                );
+                assert_eq!(store.coin_reads(), 2);
+            }
+        }
+        Ok(())
     }
 }
