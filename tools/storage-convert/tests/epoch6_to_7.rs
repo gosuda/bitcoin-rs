@@ -253,3 +253,126 @@ fn epoch6_head_extent_in_an_absent_block_file_refuses_without_a_marker() -> Test
     assert!(!to.join("CURRENT_SCHEMA").exists());
     Ok(())
 }
+
+struct UnframedSourceFile {
+    first_record_len: u64,
+    row_after_unframed_bytes: (Vec<u8>, Vec<u8>),
+}
+
+fn write_source_with_unframed_bytes(
+    from: &Path,
+    record_after_unframed_bytes: bool,
+) -> TestResult<UnframedSourceFile> {
+    write_schema_marker(from, 6)?;
+    fs::create_dir_all(from.join("blocks"))?;
+    let first = encode_legacy_block_record(1, [1; 32], b"first body");
+    let second_body = b"second body";
+    let mut file = first.clone();
+    file.extend_from_slice(&[0xee; 60]);
+    let second_offset = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    if record_after_unframed_bytes {
+        file.extend_from_slice(&encode_legacy_block_record(2, [2; 32], second_body));
+    }
+    fs::write(from.join("blocks/blk00000.dat"), file)?;
+    let third = encode_legacy_block_record(3, [3; 32], b"third body");
+    fs::write(from.join("blocks/blk00001.dat"), &third)?;
+
+    let first_record_len = u64::try_from(first.len()).unwrap_or(u64::MAX);
+    let row = |height: u32, file_no: u32, offset: u64, len: usize| {
+        (
+            block_body_key(
+                height,
+                Hash256::from_le_bytes(&[u8::try_from(height).unwrap_or(0); 32]),
+            )
+            .to_vec(),
+            BlockFilePosition {
+                file_no,
+                offset,
+                len: u32::try_from(len).unwrap_or(u32::MAX),
+            }
+            .encode()
+            .to_vec(),
+        )
+    };
+    let row_after_unframed_bytes = row(2, 0, second_offset, second_body.len());
+    let store = RocksDbStore::open_with_cache(from.join("chainstate"), 0)?;
+    let mut batch = store.new_batch();
+    for (key, value) in [
+        row(1, 0, 0, b"first body".len()),
+        row_after_unframed_bytes.clone(),
+        row(3, 1, 0, b"third body".len()),
+    ] {
+        batch.put(ColumnFamily::BlockBodies, &key, &value);
+    }
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        DURABLE_HEAD_KEY,
+        &DurableHead {
+            commit_id: 3,
+            height: 3,
+            tip: Hash256::from_le_bytes(&[3; 32]),
+            chain_tx_count: 3,
+            body_extent: Some(BodyExtent {
+                file_no: 1,
+                offset: u64::try_from(third.len()).unwrap_or(u64::MAX),
+            }),
+            undo_extent: None,
+        }
+        .encode(),
+    );
+    store.write_durable(batch)?;
+    Ok(UnframedSourceFile {
+        first_record_len,
+        row_after_unframed_bytes,
+    })
+}
+
+#[test]
+fn epoch6_body_position_after_an_unframed_record_refuses_without_a_marker() -> TestResult<()> {
+    let source = tempdir()?;
+    let target = tempdir()?;
+    let from = source.path();
+    let to = target.path().join("converted");
+    let written = write_source_with_unframed_bytes(from, true)?;
+
+    let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
+
+    assert!(!output.status.success());
+    let expected = format!(
+        "block file 0 holds the record of a body position at offset {} after an unframed record at offset {}",
+        written.first_record_len + 60,
+        written.first_record_len
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&expected),
+        "the refusal must name the record that the target does not hold"
+    );
+    assert!(!to.join("CURRENT_SCHEMA").exists());
+    Ok(())
+}
+
+#[test]
+fn epoch6_body_position_that_names_no_source_record_keeps_its_bytes() -> TestResult<()> {
+    let source = tempdir()?;
+    let target = tempdir()?;
+    let from = source.path();
+    let to = target.path().join("converted");
+    let written = write_source_with_unframed_bytes(from, false)?;
+
+    let report = parse_report(&run_converter(&[
+        "--from",
+        path_str(from)?,
+        "--to",
+        path_str(&to)?,
+    ])?)?;
+
+    assert_eq!((report.source_epoch, report.target_epoch), (6, 7));
+    assert_eq!(report.recoded_block_files[0].unframed_source_bytes, 60);
+    let converted = RocksDbStore::open(to.join("chainstate"))?;
+    let (key, value) = written.row_after_unframed_bytes;
+    assert_eq!(
+        converted.get(ColumnFamily::BlockBodies, &key)?.as_deref(),
+        Some(value.as_slice())
+    );
+    Ok(())
+}

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
+use std::io::{self, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY};
@@ -32,6 +32,51 @@ pub(crate) struct BlockOffsetMap {
     files: HashSet<u32>,
     starts: HashMap<(u32, u64), u64>,
     ends: HashMap<(u32, u64), u64>,
+    unframed: HashMap<u32, UnframedSource>,
+}
+
+/// The bytes of a source block file after the last record that the recode read.
+///
+/// The recode does not copy these bytes. The epoch 6 reader loads a record by its position
+/// and does not read the file from its start, so a record in these bytes can be readable
+/// in the source.
+struct UnframedSource {
+    file: std::fs::File,
+    start: u64,
+    end: u64,
+}
+
+impl BlockOffsetMap {
+    /// Tells if the source holds, in the bytes that the recode did not copy, the record
+    /// that the row `key` and `position` name. The header comparison is that of the
+    /// epoch 6 reader.
+    fn source_record_after_unframed_bytes(
+        &self,
+        key: &[u8],
+        position: BlockFilePosition,
+    ) -> Result<Option<u64>, ConvertError> {
+        let Some(source) = self.unframed.get(&position.file_no) else {
+            return Ok(None);
+        };
+        let record_end = position
+            .offset
+            .checked_add(LEGACY_HEADER_LEN_U64 + u64::from(position.len));
+        if position.offset < source.start || record_end.is_none_or(|end| end > source.end) {
+            return Ok(None);
+        }
+        let mut file = &source.file;
+        file.seek(SeekFrom::Start(position.offset))?;
+        let mut header = [0_u8; LEGACY_HEADER_LEN];
+        file.read_exact(&mut header)?;
+        let mut height = [0_u8; 4];
+        height.copy_from_slice(&key[1..5]);
+        height.reverse();
+        let named = header[..4] == LEGACY_MAGIC
+            && header[4..8] == position.len.to_le_bytes()
+            && header[8..12] == height
+            && header[12..] == key[5..];
+        Ok(named.then_some(source.start))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +209,16 @@ fn recode_block_file(
         .map_err(|error| ConvertError::Io(error.into_error()))?;
     target.sync_all()?;
     drop(target);
+    if source_len - old_offset >= LEGACY_HEADER_LEN_U64 {
+        map.unframed.insert(
+            file_no,
+            UnframedSource {
+                file: reader.into_inner().into_std(),
+                start: old_offset,
+                end: source_len,
+            },
+        );
+    }
 
     let path = to_base.join(BLOCKS_DIR).join(name);
     let mut target_digest = Sha256::new();
@@ -212,6 +267,10 @@ fn hex(bytes: &[u8]) -> String {
 /// A row that names no source record keeps its bytes. It named no body before the
 /// run, and the record header check refuses it after the run.
 ///
+/// The recode of a file stops at the first unframed record. A row can name a complete
+/// record after that point, which the epoch 6 reader loads and the target does not hold.
+/// Such a row stops the run.
+///
 /// The head extent must name a record boundary of a recoded file. With
 /// `ExtentPolicy::Exact`, any other extent stops the run. `ExtentPolicy::Image` is for
 /// a checkpoint image: it also keeps an extent whose block file is absent from the
@@ -232,6 +291,12 @@ pub(crate) fn rebind_block_positions(
         }
         let position = decode_position(&value)?;
         let Some(&offset) = map.starts.get(&(position.file_no, position.offset)) else {
+            if let Some(unframed) = map.source_record_after_unframed_bytes(&key, position)? {
+                return Err(ConvertError::IncompatibleData(format!(
+                    "block file {} holds the record of a body position at offset {} after an unframed record at offset {unframed}",
+                    position.file_no, position.offset
+                )));
+            }
             continue;
         };
         rebound.push((key, BlockFilePosition { offset, ..position }.encode()));
