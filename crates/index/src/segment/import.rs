@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::format::{
-    PostingItem, chunk_postings, encode_script_dict_key, encode_script_dict_value,
+    PostingItem, TxOrdinalRow, chunk_postings, encode_script_dict_key, encode_script_dict_value,
     encode_spend_dir_key, encode_spend_dir_value, encode_tx_dir_key, encode_tx_dir_value,
     encode_tx_ordinal_key, encode_tx_ordinal_value,
 };
@@ -370,11 +370,18 @@ fn transaction_rows(
     for (identity, txid) in identities {
         let (height, offset, len) = *identity;
         let ordinal = ordinals[identity];
-        rows.push((
-            encode_tx_ordinal_key(0, ordinal).to_vec(),
-            encode_tx_ordinal_value(&txid.unwrap_or(zero), height, offset, len).to_vec(),
-        ));
         let Some(txid) = txid else {
+            rows.push((
+                encode_tx_ordinal_key(0, ordinal).to_vec(),
+                encode_tx_ordinal_value(&TxOrdinalRow {
+                    txid: zero,
+                    block_hash: zero,
+                    height,
+                    offset,
+                    len,
+                })
+                .to_vec(),
+            ));
             continue;
         };
         let block_hash = usize::try_from(height)
@@ -382,8 +389,19 @@ fn transaction_rows(
             .and_then(|index| block_hashes.get(index))
             .ok_or(ScriptHistoryImportError::MissingHeader { height })?;
         rows.push((
-            encode_tx_dir_key(0, txid, height).to_vec(),
-            encode_tx_dir_value(block_hash, ordinal, offset, len).to_vec(),
+            encode_tx_ordinal_key(0, ordinal).to_vec(),
+            encode_tx_ordinal_value(&TxOrdinalRow {
+                txid: *txid,
+                block_hash: *block_hash,
+                height,
+                offset,
+                len,
+            })
+            .to_vec(),
+        ));
+        rows.push((
+            encode_tx_dir_key(0, txid, ordinal).to_vec(),
+            encode_tx_dir_value(height, offset, len).to_vec(),
         ));
     }
     Ok(rows)
@@ -561,19 +579,19 @@ pub(crate) fn tx_lookup_segment(
     for (ordinal, tx) in (ordinal_base..next_ordinal).zip(occurrences.iter()) {
         let position = tx.position;
         rows.push((
-            encode_tx_dir_key(0, &tx.txid, tx.height).to_vec(),
-            encode_tx_dir_value(
-                &tx.block_hash,
-                ordinal,
-                position.offset(),
-                position.byte_len(),
-            )
-            .to_vec(),
+            encode_tx_dir_key(0, &tx.txid, ordinal).to_vec(),
+            encode_tx_dir_value(tx.height, position.offset(), position.byte_len()).to_vec(),
         ));
         rows.push((
             encode_tx_ordinal_key(0, ordinal).to_vec(),
-            encode_tx_ordinal_value(&tx.txid, tx.height, position.offset(), position.byte_len())
-                .to_vec(),
+            encode_tx_ordinal_value(&TxOrdinalRow {
+                txid: tx.txid,
+                block_hash: tx.block_hash,
+                height: tx.height,
+                offset: position.offset(),
+                len: position.byte_len(),
+            })
+            .to_vec(),
         ));
     }
     Ok(ImportedSegment {

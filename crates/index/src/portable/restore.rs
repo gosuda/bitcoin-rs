@@ -328,17 +328,23 @@ fn order_tx_lookup_runs(
         let height = u32::from_be_bytes(height);
         let offset = u32::from_be_bytes(offset);
         let byte_len = u32::from_be_bytes(byte_len);
-        let dir_key = crate::segment::format::encode_tx_dir_key(0, &txid, height).to_vec();
+        let dir_key = crate::segment::format::encode_tx_dir_key(0, &txid, ordinal).to_vec();
         let dir_value =
-            crate::segment::format::encode_tx_dir_value(&block_hash, ordinal, offset, byte_len)
-                .to_vec();
+            crate::segment::format::encode_tx_dir_value(height, offset, byte_len).to_vec();
         dir.push(dir_key, dir_value)
             .map_err(|error| io_error(path, error))?;
         rows += 1;
         let ordinal_key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let ordinal_value =
-            crate::segment::format::encode_tx_ordinal_value(&txid, height, offset, byte_len)
-                .to_vec();
+        let ordinal_value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid,
+                block_hash,
+                height,
+                offset,
+                len: byte_len,
+            },
+        )
+        .to_vec();
         dir.push(ordinal_key, ordinal_value)
             .map_err(|error| io_error(path, error))?;
         rows += 1;
@@ -1013,17 +1019,23 @@ impl ScriptEmission<'_> {
             ));
         };
         let path = self.path;
-        let dir_key = crate::segment::format::encode_tx_dir_key(0, tx.txid, tx.height).to_vec();
+        let dir_key = crate::segment::format::encode_tx_dir_key(0, tx.txid, ordinal).to_vec();
         let dir_value =
-            crate::segment::format::encode_tx_dir_value(block_hash, ordinal, tx.offset, tx.len)
-                .to_vec();
+            crate::segment::format::encode_tx_dir_value(tx.height, tx.offset, tx.len).to_vec();
         dir.push(dir_key, dir_value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;
         let ordinal_key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let ordinal_value =
-            crate::segment::format::encode_tx_ordinal_value(tx.txid, tx.height, tx.offset, tx.len)
-                .to_vec();
+        let ordinal_value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid: *tx.txid,
+                block_hash: *block_hash,
+                height: tx.height,
+                offset: tx.offset,
+                len: tx.len,
+            },
+        )
+        .to_vec();
         dir.push(ordinal_key, ordinal_value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;
@@ -1043,9 +1055,16 @@ impl ScriptEmission<'_> {
         };
         let path = self.path;
         let key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let value =
-            crate::segment::format::encode_tx_ordinal_value(&[0_u8; 32], height, offset, len)
-                .to_vec();
+        let value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid: [0_u8; 32],
+                block_hash: [0_u8; 32],
+                height,
+                offset,
+                len,
+            },
+        )
+        .to_vec();
         dir.push(key, value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;

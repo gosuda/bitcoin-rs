@@ -530,18 +530,27 @@ mod tail_gate_tests {
             crate::segment::format::tx_dir_kind_prefix(0, crate::segment::format::TX_KIND_TXID);
         for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::TxDir, &prefix)? {
             let (key, value) = item?;
-            let Some((_, txid, height)) = crate::segment::format::decode_tx_dir_key(&key) else {
+            let Some((_, txid_prefix, ordinal)) = crate::segment::format::decode_tx_dir_key(&key)
+            else {
                 continue;
             };
-            let Some((block_hash, ordinal, offset, len)) =
-                crate::segment::format::decode_tx_dir_value(&value)
+            let Some((height, offset, len)) = crate::segment::format::decode_tx_dir_value(&value)
             else {
                 return Err("tx dir value".into());
             };
+            let row = snapshot
+                .get(
+                    bitcoin_rs_storage::ColumnFamily::TxDir,
+                    &crate::segment::format::encode_tx_ordinal_key(0, ordinal),
+                )?
+                .and_then(|value| crate::segment::format::decode_tx_ordinal_value(&value))
+                .ok_or("tx ordinal row")?;
+            assert_eq!(row.txid[..8], txid_prefix);
+            assert_eq!((row.height, row.offset, row.len), (height, offset, len));
             found.push(TxDirEntry {
-                txid,
+                txid: row.txid,
                 height,
-                block_hash,
+                block_hash: row.block_hash,
                 ordinal,
                 offset,
                 len,

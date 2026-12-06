@@ -776,23 +776,43 @@ mod tests {
         assert_eq!(answer.value, expected);
         let mut collision = *outpoint.txid.as_bytes();
         collision[31] ^= 1;
-        let position = store
-            .get(
+        let (spending_key, position) = store
+            .iter_prefix(
                 ColumnFamily::TxDir,
-                &crate::segment::format::encode_tx_dir_key(0, spending.txid().as_bytes(), 2),
+                &crate::segment::format::tx_dir_scan_prefix(0, spending.txid().as_bytes()),
             )?
-            .ok_or("the spending transaction has a directory row")?;
-        let (_, ordinal, offset, len) = crate::segment::format::decode_tx_dir_value(&position)
+            .next()
+            .ok_or("the spending transaction has a directory row")??;
+        let (_, _, ordinal) = crate::segment::format::decode_tx_dir_key(&spending_key)
+            .ok_or("the spending directory key is valid")?;
+        let (_, offset, len) = crate::segment::format::decode_tx_dir_value(&position)
             .ok_or("the spending directory row is valid")?;
         let mut batch = store.new_batch();
-        for (txid, hash) in [
-            (collision, *body.block.block_hash().as_bytes()),
-            (*outpoint.txid.as_bytes(), *genesis.block_hash().as_bytes()),
+        for (forged_ordinal, txid, hash) in [
+            (1_000, collision, *body.block.block_hash().as_bytes()),
+            (
+                1_001,
+                *outpoint.txid.as_bytes(),
+                *genesis.block_hash().as_bytes(),
+            ),
         ] {
             batch.put(
                 ColumnFamily::TxDir,
-                &crate::segment::format::encode_tx_dir_key(0, &txid, 2),
-                &crate::segment::format::encode_tx_dir_value(&hash, ordinal, offset, len),
+                &crate::segment::format::encode_tx_dir_key(0, &txid, forged_ordinal),
+                &crate::segment::format::encode_tx_dir_value(2, offset, len),
+            );
+            batch.put(
+                ColumnFamily::TxDir,
+                &crate::segment::format::encode_tx_ordinal_key(0, forged_ordinal),
+                &crate::segment::format::encode_tx_ordinal_value(
+                    &crate::segment::format::TxOrdinalRow {
+                        txid,
+                        block_hash: hash,
+                        height: 2,
+                        offset,
+                        len,
+                    },
+                ),
             );
         }
         batch.put(

@@ -365,11 +365,17 @@ impl StreamingSegmentBuilder {
             let needs_tx_dir = self.capabilities.contains(IndexCapability::TxLookup)
                 || self.capabilities.contains(IndexCapability::ScriptHistory);
             if needs_tx_dir {
-                let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, block.height);
-                let tx_val = encode_tx_dir_value(&block.hash, ordinal, tx.offset, tx.len);
+                let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, ordinal);
+                let tx_val = encode_tx_dir_value(block.height, tx.offset, tx.len);
                 self.tx_dir.push_row(tx_key.to_vec(), tx_val.to_vec())?;
                 let rev_key = encode_tx_ordinal_key(self.gen_id, ordinal);
-                let rev_val = encode_tx_ordinal_value(&tx.txid, block.height, tx.offset, tx.len);
+                let rev_val = encode_tx_ordinal_value(&TxOrdinalRow {
+                    txid: tx.txid,
+                    block_hash: block.hash,
+                    height: block.height,
+                    offset: tx.offset,
+                    len: tx.len,
+                });
                 self.tx_dir.push_row(rev_key.to_vec(), rev_val.to_vec())?;
             }
             if self.capabilities.contains(IndexCapability::ScriptHistory) {
@@ -1294,23 +1300,35 @@ mod tests {
         .build_generation_rows(1, &blocks)?;
         let mut found: Vec<TxDirEntry> = Vec::new();
         for (key, value) in &full.tx_dir {
-            let Some((_, txid, height)) = crate::segment::format::decode_tx_dir_key(key) else {
+            let Some((_, txid_prefix, ordinal)) = crate::segment::format::decode_tx_dir_key(key)
+            else {
                 continue;
             };
-            let Some((block_hash, ordinal, offset, len)) =
-                crate::segment::format::decode_tx_dir_value(value)
+            let Some((height, offset, len)) = crate::segment::format::decode_tx_dir_value(value)
             else {
                 return Err(BulkBuilderError::InvalidBlockSequence);
             };
+            let ordinal_key = crate::segment::format::encode_tx_ordinal_key(1, ordinal);
+            let Some(row) = full
+                .tx_dir
+                .iter()
+                .find(|(key, _)| key.as_slice() == ordinal_key.as_slice())
+                .and_then(|(_, value)| crate::segment::format::decode_tx_ordinal_value(value))
+            else {
+                return Err(BulkBuilderError::InvalidBlockSequence);
+            };
+            assert_eq!(row.txid[..8], txid_prefix);
+            assert_eq!((row.height, row.offset, row.len), (height, offset, len));
             found.push(TxDirEntry {
-                txid,
+                txid: row.txid,
                 height,
-                block_hash,
+                block_hash: row.block_hash,
                 ordinal,
                 offset,
                 len,
             });
         }
+        found.sort_by_key(|entry| entry.ordinal);
         let mut expected: Vec<TxDirEntry> = Vec::new();
         let mut ordinal = 0;
         for block in &blocks {
@@ -1395,14 +1413,9 @@ mod tests {
         let creations: Vec<u32> = generation
             .tx_dir
             .iter()
-            .filter_map(|(key, value)| {
-                let (_, txid, _height) = crate::segment::format::decode_tx_dir_key(key)?;
-                if txid != dup {
-                    return None;
-                }
-                let (_hash, ordinal, _offset, _len) =
-                    crate::segment::format::decode_tx_dir_value(value)?;
-                Some(ordinal)
+            .filter_map(|(key, _)| {
+                let (_, txid_prefix, ordinal) = crate::segment::format::decode_tx_dir_key(key)?;
+                (txid_prefix == dup[..8]).then_some(ordinal)
             })
             .collect();
         assert_eq!(

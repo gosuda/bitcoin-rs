@@ -6,8 +6,10 @@ pub const TAIL_RETAIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const TX_KIND_TXID: u8 = 1;
 pub const TX_KIND_ORDINAL: u8 = 2;
 
-pub const TX_DIR_KEY_LEN: usize = 45;
-pub const TX_DIR_VALUE_LEN: usize = 44;
+pub const TX_DIR_TXID_PREFIX_LEN: usize = 8;
+pub const TX_DIR_SCAN_PREFIX_LEN: usize = 17;
+pub const TX_DIR_KEY_LEN: usize = 21;
+pub const TX_DIR_VALUE_LEN: usize = 12;
 
 pub const SCRIPT_DICT_KEY_LEN: usize = 40;
 pub const SCRIPT_DICT_VALUE_LEN: usize = 4;
@@ -46,59 +48,64 @@ pub fn tx_dir_kind_prefix(gen_id: u64, kind: u8) -> [u8; 9] {
     prefix
 }
 
+/// The scan prefix of the txid rows of one transaction id: `gen_id`, the row kind, and
+/// the first eight bytes of the transaction id.
+///
+/// Two transaction ids can share these eight bytes. A reader must compare the full
+/// transaction id, from the ordinal row or from the transaction bytes at the position.
 #[must_use]
-pub fn encode_tx_dir_key(gen_id: u64, txid: &[u8; 32], height: u32) -> [u8; TX_DIR_KEY_LEN] {
+pub fn tx_dir_scan_prefix(gen_id: u64, txid: &[u8; 32]) -> [u8; TX_DIR_SCAN_PREFIX_LEN] {
+    let mut prefix = [0u8; TX_DIR_SCAN_PREFIX_LEN];
+    prefix[0..9].copy_from_slice(&tx_dir_kind_prefix(gen_id, TX_KIND_TXID));
+    prefix[9..17].copy_from_slice(&txid[..TX_DIR_TXID_PREFIX_LEN]);
+    prefix
+}
+
+// PRJ-07
+#[must_use]
+pub fn encode_tx_dir_key(gen_id: u64, txid: &[u8; 32], ordinal: u32) -> [u8; TX_DIR_KEY_LEN] {
     let mut key = [0u8; TX_DIR_KEY_LEN];
-    key[0..9].copy_from_slice(&tx_dir_kind_prefix(gen_id, TX_KIND_TXID));
-    key[9..41].copy_from_slice(txid);
-    key[41..45].copy_from_slice(&height.to_be_bytes());
+    key[0..17].copy_from_slice(&tx_dir_scan_prefix(gen_id, txid));
+    key[17..21].copy_from_slice(&ordinal.to_be_bytes());
     key
 }
 
+// PRJ-07
 #[must_use]
-pub fn decode_tx_dir_key(key: &[u8]) -> Option<(u64, [u8; 32], u32)> {
+pub fn decode_tx_dir_key(key: &[u8]) -> Option<(u64, [u8; TX_DIR_TXID_PREFIX_LEN], u32)> {
     if key.len() != TX_DIR_KEY_LEN || key[8] != TX_KIND_TXID {
         return None;
     }
     let gen_id = u64::from_be_bytes(key[0..8].try_into().ok()?);
-    let mut txid = [0u8; 32];
-    txid.copy_from_slice(&key[9..41]);
-    let height = u32::from_be_bytes(key[41..45].try_into().ok()?);
-    Some((gen_id, txid, height))
+    let prefix = key[9..17].try_into().ok()?;
+    let ordinal = u32::from_be_bytes(key[17..21].try_into().ok()?);
+    Some((gen_id, prefix, ordinal))
 }
 
-// PRJ-06, PRJ-07
+// PRJ-07
 #[must_use]
-pub fn encode_tx_dir_value(
-    block_hash: &[u8; 32],
-    ordinal: u32,
-    offset: u32,
-    len: u32,
-) -> [u8; TX_DIR_VALUE_LEN] {
+pub fn encode_tx_dir_value(height: u32, offset: u32, len: u32) -> [u8; TX_DIR_VALUE_LEN] {
     let mut val = [0u8; TX_DIR_VALUE_LEN];
-    val[0..32].copy_from_slice(block_hash);
-    val[32..36].copy_from_slice(&ordinal.to_be_bytes());
-    val[36..40].copy_from_slice(&offset.to_le_bytes());
-    val[40..44].copy_from_slice(&len.to_le_bytes());
+    val[0..4].copy_from_slice(&height.to_be_bytes());
+    val[4..8].copy_from_slice(&offset.to_le_bytes());
+    val[8..12].copy_from_slice(&len.to_le_bytes());
     val
 }
 
-// PRJ-06, PRJ-07
+// PRJ-07
 #[must_use]
-pub fn decode_tx_dir_value(val: &[u8]) -> Option<([u8; 32], u32, u32, u32)> {
-    if val.len() < TX_DIR_VALUE_LEN {
+pub fn decode_tx_dir_value(val: &[u8]) -> Option<(u32, u32, u32)> {
+    if val.len() != TX_DIR_VALUE_LEN {
         return None;
     }
-    let mut block_hash = [0u8; 32];
-    block_hash.copy_from_slice(&val[0..32]);
-    let ordinal = u32::from_be_bytes(val[32..36].try_into().ok()?);
-    let offset = u32::from_le_bytes(val[36..40].try_into().ok()?);
-    let len = u32::from_le_bytes(val[40..44].try_into().ok()?);
-    Some((block_hash, ordinal, offset, len))
+    let height = u32::from_be_bytes(val[0..4].try_into().ok()?);
+    let offset = u32::from_le_bytes(val[4..8].try_into().ok()?);
+    let len = u32::from_le_bytes(val[8..12].try_into().ok()?);
+    Some((height, offset, len))
 }
 
 pub const TX_ORDINAL_KEY_LEN: usize = 13;
-pub const TX_ORDINAL_VALUE_LEN: usize = 44;
+pub const TX_ORDINAL_VALUE_LEN: usize = 76;
 
 #[must_use]
 pub fn encode_tx_ordinal_key(gen_id: u64, ordinal: u32) -> [u8; TX_ORDINAL_KEY_LEN] {
@@ -108,34 +115,48 @@ pub fn encode_tx_ordinal_key(gen_id: u64, ordinal: u32) -> [u8; TX_ORDINAL_KEY_L
     key
 }
 
-// PRJ-07
 #[must_use]
-pub fn encode_tx_ordinal_value(
-    txid: &[u8; 32],
-    height: u32,
-    offset: u32,
-    len: u32,
-) -> [u8; TX_ORDINAL_VALUE_LEN] {
+pub fn decode_tx_ordinal_key(key: &[u8]) -> Option<u32> {
+    if key.len() != TX_ORDINAL_KEY_LEN || key[8] != TX_KIND_ORDINAL {
+        return None;
+    }
+    Some(u32::from_be_bytes(key[9..13].try_into().ok()?))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxOrdinalRow {
+    pub txid: [u8; 32],
+    pub block_hash: [u8; 32],
+    pub height: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+// PRJ-06, PRJ-07
+#[must_use]
+pub fn encode_tx_ordinal_value(row: &TxOrdinalRow) -> [u8; TX_ORDINAL_VALUE_LEN] {
     let mut val = [0u8; TX_ORDINAL_VALUE_LEN];
-    val[0..32].copy_from_slice(txid);
-    val[32..36].copy_from_slice(&height.to_be_bytes());
-    val[36..40].copy_from_slice(&offset.to_le_bytes());
-    val[40..44].copy_from_slice(&len.to_le_bytes());
+    val[0..32].copy_from_slice(&row.txid);
+    val[32..36].copy_from_slice(&row.height.to_be_bytes());
+    val[36..40].copy_from_slice(&row.offset.to_le_bytes());
+    val[40..44].copy_from_slice(&row.len.to_le_bytes());
+    val[44..76].copy_from_slice(&row.block_hash);
     val
 }
 
-// PRJ-07
+// PRJ-06, PRJ-07
 #[must_use]
-pub fn decode_tx_ordinal_value(val: &[u8]) -> Option<([u8; 32], u32, u32, u32)> {
-    if val.len() < TX_ORDINAL_VALUE_LEN {
+pub fn decode_tx_ordinal_value(val: &[u8]) -> Option<TxOrdinalRow> {
+    if val.len() != TX_ORDINAL_VALUE_LEN {
         return None;
     }
-    let mut txid = [0u8; 32];
-    txid.copy_from_slice(&val[0..32]);
-    let height = u32::from_be_bytes(val[32..36].try_into().ok()?);
-    let offset = u32::from_le_bytes(val[36..40].try_into().ok()?);
-    let len = u32::from_le_bytes(val[40..44].try_into().ok()?);
-    Some((txid, height, offset, len))
+    Some(TxOrdinalRow {
+        txid: val[0..32].try_into().ok()?,
+        height: u32::from_be_bytes(val[32..36].try_into().ok()?),
+        offset: u32::from_le_bytes(val[36..40].try_into().ok()?),
+        len: u32::from_le_bytes(val[40..44].try_into().ok()?),
+        block_hash: val[44..76].try_into().ok()?,
+    })
 }
 
 // PRJ-08
