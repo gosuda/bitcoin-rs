@@ -1126,6 +1126,103 @@ mod tests {
         }
     }
 
+    // WIN-03, WIN-04, WIN-07
+    #[test]
+    fn flush_delta_matches_a_hand_computed_window_with_spend_and_overwrite() {
+        let seed = |outs: &[(u32, u64, bool, u32)]| -> Vec<OwnedUtxoOut> {
+            outs.iter()
+                .map(|&(vout, value, coinbase, height)| OwnedUtxoOut {
+                    vout,
+                    value,
+                    script_pubkey: vec![0x52],
+                    coinbase,
+                    height,
+                })
+                .collect()
+        };
+        let mut initial = HashMap::new();
+        for (index, outs) in [
+            (0, seed(&[(0, 100, false, 3), (1, 101, false, 3)])),
+            (2, seed(&[(0, 200, true, 1)])),
+            (3, seed(&[(0, 300, false, 3)])),
+        ] {
+            initial.insert(
+                indexed_txid(index),
+                Some(UtxoRecord::from_owned_outputs(indexed_txid(index).0, &outs).expect("seed")),
+            );
+        }
+
+        let mut first = empty_transition(10);
+        first.created.push(created_output(1, 0, 10, 10));
+        first.created.push(created_output(1, 1, 11, 10));
+        first
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(0), 0));
+        let mut second = empty_transition(11);
+        second.bip30_overwrites.push(overwrite_of(2));
+        second.created.push(created_output(2, 0, 12, 11));
+        second.created.push(created_output(4, 0, 13, 11));
+        second
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(1), 0));
+        second
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(3), 0));
+        let mut third = empty_transition(12);
+        third
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(4), 0));
+
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial;
+        workspace.transitions = vec![first, second, third];
+        workspace
+            .staged_total_flush_bytes(1)
+            .expect("stage the first block");
+        let delta = workspace.build_flush_delta(3).expect("flush the window");
+
+        let expected: Vec<(u32, Option<Outputs>)> = vec![
+            (
+                0,
+                Some([(1, (101, vec![0x52], false, 3))].into_iter().collect()),
+            ),
+            (
+                1,
+                Some([(1, (11, vec![0x51, 11], false, 10))].into_iter().collect()),
+            ),
+            (
+                2,
+                Some([(0, (12, vec![0x51, 12], true, 11))].into_iter().collect()),
+            ),
+            (3, None),
+        ];
+        let actual: Vec<(u32, Option<Outputs>)> = delta
+            .records
+            .iter()
+            .map(|(key, bytes)| {
+                let outputs = bytes.as_ref().map(|bytes| {
+                    outputs_of(
+                        &UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+                            .expect("record"),
+                    )
+                });
+                (index_of(key), outputs)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+
+        for (index, outputs) in &expected {
+            let held = workspace
+                .initial_records
+                .get(&indexed_txid(*index))
+                .expect("flushed txid is tracked")
+                .as_ref()
+                .map(outputs_of);
+            assert_eq!(&held, outputs, "flushed state for txid {index}");
+        }
+        assert!(!workspace.initial_records.contains_key(&indexed_txid(4)));
+    }
+
     // WIN-03
     #[test]
     fn window_delta_visits_each_transition_entry_once() {

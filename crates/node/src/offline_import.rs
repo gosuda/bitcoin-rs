@@ -1422,6 +1422,59 @@ mod tests {
     }
 
     #[test]
+    fn offline_import_refuses_a_corrupted_header_by_manifest_height() {
+        let mut archive = two_block_archive();
+        let first_record =
+            8 + bitcoin_rs_consensus::primitives::BlockImage::from_local(archive.blocks[0].clone())
+                .bytes()
+                .len();
+        archive.corpus[first_record + 8 + 40] ^= 0x01;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let error = run_offline_import(
+            offline_import_config(&dir.path().join("node")),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect_err("a corrupted header must refuse the import");
+        assert!(
+            matches!(
+                error,
+                OfflineImportError::BlockHeaderHashDiverged { height: 1 }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn offline_import_refuses_an_archive_digest_mismatch() {
+        let mut archive = two_block_archive();
+        let manifest_text = String::from_utf8(archive.manifest.clone()).expect("utf8");
+        let digest = {
+            use sha2::Digest as _;
+            bitcoin_rs_consensus::primitives::hex::hex_encode(&sha2::Sha256::digest(
+                &archive.corpus,
+            ))
+        };
+        assert!(manifest_text.contains(&digest));
+        archive.manifest = manifest_text.replace(&digest, &"0".repeat(64)).into_bytes();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let error = run_offline_import(
+            offline_import_config(&dir.path().join("node")),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect_err("a digest mismatch must refuse the import");
+        assert!(
+            matches!(error, OfflineImportError::ArchiveDigestMismatch),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn offline_import_fresh_dir_validates_and_records_provenance() {
         let archive = two_block_archive();
         let dir = tempfile::tempdir().expect("tempdir");
