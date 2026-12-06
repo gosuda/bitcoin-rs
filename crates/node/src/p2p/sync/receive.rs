@@ -125,9 +125,6 @@ impl BlockSync {
             {
                 continue;
             }
-            let Some(inbound) = self.receive_historical(inbound) else {
-                continue;
-            };
             if !*saw_block {
                 *next_expected_hash = self.next_expected_block_hash();
                 *apply_head_check = next_expected_hash
@@ -708,15 +705,7 @@ impl BlockSync {
                 scheduler.window.requeue_for_retry(hash, height, now);
             }
         }
-        let mut freed = progress.released_bytes;
-        let consumed = freed.max(progress.evicted_bytes);
-        if consumed < bytes {
-            let remaining = usize::try_from(bytes - consumed).unwrap_or(usize::MAX);
-            let mut historical = self.historical.lock();
-            freed =
-                freed.saturating_add(historical.evict_for_reclaim(remaining, now, &tree, charged));
-        }
-        freed
+        progress.released_bytes
     }
 }
 

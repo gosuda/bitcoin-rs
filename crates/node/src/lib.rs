@@ -54,7 +54,7 @@ pub mod test_support {
         #[error(transparent)]
         IndexWorker(#[from] crate::state::IndexWorkerError),
         #[error(transparent)]
-        Snapshot(Box<crate::snapshot::SnapshotImportError>),
+        SnapshotExport(#[from] bitcoin_rs_wire::context::SnapshotControlError),
         #[error(transparent)]
         DataDirLock(#[from] crate::state::DataDirLockError),
         #[error(transparent)]
@@ -73,8 +73,6 @@ pub mod test_support {
         CheckpointSetup(#[from] bitcoin_rs_chain::CheckpointSetupError),
         #[error(transparent)]
         Maintenance(#[from] bitcoin_rs_chain::MaintenanceError),
-        #[error(transparent)]
-        AssumeUtxo(Box<bitcoin_rs_chain::AssumeUtxoError>),
         #[error(transparent)]
         P2pStart(#[from] bitcoin_rs_p2p::P2pServiceError),
         #[error(transparent)]
@@ -220,12 +218,6 @@ pub mod test_support {
     }
 
     #[cfg(any(test, feature = "test-seam"))]
-    impl From<crate::snapshot::SnapshotImportError> for TestError {
-        fn from(error: crate::snapshot::SnapshotImportError) -> Self {
-            Self::Snapshot(Box::new(error))
-        }
-    }
-
     #[cfg(any(test, feature = "test-seam"))]
     impl From<crate::ConnectMutationError> for TestError {
         fn from(error: crate::ConnectMutationError) -> Self {
@@ -255,12 +247,6 @@ pub mod test_support {
     }
 
     #[cfg(any(test, feature = "test-seam"))]
-    impl From<bitcoin_rs_chain::AssumeUtxoError> for TestError {
-        fn from(error: bitcoin_rs_chain::AssumeUtxoError) -> Self {
-            Self::AssumeUtxo(Box::new(error))
-        }
-    }
-
     #[cfg(any(test, feature = "test-seam"))]
     impl From<crate::state::open::NodeOpenError> for TestError {
         fn from(error: crate::state::open::NodeOpenError) -> Self {
@@ -308,7 +294,6 @@ pub use chain_feed::{
 };
 pub use embed::{Node, NodeError};
 
-pub use snapshot::{SnapshotImport, SnapshotImportError, ThreePositions};
 pub use state::{DataDirLockError, open::NodeOpenError, open::StartupVerificationPaths};
 
 pub use mining::MiningCoordinator;

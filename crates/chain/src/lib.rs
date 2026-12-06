@@ -6,7 +6,6 @@ use crate::chain::{
 };
 pub use crate::error::{ApplyError, DisconnectError};
 use arc_swap::ArcSwapOption;
-use assumeutxo::commit_error;
 use bitcoin_rs_consensus::ScriptExecutionCache;
 use bitcoin_rs_consensus::UtxoView;
 use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
@@ -17,7 +16,6 @@ pub use bitcoin_rs_storage::KvUndoStore;
 pub use bitcoin_rs_storage::UndoStore;
 use bitcoin_rs_storage::block_body::BlockBodyStore;
 use bitcoin_rs_storage::utxo::contract::SpentOutputLookup;
-use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoSet};
 use connect::apply_block_admitted;
 use disconnect::disconnect_block_admitted;
@@ -420,17 +418,7 @@ mod workspace;
 pub use prepare::bytes_are_block;
 pub use window::classify_apply_error;
 
-pub mod assumeutxo;
-pub mod manifest;
-pub use assumeutxo::{
-    ActivatedSnapshot, ActiveChainstateSummary, AssumeUtxoDiskStatus, AssumeUtxoError,
-    AssumeUtxoManager, ChainstateRole, ChainstatesReport, ChainstatesSummary,
-    HistoricalChainstateSummary, HistoricalCheckpointRef, recover_snapshot_activation,
-};
-
-mod assumeutxo_snapshot;
 mod checkpoint;
-pub use assumeutxo_snapshot::SnapshotAnchorError;
 pub use checkpoint::{CheckpointError, CheckpointSetupError};
 mod error;
 pub mod events;
@@ -580,16 +568,11 @@ pub struct PruneAuthority {
     admission: Arc<ApplyAdmission>,
     chain_transition: TransitionAuthority,
     applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
-    role: Arc<RwLock<ChainstateRole>>,
 }
 
 impl PruneAuthority {
     pub fn begin(&self) -> core::result::Result<PruneGuard<'_>, ApplyError> {
         let transition = begin_chain_transition(&self.admission, &self.chain_transition)?;
-        let role = *self.role.read();
-        if let Some(base_height) = role.base_height() {
-            return Err(ApplyError::PruneDuringHistoricalValidation { base_height });
-        }
         Ok(PruneGuard {
             _transition: transition,
             applied_tip: &self.applied_tip,
@@ -782,7 +765,6 @@ pub struct Chainstate {
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
-    pub(crate) role: Arc<RwLock<ChainstateRole>>,
 }
 
 #[derive(Debug, Default)]
@@ -814,7 +796,6 @@ pub struct ChainstateParts {
     pub retention: bitcoin_rs_storage::MandatoryRetention,
     pub window_limits: crate::window_limits::WindowLimitsSource,
     pub history: bitcoin_rs_storage::pruning::HistoryAccess,
-    pub role: ChainstateRole,
 }
 
 pub struct AdmissionGuard<'a> {
@@ -930,317 +911,11 @@ impl Chainstate {
             prevout_charge: None,
             history: parts.history,
             ibd,
-            role: Arc::new(RwLock::new(parts.role)),
         }
     }
 
     pub fn set_prevout_charge(&mut self, charge: bitcoin_rs_storage::budget::ChargeHandle) {
         self.prevout_charge = Some(charge);
-    }
-
-    #[must_use]
-    pub fn role(&self) -> ChainstateRole {
-        *self.role.read()
-    }
-
-    pub(crate) fn set_role(&self, role: ChainstateRole) {
-        let _transition = self.chain_transition.lock();
-        *self.role.write() = role;
-    }
-
-    pub(crate) fn install_snapshot<S, P>(
-        &self,
-        pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-        declared_coins: u64,
-        stream: S,
-        persist: P,
-    ) -> Result<(), AssumeUtxoError>
-    where
-        S: FnOnce(
-            &bitcoin_rs_storage::CoinStore,
-        ) -> Result<assumeutxo_snapshot::StreamedCoins, AssumeUtxoError>,
-        P: FnOnce(
-            &bitcoin_rs_storage::CoinStore,
-            &parking_lot::RwLock<BlockTree>,
-            &TipSnapshot,
-            Option<&bitcoin_rs_storage::DurableHead>,
-            &bitcoin_rs_storage::SnapshotActivationMarker,
-            &assumeutxo_snapshot::StreamedCoins,
-        ) -> Result<(), AssumeUtxoError>,
-    {
-        let _guard = self.admission.enter()?;
-        let _transition = self.chain_transition.lock();
-        let tip_snapshot = {
-            let tree = self.block_tree.read();
-            Self::snapshot_base_tip(&tree, pinned)?
-        };
-        let prior = self.durable_head.load().inspect_err(|_| {
-            self.fail_closed_for_recovery();
-        })?;
-        let applied = self.applied_tip_snapshot();
-        let durable_tip = prior.map(|head| (head.tip, head.height, head.chain_tx_count));
-        let applied_tip = applied
-            .as_ref()
-            .map(|tip| (tip.hash, tip.height, tip.chain_tx_count.to_wire()));
-        if durable_tip != applied_tip {
-            self.fail_closed_for_recovery();
-            return Err(AssumeUtxoError::SnapshotTipNotSettled {
-                durable_tip,
-                applied_tip,
-            });
-        }
-        if applied
-            .as_ref()
-            .is_some_and(|tip| tip_snapshot.chainwork <= tip.chainwork)
-        {
-            return Err(AssumeUtxoError::ActivationBehindTip);
-        }
-        let marker = bitcoin_rs_storage::SnapshotActivationMarker {
-            base_hash: pinned.block_hash,
-            coin_count: declared_coins,
-            coin_digest: pinned.hash_serialized,
-        };
-        self.commit_authority
-            .begin_snapshot_activation(prior.as_ref(), &marker)
-            .map_err(commit_error)
-            .inspect_err(|_| self.fail_closed_for_recovery())?;
-        self.coins
-            .wipe()
-            .inspect_err(|_| self.fail_closed_for_recovery())
-            .map_err(AssumeUtxoError::Storage)?;
-        let streamed = match stream(&self.coins) {
-            Ok(streamed) => streamed,
-            Err(error) => return Err(self.discard_partial_ingest(error, prior.as_ref())),
-        };
-        if let Err(error) = persist(
-            &self.coins,
-            &self.block_tree,
-            &tip_snapshot,
-            prior.as_ref(),
-            &marker,
-            &streamed,
-        ) {
-            return Err(self.discard_partial_ingest(error, prior.as_ref()));
-        }
-        let mut tree = self.block_tree.write();
-        tree.restore_chain_tx_count(tip_snapshot.tip_id, tip_snapshot.chain_tx_count)
-            .map_err(ApplyError::from)
-            .inspect_err(|_| self.fail_closed_for_recovery())?;
-        let mut stats = streamed.coin_stats;
-        stats.tx_count = pinned.chain_tx_count;
-        self.coin_stats.reset(stats);
-        self.publish_applied(&tip_snapshot, crate::events::HintKind::Connected);
-        *self.role.write() = ChainstateRole::AssumedActive {
-            base_height: pinned.height,
-            base_hash: pinned.block_hash,
-        };
-        Ok(())
-    }
-
-    fn discard_partial_ingest(
-        &self,
-        error: AssumeUtxoError,
-        prior: Option<&bitcoin_rs_storage::DurableHead>,
-    ) -> AssumeUtxoError {
-        match self.commit_authority.recover_snapshot_activation() {
-            Ok(_) => {
-                let rejected = matches!(
-                    error,
-                    AssumeUtxoError::SnapshotCommitmentMismatch { .. }
-                        | AssumeUtxoError::Codec(
-                            bitcoin_rs_storage::utxo::core_snapshot::SnapshotError::CommitmentMismatch { .. }
-                        )
-                );
-                if prior.is_some() || !rejected {
-                    self.fail_closed_for_recovery();
-                } else if let Err(discard) =
-                    self.commit_authority.clear_snapshot_activation_marker()
-                {
-                    self.fail_closed_for_recovery();
-                    return AssumeUtxoError::PartialIngestNotDiscarded {
-                        ingest: Box::new(error),
-                        discard: discard.to_string(),
-                    };
-                }
-                error
-            }
-            Err(discard) => {
-                self.fail_closed_for_recovery();
-                AssumeUtxoError::PartialIngestNotDiscarded {
-                    ingest: Box::new(error),
-                    discard: discard.to_string(),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn has_durable_head(&self) -> Result<bool, AssumeUtxoError> {
-        Ok(self.durable_head.load()?.is_some())
-    }
-
-    fn snapshot_base_tip(
-        tree: &BlockTree,
-        pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-    ) -> Result<TipSnapshot, AssumeUtxoError> {
-        let node_id = tree
-            .lookup(pinned.block_hash)
-            .ok_or(AssumeUtxoError::SnapshotHeaderMissing(pinned.block_hash))?;
-        let node = tree.node(node_id).map_err(ApplyError::from)?;
-        if node.status == crate::chain::NodeStatus::Invalid {
-            return Err(
-                ApplyError::from(crate::chain::ChainError::KnownInvalidHeader {
-                    hash: pinned.block_hash,
-                })
-                .into(),
-            );
-        }
-        if node.height != pinned.height {
-            return Err(AssumeUtxoError::SnapshotHeaderHeightMismatch {
-                expected: pinned.height,
-                found: node.height,
-            });
-        }
-        let best_header = tree.tip();
-        if best_header
-            .as_ref()
-            .and_then(|tip| tree.node_at_height_from(tip.tip_id, pinned.height))
-            != Some(node_id)
-        {
-            return Err(AssumeUtxoError::SnapshotBaseNotOnBestHeaderChain {
-                base_hash: pinned.block_hash,
-                base_height: pinned.height,
-                best_header: best_header.as_ref().map(|tip| tip.hash),
-            });
-        }
-        Ok(TipSnapshot {
-            tip_id: node_id,
-            height: pinned.height,
-            chainwork: node.chainwork,
-            hash: pinned.block_hash,
-            chain_tx_count: crate::chain::ChainTxCount::established(pinned.chain_tx_count),
-        })
-    }
-
-    fn create_historical_counterpart(
-        &self,
-        base_height: u32,
-        base_hash: Hash256,
-        engine: Option<Arc<dyn bitcoin_rs_storage::KvStore>>,
-        restored_tip: Option<TipSnapshot>,
-    ) -> Result<Arc<Self>, crate::AssumeUtxoError> {
-        let historical_stats = match (&restored_tip, &engine) {
-            (Some(tip), Some(image)) => crate::assumeutxo::engine_coin_stats(image.as_ref(), tip)?,
-            (Some(_), None) => {
-                return Err(crate::AssumeUtxoError::HistoricalCheckpointWithoutEngine);
-            }
-            (None, _) => CoinStats::new(),
-        };
-        let historical_coin_stats = Arc::new(CoinStatsListener::new(historical_stats));
-        let mut historical_utxo = UtxoSet::new();
-        historical_utxo.track_coin_stats((*historical_coin_stats).clone());
-
-        let fresh_store = Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default());
-        if let Some(image) = engine {
-            use bitcoin_rs_storage::KvStore;
-            let families = [
-                bitcoin_rs_storage::ColumnFamily::Coins,
-                bitcoin_rs_storage::ColumnFamily::UndoData,
-            ];
-            for family in families {
-                let mut batch = fresh_store.new_batch();
-                for item in image.iter_prefix(family, &[])? {
-                    let (key, value) = item?;
-                    batch.put_value(family, &key, bytes::Bytes::from(value));
-                }
-                fresh_store.write_durable(batch)?;
-            }
-        }
-        let historical_head = Arc::new(bitcoin_rs_storage::KvDurableHeadStore::new(Arc::clone(
-            &fresh_store,
-        )));
-        let dyn_hist_store: Arc<dyn bitcoin_rs_storage::KvStore> = fresh_store;
-        let historical_undo = Arc::new(bitcoin_rs_storage::KvUndoStore::new(Arc::clone(
-            &dyn_hist_store,
-        )));
-        let hist_coins = Arc::new(bitcoin_rs_storage::CoinStore::open(
-            Arc::clone(&dyn_hist_store),
-            64 * 1024 * 1024,
-        ));
-        hist_coins.track_coin_stats((*historical_coin_stats).clone());
-        let hist_commit_authority = Arc::new(bitcoin_rs_storage::CommitAuthority::new(
-            dyn_hist_store,
-            Arc::clone(&hist_coins),
-        ));
-        if let Some(restored_tip) = &restored_tip {
-            let head = bitcoin_rs_storage::DurableHead {
-                assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
-                commit_id: 0,
-                height: restored_tip.height,
-                tip: restored_tip.hash,
-                chain_tx_count: restored_tip.chain_tx_count.to_wire(),
-                body_extent: None,
-                undo_extent: None,
-            };
-            hist_commit_authority
-                .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                    expected_head: None,
-                    next_head: head,
-                    undo_rows: Vec::new(),
-                    body_rows: Vec::new(),
-                    attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                })
-                .map_err(crate::assumeutxo::commit_error)?;
-        }
-        let applied_tip = Arc::new(ArcSwapOption::new(restored_tip.map(Arc::new)));
-        let chain_tip = Arc::new(arc_swap::ArcSwapOption::empty());
-        let assume_valid_gate = Arc::new(AssumeValidGate::new(self.network, 0));
-        let ibd = Arc::new(crate::chain::InitialBlockDownload::new(
-            TipReader::new(Arc::clone(&applied_tip)),
-            BlockTreeReader::new(Arc::clone(&self.block_tree)),
-        ));
-
-        let historical = Self {
-            network: self.network,
-            chain_tip,
-            applied_tip,
-            block_tree: Arc::clone(&self.block_tree),
-            utxo: Arc::new(historical_utxo),
-            coin_stats: historical_coin_stats,
-            chain_events: Arc::new(crate::events::ChainEventPublisher::detached(
-                self.chain_events.epoch(),
-            )),
-            block_body_store: None,
-            undo_store: historical_undo,
-            durable_head: historical_head,
-            coins: hist_coins,
-            commit_authority: hist_commit_authority,
-            admission: Arc::new(ApplyAdmission::new()),
-            shutdown: Arc::new(LatchWriter::new()),
-            tip_notification: Arc::default(),
-            chain_transition: crate::chain::TransitionDomain::new().authority(),
-            assume_valid_height: 0,
-            assume_valid_gate,
-            validation_mode: ValidationMode::Full,
-            validation_engine: self.validation_engine,
-            script_cache: self.script_cache.clone(),
-            pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
-            tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
-            checkpoint_publisher: None,
-            capture_rawtx: false,
-            capture_block_bytes: false,
-            facts: Arc::new(FactsGate::default()),
-            retention: self.retention.clone(),
-            window_limits: crate::window_limits::default_window_limits_source(),
-            prevout_charge: self.prevout_charge.clone(),
-            history: self.history.clone(),
-            ibd,
-            role: Arc::new(RwLock::new(ChainstateRole::Historical {
-                base_height,
-                base_hash,
-            })),
-        };
-        Ok(Arc::new(historical))
     }
 
     #[must_use]
@@ -1537,7 +1212,6 @@ impl Chainstate {
             admission: Arc::clone(&self.admission),
             chain_transition: self.chain_transition.clone(),
             applied_tip: Arc::clone(&self.applied_tip),
-            role: Arc::clone(&self.role),
         }
     }
 
@@ -1622,7 +1296,6 @@ impl Chainstate {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            role: Arc::new(RwLock::new(ChainstateRole::Ordinary)),
             ibd,
         }
     }
@@ -2295,6 +1968,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod test_fixtures {
+    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
     use std::sync::Arc;
 
     use crate::chain::{BlockTree, ChainTxCount, TipSnapshot};
@@ -2304,7 +1978,6 @@ mod test_fixtures {
         Witness,
     };
     use bitcoin_rs_storage::utxo::UtxoSet;
-    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
     use parking_lot::{Mutex, RwLock};
 
     use crate::{ApplyError, Chainstate, TipStagedHook};
@@ -2366,7 +2039,6 @@ mod test_fixtures {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            role: crate::ChainstateRole::Ordinary,
             window_limits: crate::window_limits::default_window_limits_source(),
         })
     }
@@ -2479,8 +2151,6 @@ mod test_fixtures {
         #[error(transparent)]
         Fuzz(#[from] crate::fuzzing::FuzzError),
         #[error(transparent)]
-        AssumeUtxo(#[from] crate::assumeutxo::AssumeUtxoError),
-        #[error(transparent)]
         Checkpoint(#[from] crate::CheckpointError),
         #[error(transparent)]
         HeaderCheckpoint(#[from] crate::checkpoint::headers::HeaderCheckpointError),
@@ -2490,8 +2160,6 @@ mod test_fixtures {
         CheckpointSetup(#[from] crate::CheckpointSetupError),
         #[error(transparent)]
         DataDir(#[from] crate::events::DataDirError),
-        #[error(transparent)]
-        SnapshotAnchor(#[from] crate::SnapshotAnchorError),
         #[error(transparent)]
         BodyDecode(#[from] crate::verify::BodyDecodeError),
         #[error(transparent)]
@@ -2672,7 +2340,6 @@ mod test_fixtures {
         seed_durable_head(
             chain,
             bitcoin_rs_storage::DurableHead {
-                assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from(genesis.block_hash()),
@@ -3662,7 +3329,6 @@ mod tests {
                 .commit_prefix(AcceptedPrefix {
                     expected_head: None,
                     next_head: DurableHead {
-                        assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                         commit_id: 1,
                         height: 0,
                         tip: Hash256::from(genesis.block_hash()),
@@ -3993,8 +3659,8 @@ mod tests {
 
         use crate::chain::regtest_fixture::mined_regtest_child_at as mined_child;
         use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
+        use bitcoin_rs_storage::DurableHead;
         use bitcoin_rs_storage::utxo::UtxoSet;
-        use bitcoin_rs_storage::{DurableHead, assumeutxo::AssumeUtxoDiskStatus};
 
         use super::Chainstate;
         use crate::test_fixtures::{TestResult, handles, seed_durable_head, seed_genesis};
@@ -4002,7 +3668,6 @@ mod tests {
         fn commit_genesis_head(chain: &Chainstate) -> TestResult<u64> {
             let genesis = Network::Regtest.genesis_block();
             let head = DurableHead {
-                assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from(genesis.block_hash()),
@@ -4445,8 +4110,7 @@ mod tests {
         use crate::chain::regtest_fixture::{coinbase, mined_regtest_child_at as mined_child};
         use bitcoin_rs_consensus::MAX_SCRIPT_SIZE;
         use bitcoin_rs_consensus::primitives::{
-            AssumeUtxoData, Block, BlockHash, BlockImage, CompactTarget, Hash256, Header, Network,
-            OutPoint, Tx,
+            Block, BlockHash, BlockImage, CompactTarget, Hash256, Header, Network, OutPoint, Tx,
         };
         use bitcoin_rs_storage::utxo::UtxoSet;
         use bitcoin_rs_storage::utxo::contract::{BlockChangeInputs, build_block_changes};
@@ -4456,10 +4120,8 @@ mod tests {
 
         use hashbrown::HashMap;
 
-        use super::{ApplyError, AssumeUtxoError, ResolvedUtxoView};
-        use crate::test_fixtures::{
-            TestError, TestResult, handles, handles_with_store, seed_genesis,
-        };
+        use super::{ApplyError, ResolvedUtxoView};
+        use crate::test_fixtures::{TestError, TestResult, handles, seed_genesis};
 
         #[test]
         fn canonical_regtest_chain_connects_through_bip34_activation() -> TestResult {
@@ -4639,7 +4301,6 @@ mod tests {
             seed_genesis(&handles)?;
             let child = mined_child(genesis.block_hash(), 1)?;
             let incompatible = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from_le_bytes(&[0x66; 32]),
@@ -4764,123 +4425,6 @@ mod tests {
 
             std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"6\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
-            Ok(())
-        }
-
-        #[test]
-        fn fresh_node_rejected_snapshot_ingest_clears_marker_and_preserves_later_coins()
-        -> TestResult {
-            let network = Network::Regtest;
-            let genesis = network.genesis_block();
-            let genesis_header = genesis.header;
-            let store = Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::new());
-            let utxo = Arc::new(UtxoSet::new());
-            let chain = handles_with_store(network, utxo, Arc::clone(&store));
-
-            crate::chain::accept_headers(
-                &mut chain.block_tree.write(),
-                core::slice::from_ref(&genesis_header),
-                network,
-                crate::chain::current_unix_seconds(),
-                crate::chain::HeaderValidationMode::LiveAdmission,
-            )?;
-
-            let pinned = AssumeUtxoData {
-                height: 0,
-                block_hash: Hash256::from(genesis.block_hash()),
-                hash_serialized: Hash256::from_le_bytes(&[0x11; 32]),
-                chain_tx_count: 1,
-                index_commitments: [None; 4],
-            };
-
-            let outcome = chain.install_snapshot(
-                &pinned,
-                0,
-                |_coins| {
-                    Err(AssumeUtxoError::SnapshotCommitmentMismatch {
-                        expected: pinned.hash_serialized,
-                        found: Hash256::from_le_bytes(&[0x22; 32]),
-                    })
-                },
-                |_coins, _tree, _tip, _prior, _marker, _streamed| Ok(()),
-            );
-
-            assert!(matches!(
-                outcome,
-                Err(AssumeUtxoError::SnapshotCommitmentMismatch { .. })
-            ));
-            assert!(
-                chain
-                    .commit_authority
-                    .in_flight_snapshot_activation()?
-                    .is_none()
-            );
-            assert!(!chain.is_closed_for_recovery());
-            assert!(chain.begin_transition().is_ok());
-
-            chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
-            let first = mined_child(genesis.block_hash(), 1)?;
-            chain.apply_block(&BlockImage::from_local(first.clone()))?;
-            let first_outpoint = OutPoint::new(first.txs[0].txid(), 0);
-            assert!(chain.utxo_reader().get(&first_outpoint)?.is_some());
-
-            let store: Arc<dyn bitcoin_rs_storage::KvStore> = store;
-            let coins_reopened = Arc::new(bitcoin_rs_storage::CoinStore::open(
-                Arc::clone(&store),
-                64 * 1024 * 1024,
-            ));
-            let authority_reopened =
-                bitcoin_rs_storage::CommitAuthority::new(store, Arc::clone(&coins_reopened));
-            assert!(
-                matches!(authority_reopened.recover_snapshot_activation(), Ok(None)),
-                "no leftover marker must be recovered on restart"
-            );
-            let first_txid_le = first.txs[0].txid().0.to_le_bytes();
-            let first_key = bitcoin_rs_storage::CoinKey(first_txid_le);
-            let Some(encoded) = coins_reopened.get(&first_key)? else {
-                return Err(TestError::Missing(
-                    "coin committed after rejected ingest must survive restart/recovery",
-                ));
-            };
-            let record = bitcoin_rs_storage::utxo::UtxoRecord::from_encoded(
-                encoded.to_vec().into_boxed_slice(),
-            )?;
-            assert_eq!(
-                record.txid().to_le_bytes(),
-                first_txid_le,
-                "recovered coin row must carry the committed coinbase txid"
-            );
-            let expected = &first.txs[0].outputs[0];
-            let mut saw_vout_zero = false;
-            for output in record.outputs() {
-                if output.vout != 0 {
-                    continue;
-                }
-                saw_vout_zero = true;
-                assert_eq!(
-                    output.value,
-                    expected.value.to_sat(),
-                    "recovered coin value must match the committed block output"
-                );
-                assert_eq!(
-                    output.script_pubkey,
-                    expected.script_pubkey.as_bytes(),
-                    "recovered coin script must match the committed block output"
-                );
-                assert!(
-                    output.coinbase,
-                    "recovered coin must be the height-1 coinbase output"
-                );
-                assert_eq!(
-                    output.height, 1,
-                    "recovered coin must have creation height 1"
-                );
-            }
-            assert!(
-                saw_vout_zero,
-                "recovered coin record must contain the block's output 0"
-            );
-
             Ok(())
         }
     }
@@ -5305,6 +4849,7 @@ mod tests {
         }
     }
     mod recovery_marker_order_tests {
+        use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
         use std::fs;
         use std::path::Path;
 
@@ -5312,7 +4857,6 @@ mod tests {
         use bitcoin_rs_consensus::primitives::Network;
         use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
         use bitcoin_rs_storage::utxo::UtxoSet;
-        use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
         use parking_lot::RwLock;
 
         use crate::checkpoint;
@@ -5387,7 +4931,7 @@ mod tests {
 
             arm_full_revalidation_marker(data_dir);
 
-            let state = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let state = prepare_initial_chainstate(data_dir, NETWORK)?;
 
             assert!(
                 matches!(state.resume_source, ResumeSource::Cold),
@@ -5416,7 +4960,7 @@ mod tests {
             )?;
             drop(store);
 
-            let no_marker = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let no_marker = prepare_initial_chainstate(data_dir, NETWORK)?;
             assert!(
                 matches!(no_marker.resume_source, ResumeSource::Checkpoint),
                 "a valid checkpoint without a marker must restore to Checkpoint, got {:?}",
@@ -5425,7 +4969,7 @@ mod tests {
 
             arm_full_revalidation_marker(data_dir);
 
-            let state = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let state = prepare_initial_chainstate(data_dir, NETWORK)?;
 
             assert!(
                 matches!(state.resume_source, ResumeSource::Cold),
@@ -5436,8 +4980,7 @@ mod tests {
         }
 
         #[test]
-        fn older_published_checkpoint_with_activation_marker_returns_cold_and_no_engine_image()
-        -> TestResult {
+        fn published_checkpoint_restores_with_engine_image() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
             crate::events::initialize_data_dir(data_dir)?;
@@ -5454,7 +4997,7 @@ mod tests {
             )?;
             drop(store);
 
-            let restored = prepare_initial_state_with_engine(data_dir, NETWORK, None, None)?;
+            let restored = prepare_initial_state_with_engine(data_dir, NETWORK)?;
             assert!(
                 matches!(restored.initial.resume_source, ResumeSource::Checkpoint),
                 "marker-free checkpoint must restore to Checkpoint, got {:?}",
@@ -5463,24 +5006,6 @@ mod tests {
             assert!(
                 restored.engine.is_some(),
                 "marker-free checkpoint must restore with its engine image"
-            );
-
-            let in_flight = bitcoin_rs_storage::SnapshotActivationMarker {
-                base_hash: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x42; 32]),
-                coin_count: 100,
-                coin_digest: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x77; 32]),
-            };
-
-            let in_flight_state =
-                prepare_initial_state_with_engine(data_dir, NETWORK, None, Some(&in_flight))?;
-            assert!(
-                matches!(in_flight_state.initial.resume_source, ResumeSource::Cold),
-                "in-flight activation marker must select Cold resume, got {:?}",
-                in_flight_state.initial.resume_source
-            );
-            assert!(
-                in_flight_state.engine.is_none(),
-                "in-flight activation marker must return no engine image (None)"
             );
 
             Ok(())
@@ -7900,7 +7425,6 @@ mod tests {
             seed_durable_head(
                 &chainstate,
                 bitcoin_rs_storage::DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: genesis_hash,
@@ -8737,7 +8261,6 @@ mod tests {
             seed_durable_head(
                 &handles,
                 DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: Hash256::from(genesis.block_hash()),
@@ -8820,7 +8343,6 @@ mod tests {
             seed_durable_head(
                 &handles,
                 DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: genesis_hash,

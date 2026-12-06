@@ -447,8 +447,17 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 - **Owner**: `HeadersSyncState` (`sync/headers_presync.rs`) is the sole admission decider.
 - `BlockSync::route_headers_batch` (`sync/headers.rs`) is the sole caller.
-- `SyncChain::admit_headers` is reached directly (at-assumed-work fork, released chain) or with committed headers, never a collected-but-unverified batch.
+- `SyncChain::admit_headers` gets only these inputs: an empty page, a self-valid page at or above the threshold, a page whose first parent is `Invalid`, local input that has no source, and headers that a presync state released. It never gets a collected-but-unverified batch.
 - Authority: Core `HeadersSync` (`headerssync.h`, `headerssync.cpp`, wired at `net_processing.cpp`).
+- Page self-validity: `BlockSync::presync_anchor` owns this precondition for every page from a peer that does not continue a live presync state, on the `headers` route and on the body-carried and stale-tip route.
+- A page that continues a live presync state does not go through `presync_anchor`. The state checks each header of that page itself (`HeadersSyncState::process`). It stores no header of that page and gives `admit_headers` only headers that its redownload pass verified. A continuity break in that page is not a peer fault. This is different from Core, which checks the full message (`CheckHeadersPoW`) before the continuation check.
+- Each header of the page MUST pass its own proof of work and MUST link to the header before it. The first header MUST link to its known parent.
+- If one header fails, the node refuses the full page with that error (a proof-of-work error from `validate_pow` or `NonContinuousHeader`). No header of the page goes to the block tree or to presync, and `SyncChain::admit_headers` is not called. `is_peer_fault` classifies the error, and a fault disconnects the source.
+- This is the Core order: `CheckHeadersPoW` in `ProcessHeadersMessage` checks the full message before it processes a header.
+- If the parent of the first header is unknown, the node refuses the full page and does not call `admit_headers`. The error is the proof-of-work error of the first header if it fails, else `MissingParent`. `MissingParent` is not a peer fault. It starts an ancestry request: to the source for a `headers` page or a body-carried page, and to an eligible peer for a staged body retry (`request_headers_from_eligible`). This applies also to a page that starts with a known header that has no parent (genesis).
+- If the parent of the first header is `Invalid`, the page goes to `admit_headers`. `admit_headers` stores no header of it and gives `KnownInvalidHeader` for a known first header, a proof-of-work error for a first header that fails it, or else `InvalidParent`.
+- A self-valid page below the threshold on the body-carried and stale-tip route is not stored. If its first header fails a contextual rule, the node refuses the page with that error and does not call `admit_headers`.
+- A self-valid page at or above the threshold whose later header fails a contextual rule keeps its valid prefix. The threshold check uses the proof of work of the full page.
 - Chains below the anti-DoS work threshold are collected first. The threshold is `max(minimum_chain_work, applied-tip work - 144 blocks of the tip's work)` (Core `GetAntiDoSWorkThreshold`; `BlockSync::anti_dos_work_threshold`), so a low-work fork off an old block is never stored. The decision and the presync state use one computed value. If the applied tip is missing from the block tree, the threshold is the larger of `minimum_chain_work` and the full tip work.
 - Checks include per-header continuity, own proof of work, and permitted difficulty transition.
 - The chain reduces to one salted commitment bit per `commitment_period` heights.
@@ -460,7 +469,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - The download-twice rule stops one unsynced connection installing an endless minimum-difficulty chain cheaper than the honest chain.
 - State keys on `PeerSource` (no inheritance).
 - Spent or faulted states are removed for a fresh sync with fresh salt.
-- Lost-continuity breaks are possibly benign (connection kept, `headerssync.cpp`).
+- Lost-continuity breaks inside a live presync state are possibly benign (connection kept, `headerssync.cpp`). A continuity break inside the page that starts a state is a page self-validity fault.
 - Every other failure disconnects (bad PoW, impermitted transition, commitment divergence, commitment or buffer bounds).
 - One lifecycle entry owns the optional presync cursor plus wire request.
 - A nonempty answer clears only the request.

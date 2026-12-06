@@ -5,7 +5,6 @@ use super::PendingForward;
 use super::ReconcileAction;
 use super::Worker;
 use super::catch_up::BatchWait;
-use super::rollback::SeedPass;
 use crate::IndexCapabilities;
 use crate::IndexCapability;
 use crate::IndexError;
@@ -16,7 +15,6 @@ use crate::reconcile::ReconcileLeg;
 use crate::reconcile::ReconcilePhase;
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::pruning::HistoryLease;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,10 +32,7 @@ impl Worker {
             }
             if quiet_armed {
                 quiet_armed = false;
-                if self
-                    .wait_for_revision_quiet(self.runtime.revision())
-                    .is_none()
-                {
+                if !self.wait_quiet_period() {
                     break;
                 }
             }
@@ -185,14 +180,8 @@ impl Worker {
         let Some(target) = target else {
             return Ok(ReconcileAction::CaughtUp);
         };
-        let seed_pass = self.dispatch_script_live_seed_pass(&mut fence, &mut watermarks)?;
-        match seed_pass {
-            SeedPass::Progressed => return Ok(ReconcileAction::Progressed),
-            SeedPass::Stall => return Ok(ReconcileAction::Stalled),
-            SeedPass::Idle => {}
-        }
-        let seed_lease = self.take_seed_lease();
-        self.execute_forward_pass(&target, fence, watermarks, pending, seed_lease)
+        self.reset_failed_live_index(&mut fence, &mut watermarks)?;
+        self.execute_forward_pass(&target, fence, watermarks, pending)
     }
 
     pub(super) fn reconcile_pending(
@@ -239,7 +228,6 @@ impl Worker {
                     Ok(ReconcileAction::Stalled)
                 };
             }
-            let mut no_seed_lease = None;
             let leg = self.catch_up_to(
                 target,
                 state.fence,
@@ -247,7 +235,6 @@ impl Worker {
                 state.durable,
                 state.capabilities,
                 pending,
-                &mut no_seed_lease,
             )?;
             return Ok(match leg {
                 ForwardLeg::Settled(action) => action,
@@ -299,14 +286,9 @@ impl Worker {
             .as_ref()
             .map(|state| state.capabilities)
             .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
-        let endpoint = pending
-            .as_ref()
-            .map(PendingForward::endpoint)
-            .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
         let committed = self.commit_pending(pending)?;
         if committed && capabilities.contains(IndexCapability::ScriptLive) {
             self.runtime.clear_script_live();
-            self.release_seed_lease_if_superseded(Some(endpoint));
         }
         Ok(committed)
     }
@@ -549,7 +531,6 @@ impl Worker {
         fence: IndexWriteFence,
         watermarks: IndexWatermarks,
         pending: &mut Option<PendingForward>,
-        mut seed_lease: Option<HistoryLease>,
     ) -> Result<ReconcileAction, DerivedIndexWorkerError> {
         let mut after_start = None;
         loop {
@@ -561,23 +542,12 @@ impl Worker {
                 } else {
                     ReconcileAction::CaughtUp
                 };
-                self.park_seed_lease(seed_lease.take());
                 return Ok(action);
             };
-            let leg = self.catch_up_to(
-                target,
-                fence,
-                watermarks,
-                watermark,
-                capabilities,
-                pending,
-                &mut seed_lease,
-            )?;
+            let leg =
+                self.catch_up_to(target, fence, watermarks, watermark, capabilities, pending)?;
             match leg {
                 ForwardLeg::Settled(action) => {
-                    if !matches!(action, ReconcileAction::CaughtUp) {
-                        self.park_seed_lease(seed_lease.take());
-                    }
                     return Ok(action);
                 }
                 ForwardLeg::BodyAbsent => after_start = Some(forward_start(watermark)),

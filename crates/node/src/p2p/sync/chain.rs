@@ -1,5 +1,4 @@
 pub use bitcoin_rs_chain::WindowApplyDisposition;
-pub use bitcoin_rs_chain::assumeutxo::HistoricalAdvance;
 use bitcoin_rs_chain::chain::BlockTree;
 pub use bitcoin_rs_chain::chain::HeaderAdmission;
 use bitcoin_rs_chain::chain::NodeId;
@@ -17,8 +16,6 @@ use std::sync::Arc;
 pub enum SyncChainError {
     #[error(transparent)]
     Apply(#[from] bitcoin_rs_chain::ApplyError),
-    #[error(transparent)]
-    AssumeUtxo(#[from] bitcoin_rs_chain::assumeutxo::AssumeUtxoError),
     #[error(transparent)]
     BodyBinding(#[from] bitcoin_rs_consensus::ConsensusError),
     #[error(transparent)]
@@ -64,10 +61,6 @@ impl core::fmt::Debug for WindowCommitError {
 }
 
 pub trait SyncChain: Send + Sync {
-    fn historical_base(&self) -> Option<Hash256> {
-        None
-    }
-
     /// True once the chain authority closed for recovery: apply must stop
     /// scheduling and planning new work, because the only recovery is a
     /// supervised restart that replays durable state.
@@ -75,13 +68,6 @@ pub trait SyncChain: Send + Sync {
         false
     }
 
-    fn advance_historical(&self) -> Result<HistoricalAdvance, SyncChainError> {
-        Ok(HistoricalAdvance::Complete)
-    }
-
-    fn connect_historical(&self, _payload: &BlockImage) -> Result<(), SyncChainError> {
-        Err("historical validation is not configured".into())
-    }
     fn network(&self) -> Network;
 
     fn block_tree(&self) -> RwLockReadGuard<'_, BlockTree>;
