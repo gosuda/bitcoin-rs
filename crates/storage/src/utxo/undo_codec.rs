@@ -16,6 +16,7 @@ const MAX_COIN_FRAMING_BYTES: usize = 10 + 3 + 6;
 const MAX_EXTRA_FRAMING_BYTES: usize = 36 + MAX_COIN_FRAMING_BYTES;
 const MIN_COIN_BYTES: usize = 3;
 const UNCOMPRESSED_KEY_CODES: core::ops::RangeInclusive<u64> = 4..=5;
+const UNCOMPRESSED_KEY_SCRIPT_LEN: usize = 67;
 
 pub fn record_size_limit(block: &Block, max_spent_script: usize) -> usize {
     let inputs = block
@@ -288,17 +289,28 @@ fn reject_duplicate(
     Err(duplicate(outpoint))
 }
 
+/// The compact form of a script, for the forms that need no curve arithmetic.
+///
+/// A pay-to-public-key script with an uncompressed key is the only compact form with
+/// this length. The record keeps it raw, so the function does not examine its key.
+fn compact_script(script: &[u8]) -> Option<(u64, &[u8])> {
+    if script.len() == UNCOMPRESSED_KEY_SCRIPT_LEN {
+        return None;
+    }
+    compress_script(script)
+}
+
 fn put_coin(out: &mut Vec<u8>, add: &UtxoAdd) -> Result<(), UndoCodecError> {
     let amount =
         compress_amount(add.txout.value.to_sat()).map_err(|_| UndoCodecError::MalformedTxOut)?;
     write_varint_into(out, amount);
     let script = add.txout.script_pubkey.as_bytes();
-    match compress_script(script) {
-        Some((code, data)) if !UNCOMPRESSED_KEY_CODES.contains(&code) => {
+    match compact_script(script) {
+        Some((code, data)) => {
             write_varint_into(out, code);
             out.extend_from_slice(data);
         }
-        _ => {
+        None => {
             write_varint_into(out, len_u64(script.len()) + SCRIPT_SPECIAL_SCRIPTS_COUNT);
             out.extend_from_slice(script);
         }
@@ -372,9 +384,7 @@ impl<'a> Cursor<'a> {
             let len = usize::try_from(code - SCRIPT_SPECIAL_SCRIPTS_COUNT)
                 .map_err(|_| UndoCodecError::MalformedTxOut)?;
             let script = self.take(len)?;
-            if compress_script(script)
-                .is_some_and(|(code, _)| !UNCOMPRESSED_KEY_CODES.contains(&code))
-            {
+            if compact_script(script).is_some() {
                 return Err(UndoCodecError::MalformedTxOut);
             }
             script.to_vec()
