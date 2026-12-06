@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- BREAKING CHANGE: the Stratum V1 connection thread stack default and minimum increase from 512 KiB and 256 KiB to 2 MiB. `ServerConfig::validate` refuses a smaller `thread_stack_bytes`. The connection thread connects a found block, and a block with a script spend needed about 500 KiB of stack on that thread on one measured x86_64 Linux host.
 - BREAKING CHANGE: Removed AssumeUTXO activation and background validation, including `loadtxoutset`, `Node::import_manifest`, `--assumeutxo-manifest` and the `assumeutxo_manifest` TOML key. The `BITCOIN_RS_ASSUMEUTXO_MANIFEST` variable is ignored. The node uses one canonical chainstate and retains datadir schema 6. Ordinary schema-6 datadirs need no conversion. Previously finalized nodes require a verified canonical checkpoint at their durable tip and sufficient script attestation. UTXO export remains available. The removed runtime-only Rust interfaces include the index manifest startup directives, the AssumedHistory provenance variant, and the mempool snapshot-activation hook; explicit portable index bundle export, restore and artifact tools remain.
 
 - Portable script-history export streams sealed postings by chunk and closes each height across colliding scripts and generations before emission. Row and byte limits stop a page before the next height; a single oversized row remains permitted. Resumed pages seek below the cursor height instead of rereading newer sealed history.
