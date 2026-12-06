@@ -62,6 +62,8 @@ Source owners in the table use repository-relative paths.
 - The capacity reservation provides 8 slots shared by reservations and recovery records, with 4,000,000 bytes per slot.
 - Failed writes MUST keep the compact projection, not full blocks.
 - Per-connection limits stay in force.
+- The SV1 connection thread connects a found block and can run script validation of that block.
+- The stack of each SV1 connection thread MUST be at least 2 MiB, and the default is 2 MiB.
 - No single bound claims a total-process memory bound.
 ### `POOL-04`: Authority-key handling
 - The SV2 authority MUST be a matching BIP340 x-only public and secret pair.

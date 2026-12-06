@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- BREAKING CHANGE: the Stratum V1 connection thread stack default and minimum increase from 512 KiB and 256 KiB to 2 MiB. `ServerConfig::validate` refuses a smaller `thread_stack_bytes`. The connection thread connects a found block, and a block with a script spend needed about 500 KiB of stack on that thread on one measured x86_64 Linux host.
 - Portable script-history export streams sealed postings by chunk and closes each height across colliding scripts and generations before emission. Row and byte limits stop a page before the next height; a single oversized row remains permitted. Resumed pages seek below the cursor height instead of rereading newer sealed history.
 - BREAKING CHANGE: runtime `fjall` and `redb` backends and the `rocksdb` feature switch are removed. RocksDB is the mandatory, unconditionally compiled default; existing Fjall/Redb datadirs require offline conversion with `bitcoin-rs-storage-convert`, not an in-place reset.
 - BREAKING CHANGE: workspace crates are consolidated into the canonical `bitcoin-rs-consensus`, `bitcoin-rs-storage`, `bitcoin-rs-chain`, `bitcoin-rs-index`, `bitcoin-rs-p2p`, `bitcoin-rs-mempool`, `bitcoin-rs-wire`, and `bitcoin-rs-node` owners. Downstream dependencies and public type imports must use their owning crates; `BlockHeader` and `ChainWork` are available from `bitcoin_rs_consensus::header_rules`, not `bitcoin_rs_chain::chain::node`.
