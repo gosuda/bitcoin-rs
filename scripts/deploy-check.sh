@@ -15,6 +15,9 @@ usage() {
 chart=deploy/helm/bitcoin-rs
 ci_values="$chart/ci/regtest-values.yaml"
 clean_exit='bitcoin-rs node exited cleanly'
+booting='bitcoin-rs node booting'
+# The helper image of deploy/compose/compose.yaml, pinned by digest.
+helper_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 restored='restored chainstate checkpoint'
 
 step() { echo "==> $*"; }
@@ -59,6 +62,16 @@ lint_stage() {
   expect_render_failure "an unknown network" --values "$ci_values" --set network=moon
   expect_render_failure "a chart-managed config key" --values "$ci_values" --set config.rpc_bind=0.0.0.0:1
   expect_render_failure "an Ingress without the public API" --values "$ci_values" --set ingress.enabled=true
+  expect_render_failure "an Ingress without hosts" --values "$ci_values" \
+    --set publicApi.enabled=true --set ingress.enabled=true
+  expect_render_failure "RPC credentials in extraConfigToml" --values "$ci_values" \
+    --set-string 'extraConfigToml=rpc_password = "x"'
+  expect_render_failure "a structured value in a config list" --values "$ci_values" --set 'config.connect[0].a=b'
+  expect_render_failure "two listeners on one port" --values "$ci_values" \
+    --set metrics.enabled=true --set metrics.port=18443
+  expect_render_failure "a privileged port" --values "$ci_values" --set ports.rpc=80
+  expect_render_failure "a volume size that is not a quantity" --values "$ci_values" --set 'persistence.size=10 GB'
+  expect_render_failure "an unknown value" --values "$ci_values" --set metrics.enabeld=true
 }
 
 compose_stage() {
@@ -126,9 +139,9 @@ compose_stage() {
   docker volume inspect "${project}_data" >/dev/null || fail "the data volume is gone"
 
   step "compose: read CURRENT_SCHEMA and back up the stopped volume"
-  out="$(docker run --rm -v "${project}_data:/data:ro" debian:bookworm-slim cat /data/CURRENT_SCHEMA)"
+  out="$(docker run --rm -v "${project}_data:/data:ro" "$helper_image" cat /data/CURRENT_SCHEMA)"
   case "$out" in ''|*[!0-9]*) fail "unexpected CURRENT_SCHEMA: $out" ;; esac
-  docker run --rm -v "${project}_data:/data:ro" -v "$dir:/backup" debian:bookworm-slim \
+  docker run --rm -v "${project}_data:/data:ro" -v "$dir:/backup" "$helper_image" \
     tar -C /data -czf /backup/data.tgz .
   contains "$(tar -tzf "$dir/data.tgz")" 'CURRENT_SCHEMA' || fail "the backup has no CURRENT_SCHEMA"
   step "compose: CURRENT_SCHEMA is $out, backup has $(tar -tzf "$dir/data.tgz" | wc -l | tr -d ' ') entries"
@@ -185,22 +198,35 @@ kind_stage() {
   step "kind: open-file limit in the pod: $(kubectl -n "$ns" exec "$pod" -- sh -c 'ulimit -n')"
   [ "$(kubectl -n "$ns" get svc "${sts}-rpc" -o jsonpath='{.spec.type}')" = "ClusterIP" ] ||
     fail "the RPC Service is not ClusterIP"
-  if kubectl -n "$ns" run rpc-outsider --image="$image" --image-pull-policy=Never \
-    --restart=Never --rm --attach --quiet --command -- \
-    curl --silent --max-time 5 "http://${sts}-rpc:18443/" >/dev/null 2>&1; then
-    fail "a pod without the rpc-client label reached RPC"
-  fi
+  out="$(kubectl -n "$ns" get endpointslices -l "kubernetes.io/service-name=${sts}-rpc" \
+    -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\n"}{end}')"
+  [ "$out" = "$pod" ] || fail "the RPC Service routes to more than the node pod: $out"
+  # The probe prints curl's exit code, so a probe that cannot run fails the
+  # check instead of passing as a blocked connection.
+  out="$(kubectl -n "$ns" run rpc-outsider --image="$image" --image-pull-policy=Never \
+    --restart=Never --rm --attach --quiet --command -- sh -c \
+    "curl --silent --output /dev/null --max-time 5 http://${sts}-rpc:18443/; echo curl_exit=\$?" 2>&1 || true)"
+  case "$out" in
+    *curl_exit=0*) fail "a pod without the rpc-client label reached RPC" ;;
+    *curl_exit=*) step "kind: RPC refused a pod without the rpc-client label ($(grep -o 'curl_exit=[0-9]*' <<<"$out"))" ;;
+    *) fail "the outsider probe did not run: $out" ;;
+  esac
 
   step "kind: clean stop on pod deletion"
   uid="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')"
   kubectl -n "$ns" logs --follow "$pod" >"$dir/first.log" 2>&1 &
+  follower=$!
+  # The stream prints the existing log first. Wait for it, so that the
+  # stream is attached before the pod stops.
+  for _ in $(seq 1 30); do contains "$(cat "$dir/first.log")" "$booting" && break; sleep 1; done
+  contains "$(cat "$dir/first.log")" "$booting" || fail "the log stream did not attach"
   kubectl -n "$ns" delete pod "$pod" --wait=true
-  wait || true
-  grep -q "$clean_exit" "$dir/first.log" || fail "no clean-exit log line"
+  wait "$follower" || true
+  contains "$(cat "$dir/first.log")" "$clean_exit" || fail "no clean-exit log line"
 
   step "kind: the new pod opens the same chainstate"
+  wait_new_pod "$uid"
   kubectl -n "$ns" wait --for=condition=Ready "pod/$pod" --timeout 10m
-  [ "$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')" != "$uid" ] || fail "the pod was not replaced"
   contains "$(kubectl -n "$ns" logs "$pod")" "$restored" || fail "no checkpoint restore after recreation"
 
   step "kind: a config change restarts the pod"
@@ -220,6 +246,17 @@ kind_stage() {
     --image="$image" --image-pull-policy=Never --overrides="$(schema_check_overrides "data-${pod}" "$image")")"
   case "$out" in ''|*[!0-9]*) fail "unexpected CURRENT_SCHEMA: $out" ;; esac
   step "kind: CURRENT_SCHEMA is $out"
+}
+
+# Wait until the StatefulSet creates the pod again, with a UID other than $1.
+wait_new_pod() {
+  local now
+  for _ in $(seq 1 120); do
+    now="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    [ -n "$now" ] && [ "$now" != "$1" ] && return 0
+    sleep 1
+  done
+  fail "the StatefulSet did not create the pod again"
 }
 
 schema_check_overrides() {
