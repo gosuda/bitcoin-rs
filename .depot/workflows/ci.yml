@@ -40,6 +40,10 @@ jobs:
         run: |
           for f in fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: IBD benchmark tools
+        run: |
+          python3 tools/campaign-corpus/test_corpus.py
+          python3 -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v
 
   # Path-gated on pull requests (all paths on manual runs), as the old fuzz-build,
   # fuzz-lockfile and template-provider-lockfile workflows were.

@@ -110,6 +110,14 @@ mining_sv2.workspace = true
 noise_sv2.workspace = true
 
 
+[[bench]]
+name = "evidence"
+harness = true
+
+[[bench]]
+name = "sync_pipeline"
+harness = false
+
 [[test]]
 name = "suite"
 path = "tests.rs"

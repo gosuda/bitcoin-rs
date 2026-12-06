@@ -153,6 +153,12 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
+  profile "bench-smoke: bitcoin-rs-node (evidence)" \
+    cargo test --locked -p bitcoin-rs-node \
+      --no-default-features --features zmq --bench evidence
+  profile "bench-smoke: bitcoin-rs-node (sync_pipeline)" \
+    cargo test --locked -p bitcoin-rs-node \
+      --no-default-features --features zmq --bench sync_pipeline
   profile "test: bitcoin-rs-node (pool-sv2)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features pool-sv2

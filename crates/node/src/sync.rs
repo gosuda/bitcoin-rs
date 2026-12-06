@@ -203,70 +203,8 @@ impl SyncChain for NodeSyncChain {
     }
 
     fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-        let transition = self
-            .handles
-            .begin_transition()
-            .map_err(|source| WindowCommitError {
-                applied: 0,
-                disposition: WindowApplyDisposition::Operational,
-                invalidated: Box::default(),
-                source: source.into(),
-            })?;
-        let mempool_change =
-            self.followers
-                .begin_mempool_change()
-                .map_err(|source| WindowCommitError {
-                    applied: 0,
-                    disposition: WindowApplyDisposition::Operational,
-                    invalidated: Box::default(),
-                    source: source.into(),
-                })?;
-        let _foreground = self.budget.cpu().acquire_foreground();
-        match transition.connect_window(payloads) {
-            Ok(outcomes) => {
-                match settle_committed_followers(&self.followers, payloads, &outcomes) {
-                    Ok(()) => {
-                        settle_window_success(transition, mempool_change, outcomes.len(), outcomes)
-                            .map_err(window_commit_error)
-                    }
-                    Err(refusal) => Err(settle_window_refused(
-                        transition,
-                        mempool_change,
-                        WindowCommitError {
-                            applied: outcomes.len(),
-                            ..refused_window(refusal)
-                        },
-                    )),
-                }
-            }
-            Err(error) => {
-                let settled =
-                    settle_committed_followers(&self.followers, payloads, &error.committed);
-                match settled {
-                    Ok(()) => Err(window_commit_error(settle_window_failure(
-                        transition,
-                        mempool_change,
-                        error,
-                    ))),
-                    Err(refusal) => {
-                        tracing::error!(
-                            original = %error.source,
-                            refusal = %refusal,
-                            "window application failed before follower settlement was refused"
-                        );
-                        Err(settle_window_refused(
-                            transition,
-                            mempool_change,
-                            WindowCommitError {
-                                applied: error.applied,
-                                invalidated: error.invalidated,
-                                ..refused_window(refusal)
-                            },
-                        ))
-                    }
-                }
-            }
-        }
+        commit_window_with(&self.handles, &self.followers, &self.budget, payloads)
+            .map_err(|error| *error)
     }
 
     fn switch_to_branch(
@@ -287,6 +225,71 @@ impl SyncChain for NodeSyncChain {
                 self.handles.reevaluate_assume_valid();
             }
         })
+    }
+}
+
+pub(crate) fn commit_window_with(
+    handles: &bitcoin_rs_chain::Chainstate,
+    followers: &crate::chain_effects::ChainFollowers,
+    budget: &crate::budget::NodeBudget,
+    payloads: &[&BlockImage],
+) -> Result<usize, Box<WindowCommitError>> {
+    let transition = handles.begin_transition().map_err(|source| {
+        Box::new(WindowCommitError {
+            applied: 0,
+            disposition: WindowApplyDisposition::Operational,
+            invalidated: Box::default(),
+            source: source.into(),
+        })
+    })?;
+    let mempool_change = followers.begin_mempool_change().map_err(|source| {
+        Box::new(WindowCommitError {
+            applied: 0,
+            disposition: WindowApplyDisposition::Operational,
+            invalidated: Box::default(),
+            source: source.into(),
+        })
+    })?;
+    let _foreground = budget.cpu().acquire_foreground();
+    match transition.connect_window(payloads) {
+        Ok(outcomes) => match settle_committed_followers(followers, payloads, &outcomes) {
+            Ok(()) => settle_window_success(transition, mempool_change, outcomes.len(), outcomes)
+                .map_err(|error| Box::new(window_commit_error(error))),
+            Err(refusal) => Err(Box::new(settle_window_refused(
+                transition,
+                mempool_change,
+                WindowCommitError {
+                    applied: outcomes.len(),
+                    ..refused_window(refusal)
+                },
+            ))),
+        },
+        Err(error) => {
+            let settled = settle_committed_followers(followers, payloads, &error.committed);
+            match settled {
+                Ok(()) => Err(Box::new(window_commit_error(settle_window_failure(
+                    transition,
+                    mempool_change,
+                    error,
+                )))),
+                Err(refusal) => {
+                    tracing::error!(
+                        original = %error.source,
+                        refusal = %refusal,
+                        "window application failed before follower settlement was refused"
+                    );
+                    Err(Box::new(settle_window_refused(
+                        transition,
+                        mempool_change,
+                        WindowCommitError {
+                            applied: error.applied,
+                            invalidated: error.invalidated,
+                            ..refused_window(refusal)
+                        },
+                    )))
+                }
+            }
+        }
     }
 }
 
