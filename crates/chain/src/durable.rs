@@ -71,6 +71,7 @@ pub(super) fn commit_disconnect_head(
     disconnected_hash: Hash256,
     chain_tx_count_after: u64,
     coin_delta: bitcoin_rs_storage::WindowDelta,
+    stats: &bitcoin_rs_storage::utxo::stats::StatsDelta,
 ) -> Result<DurableReceipt, ApplyError> {
     let prior = handles
         .durable_head
@@ -99,7 +100,7 @@ pub(super) fn commit_disconnect_head(
     };
     let _receipt = handles
         .commit_authority
-        .commit_disconnect(head, &next, coin_delta)
+        .commit_disconnect(head, &next, coin_delta, stats)
         .map_err(|error| match error {
             bitcoin_rs_storage::CommitError::Storage(s) => ApplyError::DurableHeadCommit(s),
             other => ApplyError::DurableHeadCommit(bitcoin_rs_storage::StorageError::backend(
@@ -395,7 +396,7 @@ fn rewind_one_step(
     })?;
     let tx_count_delta = tx_count_delta_for(&block);
     let parent_tip = rewound_parent(handles, head, applied, &block, tx_count_delta)?;
-    let coin_delta = super::disconnect::build_disconnect_delta(&handles.coins, &undo)
+    let (coin_delta, stats) = super::disconnect::build_disconnect_delta(&handles.coins, &undo)
         .map_err(|_| rewind_refused(handles, head, "failed to compute coin delta for rewind"))?;
     handles
         .coin_stats
@@ -419,7 +420,7 @@ fn rewind_one_step(
         })?;
     handles
         .commit_authority
-        .rewind_coins(&coin_delta)
+        .rewind_coins(&coin_delta, &stats)
         .map_err(|_| rewind_refused(handles, head, "failed to persist coin rewind"))?;
     handles.publish_applied(&parent_tip, crate::events::HintKind::Disconnected);
     Ok(())
@@ -1875,6 +1876,7 @@ mod tests {
                     body_rows: Vec::new(),
                     attestation: None,
                     coin_delta: bitcoin_rs_storage::WindowDelta::default(),
+                    stats: None,
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2019,6 +2021,7 @@ mod tests {
                 body_rows: Vec::new(),
                 attestation: None,
                 coin_delta: bitcoin_rs_storage::WindowDelta::default(),
+                stats: None,
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;

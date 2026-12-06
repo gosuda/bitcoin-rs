@@ -206,7 +206,7 @@ mod tests {
                 post_connect.bytes(),
             )?;
 
-            let delta = crate::disconnect::build_disconnect_delta(&chain.coins, &undo)?;
+            let (delta, _) = crate::disconnect::build_disconnect_delta(&chain.coins, &undo)?;
             let (_, remaining) = delta
                 .records
                 .iter()
@@ -316,7 +316,7 @@ mod tests {
                     "derived undo must remove the created outpoint",
                 ));
             }
-            let delta = crate::disconnect::build_disconnect_delta(&chain.coins, &derived)?;
+            let (delta, _) = crate::disconnect::build_disconnect_delta(&chain.coins, &derived)?;
             let (_, remaining) = delta
                 .records
                 .iter()
@@ -2620,6 +2620,7 @@ impl Publication<'_, '_, '_> {
                     .collect(),
                     attestation: None,
                     coin_delta: replay_coin_delta(handles, &changes)?,
+                    stats: None,
                 };
                 let commit_id = handles
                     .commit_authority
@@ -2648,6 +2649,7 @@ impl Publication<'_, '_, '_> {
                     committed_facts_for_publish(handles, &outcome, image, &undo);
                 group.stage(PendingBlockCommit {
                     outcome: outcome.clone(),
+                    undo,
                     undo_record,
                     prev_hash,
                     attestation,
