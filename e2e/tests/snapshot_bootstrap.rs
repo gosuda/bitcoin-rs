@@ -379,7 +379,7 @@ fn export_settled(a_dir: TempDir, out: &Path) -> Result<(TempDir, Value)> {
     ))
 }
 
-// RCV-16, RCV-17, RCV-18, IDX-13, SYNC-05, SYNC-07
+// RCV-16, RCV-17, RCV-18, IDX-13
 #[test]
 fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let work = TempDir::new()?;

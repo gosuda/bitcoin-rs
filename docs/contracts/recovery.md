@@ -368,6 +368,45 @@ The crash and error points produce exactly these results:
 - `Chainstate::ReplayBlocks` reads the two persisted heads, rolls restored coins back to the fork point, replays the active chain forward, and flushes the result (`bitcoin-core/src/validation.cpp`).
 - An interrupted disconnect is replayed, never deleted.
 
+### `RCV-16`: Trusted state snapshot export
+
+- `bitcoin-rs-storage-convert snapshot-export` reads a stopped datadir. It MUST hold the datadir lock until it stops.
+- The anchor is the durable head. The current checkpoint MUST have the height, hash and chain transaction count of the head. If it does not, the export MUST stop.
+- The attestation of the head MUST be `Full` or `AssumeValid`. If the attestation is `Unattested`, the export MUST stop. Thus a datadir that came from a snapshot cannot export its state as validated state.
+- A full revalidation marker, a derived index reset intent or a disconnect marker MUST stop the export.
+- For each exported index capability, the watermark MUST be at the anchor and the floor MUST be 0. An index snapshot needs an unpruned source. If a capability is not complete at the anchor, the export MUST stop.
+- An `UndoData` row MUST exist for each height from the undo floor to the anchor.
+- The export MUST NOT change the block files or the checkpoint generations of the source datadir.
+- The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
+- The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_export_refuses_an_unattested_head_and_an_existing_output`, `utxo_only_snapshot_equals_the_core_reference_dump` and `crates/storage/src/utxo/core_snapshot.rs::engine_snapshot_writer_emits_byte_identical_core200_snapshot`.
+
+### `RCV-17`: Trusted state snapshot verification
+
+- `bitcoin-rs-storage-convert snapshot-import` calculates the SHA-256 digest of the manifest bytes before it uses the manifest.
+- The import accepts the digest only when it is equal to the compiled pin for the network and anchor, or to the operator value `--trust-manifest-sha256`. When both values exist, they MUST be equal. Other digests MUST stop the import.
+- No compiled pin exists in this release. Only explicit operator trust admits a snapshot.
+- The manifest bytes MUST be equal to the canonical encoding of the parsed manifest. Unknown fields MUST stop the import.
+- The network, genesis hash, schema epoch, undo codec and index format MUST be equal to the values of the tool. The exporter attestation MUST be `full` or `assume_valid`.
+- Each chunk MUST exist with the length that its position gives. The import MUST verify the SHA-256 digest of each chunk and of each artifact when it reads them.
+- The headers MUST connect from genesis with valid proof of work and MUST end at the anchor hash with the anchor chainwork.
+- The UTXO artifact MUST give the `hash_serialized_3`, the coin count and the MuHash of the manifest.
+- Each restored block MUST have the header of its height, a correct Merkle root and a correct witness commitment.
+- Each undo record MUST decode for its block hash. Its restored coin count MUST be equal to the number of inputs that spend coins from earlier blocks.
+- These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.
+
+### `RCV-18`: Trusted state snapshot assembly
+
+- The destination MUST NOT exist. The import assembles the datadir in a new hidden staging directory beside the destination.
+- The import writes `CURRENT_SCHEMA` last. Then it renames the staging directory to the destination with no replace. Thus startup cannot accept an incomplete assembly, and the import does not change an existing destination.
+- An error removes the staging directory. A crash before `CURRENT_SCHEMA` leaves a staging directory that startup refuses. A crash after `CURRENT_SCHEMA` and before the rename leaves a complete hidden staging directory. The operator deletes it and runs the import again.
+- The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Unattested`. The import MUST NOT write `AssumeValid` or `Full`.
+- The import publishes a checkpoint at the durable head from the assembled engine. Startup restores it with no replay.
+- The import writes block locators only for block frames that it appended.
+- A full revalidation of an imported datadir gives `Full` to the chainstate only. It does not validate index rows that came from the snapshot. The operator runs `bitcoin-rs-storage-convert rebuild-index` after it.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` compares the imported node with an ordinary node at the same anchor, then proves catch-up, restart, a reorg below the anchor and recovery after `SIGKILL`.
+
 ### Checkpoint header artifact and side branches
 
 - The checkpoint header artifact restores the block tree, not only the active chain.

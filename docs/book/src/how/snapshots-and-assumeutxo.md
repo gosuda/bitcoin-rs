@@ -17,3 +17,64 @@ The import then walks the archive record by record: each 80-byte header must has
 Certification (`verify_and_certify`, `offline_import.rs:969`) runs after the last block: the tip must equal the manifest stop entry, the stop block's body must be present, `verify_recent_blocks` with `CheckLevel::CheckUndoAndCommitments` must pass, and a stable-view scan recomputes txouts, total amount, MuHash, and `hash_serialized_3`. The result is a `CertifiedState` JSON written to `--state`, with `bodies_available` and `disconnect_ready` both true, plus a production checkpoint and a full-validation provenance row in the datadir. The import certifies the chainstate; it never activates a snapshot.
 
 The pinned corpus this flow expects is a release-custody artifact owned by the reference-set campaign (`docs/contracts/reference-set.md`, `REF-*` clauses) and is not present on this machine. This chapter describes the flow from source and from `crates/node/src/offline_import.rs`; the end-to-end run was not exercised here.
+
+## Trusted state snapshot (export and import)
+
+A trusted state snapshot lets you start a node with a full UTXO set and full indexes without replaying history. You trust whoever made the snapshot. Initial block download stays the way to check everything yourself.
+
+The tool is `bitcoin-rs-storage-convert`. The node itself has no snapshot code and no download code. You assemble a new data directory offline, then start the node on it as usual.
+
+### What a snapshot holds
+
+| File | Content |
+|---|---|
+| `manifest.json` | Network, anchor block, storage versions, exporter validation level, UTXO commitments, index coverage and the SHA-256 of every chunk. |
+| `chunks/headers.dat.NNNN` | Block headers from genesis to the anchor. |
+| `chunks/utxo.dat.NNNN` | The UTXO set at the anchor in the Core `dumptxoutset` format. |
+| `chunks/undo.dat.NNNN` | The undo data for every block, so the node can reorganize below the anchor. |
+| `chunks/txlookup-v1.dat.NNNN` | The transaction index. |
+| `chunks/scripthistory-v1.dat.NNNN` | The script history index. |
+
+Each chunk is at most 1 GiB. Block bodies are not in the snapshot. You get them separately: copy the `blocks/` directory of another bitcoin-rs node of the same storage version, or download the block files that a checkpoint publisher shares.
+
+### Export
+
+Stop the node cleanly first. A clean stop publishes a checkpoint at the tip. If you want indexes in the snapshot, run the node with `--txindex=true --scriptindex=full` until `getindexinfo` reports the index as synced, then stop it.
+
+```sh
+bitcoin-rs-storage-convert snapshot-export \
+  --datadir /srv/node --network regtest --out /srv/snapshot
+```
+
+Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, an index that is behind the tip, and a node whose state came from a snapshot itself. It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
+
+### Import
+
+```sh
+bitcoin-rs-storage-convert snapshot-import --network regtest \
+  --manifest /srv/snapshot/manifest.json --chunks /srv/snapshot/chunks \
+  --blocks /srv/blocks --to /srv/new-node \
+  --trust-manifest-sha256 <value from the trusted channel>
+```
+
+- `--to` must not exist. The tool builds the data directory in a hidden folder next to it and renames it into place only when everything passed.
+- The tool checks the manifest digest against your `--trust-manifest-sha256` value. This release has no built-in digests, so the flag is required. Do not compute the value from the files you downloaded; that checks nothing.
+- The tool then checks every chunk, the header chain, the UTXO commitments, every block body against its header, every undo record against its block, and the transaction index against the restored blocks. Any failure stops the import and removes the hidden folder. The JSON error line names the failed check.
+- If the tool is killed, delete any `.<name>.staging-*` folder next to `--to` and run it again.
+
+### First start
+
+Start the node on the new directory with the same index options that the snapshot covers. It opens the imported checkpoint with no replay and catches up from peers.
+
+The imported state is marked "not script-validated". In the default `assume-valid` mode the node logs a warning about this at each start. That is expected and correct.
+
+If you start with `--validation-mode full`, the node replays and checks every block from genesis with the block bodies you supplied. That turns the chain state into fully validated state, but not the index rows that came from the snapshot. After a full revalidation, run `bitcoin-rs-storage-convert rebuild-index --datadir <dir>` while the node is stopped.
+
+### Limits
+
+- Pruned imports are not supported yet. The import needs every block body from genesis.
+- The import writes RocksDB. Use the ordinary converter to move to another engine.
+- A snapshot is bound to one storage version and one index format. A newer tool refuses an older snapshot.
+- The import verifies integrity against the manifest you trust. It does not prove that the UTXO set or the indexes are correct.
+
+The clauses are `RCV-16`, `RCV-17`, `RCV-18` and `IDX-13`.
