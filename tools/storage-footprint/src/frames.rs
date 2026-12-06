@@ -4,14 +4,17 @@ use std::path::Path;
 
 use serde::Serialize;
 
-/// Fixed record header: `BRSB`, body length, height, block hash.
+/// Fixed record header: `BRSZ`, body length, height, block hash, stored length.
+///
+/// The stored length counts the chunk table and the chunks that follow the header.
 ///
 /// The width and layout must match `RECORD_HEADER_LEN` in
 /// `crates/storage/src/block_file.rs`, which owns the on-disk frame. The tool
 /// keeps no storage dependency, so no test can compare the two values.
-pub(super) const RECORD_HEADER_LEN: u64 = 44;
-const RECORD_HEADER_LEN_USIZE: usize = 44;
-const RECORD_MAGIC: [u8; 4] = *b"BRSB";
+pub(super) const RECORD_HEADER_LEN: u64 = 48;
+const RECORD_HEADER_LEN_USIZE: usize = 48;
+const STORED_LEN_OFFSET: usize = 44;
+const RECORD_MAGIC: [u8; 4] = *b"BRSZ";
 
 #[derive(Default, Serialize)]
 pub(super) struct FrameSplit {
@@ -22,14 +25,14 @@ pub(super) struct FrameSplit {
 }
 
 impl FrameSplit {
-    fn add_record(&mut self, body_len: u32) -> io::Result<()> {
+    fn add_record(&mut self, stored_len: u32) -> io::Result<()> {
         self.records = self
             .records
             .checked_add(1)
             .ok_or_else(|| io::Error::other("record count overflow"))?;
         self.payload_bytes = self
             .payload_bytes
-            .checked_add(u64::from(body_len))
+            .checked_add(u64::from(stored_len))
             .ok_or_else(|| io::Error::other("payload byte count overflow"))?;
         self.framing_bytes = self
             .framing_bytes
@@ -92,19 +95,19 @@ pub(super) fn file_frames(path: &Path) -> io::Result<FrameSplit> {
             split.add_unframed(remaining)?;
             break;
         }
-        let body_len = u32::from_le_bytes(
-            header[4..8]
+        let stored_len = u32::from_le_bytes(
+            header[STORED_LEN_OFFSET..]
                 .try_into()
                 .map_err(|_| io::Error::other("malformed record header"))?,
         );
         let record_len = RECORD_HEADER_LEN
-            .checked_add(u64::from(body_len))
+            .checked_add(u64::from(stored_len))
             .ok_or_else(|| io::Error::other("record length overflow"))?;
         if record_len > remaining {
             split.add_unframed(remaining)?;
             break;
         }
-        split.add_record(body_len)?;
+        split.add_record(stored_len)?;
         offset += record_len;
         file.seek(SeekFrom::Start(offset))?;
     }
@@ -119,6 +122,7 @@ pub(super) fn encode_record(body: &[u8], height: u32) -> io::Result<Vec<u8>> {
     bytes.extend_from_slice(&claim.to_le_bytes());
     bytes.extend_from_slice(&height.to_le_bytes());
     bytes.extend_from_slice(&[0_u8; 32]);
+    bytes.extend_from_slice(&claim.to_le_bytes());
     bytes.extend_from_slice(body);
     Ok(bytes)
 }
@@ -135,6 +139,7 @@ mod tests {
         bytes.extend_from_slice(&claim.to_le_bytes());
         bytes.extend_from_slice(&height.to_le_bytes());
         bytes.extend_from_slice(&[hash; 32]);
+        bytes.extend_from_slice(&claim.to_le_bytes());
         bytes.extend_from_slice(body);
         bytes
     }
@@ -164,12 +169,12 @@ mod tests {
         assert_eq!(split.records, 3, "oracle: three framed writes");
         assert_eq!(
             split.payload_bytes, 350,
-            "oracle: payload is the summed body lengths, not the file length"
+            "oracle: payload is the summed stored lengths, not the file length"
         );
         assert_eq!(
             split.framing_bytes,
             3 * RECORD_HEADER_LEN,
-            "oracle: framing is the 44-byte header of each record"
+            "oracle: framing is the 48-byte header of each record"
         );
         assert_eq!(
             split.unframed_bytes, 0,

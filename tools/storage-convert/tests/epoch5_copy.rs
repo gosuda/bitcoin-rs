@@ -8,8 +8,9 @@ use super::support::harness::{
     compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
 };
 use super::support::oracle::{
-    assert_independent_files_copied_and_ignored_skipped, read_rocksdb_all_rows,
-    write_independent_files, write_rocksdb_namespace, write_schema_marker,
+    assert_independent_files_copied_and_ignored_skipped, assert_legacy_block_recoded,
+    read_rocksdb_all_rows, without_block_files, write_independent_files, write_rocksdb_namespace,
+    write_schema_marker,
 };
 
 #[test]
@@ -62,7 +63,7 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
     }
 
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "6\n" {
+    if dest_schema != "7\n" {
         return Err(TestError::Assertion(format!(
             "expected destination CURRENT_SCHEMA '6\\n', got '{dest_schema}'"
         )));
@@ -98,11 +99,12 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
         }
     }
 
-    let expected_files: Vec<_> = independent_files
+    let expected_files: Vec<_> = without_block_files(independent_files)
         .into_iter()
         .filter(|(path, _)| !path.starts_with("chainstate-journal"))
         .collect();
     assert_independent_files_copied_and_ignored_skipped(&to_path, &expected_files)?;
+    assert_legacy_block_recoded(&to_path)?;
 
     if report.source_epoch != 5 {
         return Err(TestError::Assertion(format!(
@@ -110,7 +112,7 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
             report.source_epoch
         )));
     }
-    if report.target_epoch != 6 {
+    if report.target_epoch != 7 {
         return Err(TestError::Assertion(format!(
             "expected report target_epoch 6, got {}",
             report.target_epoch
@@ -193,7 +195,7 @@ fn epoch5_rocksdb_empty_key_empty_value_row_copies_exactly() -> TestResult<()> {
     }
 
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "6\n" {
+    if dest_schema != "7\n" {
         return Err(TestError::Assertion(format!(
             "expected destination CURRENT_SCHEMA '6\\n', got '{dest_schema}'"
         )));

@@ -4,6 +4,9 @@ use std::path::Path;
 
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
+use crate::block_recode::{
+    BlockOffsetMap, ExtentPolicy, rebind_block_positions, recode_block_files,
+};
 use crate::cli::CliArgs;
 use crate::error::ConvertError;
 use crate::fs_util::{
@@ -12,7 +15,7 @@ use crate::fs_util::{
 };
 use crate::report::{
     CoinStatsReport, ConversionReport, CopiedFileReport, FamilyReport, NamespaceReport,
-    NormalizedUndoRowReport,
+    NormalizedUndoRowReport, RecodedBlockFileReport,
 };
 use crate::source::{SourceNamespace, detect_engine};
 use crate::target::{
@@ -77,6 +80,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         && source_epoch != 4
         && source_epoch != 5
         && source_epoch != 6
+        && source_epoch != 7
     {
         return Err(ConvertError::UnknownEpoch(source_epoch));
     }
@@ -95,7 +99,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
 
     let target_epoch = match source_epoch {
         2 => 3,
-        6 => 6,
+        6 | 7 => 7,
         _ => return Err(ConvertError::UnknownEpoch(source_epoch)),
     };
 
@@ -146,6 +150,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
 
     let mut copied_files = Vec::new();
     let epoch2_extras = IndependentCopyPlan {
+        blocks: source_epoch != 6,
         journal: source_epoch == 2,
         checkpoints: source_epoch == 2,
         historical_checkpoints: source_epoch == 2,
@@ -157,8 +162,22 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         &mut copied_files,
         epoch2_extras,
     )?;
-    if source_epoch == 4 || source_epoch == 6 {
+    let mut recoded_block_files = Vec::new();
+    let block_offsets = if source_epoch == 6 {
+        Some(recode_live_blocks(
+            &roots,
+            to,
+            target_engine,
+            ExtentPolicy::Exact,
+            &mut namespaces_report,
+            &mut recoded_block_files,
+        )?)
+    } else {
+        None
+    };
+    if source_epoch == 6 || source_epoch == 7 {
         let mut ctx = NestedImageContext {
+            block_offsets: block_offsets.as_ref(),
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
             to_base: to,
@@ -171,7 +190,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         };
         convert_nested_checkpoint_images(&mut ctx)?;
     }
-    let carried_markers = if source_epoch == 4 || source_epoch == 6 {
+    let carried_markers = if source_epoch == 6 || source_epoch == 7 {
         copy_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?
     } else {
         Vec::new()
@@ -194,6 +213,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         target_epoch,
         namespaces: namespaces_report,
         copied_files,
+        recoded_block_files,
         checkpoint_stats: None,
         final_stats: None,
         normalized_undo_rows: Vec::new(),
@@ -455,6 +475,7 @@ fn recode_legacy_undo_row(key: &[u8], value: &[u8]) -> Result<Vec<u8>, ConvertEr
 }
 
 struct IndependentCopyPlan {
+    blocks: bool,
     journal: bool,
     checkpoints: bool,
     historical_checkpoints: bool,
@@ -467,7 +488,10 @@ fn copy_independent_files(
     copied_files: &mut Vec<CopiedFileReport>,
     plan: IndependentCopyPlan,
 ) -> Result<(), ConvertError> {
-    let mut independent_dirs = vec!["blocks"];
+    let mut independent_dirs = Vec::new();
+    if plan.blocks {
+        independent_dirs.push("blocks");
+    }
     if plan.assumeutxo_archive {
         independent_dirs.push("assumeutxo");
     }
@@ -624,6 +648,7 @@ struct NestedImageContext<'a> {
     reports: &'a mut Vec<NamespaceReport>,
     historical_generations: BTreeMap<u64, GenerationRecord>,
     checkpoint_generations: BTreeMap<u64, GenerationRecord>,
+    block_offsets: Option<&'a BlockOffsetMap>,
 }
 
 struct GenerationRecord {
@@ -634,6 +659,40 @@ struct GenerationRecord {
 
 const GENERATION_ENGINE_DIR: &str = "chainstate";
 const CONVERT_STAGE_DIR: &str = ".convert-scratch";
+
+fn recode_live_blocks(
+    roots: &crate::fs_util::OpenedRoots,
+    to_base: &Path,
+    target_engine: StorageBackend,
+    extent_policy: ExtentPolicy,
+    reports: &mut [NamespaceReport],
+    recoded_block_files: &mut Vec<RecodedBlockFileReport>,
+) -> Result<BlockOffsetMap, ConvertError> {
+    let block_offsets =
+        recode_block_files(&roots.from_dir, &roots.to_dir, to_base, recoded_block_files)?;
+    match roots.to_dir.open_dir_nofollow("chainstate") {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(block_offsets),
+        Err(err) => return Err(ConvertError::Io(err)),
+    }
+    let store = open_destination_store(&to_base.join("chainstate"), target_engine)?;
+    rebind_block_positions(store.as_ref(), &block_offsets, extent_policy)?;
+    let mut digests = Vec::new();
+    for cf in [ColumnFamily::UtxoMeta, ColumnFamily::BlockBodies] {
+        digests.push((cf, compute_destination_digest(store.as_ref(), cf)?));
+    }
+    store.flush()?;
+    drop(store);
+    if let Some(report) = reports
+        .iter_mut()
+        .find(|report| report.namespace == "chainstate")
+    {
+        for (cf, (count, digest)) in digests {
+            set_family_report(report, cf, count, digest);
+        }
+    }
+    Ok(block_offsets)
+}
 
 fn convert_nested_checkpoint_images(ctx: &mut NestedImageContext<'_>) -> Result<(), ConvertError> {
     convert_generation_root(ctx, HISTORICAL_CHECKPOINT_ROOT)?;
@@ -881,9 +940,14 @@ fn convert_generation_image(
         let store = open_destination_store(&stage_store_path, ctx.target_engine)?;
         (report, store)
     };
-    if rebind_store_historical_refs(store.as_ref(), ctx)? {
-        let (count, digest) = compute_destination_digest(store.as_ref(), ColumnFamily::UtxoMeta)?;
-        set_family_report(&mut report, ColumnFamily::UtxoMeta, count, digest);
+    if let Some(block_offsets) = ctx.block_offsets {
+        rebind_block_positions(store.as_ref(), block_offsets, ExtentPolicy::Exact)?;
+    }
+    if rebind_store_historical_refs(store.as_ref(), ctx)? || ctx.block_offsets.is_some() {
+        for cf in [ColumnFamily::UtxoMeta, ColumnFamily::BlockBodies] {
+            let (count, digest) = compute_destination_digest(store.as_ref(), cf)?;
+            set_family_report(&mut report, cf, count, digest);
+        }
     }
     store.flush()?;
     let generation_engine_path = ctx
@@ -2237,11 +2301,21 @@ fn run_step_3_to_4(
         &roots.to_dir,
         &mut copied_files,
         IndependentCopyPlan {
+            blocks: false,
             journal: false,
             checkpoints: false,
             historical_checkpoints: true,
             assumeutxo_archive: false,
         },
+    )?;
+    let mut recoded_block_files = Vec::new();
+    recode_live_blocks(
+        roots,
+        to_path,
+        target_engine,
+        ExtentPolicy::Replayed,
+        &mut namespaces_report,
+        &mut recoded_block_files,
     )?;
 
     let historical_references =
@@ -2446,13 +2520,14 @@ fn run_step_3_to_4(
     let _snapshot_outcome =
         finalize_snapshot_base(roots, to_path, target_engine, &mut namespaces_report)?;
     let carried_markers = carry_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?;
-    publish_current_schema(&roots.to_dir, 6)?;
+    publish_current_schema(&roots.to_dir, 7)?;
 
     Ok(ConversionReport {
         source_epoch: 3,
-        target_epoch: 6,
+        target_epoch: 7,
         namespaces: namespaces_report,
         copied_files,
+        recoded_block_files,
         checkpoint_stats: Some(checkpoint_stats_report),
         final_stats: Some(final_stats_report),
         normalized_undo_rows,
@@ -2688,13 +2763,24 @@ fn run_step_4_to_6(
         &roots.to_dir,
         &mut copied_files,
         IndependentCopyPlan {
+            blocks: false,
             journal: false,
             checkpoints: false,
             historical_checkpoints: false,
             assumeutxo_archive: false,
         },
     )?;
+    let mut recoded_block_files = Vec::new();
+    let block_offsets = recode_live_blocks(
+        roots,
+        to_path,
+        target_engine,
+        ExtentPolicy::Exact,
+        &mut namespaces_report,
+        &mut recoded_block_files,
+    )?;
     let mut ctx = NestedImageContext {
+        block_offsets: Some(&block_offsets),
         from_root: &roots.from_dir,
         to_root: &roots.to_dir,
         to_base: to_path,
@@ -2723,12 +2809,13 @@ fn run_step_4_to_6(
     if let Some(pool_to_dir) = &roots.pool_to_dir {
         sync_dir(pool_to_dir)?;
     }
-    publish_current_schema(&roots.to_dir, 6)?;
+    publish_current_schema(&roots.to_dir, 7)?;
     Ok(ConversionReport {
         source_epoch: 4,
-        target_epoch: 6,
+        target_epoch: 7,
         namespaces: namespaces_report,
         copied_files,
+        recoded_block_files,
         checkpoint_stats,
         final_stats,
         normalized_undo_rows: Vec::new(),
@@ -2786,13 +2873,24 @@ fn run_step_5_to_6(
         &roots.to_dir,
         &mut copied_files,
         IndependentCopyPlan {
+            blocks: false,
             journal: false,
             checkpoints: false,
             historical_checkpoints: false,
             assumeutxo_archive: false,
         },
     )?;
+    let mut recoded_block_files = Vec::new();
+    let block_offsets = recode_live_blocks(
+        roots,
+        to_path,
+        target_engine,
+        ExtentPolicy::Exact,
+        &mut namespaces_report,
+        &mut recoded_block_files,
+    )?;
     let mut ctx = NestedImageContext {
+        block_offsets: Some(&block_offsets),
         from_root: &roots.from_dir,
         to_root: &roots.to_dir,
         to_base: to_path,
@@ -2821,12 +2919,13 @@ fn run_step_5_to_6(
     if let Some(pool_to_dir) = &roots.pool_to_dir {
         sync_dir(pool_to_dir)?;
     }
-    publish_current_schema(&roots.to_dir, 6)?;
+    publish_current_schema(&roots.to_dir, 7)?;
     Ok(ConversionReport {
         source_epoch: 5,
-        target_epoch: 6,
+        target_epoch: 7,
         namespaces: namespaces_report,
         copied_files,
+        recoded_block_files,
         checkpoint_stats,
         final_stats,
         normalized_undo_rows: Vec::new(),

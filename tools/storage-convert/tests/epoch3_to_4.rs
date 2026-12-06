@@ -20,7 +20,7 @@ use bitcoin_rs_storage::utxo::contract::{
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::utxo::snapshot::{SnapshotLoad, read_snapshot_strict_v4};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoSet};
-use bitcoin_rs_storage::{ColumnFamily, FlatFileBlockStore, KvStore, RocksDbStore};
+use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
 use sha2::{Digest, Sha256};
 
 use super::support::error::{TestError, TestResult};
@@ -191,10 +191,12 @@ fn append_block_and_undo(
     let mut body_bytes = Vec::new();
     block.consensus_encode(&mut body_bytes);
 
-    let blocks_dir = root.join("blocks");
-    fs::create_dir_all(&blocks_dir)?;
-    let flat_store = FlatFileBlockStore::open(root)?;
-    let pos = flat_store.append(height, *block_hash.as_bytes(), &body_bytes)?;
+    let pos = super::support::oracle::append_legacy_block_record(
+        root,
+        height,
+        *block_hash.as_bytes(),
+        &body_bytes,
+    )?;
 
     let mut batch = cs_store.new_batch();
     batch.put(
@@ -397,12 +399,12 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
     let output = run_converter(&["--from", from_str, "--to", to_str])?;
     let report = parse_report(&output)?;
 
-    if report.source_epoch != 3 || report.target_epoch != 6 {
+    if report.source_epoch != 3 || report.target_epoch != 7 {
         return Err(TestError::Assertion("unexpected report epochs".into()));
     }
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "6\n" {
-        return Err(TestError::Assertion("expected 6\n".into()));
+    if dest_schema != "7\n" {
+        return Err(TestError::Assertion("expected 7\n".into()));
     }
 
     let dest_store = RocksDbStore::open(to_path.join("chainstate"))?;

@@ -3530,11 +3530,11 @@ mod tests {
                     }
                     let path = config.data_dir.join("blocks/blk00000.dat");
                     let mut damaged = std::fs::read(&path)?;
-                    let genesis_len = u32::from_le_bytes(damaged[4..8].try_into()?);
-                    let middle = 44 + usize::try_from(genesis_len)?;
-                    assert_eq!(&damaged[middle..middle + 4], b"BRSB");
+                    let genesis_stored = u32::from_le_bytes(damaged[44..48].try_into()?);
+                    let middle = 48 + usize::try_from(genesis_stored)?;
+                    assert_eq!(&damaged[middle..middle + 4], b"BRSZ");
                     if corrupt_length {
-                        damaged[middle + 4..middle + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+                        damaged[middle + 44..middle + 48].copy_from_slice(&u32::MAX.to_le_bytes());
                     } else {
                         damaged[middle] ^= 0xff;
                     }

@@ -47,11 +47,21 @@ pub(crate) struct NormalizedUndoRowReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct RecodedBlockFileReport {
+    pub(crate) path: String,
+    pub(crate) records: u64,
+    pub(crate) unframed_source_bytes: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct ConversionReport {
     pub(crate) source_epoch: u32,
     pub(crate) target_epoch: u32,
     pub(crate) namespaces: Vec<NamespaceReport>,
     pub(crate) copied_files: Vec<CopiedFileReport>,
+    #[serde(default)]
+    pub(crate) recoded_block_files: Vec<RecodedBlockFileReport>,
     #[serde(default)]
     pub(crate) checkpoint_stats: Option<CoinStatsReport>,
     #[serde(default)]

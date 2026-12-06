@@ -189,7 +189,7 @@ fn epoch4_backend_copy_preserves_root_marker() -> TestResult {
     drop(store);
 
     let schema = fs::read_to_string(to.join("CURRENT_SCHEMA"))?;
-    assert_eq!(schema, "6\n");
+    assert_eq!(schema, "7\n");
     Ok(())
 }
 

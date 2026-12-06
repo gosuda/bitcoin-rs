@@ -26,8 +26,9 @@ use super::support::harness::{
     NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
 };
 use super::support::oracle::{
-    FamilyRows, assert_independent_files_copied_and_ignored_skipped, read_rocksdb_all_rows,
-    write_independent_files, write_rocksdb_namespace, write_schema_marker,
+    FamilyRows, assert_independent_files_copied_and_ignored_skipped, assert_legacy_block_recoded,
+    read_rocksdb_all_rows, without_block_files, write_independent_files, write_rocksdb_namespace,
+    write_schema_marker,
 };
 
 fn verify_namespace_families(
@@ -959,7 +960,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         HISTORICAL_CKPT_CURRENT_GENERATION,
     )?;
     let all_files = write_independent_files(from_path)?;
-    let independent_files: Vec<_> = all_files
+    let independent_files: Vec<_> = without_block_files(all_files)
         .into_iter()
         .filter(|(p, _)| !p.starts_with("chainstate-journal"))
         .collect();
@@ -1014,7 +1015,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 6 {
+    if report1.source_epoch != 4 || report1.target_epoch != 7 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1052,10 +1053,11 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(mdbx_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 1".into()));
+    if dest_schema1 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&mdbx_path, &independent_files)?;
+    assert_legacy_block_recoded(&mdbx_path)?;
 
     verify_nested_checkpoint_images(
         &mdbx_path,
@@ -1093,7 +1095,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 6 || report2.target_epoch != 6 {
+    if report2.source_epoch != 7 || report2.target_epoch != 7 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1131,10 +1133,11 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
+    if dest_schema2 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
+    assert_legacy_block_recoded(&final_path)?;
 
     verify_nested_checkpoint_images(
         &final_path,
@@ -1182,7 +1185,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         HISTORICAL_CKPT_CURRENT_GENERATION,
     )?;
     let all_files = write_independent_files(from_path)?;
-    let independent_files: Vec<_> = all_files
+    let independent_files: Vec<_> = without_block_files(all_files)
         .into_iter()
         .filter(|(p, _)| !p.starts_with("chainstate-journal"))
         .collect();
@@ -1245,7 +1248,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 6 {
+    if report1.source_epoch != 4 || report1.target_epoch != 7 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1282,10 +1285,11 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(surrealkv_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 1".into()));
+    if dest_schema1 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&surrealkv_path, &independent_files)?;
+    assert_legacy_block_recoded(&surrealkv_path)?;
 
     verify_nested_checkpoint_images(
         &surrealkv_path,
@@ -1323,7 +1327,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 6 || report2.target_epoch != 6 {
+    if report2.source_epoch != 7 || report2.target_epoch != 7 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1361,10 +1365,11 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
+    if dest_schema2 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
+    assert_legacy_block_recoded(&final_path)?;
 
     verify_nested_checkpoint_images(
         &final_path,
@@ -1394,7 +1399,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     let dest_temp = tempdir()?;
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted_mdbx");
-    write_schema_marker(from_path, 6)?;
+    write_schema_marker(from_path, 7)?;
     let chainstate_data = vec![
         (
             ColumnFamily::UtxoMeta,
@@ -1437,7 +1442,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         )));
     }
     let report = parse_report(&output)?;
-    if report.source_epoch != 6 || report.target_epoch != 6 {
+    if report.source_epoch != 7 || report.target_epoch != 7 {
         return Err(TestError::Assertion(
             "epoch mismatch in current-epoch copy".into(),
         ));
@@ -1455,9 +1460,9 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("missing txindex report".into()))?;
     verify_namespace_families(tx_report, &txindex_data, &oracle_digests, "current tx")?;
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "6\n" {
+    if dest_schema != "7\n" {
         return Err(TestError::Assertion(
-            "CURRENT_SCHEMA != 6 in current-epoch copy".into(),
+            "CURRENT_SCHEMA != 7 in current-epoch copy".into(),
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
@@ -1598,8 +1603,8 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
     );
     assert_eq!(recursive_dir_digest(from)?, before);
     let report = parse_report(&output)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (5, 6));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"6\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (5, 7));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
     verify_final_rocksdb_data(
         &to,
         "chainstate",
