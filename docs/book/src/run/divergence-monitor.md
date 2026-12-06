@@ -42,7 +42,7 @@ Useful options:
 
 ## Reading the output
 
-Each poll writes one JSON line to standard output. Alarms go to the log on standard error. The line holds the overall `status`, the local tip, each reference's tip, chainwork and software version, the settings that grade the poll (`confirm_depth`, `stall_polls`, `poll_budget_secs`, `set_quarantine`), and one entry per finding. The monitor cuts any text that a node sends to 256 bytes and replaces control characters with `?`. A finding names the block (hash, height, parent), what each side thinks of it, and how deep it is. With `--set-quarantine`, the line also shows whether your node is quarantined and whether it holds the quarantine in memory only (`unsaved_record`).
+Each poll writes one JSON line to standard output. Alarms go to the log on standard error. The line holds the overall `status`, the local tip, each reference's tip, chainwork and software version, the settings that grade the poll (`confirm_depth`, `stall_polls`, `poll_budget_secs`, `set_quarantine`), and one entry per finding. A node's tip, chainwork and version appear only when the monitor could read that node in this poll. If it could not read your node, `local` holds only an `error`. If it could not read a reference, that reference's `node` is `null`. The monitor cuts any text that a node sends to 256 bytes and replaces control characters with `?`. A finding names the block (hash, height, parent), what each side thinks of it, and how deep it is. With `--set-quarantine`, the line also shows whether your node is quarantined and whether it holds the quarantine in memory only (`unsaved_record`). If the request fails and the monitor then cannot read the state back, `quarantined` is `null`: the state is unknown, so call `getconsensusquarantine` on your node.
 
 | Status | Meaning | Exit code |
 | --- | --- | --- |
@@ -117,6 +117,6 @@ Leave `--set-quarantine` off until you have watched the monitor on your network 
 - It compares at most 16 invalid branches per node and 64 rejection entries per poll, and keeps no history except the last `--stall-polls` tip heights.
 - A reply that nests arrays and objects more than 32 levels deep is malformed, and the node that sent it is `inconclusive`.
 - Core reports initial block download until its tip is recent. On a network with few blocks, a reference that restarted can stay `inconclusive` for that reason.
-- Your node does not record header rejections. A divergence in a header rule can show only as a stall, which is `suspected` and never `confirmed`.
+- Your node does not record header rejections. A divergence in a header rule can show only as a stall or as active chains that differ at a buried height. Both are `suspected` and never `confirmed`.
 - It does not read mempool policy. Transaction policy differences never raise an alarm.
 - It speaks plain HTTP only. Keep RPC on loopback or a trusted network. A party on the network path can read the credentials and change the replies. With `--set-quarantine`, forged replies can put your node in quarantine.

@@ -108,7 +108,7 @@ fn describe_finding(finding: &Finding) -> String {
             rejected_tip,
             confirmations,
         } => format!(
-            "this node has block {} at height {} in its active chain with {confirmations} confirmations; the reference rejects it in the invalid branch from height {branch_start} to {rejected_tip}",
+            "this node has block {} at height {} in its active chain with {confirmations} confirmations; the reference rejects it in the invalid branch that starts at height {branch_start} and ends at tip {rejected_tip}",
             block.hash, block.height
         ),
         Finding::ChainsDifferAtBuriedHeight {
@@ -155,18 +155,22 @@ fn log_report(report: &Report) {
     }
     if let Some(request) = &report.quarantine {
         match (&request.error, request.quarantined, &request.unsaved_record) {
-            (None, true, None) => {
+            (None, Some(true), None) => {
                 log::error!("the local node is in consensus quarantine at this monitor's request");
             }
-            (_, true, Some(reason)) => log::error!(
+            (_, Some(true), Some(reason)) => log::error!(
                 "the local node is in consensus quarantine, but its record is not written and a restart would lose it ({reason}); the monitor repeats the request at each confirmed poll until the node answers without an error"
             ),
-            (Some(error), true, None) => log::error!(
+            (Some(error), Some(true), None) => log::error!(
                 "the local node is in consensus quarantine, but the request answered an error: {error}"
             ),
-            (error, false, _) => log::error!(
+            (error, Some(false), _) => log::error!(
                 "the consensus quarantine request failed: {}",
                 error.as_deref().unwrap_or("the node stayed clear")
+            ),
+            (error, None, _) => log::error!(
+                "the consensus quarantine request failed, and the quarantine state of the local node is unknown because it could not be read back: {}",
+                error.as_deref().unwrap_or("no error text")
             ),
         }
     }

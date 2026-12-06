@@ -184,7 +184,7 @@ struct Rejection {
     verdict: LocalVerdict,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct QuarantineStatus {
     quarantined: bool,
     unsaved_record: Option<String>,
@@ -244,7 +244,7 @@ impl ReferenceReport {
 
 #[derive(Debug)]
 pub(crate) struct QuarantineRequest {
-    pub(crate) quarantined: bool,
+    pub(crate) quarantined: Option<bool>,
     pub(crate) unsaved_record: Option<String>,
     pub(crate) error: Option<String>,
 }
@@ -252,7 +252,7 @@ pub(crate) struct QuarantineRequest {
 impl QuarantineRequest {
     fn new(status: QuarantineStatus, error: Option<String>) -> Self {
         Self {
-            quarantined: status.quarantined,
+            quarantined: Some(status.quarantined),
             unsaved_record: status.unsaved_record,
             error,
         }
@@ -432,8 +432,19 @@ struct ActiveHeader {
     parent: Option<String>,
 }
 
+fn block_header(node: &Bounded<'_>, requested: &str) -> Result<Value, RpcError> {
+    let header = node.call("getblockheader", &json!([requested, true]))?;
+    if hash(&header, "hash")? == requested {
+        Ok(header)
+    } else {
+        Err(RpcError::Protocol(
+            "getblockheader answered for another block",
+        ))
+    }
+}
+
 fn active_header(node: &Bounded<'_>, hash: &str) -> Result<Option<ActiveHeader>, RpcError> {
-    let header = match node.call("getblockheader", &json!([hash, true])) {
+    let header = match block_header(node, hash) {
         Ok(header) => header,
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
@@ -560,7 +571,7 @@ fn first_with_more_work(
     reference_work: &str,
 ) -> Result<Option<u64>, RpcError> {
     let more = |height: u64| -> Result<bool, RpcError> {
-        let header = node.call("getblockheader", &json!([block_hash(node, height)?, true]))?;
+        let header = block_header(node, &block_hash(node, height)?)?;
         Ok(more_work(&work(&header, "chainwork")?, reference_work))
     };
     if low > high || !more(high)? {
@@ -919,10 +930,14 @@ impl Monitor {
             .and_then(|reply| QuarantineStatus::parse(&reply))
         {
             Ok(status) => QuarantineRequest::new(status, None),
-            Err(error) => QuarantineRequest::new(
-                read_quarantine(&self.local).unwrap_or_default(),
-                Some(describe(&error)),
-            ),
+            Err(error) => match read_quarantine(&self.local) {
+                Ok(status) => QuarantineRequest::new(status, Some(describe(&error))),
+                Err(_) => QuarantineRequest {
+                    quarantined: None,
+                    unsaved_record: None,
+                    error: Some(describe(&error)),
+                },
+            },
         }
     }
 }
@@ -992,6 +1007,7 @@ mod tests {
         calls: Vec<String>,
         silent: bool,
         refuse_set: bool,
+        unreadable_after_set: bool,
         work_offset: u64,
         ibd: bool,
         delay: Duration,
@@ -1112,6 +1128,15 @@ mod tests {
                     } else {
                         Err((-5, "Block not found"))
                     }
+                }
+                "getconsensusquarantine"
+                    if self.unreadable_after_set
+                        && self
+                            .calls
+                            .iter()
+                            .any(|call| call == "setconsensusquarantine") =>
+                {
+                    Err((-32603, "unavailable"))
                 }
                 "getconsensusquarantine" => Ok(json!({
                     "quarantined": self.quarantined,
@@ -1518,7 +1543,11 @@ mod tests {
 
         let report = poll_once(&local, &[&reference], SETTINGS)?;
         assert_eq!(quarantine_calls(&local), 1);
-        assert!(report.quarantine.is_some_and(|request| request.quarantined));
+        assert!(
+            report
+                .quarantine
+                .is_some_and(|request| request.quarantined == Some(true))
+        );
         let request = local
             .with(|model| model.quarantine_request.clone())
             .unwrap_or_default();
@@ -1678,14 +1707,63 @@ mod tests {
         let report = poll_once(&local, &[&reference], SETTINGS)?;
         assert_eq!(report.status, Status::Confirmed);
         assert!(
-            report
-                .quarantine
-                .is_some_and(|request| !request.quarantined && request.error.is_some())
+            report.quarantine.is_some_and(
+                |request| request.quarantined == Some(false) && request.error.is_some()
+            )
         );
         assert_eq!(
             local.with(|model| model.calls.last().cloned()),
             Some("getconsensusquarantine".to_owned())
         );
+        Ok(())
+    }
+
+    // CORE-09
+    #[test]
+    fn a_failed_request_whose_state_cannot_be_read_back_reports_the_quarantine_as_unknown()
+    -> Result<(), TestError> {
+        let (local, reference) = local_rejects(Some("consensus-invalid"))?;
+        local.with(|model| {
+            model.write_fault = true;
+            model.unreadable_after_set = true;
+        });
+        let report = poll_once(&local, &[&reference], SETTINGS)?;
+        assert_eq!(report.status, Status::Confirmed);
+        assert!(local.with(|model| model.quarantined));
+        let line = report.json();
+        let request = line.get("quarantine");
+        assert!(
+            request
+                .and_then(|request| request.get("quarantined"))
+                .is_some_and(|quarantined| quarantined.is_null())
+        );
+        assert!(
+            request
+                .and_then(|request| request.get("error"))
+                .is_some_and(|error| error.is_str())
+        );
+        Ok(())
+    }
+
+    // CORE-08
+    #[test]
+    fn a_header_reply_for_another_block_is_malformed_and_never_quarantines() -> Result<(), TestError>
+    {
+        let (local, reference) = local_rejects(Some("consensus-invalid"))?;
+        reference.with(|model| {
+            model
+                .overrides
+                .push(("getblockheader", "hash", json!(hash(9, 5))));
+        });
+        let report = poll_once(&local, &[&reference], SETTINGS)?;
+        assert_eq!(report.status, Status::Inconclusive);
+        assert!(
+            report
+                .references
+                .first()
+                .is_some_and(|reference| reference.findings.is_empty())
+        );
+        assert_eq!(quarantine_calls(&local), 0);
         Ok(())
     }
 
@@ -1724,9 +1802,9 @@ mod tests {
         assert_eq!(
             outcomes,
             [
-                (1, Some((true, true, true))),
-                (2, Some((true, true, true))),
-                (3, Some((true, false, false))),
+                (1, Some((Some(true), true, true))),
+                (2, Some((Some(true), true, true))),
+                (3, Some((Some(true), false, false))),
                 (3, None),
             ]
         );

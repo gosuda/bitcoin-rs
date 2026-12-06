@@ -1,5 +1,5 @@
 use std::io::{Read as _, Write as _};
-use std::net::{TcpStream, ToSocketAddrs as _};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -172,12 +172,7 @@ impl Endpoint {
             "method": method,
             "params": params,
         }))?;
-        let address = self
-            .name
-            .to_socket_addrs()?
-            .next()
-            .ok_or(RpcError::NoAddress)?;
-        let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
+        let mut stream = connect(self.name.to_socket_addrs()?, deadline)?;
         let mut request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.path,
@@ -225,6 +220,20 @@ impl Bounded<'_> {
                 error => error,
             })
     }
+}
+
+fn connect(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    deadline: Instant,
+) -> Result<TcpStream, RpcError> {
+    let mut failure = RpcError::NoAddress;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, remaining(deadline)?) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failure = error.into(),
+        }
+    }
+    Err(failure)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, std::io::Error> {
@@ -424,6 +433,22 @@ mod tests {
     }
 
     const DEADLINE: Duration = Duration::from_secs(1);
+
+    // CORE-08
+    #[test]
+    fn a_refused_address_falls_through_to_the_next_address_of_the_host() -> Result<(), TestError> {
+        let refused = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let open = TcpListener::bind("127.0.0.1:0")?;
+        let stream = super::connect(
+            [refused, open.local_addr()?],
+            std::time::Instant::now() + DEADLINE,
+        );
+        assert_eq!(
+            stream.ok().and_then(|stream| stream.peer_addr().ok()),
+            Some(open.local_addr()?)
+        );
+        Ok(())
+    }
 
     // CORE-08
     #[test]
