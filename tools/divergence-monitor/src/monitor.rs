@@ -168,7 +168,7 @@ struct NodeView {
     best: String,
     chainwork: String,
     initial_block_download: bool,
-    version: Option<String>,
+    version: String,
     invalid_tips: Vec<InvalidTip>,
 }
 
@@ -473,14 +473,7 @@ fn active_header(node: &Bounded<'_>, hash: &str) -> Result<Option<ActiveHeader>,
 
 fn observe(node: &Bounded<'_>) -> Result<NodeView, RpcError> {
     let info = node.call("getblockchaininfo", &json!([]))?;
-    let version = node
-        .call("getnetworkinfo", &json!([]))
-        .ok()
-        .and_then(|info| {
-            info.get("subversion")
-                .and_then(|v| v.as_str())
-                .map(|version| clamp(version, MAX_TEXT_BYTES))
-        });
+    let version = label(&node.call("getnetworkinfo", &json!([]))?, "subversion")?;
     let tips = node.call("getchaintips", &json!([]))?;
     let mut invalid_tips = Vec::new();
     for tip in tips
@@ -925,10 +918,8 @@ impl Monitor {
             local.node.chainwork,
             reference_view.map_or(0, |view| view.height),
             reference_view.map_or("unknown", |view| view.chainwork.as_str()),
-            local.node.version.as_deref().unwrap_or("unknown"),
-            reference_view
-                .and_then(|view| view.version.as_deref())
-                .unwrap_or("unknown"),
+            local.node.version,
+            reference_view.map_or("unknown", |view| view.version.as_str()),
         );
         let params = json!([
             clamp(SOURCE, MAX_SOURCE_BYTES),
@@ -2491,6 +2482,52 @@ mod tests {
                 && reference.findings.is_empty()
                 && reference.error.is_some()
         }));
+        assert_eq!(quarantine_calls(&local), 0);
+        Ok(())
+    }
+
+    // CORE-08, CORE-09
+    #[test]
+    fn a_failed_or_malformed_version_reply_makes_the_node_inconclusive() -> Result<(), TestError> {
+        let (local, reference) = local_rejects(Some("consensus-invalid"))?;
+        assert_eq!(
+            poll_once(
+                &local,
+                &[&reference],
+                Settings {
+                    set_quarantine: false,
+                    ..SETTINGS
+                },
+            )?
+            .status,
+            Status::Confirmed
+        );
+
+        reference.with(|model| {
+            model.raw = vec![("getnetworkinfo", "503 Service Unavailable", Vec::new())];
+        });
+        let report = poll_once(&local, &[&reference], SETTINGS)?;
+        assert_eq!(report.status, Status::Inconclusive);
+        assert!(report.references.first().is_some_and(|reference| {
+            reference.status == Status::Inconclusive
+                && reference.findings.is_empty()
+                && reference.error.is_some()
+        }));
+
+        reference.with(|model| {
+            model.raw = Vec::new();
+            model.overrides = vec![("getnetworkinfo", "subversion", json!(7))];
+        });
+        let report = poll_once(&local, &[&reference], SETTINGS)?;
+        assert_eq!(report.status, Status::Inconclusive);
+
+        reference.with(|model| model.overrides = Vec::new());
+        local.with(|model| {
+            model.raw = vec![("getnetworkinfo", "503 Service Unavailable", Vec::new())];
+        });
+        let report = poll_once(&local, &[&reference], SETTINGS)?;
+        assert_eq!(report.status, Status::Inconclusive);
+        assert!(report.local_error.is_some());
         assert_eq!(quarantine_calls(&local), 0);
         Ok(())
     }
