@@ -492,8 +492,9 @@ fn import_corpus_archive(
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
         let record = read_record(&mut stream, task.expected_magic, entry)?;
         check_payload_against_entry(entry, &record.payload)?;
-        hasher.update(&record.framed);
-        total += u64::try_from(record.framed.len())
+        hasher.update(record.header);
+        hasher.update(&record.payload);
+        total += u64::try_from(record.header.len() + record.payload.len())
             .map_err(|source| OfflineImportError::RecordLengthDoesNotFit { source })?;
         if index < task.skip {
             continue;
@@ -504,15 +505,6 @@ fn import_corpus_archive(
                     height: entry.height,
                     decode_error,
                 })?;
-        if !payload
-            .block_hash()
-            .to_string()
-            .eq_ignore_ascii_case(&entry.hash)
-        {
-            return Err(OfflineImportError::BlockHeaderHashDiverged {
-                height: entry.height,
-            });
-        }
         payloads.push(payload);
         if payloads.len() >= 128 {
             connect_batch(node, &mut payloads)?;
@@ -543,7 +535,7 @@ fn import_corpus_archive(
 }
 
 struct FramedRecord {
-    framed: Vec<u8>,
+    header: [u8; 8],
     payload: Vec<u8>,
 }
 
@@ -606,10 +598,7 @@ fn read_record(
             source,
         }
     })?;
-    let mut framed = Vec::with_capacity(8 + length);
-    framed.extend_from_slice(&header);
-    framed.extend_from_slice(&payload);
-    Ok(FramedRecord { framed, payload })
+    Ok(FramedRecord { header, payload })
 }
 
 fn connect_batch(
@@ -1419,6 +1408,59 @@ mod tests {
         std::fs::write(&corpus, &archive.corpus).expect("write corpus");
         std::fs::write(&manifest, &archive.manifest).expect("write manifest");
         (corpus, manifest)
+    }
+
+    #[test]
+    fn offline_import_refuses_a_corrupted_header_by_manifest_height() {
+        let mut archive = two_block_archive();
+        let first_record =
+            8 + bitcoin_rs_consensus::primitives::BlockImage::from_local(archive.blocks[0].clone())
+                .bytes()
+                .len();
+        archive.corpus[first_record + 8 + 40] ^= 0x01;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let error = run_offline_import(
+            offline_import_config(&dir.path().join("node")),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect_err("a corrupted header must refuse the import");
+        assert!(
+            matches!(
+                error,
+                OfflineImportError::BlockHeaderHashDiverged { height: 1 }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn offline_import_refuses_an_archive_digest_mismatch() {
+        let mut archive = two_block_archive();
+        let manifest_text = String::from_utf8(archive.manifest.clone()).expect("utf8");
+        let digest = {
+            use sha2::Digest as _;
+            bitcoin_rs_consensus::primitives::hex::hex_encode(&sha2::Sha256::digest(
+                &archive.corpus,
+            ))
+        };
+        assert!(manifest_text.contains(&digest));
+        archive.manifest = manifest_text.replace(&digest, &"0".repeat(64)).into_bytes();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let error = run_offline_import(
+            offline_import_config(&dir.path().join("node")),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect_err("a digest mismatch must refuse the import");
+        assert!(
+            matches!(error, OfflineImportError::ArchiveDigestMismatch),
+            "{error:?}"
+        );
     }
 
     #[test]
