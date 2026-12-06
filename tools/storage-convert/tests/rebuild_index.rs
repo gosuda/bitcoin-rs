@@ -574,6 +574,10 @@ fn creating_chain() -> Vec<FixtureBlock> {
 }
 
 fn crossing_chain() -> Vec<FixtureBlock> {
+    crossing_chain_and_ledger().0
+}
+
+fn crossing_chain_and_ledger() -> (Vec<FixtureBlock>, CoinLedger) {
     let mut ledger = CoinLedger::new();
     let mut blocks = Vec::new();
     let mut parent = [0u8; 32];
@@ -646,7 +650,7 @@ fn crossing_chain() -> Vec<FixtureBlock> {
         &mut ledger,
     );
     blocks.push(block);
-    blocks
+    (blocks, ledger)
 }
 
 fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
@@ -1029,23 +1033,43 @@ fn rebuild_index_generation_opens_on_the_node_path_without_writes() -> TestResul
 }
 
 fn prunable_chain() -> TestResult<Vec<FixtureBlock>> {
-    let mut blocks = crossing_chain();
-    let mut ledger = CoinLedger::new();
+    let (mut blocks, mut ledger) = crossing_chain_and_ledger();
+    let replaced = blocks
+        .pop()
+        .ok_or_else(|| TestError::Assertion("the crossing chain is empty".to_owned()))?;
+    let mut below_frontier = vec![
+        (blocks[1].facts.txs[1].txid, 1),
+        (blocks[2].facts.txs[1].txid, 0),
+    ]
+    .into_iter();
     while let Some(parent) = blocks.last() {
         let height = parent.height + 1;
         if height > PRUNE_HEIGHT + CORE_REORG_SAFETY_MARGIN {
             break;
         }
-        let coinbase = coinbase_tx(
-            u8::try_from(height % 256)?,
-            &[(50_000 + u64::from(height), p2wpkh_script(0xA2))],
-        );
+        let mut txs = vec![if height == replaced.height {
+            coinbase_tx(14, &[(50_000, p2pkh_script(0xF4))])
+        } else {
+            coinbase_tx(
+                u8::try_from(height % 256)?,
+                &[(50_000 + u64::from(height), p2wpkh_script(0xA2))],
+            )
+        }];
+        if height >= PRUNE_HEIGHT
+            && let Some(prev) = below_frontier.next()
+        {
+            txs.push(spending_tx(
+                prev,
+                Witness::new(),
+                &[(10_000 + u64::from(height), p2wpkh_script(0xA3))],
+            ));
+        }
         let block = assemble_block(
             BlockSpec {
                 height,
                 parent: parent.hash,
                 nonce: height,
-                txs: vec![coinbase],
+                txs,
             },
             &mut ledger,
         );
@@ -1145,28 +1169,54 @@ fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
         snapshot.capability_floor(IndexCapability::ScriptHistory)?,
         frontier
     );
+    let limit = bitcoin_rs_storage::PrefixScanLimit {
+        max_rows: 100,
+        max_bytes: 1_000_000,
+    };
+    let mut spends_below_frontier = Vec::new();
     for block in &blocks {
-        let txid = block.facts.txs[0].txid;
-        let rows = snapshot.transaction_rows(
-            &Txid::from(Hash256::from_le_bytes(&txid)),
-            bitcoin_rs_storage::PrefixScanLimit {
-                max_rows: 100,
-                max_bytes: 1_000_000,
-            },
-        )?;
-        assert!(rows.complete);
-        let heights = rows
-            .rows
-            .iter()
-            .map(|row| row.row.height())
-            .collect::<Vec<_>>();
-        let covered = if block.height >= frontier {
-            vec![block.height]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(heights, covered, "rows for block {}", block.height);
+        for tx in &block.facts.txs {
+            let rows =
+                snapshot.transaction_rows(&Txid::from(Hash256::from_le_bytes(&tx.txid)), limit)?;
+            assert!(rows.complete);
+            let heights = rows
+                .rows
+                .iter()
+                .map(|row| row.row.height())
+                .collect::<Vec<_>>();
+            let covered = if block.height >= frontier {
+                vec![block.height]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(heights, covered, "rows for block {}", block.height);
+            if block.height < frontier {
+                continue;
+            }
+            for input in tx.inputs.iter().filter(|input| input.height < frontier) {
+                let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&input.txid)), input.vout);
+                let rows = snapshot.spending_rows(&outpoint, limit)?;
+                assert!(rows.complete);
+                let heights = rows
+                    .rows
+                    .iter()
+                    .map(|row| row.row.height())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    heights,
+                    vec![block.height],
+                    "spend rows for a coin from height {}",
+                    input.height
+                );
+                spends_below_frontier.push(block.height);
+            }
+        }
     }
+    assert_eq!(
+        spends_below_frontier,
+        vec![frontier, frontier + 1],
+        "the fixture spends coins from below the frontier in the frontier block and the block above it"
+    );
     Ok(())
 }
 

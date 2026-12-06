@@ -214,7 +214,7 @@ Owners:
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
 - Offline `rebuild-index` MUST start `TxLookup` and `ScriptHistory` coverage at the executed prune frontier of `chainstate`. The published floor is then the floor that the worker uses for the same pruned history.
-- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The fixture spends coins from below the frontier in the frontier block and in the block above it, so the test reads the retained undo rows and checks the spend rows.
 - Offline `rebuild-index` MUST NOT index an archived block below that frontier. The node treats the block as pruned, and the pruner can delete its undo row.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The archive in this test keeps the blocks below the frontier.
 - Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap. The refusal MUST name the height and hash of the missing block and the frontier height.
