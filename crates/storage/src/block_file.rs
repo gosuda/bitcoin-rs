@@ -341,9 +341,10 @@ impl FlatFileBlockStore {
     /// The end of the last appended record: the next append starts here.
     #[must_use]
     pub fn append_cursor(&self) -> crate::durable_head::BodyExtent {
+        let writer = self.writer.lock();
         crate::durable_head::BodyExtent {
-            file_no: self.current_file_number(),
-            offset: self.append_offset(),
+            file_no: writer.file_no,
+            offset: writer.append_offset,
         }
     }
 
