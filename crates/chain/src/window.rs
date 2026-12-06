@@ -156,11 +156,6 @@ impl WindowGroup {
             }
         }
         let next_head = bitcoin_rs_storage::DurableHead {
-            assumeutxo: prior
-                .as_ref()
-                .map_or(crate::AssumeUtxoDiskStatus::Uninitialized, |head| {
-                    head.assumeutxo
-                }),
             commit_id: prior.as_ref().map_or(1, |head| head.commit_id + 1),
             height: last.outcome.height,
             tip: last.outcome.hash,
@@ -597,11 +592,7 @@ pub fn classify_apply_error(error: &ApplyError) -> WindowApplyDisposition {
         | ApplyError::DisconnectBodyMismatch { .. }
         | ApplyError::DisconnectOffDurableHead { .. }
         | ApplyError::CoinStatsRewind(_)
-        | ApplyError::DisconnectBelowSnapshotBase { .. }
-        | ApplyError::PruneDuringHistoricalValidation { .. }
-        | ApplyError::ConnectPastHistoricalTarget { .. }
-        | ApplyError::StagedBudgetExhausted
-        | ApplyError::HistoricalTargetHashMismatch { .. } => Operational,
+        | ApplyError::StagedBudgetExhausted => Operational,
     }
 }
 
@@ -1468,7 +1459,6 @@ mod workspace_guard_tests {
             .commit_prefix(AcceptedPrefix {
                 expected_head: None,
                 next_head: DurableHead {
-                    assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: Hash256::from(genesis.block_hash()),

@@ -162,7 +162,7 @@ impl DerivedIndexCapability {
         }
     }
 
-    /// SNP-09: one independent coverage value per enabled projection.
+    /// One independent coverage value per enabled projection.
     #[must_use]
     pub fn capability_coverage(&self) -> [Option<u32>; 4] {
         let mut coverage = [None; 4];
@@ -248,7 +248,6 @@ mod tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(crate::runtime::Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         ));

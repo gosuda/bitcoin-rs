@@ -369,7 +369,6 @@ Direct `bitcoin-rs-consensus` library callers have no config file, environment, 
 - It works only with `--network regtest`. With mainnet, testnet3, testnet4, or signet the node refuses to start.
 - It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.
 - It needs a new, empty data directory. On the first start the node writes a `RULE_PROFILE` file there. From then on that data directory starts only with the experiment on, and a data directory created without the experiment starts only with it off. In both cases startup stops with an error that names both settings; nothing is converted or deleted. Keep a separate data directory for each setting. Do not delete the `RULE_PROFILE` file: without it the node opens the data directory under the default rules with no error.
-- Snapshot loading (`loadtxoutset` or `--assumeutxo-manifest`) is refused while the experiment is on.
 - Relay and mining do not change. The mempool still rejects spends of version 2 outputs as non-standard, so block templates never contain them. To test such a spend, put it in a block yourself and submit the block.
 - Post-quantum signature opcodes are not part of this experiment.
 

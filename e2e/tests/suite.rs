@@ -1,5 +1,4 @@
 mod acceptance;
-mod assumeutxo;
 mod block_spends;
 mod chain_queries;
 mod converter;
@@ -16,5 +15,6 @@ mod reorg;
 mod reorg_state;
 mod rpc_tip_waits;
 mod scantxoutset;
+mod snapshot_export;
 mod tx_download;
 mod tx_relay_policy;
