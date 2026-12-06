@@ -260,7 +260,6 @@ name = "bitcoin-rs-mempool"
 version = "0.15.0"
 dependencies = [
  "bitcoin-rs-consensus",
- "bitcoin-rs-storage",
  "bytemuck",
  "hashbrown 0.17.1",
  "log",
