@@ -372,14 +372,18 @@ The crash and error points produce exactly these results:
 
 - `bitcoin-rs-storage-convert snapshot-export` reads a stopped datadir. It MUST hold the datadir lock until it stops.
 - The anchor is the durable head. The current checkpoint MUST have the height, hash and chain transaction count of the head. If it does not, the export MUST stop.
-- The attestation of the head MUST be `Full` or `AssumeValid`. If the attestation is `Unattested`, the export MUST stop. Thus a datadir that came from a snapshot cannot export its state as validated state.
+- The attestation of the head MUST be `Full` or `AssumeValid`. If the attestation is `Unattested`, the export MUST stop. Thus an imported datadir cannot export its chainstate until a full revalidation gives `Full` to it.
+- If the index namespace has the snapshot provenance mark (`IDX-13`), an export with indexes MUST stop. Thus index rows from a snapshot cannot go into a new snapshot, also after a full revalidation of the chainstate.
 - A full revalidation marker, a derived index reset intent or a disconnect marker MUST stop the export.
-- For each exported index capability, the watermark MUST be at the anchor and the floor MUST be 0. An index snapshot needs an unpruned source. If a capability is not complete at the anchor, the export MUST stop.
+- For each exported index capability, the watermark MUST be at the anchor and the floor MUST be 0. If a capability is not complete at the anchor, the export MUST stop.
+- A pruned source MUST stop the export, also with `--utxo-only`. The import needs undo data from height 1.
+- The export reads RocksDB stores only. Another engine MUST stop the export before it opens a store.
 - An `UndoData` row MUST exist for each height from the undo floor to the anchor.
 - The export MUST NOT change the block files or the checkpoint generations of the source datadir.
 - The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
+- The export writes the `ScriptHistory` artifact. It writes no `TxLookup` artifact, because the import builds that index from the block bodies.
 - The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_export_refuses_an_unattested_head_and_an_existing_output`, `utxo_only_snapshot_equals_the_core_reference_dump` and `crates/storage/src/utxo/core_snapshot.rs::engine_snapshot_writer_emits_byte_identical_core200_snapshot`.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_export_refuses_an_unattested_head_and_an_existing_output`, `snapshot_round_trip_matches_an_ordinary_node_and_catches_up` (block files and checkpoint generations of the source stay the same), `independent_exports_agree_and_full_mode_revalidates_an_import` (the provenance mark stops an export with indexes until `rebuild-index`), `utxo_only_snapshot_equals_the_core_reference_dump` and `crates/storage/src/utxo/core_snapshot.rs::engine_snapshot_writer_emits_byte_identical_core200_snapshot`.
 
 ### `RCV-17`: Trusted state snapshot verification
 
@@ -387,11 +391,14 @@ The crash and error points produce exactly these results:
 - The import accepts the digest only when it is equal to the compiled pin for the network and anchor, or to the operator value `--trust-manifest-sha256`. When both values exist, they MUST be equal. Other digests MUST stop the import.
 - No compiled pin exists in this release. Only explicit operator trust admits a snapshot.
 - The manifest bytes MUST be equal to the canonical encoding of the parsed manifest. Unknown fields MUST stop the import.
+- The canonical encoding is compact JSON with the fields in this order: `format`, `version`, `network`, `network_magic`, `genesis_hash`, `anchor` (`height`, `hash`, `chainwork`, `chain_tx_count`), `storage` (`schema`, `undo_codec`, `index_format`), `provenance` (`exporter_attestation`), `utxo` (`coins_count`, `hash_serialized_3`, `muhash`), `coverage` (`undo_floor`, `indexes`), `chunk_bytes`, `artifacts` (`name`, `bytes`, `sha256`, `chunks`). A change to this order or to a field is a format change. It MUST increment `version`.
+- The artifacts are `headers.dat`, `utxo.dat` and `undo.dat`, and `scripthistory-v1.dat` when the coverage has indexes, in this order. Each artifact is cut into chunks of `chunk_bytes` (1 GiB) bytes. Only the last chunk can be shorter. Chunk `n` has the name `<artifact>.NNNN`, with `n` as four decimal digits. A manifest MUST list at most 1000 chunks.
+- `undo.dat` starts with a 68-byte header: `BRSUNDO1`, the network magic, the schema epoch (u32 LE), the undo codec (u32 LE), the floor (u32 BE), the anchor height (u32 BE), the anchor hash and the record count (u64 LE). Each record has the height (u32 BE), the block hash, the value length (u32 LE, at most 64 MiB) and the stored `UndoData` value. Records MUST follow in height order from the floor to the anchor, with no other bytes after them.
 - The network, genesis hash, schema epoch, undo codec and index format MUST be equal to the values of the tool. The exporter attestation MUST be `full` or `assume_valid`.
 - Each chunk MUST exist with the length that its position gives. The import MUST verify the SHA-256 digest of each chunk and of each artifact when it reads them.
 - The headers MUST connect from genesis with valid proof of work and MUST end at the anchor hash with the anchor chainwork.
 - The UTXO artifact MUST give the `hash_serialized_3`, the coin count and the MuHash of the manifest.
-- Each restored block MUST have the header of its height, a correct Merkle root and a correct witness commitment.
+- Each restored block MUST have the header of its height, a correct Merkle root and a correct witness commitment. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
 - Each undo record MUST decode for its block hash. Its restored coin count MUST be equal to the number of inputs that spend coins from earlier blocks.
 - These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.
@@ -402,10 +409,12 @@ The crash and error points produce exactly these results:
 - The import writes `CURRENT_SCHEMA` last. Then it renames the staging directory to the destination with no replace. Thus startup cannot accept an incomplete assembly, and the import does not change an existing destination.
 - An error removes the staging directory. A crash before `CURRENT_SCHEMA` leaves a staging directory that startup refuses. A crash after `CURRENT_SCHEMA` and before the rename leaves a complete hidden staging directory. The operator deletes it and runs the import again.
 - The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Unattested`. The import MUST NOT write `AssumeValid` or `Full`.
+- This offline commit is the one exception to the `SYNC-05` rule that only validation plus a durable commit publishes applied state. No validation made this head. The `Unattested` level and the snapshot provenance mark of the index namespace (`IDX-13`) record that it came from a trusted snapshot. Ordinary startup serves the head as the applied tip.
 - The import publishes a checkpoint at the durable head from the assembled engine. Startup restores it with no replay.
 - The import writes block locators only for block frames that it appended.
-- A full revalidation of an imported datadir gives `Full` to the chainstate only. It does not validate index rows that came from the snapshot. The operator runs `bitcoin-rs-storage-convert rebuild-index` after it.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` compares the imported node with an ordinary node at the same anchor, then proves catch-up, restart, a reorg below the anchor and recovery after `SIGKILL`.
+- A full revalidation of an imported datadir gives `Full` to the chainstate only. It does not validate index rows that came from the snapshot. The operator runs `bitcoin-rs-storage-convert rebuild-index` after it, and starts the node once, so that the worker builds `ScriptLive` again.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` compares the imported node with an ordinary node at the same anchor. Then it proves catch-up, restart, and a reorg that disconnects the anchor block: after the reorg the index answers of both nodes are equal. Then it proves recovery after `SIGKILL`. `independent_exports_agree_and_full_mode_revalidates_an_import` proves that a full revalidation gives `Full` and removes the revalidation marker.
+- Proof gap: the `SYNC-05` evidence map has no row for an imported head. The proof above is outside that map.
 
 ### Checkpoint header artifact and side branches
 

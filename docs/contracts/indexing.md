@@ -643,12 +643,14 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 ### `IDX-13`: Index coverage from a trusted state snapshot
 
 - The snapshot import attaches `TxLookup` and `ScriptHistory` only after it binds the base hash, the chainwork and the chain transaction count to the assembled chain.
-- The import builds the `TxLookup` artifact again from the restored block bodies. Its digest MUST be equal to the digest of the shipped artifact. If it is not, the import MUST stop. Thus each locator agrees with the restored layout.
+- A snapshot carries no `TxLookup` artifact. The import builds it from the restored block bodies and attaches it. Thus each locator agrees with the restored layout.
 - The import seeds `ScriptLive` from the verified UTXO artifact at the anchor. This offline import is the only source that seeds `ScriptLive` from a snapshot. No live-UTXO fallback exists.
 - Each attached capability has its watermark at the anchor and its floor at 0. After startup, ordinary reconciliation continues from the anchor.
 - `CompactFilters` is not in a snapshot. The worker builds it from the restored bodies and undo records.
 - `ScriptHistory` content gets structural, digest and base checks only. Its correctness is part of the operator trust.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` and `crates/index/src/portable/export.rs::tx_lookup_artifact_orders_records_by_the_documented_key`.
+- The import writes the snapshot provenance mark: the manifest SHA-256 in the `UtxoMeta` row `00 50` of the index namespace. Only `reset_offline` (`rebuild-index`) removes it. A snapshot export with indexes stops while the mark exists (`RCV-16`).
+- `TxLookup` and `ScriptHistory` attach as two sealed generations over the same heights. A rollback retires each generation that covers the disconnected block (`REO-04`). Thus a reorg that disconnects the anchor block removes the attached rows, and the worker builds the indexes again from genesis.
+- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up`, `independent_exports_agree_and_full_mode_revalidates_an_import`, `crates/index/src/portable/export.rs::tx_lookup_artifact_orders_records_by_the_documented_key`, `crates/index/tests.rs::reset_offline_clears_the_snapshot_provenance` and `crates/index/src/index/tail_writes.rs::rollback_retires_every_generation_that_covers_the_disconnected_block`.
 
 ### Compact-filter data and serving
 

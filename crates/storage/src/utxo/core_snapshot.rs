@@ -1669,7 +1669,7 @@ mod tests {
         store
     }
 
-    // API-33
+    // RCV-16
     #[test]
     fn engine_snapshot_writer_emits_byte_identical_core200_snapshot() {
         let store = core200_engine();
