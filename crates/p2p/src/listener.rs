@@ -9,6 +9,13 @@ pub trait BlockSyncObserver: Send + Sync {
         source: crate::PeerSource,
         items: &[bitcoin::p2p::message_blockdata::Inventory],
     ) -> bool;
+    /// A delivered `block` frame was dropped for local ingress pressure.
+    /// Releases the request without treating the peer as unable to serve it.
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        item: &bitcoin::p2p::message_blockdata::Inventory,
+    ) -> bool;
     fn note_header_response_received(&self, source: crate::PeerSource);
     fn owns_body_fetch(
         &self,
@@ -442,6 +449,19 @@ impl ConnectionShared {
             return;
         };
         if sync.block_not_found(source, items) {
+            wake_sync(self.wake_tx.as_ref());
+        }
+    }
+
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        item: &bitcoin::p2p::message_blockdata::Inventory,
+    ) {
+        let Some(sync) = self.block_sync.as_ref() else {
+            return;
+        };
+        if sync.block_dropped_locally(source, item) {
             wake_sync(self.wake_tx.as_ref());
         }
     }
@@ -2488,7 +2508,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 continue;
             }
             if let Some(dropped) = peer.dropped_block.take() {
-                shared.block_not_found(lease.source(endpoint), &[dropped]);
+                shared.block_dropped_locally(lease.source(endpoint), &dropped);
             }
             match read_result {
                 Ok(None) => {
@@ -9457,6 +9477,9 @@ mod aggregate_budget_tests {
         ) {
         }
         fn block_not_found(&self, _: crate::PeerSource, _: &[Inventory]) -> bool {
+            false
+        }
+        fn block_dropped_locally(&self, _: crate::PeerSource, _: &Inventory) -> bool {
             false
         }
         fn note_header_response_received(&self, _: crate::PeerSource) {}

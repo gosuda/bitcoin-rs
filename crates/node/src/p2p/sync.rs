@@ -15395,6 +15395,47 @@ mod tests {
         Ok(())
     }
 
+    // BUD-07, SYNC-04
+    #[test]
+    fn local_ingress_drop_releases_the_request_without_demoting_the_peer() -> TestResult {
+        let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;
+        let owner_source = current_source(&fixture.peers, fixture.owner);
+        let x1 = fixture.hash(0);
+
+        fixture.sync.tick();
+        assert_eq!(fixture.owner_getdata(), vec![fixture.inventory(0, true)]);
+        assert!(fixture.sync.owns_body_fetch(owner_source, x1));
+
+        assert!(
+            fixture
+                .sync
+                .block_dropped_locally(owner_source, &fixture.inventory(0, true))
+        );
+        assert!(!fixture.sync.owns_body_fetch(owner_source, x1));
+        assert!(
+            !fixture.sync.scheduler.lock().body_unavailable.refuses(
+                owner_source,
+                x1,
+                Instant::now()
+            ),
+            "a body this node dropped for local pressure is not the peer's refusal"
+        );
+        assert!(
+            !fixture
+                .sync
+                .block_dropped_locally(owner_source, &fixture.inventory(0, true)),
+            "an already released request is not released twice"
+        );
+
+        fixture.sync.tick();
+        assert_eq!(
+            fixture.owner_getdata(),
+            vec![fixture.inventory(0, true)],
+            "the peer that delivered the dropped body stays eligible for the retry"
+        );
+        Ok(())
+    }
+
     #[test]
     fn delivering_the_body_ends_the_notfound_demotion() -> TestResult {
         let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;

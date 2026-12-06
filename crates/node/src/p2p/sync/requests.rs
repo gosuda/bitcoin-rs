@@ -101,14 +101,29 @@ fn release_unavailable_body(
         }
         return false;
     }
+    release_owned_body(window, owned_body_fetches, source, hash, now);
+    body_unavailable.note(source, hash, now);
+    true
+}
+
+fn release_owned_body(
+    window: &mut crate::p2p::download_window::DownloadWindow,
+    owned_body_fetches: &mut Vec<(PeerSource, Hash256)>,
+    source: PeerSource,
+    hash: Hash256,
+    now: Instant,
+) -> bool {
+    let owns_window_request = window.pending_owner(&hash) == Some(source);
     if owns_window_request {
         window.reject_delivery(hash, Some(source), now);
     }
+    let deferred = owned_body_fetches
+        .iter()
+        .position(|(owner, owned)| *owner == source && *owned == hash);
     if let Some(index) = deferred {
         owned_body_fetches.remove(index);
     }
-    body_unavailable.note(source, hash, now);
-    true
+    owns_window_request || deferred.is_some()
 }
 
 impl BlockSync {
@@ -149,6 +164,35 @@ impl BlockSync {
             );
         }
         released > 0
+    }
+
+    /// Releases a body request whose delivered frame this node dropped for
+    /// local ingress pressure. The peer did serve the body, so it is not
+    /// recorded as unable to serve it and stays eligible for the retry.
+    pub(crate) fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
+        let Some(hash) = not_found_block_hash(item) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut released = false;
+        self.peer_table.with_current(source, || {
+            let mut scheduler = self.scheduler.lock();
+            let SchedulerState {
+                window,
+                owned_body_fetches,
+                ..
+            } = &mut *scheduler;
+            released = release_owned_body(window, owned_body_fetches, source, hash, now);
+        });
+        if released {
+            metrics::counter!("node.sync.body_local_drop_releases").increment(1);
+            tracing::debug!(
+                peer_addr = ?source.endpoint,
+                "block sync: delivered block dropped for local ingress pressure; released for replan"
+            );
+            return true;
+        }
+        false
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {
