@@ -243,6 +243,26 @@ fn wait_txindex(node: &mut ProcessNode, height: u64) -> Result<()> {
     }
 }
 
+fn wait_indexes(node: &mut ProcessNode, height: u64) -> Result<()> {
+    wait_txindex(node, height)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let views = script_views(node)?;
+        if views
+            .iter()
+            .all(|view| view["status"].as_u64() == Some(200))
+        {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Assertion(format!(
+                "script indexes did not settle at {height}: {views:?}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn utxo_info(node: &mut ProcessNode) -> Result<Value> {
     let info = node.rpc("gettxoutsetinfo", &json!(["muhash"]))?;
     let hashed = node.rpc("gettxoutsetinfo", &json!(["hash_serialized_3"]))?;
@@ -365,7 +385,7 @@ fn reference_node() -> Result<TempDir> {
     submit_genesis(&mut node)?;
     mine_bare_blocks(&mut node, BARE_BLOCKS)?;
     mine_spending_blocks(&mut node, 1, ANCHOR - u64::from(BARE_BLOCKS))?;
-    wait_txindex(&mut node, ANCHOR)?;
+    wait_indexes(&mut node, ANCHOR)?;
     node.stop_keep_datadir()
 }
 
@@ -419,7 +439,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
 
     let mut a = spawn_at(a_dir, INDEXED)?;
     let mut b = spawn_at(b_dir, INDEXED_ASSUME_VALID)?;
-    wait_txindex(&mut b, ANCHOR)?;
+    wait_indexes(&mut b, ANCHOR)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     assert_eq!(
         b.rpc("getindexinfo", &json!([]))?,
@@ -440,7 +460,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let caught_up_args = [INDEXED_ASSUME_VALID, &[connect.as_str()]].concat();
     let mut b = spawn_at(b_dir, &caught_up_args)?;
     b.wait_block_count(ANCHOR + 10, Duration::from_secs(120))?;
-    wait_txindex(&mut b, ANCHOR + 10)?;
+    wait_indexes(&mut b, ANCHOR + 10)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     for txid in &new_txids {
         assert_eq!(raw_or_error(&mut b, txid)?, raw_or_error(&mut a, txid)?);
@@ -467,8 +487,8 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     }
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     let reorged_height = a.rpc("getblockcount", &json!([]))?.as_u64().unwrap_or(0);
-    wait_txindex(&mut a, reorged_height)?;
-    wait_txindex(&mut b, reorged_height)?;
+    wait_indexes(&mut a, reorged_height)?;
+    wait_indexes(&mut b, reorged_height)?;
     assert_eq!(
         b.rpc("getindexinfo", &json!([]))?,
         a.rpc("getindexinfo", &json!([]))?
@@ -1082,7 +1102,7 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
             "block {height}"
         );
     }
-    wait_txindex(&mut c, ANCHOR)?;
+    wait_indexes(&mut c, ANCHOR)?;
     let (_c_dir, c_exported) = export_indexed(c.stop_keep_datadir()?, &work.path().join("c"))?;
     assert_eq!(c_exported.str_field("manifest_sha256")?, digest);
 
@@ -1096,7 +1116,7 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
     })?)?;
     let mut b = spawn_at(b_dir, INDEXED)?;
     b.wait_block_count(ANCHOR, Duration::from_secs(120))?;
-    wait_txindex(&mut b, ANCHOR)?;
+    wait_indexes(&mut b, ANCHOR)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     let b_dir = b.stop_keep_datadir()?;
     let b_node = b_dir.path().join("node");
@@ -1109,7 +1129,7 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
     succeeded(&export(&b_node, &work.path().join("b-utxo"), true)?)?;
     rebuild_index(&b_node)?;
     let mut b = spawn_at(b_dir, INDEXED)?;
-    wait_txindex(&mut b, ANCHOR)?;
+    wait_indexes(&mut b, ANCHOR)?;
     let b_dir = b.stop_keep_datadir()?;
     let b_node = b_dir.path().join("node");
     let rebuilt = succeeded(&export(&b_node, &work.path().join("b-rebuilt"), false)?)?;
