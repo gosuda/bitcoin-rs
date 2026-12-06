@@ -25,9 +25,15 @@ pub fn verify_reference_binary(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn block_verdict(reply: &Value) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlockVerdict {
+    Accepted,
+    Rejected(String),
+}
+
+pub fn block_verdict(reply: &Value) -> Result<BlockVerdict> {
     if reply.is_null() {
-        return Ok(true);
+        return Ok(BlockVerdict::Accepted);
     }
     let Some(reason) = reply.as_str().filter(|reason| !reason.is_empty()) else {
         return Err(Error::Protocol(format!(
@@ -43,7 +49,7 @@ pub fn block_verdict(reply: &Value) -> Result<bool> {
             "block comparison lost shared state: {reason}"
         )));
     }
-    Ok(false)
+    Ok(BlockVerdict::Rejected(reason.to_owned()))
 }
 
 pub fn compare_reply(observation: &str, reference: &Value, candidate: &Value) -> Result<()> {
@@ -235,7 +241,7 @@ impl CommonFunds {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test assertions")]
 mod tests {
-    use super::{block_verdict, equivalent};
+    use super::{BlockVerdict, block_verdict, equivalent};
     use sonic_rs::{Value, json, to_value};
 
     #[test]
@@ -289,7 +295,13 @@ mod tests {
         ] {
             assert!(block_verdict(&reply).is_err(), "{reply}");
         }
-        assert!(matches!(block_verdict(&Value::new()), Ok(true)));
-        assert!(matches!(block_verdict(&json!("bad-cb-amount")), Ok(false)));
+        assert_eq!(
+            block_verdict(&Value::new()).expect("null reply"),
+            BlockVerdict::Accepted
+        );
+        assert_eq!(
+            block_verdict(&json!("bad-cb-amount")).expect("reason reply"),
+            BlockVerdict::Rejected("bad-cb-amount".to_owned())
+        );
     }
 }

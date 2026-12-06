@@ -3,7 +3,9 @@ use std::fs;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::{Amount, Block, ScriptBuf, Sequence, Transaction, TxMerkleNode, Txid};
-use bitcoin_rs_e2e::differential::{CommonFunds, block_verdict, compare_reply, mine_common_chain};
+use bitcoin_rs_e2e::differential::{
+    BlockVerdict, CommonFunds, block_verdict, compare_reply, mine_common_chain,
+};
 use bitcoin_rs_e2e::helpers::{
     bip34_coinbase_script_sig, funding_address, grind_pow, sign_p2pkh_inputs, signed_spend,
 };
@@ -40,7 +42,7 @@ impl Input<'_> {
 
     fn verdict(self, reply: &Value) -> Result<bool> {
         match self {
-            Self::Block(_) => block_verdict(reply),
+            Self::Block(_) => Ok(block_verdict(reply)? == BlockVerdict::Accepted),
             Self::Transaction(tx) => transaction_verdict(reply, tx),
         }
     }

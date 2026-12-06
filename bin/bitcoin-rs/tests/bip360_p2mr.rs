@@ -334,11 +334,22 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     let chain = p2mr_chain(&mut core, &mut [&mut enforcing, &mut default])?;
     let valid_hash = best_hash(&mut core)?;
     let (ml_dsa, slh_dsa) = ((2, "ML-DSA-44"), (4, "SLH-DSA-SHA2-128s"));
+    use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError};
+    use bitcoin_rs_e2e::differential::{BlockVerdict, block_verdict};
+
+    let forged_signature = BlockVerdict::Rejected(format!(
+        "block-script-verify-flag-failed ({})",
+        ScriptError::Invalid {
+            code: ScriptErrCode::PqSig
+        }
+    ));
+
     let refuse = |process: &mut ProcessNode, hex: &str, (vout, scheme): (u32, &str)| -> Result {
         let reply = submit(process, hex)?;
-        assert!(
-            !bitcoin_rs_e2e::differential::block_verdict(&reply)?,
-            "the profile accepted a forged {scheme} signature"
+        assert_eq!(
+            block_verdict(&reply)?,
+            forged_signature,
+            "the profile did not refuse a forged {scheme} signature with PQ_SIG"
         );
         assert_eq!(best_hash(process)?, valid_hash);
         assert!(!process.rpc("gettxout", &coin(&chain, vout))?.is_null());
