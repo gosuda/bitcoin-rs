@@ -15,6 +15,9 @@ use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
 
 pub const DURABLE_HEAD_KEY: &[u8] = b"node:durable-head";
 
+pub const DURABLE_HEAD_UNREADABLE_MESSAGE: &str =
+    "durable head row is unreadable; refusing to treat it as absent";
+
 pub const SCRIPT_ATTESTATION_KEY: &[u8] = b"node:script-attestation";
 
 const SCRIPT_ATTESTATION_ROW_LEN: usize = 9;
@@ -246,9 +249,7 @@ impl<S: KvStore> DurableHeadStore for KvDurableHeadStore<S> {
         self.load_bytes()?
             .map(|bytes| {
                 DurableHead::decode(&bytes).ok_or_else(|| {
-                    StorageError::IncompatibleData(
-                        "durable head row is unreadable; refusing to treat it as absent".to_owned(),
-                    )
+                    StorageError::IncompatibleData(DURABLE_HEAD_UNREADABLE_MESSAGE.to_owned())
                 })
             })
             .transpose()

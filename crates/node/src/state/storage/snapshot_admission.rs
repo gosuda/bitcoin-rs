@@ -1,7 +1,7 @@
 use bitcoin_rs_chain::ValidationMode;
 use bitcoin_rs_chain::recovery::{RestoredState, ResumeSource, prepare_initial_state_with_engine};
 use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
-use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DURABLE_HEAD_UNREADABLE_MESSAGE};
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead;
 use bitcoin_rs_storage::{
     ColumnFamily, DurableHead, DurableHeadStore, KvStore, ScriptAttestation, StorageError,
@@ -35,7 +35,7 @@ pub(super) fn admit(
     }
     let Some(legacy) = LegacyDurableHead::decode(&raw) else {
         return Err(StorageError::IncompatibleData(
-            "epoch 6 durable head is corrupt or has unknown reserved bytes".into(),
+            DURABLE_HEAD_UNREADABLE_MESSAGE.into(),
         ));
     };
     let restored = validate_finalized(legacy, head_store, config)?;
