@@ -9,7 +9,7 @@ on:
       lane:
         description: Which lane to run
         type: choice
-        options: [compat, overlay]
+        options: [compat, overlay, ibd-bench]
         default: compat
 
 permissions:
@@ -98,3 +98,39 @@ jobs:
           (cd /tmp/ivnp && GOTOOLCHAIN=go1.27.0+auto go build -o /tmp/ivnpd ./cmd/ivnpd)
       - run: cargo build --locked --bin bitcoin-rs
       - run: python3 scripts/overlay-interop.py --ivnpd /tmp/ivnpd --tor /usr/bin/tor
+
+  ibd-bench:
+    if: inputs.lane == 'ibd-bench'
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci-setup.sh apt
+      - name: Smoke-test and lint IBD benchmark targets
+        run: |
+          cargo test --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq --bench evidence
+          cargo test --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq --bench sync_pipeline
+          cargo clippy --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq \
+            --bench evidence --bench sync_pipeline -- -D warnings
+      - name: Run IBD benchmark harness across all three workload variants
+        run: |
+          mkdir -p target/benchmarks
+          TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run \
+            --mode all \
+            --corpus-profile spend-heavy \
+            --seed-blocks 100 \
+            --blocks 64 \
+            --warmup 1 \
+            --runs 5 \
+            --dbcache 256 \
+            --output target/benchmarks/ibd-scheduled.json
+      - uses: actions/upload-artifact@b7c566a772e6b6a921dcdc71f063e3fd84f22e52 # v7.0.0
+        with:
+          name: ibd-benchmark-evidence
+          path: target/benchmarks/ibd-scheduled.json
+          retention-days: 14

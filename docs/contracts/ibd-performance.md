@@ -1,0 +1,76 @@
+# IBD performance and hot-path attribution
+
+This contract owns whole-node Initial Block Download (IBD) performance evidence, matched workload comparability, and overlap-aware hot-path attribution on the single-chainstate architecture.
+It succeeds the pre-refactor `hot-path-attribution.md` contract without prescribing a fixed scheduling algorithm or reviving retired storage engines.
+
+Owners:
+- Contract clauses: this page (`IBD-01`..`IBD-06`)
+- In-process local/scheduler replay harness and evidence schema: `crates/node/benches/sync_pipeline.rs`, `crates/node/benches/evidence.rs`, `tools/benchmark-support/disk_backed_tmpdir.rs`, `tools/benchmark-support/percentiles.rs`
+- Campaign runner, Core-framed corpus preparation/verification, real TCP P2P loopback (`p2p-loopback`), offline replay (`offline_import`), and revision comparison: `tools/benchmark-campaign/ibd_bench.py`, `tools/benchmark-campaign/evidence.py`
+
+Existing authoritative owners remain unchanged:
+- [synchronization.md](synchronization.md) (`CONV-1`, `SYNC-01`..`SYNC-07`)
+- [atomic-ownership.md](atomic-ownership.md) (`BUD-01`..`BUD-07`, `WIN-01`..`WIN-08`, `CMT-01`..`CMT-09`)
+- [indexing.md](indexing.md) (`IDX-01`..`IDX-12`)
+- [recovery.md](recovery.md) (`RCV-01`..`RCV-15`)
+- [reference-set.md](reference-set.md) (`REF-04`, `REF-07`)
+- [../observability.md](../observability.md) (`OBS-01`..`OBS-06`)
+
+## Clauses
+
+### `IBD-01`: Matched IBD workload variants and modern-corpus requirement
+
+- IBD investigations and regression comparisons MUST separate three matched workload domains on the same hardware, release profile, corpus, validation mode, cache budget, and storage backend:
+  1. **Local replay with indexes disabled**: validation plus durable chainstate storage without derived index maintenance (`local-no-index` in `crates/node/benches/sync_pipeline.rs` and `offline_import` via `tools/benchmark-campaign/ibd_bench.py`).
+  2. **Local replay with indexes enabled**: the same local corpus with derived indexes (`txindex`, `scriptindex`, `blockfilterindex`) active (`local-indexed`), measuring both tip application and index readiness.
+  3. **Controlled P2P IBD**: end-to-end wire download, decode, window scheduling, validation, and commit against a deterministic serving peer profile over TCP loopback (`p2p-loopback` in `tools/benchmark-campaign/ibd_bench.py`), alongside in-process scheduler/stager replay (`scheduler-replay` in `crates/node/benches/sync_pipeline.rs`).
+- Early-chain coinbase-only fixtures alone MUST NOT be used to close a modern block, UTXO, script, or commit-window claim; hot-path measurements MUST include signed spend-heavy blocks or a pinned modern mainnet interval with a prepared starting state.
+- Runs MUST build or clone fresh per-run data directories rather than mutating operator chainstate.
+- Proof: `crates/node/benches/evidence.rs::ledger_declares_all_three_matched_ibd_workload_domains` (enforced in `test-crates node-wire`) and `tools/benchmark-campaign/test_ibd_bench.py` (`lint`).
+
+### `IBD-02`: Six-identity sample custody and comparability
+
+- Every recorded benchmark sample MUST carry six identities:
+  1. Binary SHA-256 and source commit (`crates/node/src/metrics.rs`, `tools/benchmark-campaign/evidence.py`).
+  2. Resolved `NodeConfig` digest, feature set, allocator, and validation mode (`assume_valid_height`, `validation.mode`, `validation.engine`).
+  3. Corpus identity (`CorpusIdentity`), height range, starting-state seed height, and stop hash.
+  4. Storage backend, durability mode, and cache budget (`dbcache_mb`).
+  5. Toolchain and build profile (`debug` vs `release`).
+  6. Hardware, OS, and mount identity.
+- Samples missing a corpus or identity field are inadmissible (`crates/node/benches/evidence.rs::Sample`).
+- Revision-to-revision comparisons MUST refuse mismatched mode sets, build profiles, backend, cache budget, index configuration, validation mode/engine, or corpus/starting-state pairs unless explicitly marked diagnostic-unmatched (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
+- Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
+- Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` (`test-crates node-wire`) and `tools/benchmark-campaign/test_ibd_bench.py` (`lint`).
+
+### `IBD-03`: Overlap-aware attribution and single-source-of-truth telemetry
+
+- Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
+- Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
+- Benchmark tooling MUST stay outside production runtime ownership; production CLI options remain unaffected (`docs/contracts/storage-footprint.md`).
+- Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`test-crates node-wire`).
+
+### `IBD-04`: Forbidden product-weakening probes
+
+- No candidate measurement or optimization may weaken consensus validation (`assume_valid_height = 0` for full-validation arms), Merkle or witness checks, undo or block-body persistence, durable window commits, `NodeBudget` bounds (`BUD-01`..`BUD-07`), crash/restart recovery (`RCV-*`), or enabled index readiness (`IDX-*`).
+- A source-level neutralization probe is diagnostic only and MUST NOT supply a promotion or baseline result.
+- Proof: `crates/node/benches/evidence.rs::full_validation_samples_reject_nonzero_assume_valid` (`test-crates node-wire`).
+
+### `IBD-05`: Tip, index readiness, and resource attribution
+
+- Every indexed IBD measurement MUST report **time to applied tip** separately from **time to fully ready enabled indexes** (`CapabilityState::Ready` across every enabled projection).
+- Reports MUST capture useful committed throughput (blocks/s, transactions/s, block bytes/s), network bytes per unique accepted block, duplicate block deliveries and retries, peer disconnects, stage high-water occupancy, actual commit group block count, storage flushes and write bytes, process CPU time, peak RSS, and disk I/O where readable.
+- Proof: `crates/node/benches/evidence.rs::indexed_samples_require_both_tip_and_index_readiness` (`test-crates node-wire`).
+
+### `IBD-06`: Statistical repeatability and regression accountability
+
+- Average-only reporting is inadmissible; reports MUST compute exact order-statistic quantiles (`n`, `p50`, `p95`, `p99`, `max`) via `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py` and retain raw per-run samples beside summaries.
+- Repeated runs MUST stay attached to their cells; samples MUST NOT be collapsed or silently dropped (`crates/node/benches/evidence.rs`).
+- Establish measured baselines and host noise ranges before choosing numerical regression thresholds. Do not fabricate throughput targets or absolute wall-clock guarantees.
+- Material hot-path regressions or deliberate resource/performance trade-offs require matched baseline-vs-candidate measurements and an explicit explanation in review evidence.
+- Proof: `crates/node/benches/evidence.rs::quantiles_are_exact_order_statistics_with_a_support_floor` and `crates/node/benches/evidence.rs::repeated_samples_and_empty_cells_survive_a_round_trip` (`test-crates node-wire`).
+
+## Evidence and checks
+
+- `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence` validates six-identity enforcement, full-validation `assume_valid_height` invariants, indexed tip-vs-ready custody, non-overlap interval summation, repeated-sample retention, disk-backed mount classification, and exact nearest-rank quantile statistics.
+- `cargo bench --locked -p bitcoin-rs-node --no-default-features --features test-seam,zmq --bench sync_pipeline -- --smoke --allow-volatile-tmp` exercises the fast deterministic smoke pass across `local-no-index`, `local-indexed`, and `scheduler-replay`.
+- `python3 -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v` (`tools/benchmark-campaign/test_evidence.py`, `tools/benchmark-campaign/test_ibd_bench.py`) validates canonical custody, Core-framed corpus preparation and verification, real TCP P2P loopback framing, and strict matched revision comparison.
