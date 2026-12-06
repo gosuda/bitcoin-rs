@@ -128,14 +128,8 @@ impl WindowGroup {
             });
         };
 
-        let mut undo_rows = Vec::with_capacity(self.pending.len());
         let mut body_rows = Vec::with_capacity(self.pending.len());
         for pending in &self.pending {
-            undo_rows.push((
-                pending.outcome.height,
-                pending.outcome.hash,
-                bytes::Bytes::copy_from_slice(pending.undo_record.as_bytes()),
-            ));
             if let Some(row) =
                 stored_body_row(handles, pending.outcome.height, pending.outcome.hash)?
             {
@@ -166,6 +160,21 @@ impl WindowGroup {
                 .and_then(|store| store.append_cursor()),
             undo_extent: Some((last.outcome.height, last.outcome.hash)),
         };
+        let undo_rows = self
+            .pending
+            .iter_mut()
+            .map(|pending| {
+                let undo_record = core::mem::replace(
+                    &mut pending.undo_record,
+                    bitcoin_rs_storage::utxo::contract::UndoRecord::new(Vec::new()),
+                );
+                (
+                    pending.outcome.height,
+                    pending.outcome.hash,
+                    bytes::Bytes::from(undo_record.into_bytes()),
+                )
+            })
+            .collect();
 
         let commit_started = quanta::Instant::now();
         let receipt = handles
