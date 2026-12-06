@@ -753,13 +753,9 @@ mod tests {
     const ROWS: u32 = 4096;
     const VALUE_LEN: u16 = 1024;
 
-    #[test]
-    fn bottommost_level_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
-    -> Result<(), StorageError> {
-        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
-        let store = RocksDbStore::open(dir.path())?;
+    fn six_bit_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let rows: Vec<([u8; 4], Vec<u8>)> = (0..ROWS)
+        (0..ROWS)
             .map(|row| {
                 let value = (0..VALUE_LEN)
                     .map(|_| {
@@ -769,13 +765,42 @@ mod tests {
                         u8::try_from(state >> 58).unwrap_or(u8::MAX)
                     })
                     .collect();
-                (row.to_be_bytes(), value)
+                (row.to_be_bytes().to_vec(), value)
             })
-            .collect();
-        let mut logical_bytes = 0_u64;
+            .collect()
+    }
+
+    fn assert_rows_stored_below_seven_eighths(
+        store: &RocksDbStore,
+        rows: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), StorageError> {
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        let logical_bytes = u64::from(ROWS) * (u64::from(VALUE_LEN) + 4);
+        let stored_bytes = store
+            .db
+            .property_int_value_cf(cf, "rocksdb.total-sst-files-size")
+            .map_err(StorageError::backend)?;
+        assert!(
+            stored_bytes.is_some_and(|stored| stored * 8 < logical_bytes * 7),
+            "{stored_bytes:?} SST bytes hold {logical_bytes} logical bytes"
+        );
+        for (key, value) in rows {
+            assert_eq!(
+                store.get(ColumnFamily::UndoData, key)?.as_ref(),
+                Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bottommost_level_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
+    -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = six_bit_rows();
         for (key, value) in &rows {
             store.put(ColumnFamily::UndoData, key, value)?;
-            logical_bytes += u64::from(VALUE_LEN) + 4;
         }
 
         let cf = store.cf_handle(ColumnFamily::UndoData)?;
@@ -785,21 +810,25 @@ mod tests {
         store
             .db
             .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
-        let stored_bytes = store
-            .db
-            .property_int_value_cf(cf, "rocksdb.total-sst-files-size")
-            .map_err(StorageError::backend)?;
 
-        assert!(
-            stored_bytes.is_some_and(|stored| stored * 8 < logical_bytes * 7),
-            "{stored_bytes:?} SST bytes hold {logical_bytes} logical bytes"
-        );
-        for (key, value) in &rows {
-            assert_eq!(
-                store.get(ColumnFamily::UndoData, key)?.as_ref(),
-                Some(value)
-            );
-        }
-        Ok(())
+        assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    #[test]
+    fn ingested_sst_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
+    -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = six_bit_rows();
+
+        let ingested = store.ingest_sorted(
+            ColumnFamily::UndoData,
+            &mut rows.clone().into_iter(),
+            scratch.path(),
+        )?;
+
+        assert_eq!(ingested, u64::from(ROWS));
+        assert_rows_stored_below_seven_eighths(&store, &rows)
     }
 }
