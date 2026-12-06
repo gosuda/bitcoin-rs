@@ -20,6 +20,14 @@ Preview crawlers need an absolute image URL. The container rewrites the image pa
 
 With [portal](https://github.com/gosuda/portal-tunnel), expose the container through an HTTP route, for example portal expose --http-route /=http://127.0.0.1:8080 --name exposure-map. The route sets X-Forwarded-Proto, and --name keeps the URL stable across restarts. A plain portal expose 8080 forwards the raw stream without that header, so the image URL falls back to http and previews fail.
 
+## Search and AI crawlers
+
+Many crawlers read the HTML without running JavaScript. index.html therefore carries a text version of the page inside the root element, which the app replaces when it starts.
+
+When the container starts, census-summary.sh reads census.json and writes the block height, the BTC exposed at rest, its share of the UTXO set and the output count into that text and into a schema.org Dataset block. Restart the container after replacing the report. Without a valid mainnet report the page keeps the text without figures.
+
+nginx serves robots.txt and sitemap.xml for the request host, sets the canonical URL the same way, compresses text responses and answers unknown paths with 404.
+
 ## Development
 
 Run npm ci, npm run typecheck, npm test and npm run build from this directory. Run npm run preview to serve the production bundle.
