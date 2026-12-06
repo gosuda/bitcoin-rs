@@ -120,6 +120,9 @@
         "rpc_user": false,
         "rpc_password": false,
         "rpc_cookie": false
+      },
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]*$"
       }
     },
     "extraConfigToml": {

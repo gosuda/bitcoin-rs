@@ -93,6 +93,10 @@ bitcoin-rs/rpc-client: {{ include "bitcoin-rs.fullname" . }}
 {{- end }}
 {{- end }}
 {{- with .Values.extraConfigToml }}
+{{- /* A quoted key can spell a managed key with escapes, so only bare keys pass. */ -}}
+{{- if regexMatch "(?m)^[ \\t]*(\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*')[ \\t]*=" $.Values.extraConfigToml }}
+{{- fail "extraConfigToml: use bare keys only, without quotes" }}
+{{- end }}
 {{- range $key := include "bitcoin-rs.managedKeys" $ | splitList " " }}
 {{- if regexMatch (printf "(?m)^[ \t]*%s[ \t]*=" $key) $.Values.extraConfigToml }}
 {{- fail (printf "extraConfigToml: the chart sets %s itself; RPC credentials come only from rpc.existingSecret" $key) }}

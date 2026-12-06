@@ -72,6 +72,10 @@ lint_stage() {
     --set publicApi.enabled=true --set ingress.enabled=true
   expect_render_failure "RPC credentials in extraConfigToml" --values "$ci_values" \
     --set-string 'extraConfigToml=rpc_password = "x"'
+  expect_render_failure "a quoted key in extraConfigToml" --values "$ci_values" \
+    --set-string 'extraConfigToml="rpc_password" = "x"'
+  expect_render_failure "a config key that is not a bare key" --values "$ci_values" \
+    --set-json 'config={"\"rpc_password\"":"x"}'
   expect_render_failure "a structured value in a config list" --values "$ci_values" --set 'config.connect[0].a=b'
   expect_render_failure "two listeners on one port" --values "$ci_values" \
     --set metrics.enabled=true --set metrics.port=18443
@@ -207,15 +211,15 @@ kind_stage() {
   out="$(kubectl -n "$ns" get endpointslices -l "kubernetes.io/service-name=${sts}-rpc" \
     -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\n"}{end}')"
   [ "$out" = "$pod" ] || fail "the RPC Service routes to more than the node pod: $out"
-  # The probe prints curl's exit code, so a probe that cannot run fails the
-  # check instead of passing as a blocked connection.
-  out="$(kubectl -n "$ns" run rpc-outsider --image="$image" --image-pull-policy=Never \
-    --restart=Never --rm --attach --quiet --command -- sh -c \
-    "curl --silent --output /dev/null --max-time 5 http://${sts}-rpc:18443/; echo curl_exit=\$?" 2>&1 || true)"
-  case "$out" in
-    *curl_exit=0*) fail "a pod without the rpc-client label reached RPC" ;;
-    *curl_exit=*) step "kind: RPC refused a pod without the rpc-client label ($(grep -o 'curl_exit=[0-9]*' <<<"$out"))" ;;
-    *) fail "the outsider probe did not run: $out" ;;
+  # The probe prints curl's exit code. Only a refused connection (7) or a
+  # timeout (28) counts as blocked; a DNS failure or a missing curl fails.
+  out="$(run_pod rpc-outsider --image="$image" --command -- sh -c \
+    "curl --silent --output /dev/null --max-time 5 http://${sts}-rpc:18443/; echo curl_exit=\$?")"
+  code="$(sed -n 's/^curl_exit=//p' <<<"$out")"
+  case "$code" in
+    0) fail "a pod without the rpc-client label reached RPC" ;;
+    7 | 28) step "kind: RPC refused a pod without the rpc-client label (curl exit $code)" ;;
+    *) fail "the outsider probe did not test RPC ingress: $out" ;;
   esac
 
   step "kind: clean stop on pod deletion"
@@ -245,13 +249,31 @@ kind_stage() {
 
   step "kind: helm uninstall keeps the data volume"
   helm uninstall "$release" --namespace "$ns" --wait
+  # The uninstall deletes the pod in the background. Wait until the node is
+  # stopped before the volume is read.
+  kubectl -n "$ns" wait --for=delete "pod/$pod" --timeout 10m
   kubectl -n "$ns" get pvc "data-${pod}" >/dev/null || fail "the data volume claim is gone"
 
   step "kind: read CURRENT_SCHEMA from the stopped volume"
-  out="$(kubectl -n "$ns" run schema-check --rm --attach --quiet --restart=Never \
-    --image="$image" --image-pull-policy=Never --overrides="$(schema_check_overrides "data-${pod}" "$image")")"
+  out="$(run_pod schema-check --image="$image" --overrides="$(schema_check_overrides "data-${pod}" "$image")")"
   case "$out" in ''|*[!0-9]*) fail "unexpected CURRENT_SCHEMA: $out" ;; esac
   step "kind: CURRENT_SCHEMA is $out"
+}
+
+# Run a one-off pod to completion and print its log once. "kubectl run
+# --attach" can fall back to log streaming and print the output twice.
+run_pod() {
+  local name="$1" phase=""
+  shift
+  kubectl -n "$ns" run "$name" --restart=Never --image-pull-policy=Never "$@" >/dev/null
+  for _ in $(seq 1 120); do
+    phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}')"
+    case "$phase" in Succeeded | Failed) break ;; esac
+    sleep 1
+  done
+  kubectl -n "$ns" logs "$name"
+  kubectl -n "$ns" delete pod "$name" --wait=true >/dev/null
+  [ "$phase" = Succeeded ] || fail "pod $name ended in phase ${phase:-unknown}"
 }
 
 # Wait until the StatefulSet creates the pod again, with a UID other than $1.
