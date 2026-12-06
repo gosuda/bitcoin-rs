@@ -381,7 +381,6 @@ name = "bitcoin-rs-consensus"
 version = "0.15.0"
 dependencies = [
  "bitcoin",
- "bitcoin-rs-e2e",
  "bitcoin_hashes 1.2.0",
  "bitcoinkernel",
  "bytemuck",
