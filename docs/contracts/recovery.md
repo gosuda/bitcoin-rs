@@ -208,6 +208,7 @@ The crash and error points produce exactly these results:
 | Reorg stage 2: reconnect | Apply the new branch using ordinary connect; each connect advances `CommitId`. |
 | Index watermark commit failure | The failure does not block ordinary chain progress; the affected capability reconciles from canonical data. |
 | Incompatible `CURRENT_SCHEMA` | `incompatible_schema` error at open with migration guidance; existing datadirs stay untouched. |
+| Epoch 6 legacy AssumeUTXO status | Refused states leave the head untouched. After canonical recovery and attestation checks, finalized metadata retires through one guarded v4 head write (RCV-09). |
 
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
@@ -257,12 +258,12 @@ The crash and error points produce exactly these results:
 ### `RCV-09`: Fresh replay and schema refusal
 
 - An incompatible change to authoritative chainstate bytes requires a `CURRENT_SCHEMA` increment.
-- The node MUST keep no translator, legacy reader, or in-place converter.
+- Except for the same-schema exceptions below, the node MUST keep no translator, legacy reader, or in-place converter.
 - The version-1 checkpoint header artifact is an approved exception (see "Checkpoint header artifact and side branches").
 - An incompatible datadir returns `incompatible_schema` at open.
 - Rejected authoritative data is not reset or upgraded in place.
-- Epoch 6 durable-head frame v4 keeps its length and checksum. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
-- A finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
+- Epoch 6 durable-head frame v4 keeps its length and checksum algorithm. The checksum covers the status area. The guarded retirement write recomputes the checksum in the same frame. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
+- As a same-schema admission exception, a finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
 - A fresh replay uses a separately named directory with explicit resync instructions.
 - `CURRENT_SCHEMA` covers only authoritative chainstate bytes.
 - Estimator-only, discovery-only, and index-only format evolution keep `CURRENT_SCHEMA` unchanged.

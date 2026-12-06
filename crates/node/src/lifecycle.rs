@@ -87,7 +87,7 @@ impl ChainControl for RpcChainControl {
         bitcoin_rs_wire::context::ChainstatesInfo,
         bitcoin_rs_wire::context::SnapshotControlError,
     > {
-        self.snapshots.chainstates()
+        Ok(self.snapshots.chainstates())
     }
 
     fn invalidate_block(

@@ -71,7 +71,6 @@ pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
 
 const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
 
-// Epoch 6 keeps the former AssumeUTXO status area reserved, zeroed in ordinary heads.
 pub(crate) const CANONICAL_HEAD_PAYLOAD_LEN: usize = 102;
 const DURABLE_HEAD_PAYLOAD_LEN: usize =
     CANONICAL_HEAD_PAYLOAD_LEN + crate::assumeutxo::AssumeUtxoDiskStatus::ENCODED_LEN;

@@ -97,8 +97,6 @@ pub enum ChainChangeError {
     ForeignGuard,
     #[error("mempool delivery queue is full")]
     DeliveryQueueFull,
-    #[error("snapshot activation requires an empty mempool")]
-    SnapshotMempoolNotEmpty,
 }
 
 pub struct AdmissionRequest {

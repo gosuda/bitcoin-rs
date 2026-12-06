@@ -694,7 +694,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 ### `API-33`: Core snapshot export and chainstate reporting
 
 - This node does not implement `loadtxoutset`.
-- `getchainstates()` captures a single canonical chainstate under chain-transition exclusion.
+- `getchainstates()` reads the published applied tip once and reports the canonical chainstate from that tip. It does not enter write admission or take chain-transition exclusion.
 - `headers` is the best admitted header height.
 - The chainstate reports `blocks`, `bestblockhash`, `validated`, and `verificationprogress` when a known cumulative count permits the transaction-based estimate.
 - Unknown progress is omitted. The snapshot base, Core difficulty and cache-allocation fields are omitted.
