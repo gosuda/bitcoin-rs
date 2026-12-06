@@ -1761,13 +1761,6 @@ impl DownloadWindow {
             .filter(|(_, since)| now.duration_since(**since) >= timeout)
             .map(|(owner, _)| *owner)
             .collect();
-        // INVARIANT: an item unanswered beyond the owner's backoff is
-        // re-eligible only with proof the owner skipped it: the owner
-        // answered a request issued after this one, even one another peer
-        // completed first. Peers answer getdata in request order, so a body
-        // for an earlier request proves nothing; a peer still working
-        // through its queue keeps the item, while a peer that answered past
-        // it gets the item re-queued.
         let backoff = self.stall_timeout;
         let answered_order = &self.owner_answered_order;
         let skipped = |pending: &PendingBlock| {
