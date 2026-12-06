@@ -49,7 +49,7 @@ use bitcoin_rs_consensus::primitives::{
 };
 use bitcoin_rs_consensus::script::push_int;
 use bitcoin_rs_consensus::verify_block::compute_merkle_root;
-use bitcoin_rs_index::CapabilityState;
+use bitcoin_rs_index::{CapabilityState, IndexCapabilities, IndexCapability};
 use bitcoin_rs_node::metrics::{CorpusIdentity, EvidenceIdentity, Sha256Hex};
 use bitcoin_rs_node::state::NodeState;
 use bitcoin_rs_node::{NodeConfig, ScriptIndexMode};
@@ -1651,7 +1651,15 @@ fn apply_images_in_windows(state: &NodeState, images: &[BlockImage]) {
     }
 }
 
-fn wait_for_indexes_ready(state: &NodeState, target_height: u32) {
+fn enabled_index_capabilities(config: &NodeConfig) -> IndexCapabilities {
+    config
+        .indexes
+        .script_index
+        .enabled_capabilities(config.indexes.txindex)
+        .with_compact_filters(config.indexes.blockfilterindex)
+}
+
+fn wait_for_indexes_ready(state: &NodeState, enabled: IndexCapabilities, target_height: u32) {
     let status = state.derived_index_status();
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -1660,10 +1668,11 @@ fn wait_for_indexes_ready(state: &NodeState, target_height: u32) {
             panic!("derived index worker failed: {reason}");
         }
         let coverages = status.capability_coverage();
-        let all_caught_up = coverages
+        let all_caught_up = IndexCapability::ALL
             .iter()
-            .flatten()
-            .all(|&height| height >= target_height);
+            .zip(coverages.iter())
+            .filter(|(capability, _)| enabled.contains(**capability))
+            .all(|(_, coverage)| coverage.is_some_and(|height| height >= target_height));
         if cap.state == CapabilityState::Ready && all_caught_up {
             return;
         }
@@ -1742,6 +1751,7 @@ fn run_single_unit(
         script_index,
         blockfilterindex,
     );
+    let enabled_indexes = enabled_index_capabilities(&config);
     let mut identity = EvidenceIdentity::of_process(&config)
         .unwrap_or_else(|e| panic!("identity capture failed: {e}"));
     identity.corpus = Some(CorpusIdentity {
@@ -1758,7 +1768,7 @@ fn run_single_unit(
             .start_index_workers()
             .unwrap_or_else(|e| panic!("start_index_workers failed: {e}"));
         let seed_height = u32::try_from(corpus.seed_blocks.len()).unwrap();
-        wait_for_indexes_ready(&state, seed_height);
+        wait_for_indexes_ready(&state, enabled_indexes, seed_height);
     }
 
     let measured_headers: Vec<Header> = corpus.measured_blocks.iter().map(|b| b.header).collect();
@@ -1879,7 +1889,7 @@ fn run_single_unit(
 
     let tip_wall_ns = started.elapsed().as_nanos() as u64;
     if indexes_enabled {
-        wait_for_indexes_ready(&state, target_height);
+        wait_for_indexes_ready(&state, enabled_indexes, target_height);
     }
     let index_ready_wall_ns = started.elapsed().as_nanos() as u64;
     let metrics = GLOBAL_METRICS.snapshot();
@@ -2036,6 +2046,11 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
         last.storage_bytes / 1024,
     );
 
+    let (def_tx, def_script, def_filter) = kind.default_indexes();
+    let stop_hash = corpus
+        .measured_blocks
+        .last()
+        .map_or_else(|| corpus.genesis.block_hash(), Block::block_hash);
     json!({
         "mode": kind.label(),
         "identity": last_identity,
@@ -2044,14 +2059,15 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
             "manifest_sha256": corpus.manifest_sha256.to_string(),
             "seed_height": corpus.seed_blocks.len(),
             "measured_blocks": corpus.measured_blocks.len(),
+            "stop_hash": stop_hash.to_string(),
             "committed_txs": sample_txs,
             "committed_block_bytes": sample_bytes,
         },
-    let (def_tx, def_script, def_filter) = kind.default_indexes();
-    let stop_hash = corpus
-        .measured_blocks
-        .last()
-        .map_or_else(|| corpus.genesis.block_hash(), Block::block_hash);
+        "indexes": {
+            "txindex": args.txindex.unwrap_or(def_tx),
+            "scriptindex": format!("{:?}", args.script_index.unwrap_or(def_script)),
+            "blockfilterindex": args.blockfilterindex.unwrap_or(def_filter),
+        },
         "summary": {
             "tip_wall_ns": quantiles_json(&tip_walls),
             "index_ready_wall_ns": quantiles_json(&index_walls),
@@ -2059,15 +2075,9 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
             "rss_peak_bytes": quantiles_json(&rss_peak),
             "storage_bytes": quantiles_json(&storage_bytes),
             "throughput_tip_p50": {
-            "stop_hash": stop_hash.to_string(),
                 "blocks_per_sec": rate_per_sec(sample_blocks, tip_q.p50),
                 "txs_per_sec": rate_per_sec(sample_txs, tip_q.p50),
                 "mib_per_sec": rate_per_sec(sample_bytes, tip_q.p50) / (1024.0 * 1024.0),
-        "indexes": {
-            "txindex": args.txindex.unwrap_or(def_tx),
-            "scriptindex": format!("{:?}", args.script_index.unwrap_or(def_script)),
-            "blockfilterindex": args.blockfilterindex.unwrap_or(def_filter),
-        },
             },
             "throughput_index_ready_p50": {
                 "blocks_per_sec": rate_per_sec(sample_blocks, idx_q.p50),
