@@ -684,15 +684,15 @@ fn copy_memory_fixture_tree(from: &Path, to: &Path) -> TestResult<()> {
 // RCV-09, RCV-10
 #[test]
 fn engine_copy_preserves_memory_checkpoint_for_historical_restore() -> TestResult<()> {
-    for epoch in [4, 5, 6] {
+    for epoch in [4, 5] {
         check_memory_checkpoint_for_historical_restore(epoch)?;
     }
     Ok(())
 }
 
 fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> {
-    use bitcoin_rs_chain::{AssumeUtxoManager, HistoricalCheckpointRef};
-    use bitcoin_rs_consensus::primitives::{Hash256, Network};
+    use bitcoin_rs_consensus::primitives::Hash256;
+    use bitcoin_rs_storage::assumeutxo::HistoricalCheckpointRef;
     use bitcoin_rs_storage::checkpoint::CheckpointReference;
     use bitcoin_rs_storage::memory_kv::{MEMORY_KV_FILE, MemoryKvStore};
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
@@ -872,17 +872,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
             .ok_or_else(|| TestError::Assertion("missing engine digest".into()))?,
     )
     .map_err(|error| TestError::Assertion(error.to_string()))?;
-    let reference = HistoricalCheckpointRef {
-        checkpoint: CheckpointReference {
-            manifest_sha256: Sha256::digest(&published_bytes).into(),
-            ..reference.checkpoint
-        },
-        ..reference
-    };
-    let restored =
-        AssumeUtxoManager::historical_checkpoint_engine(Network::Regtest, destination, &reference)
-            .map_err(|error| TestError::Assertion(error.to_string()))?
-            .ok_or_else(|| TestError::Assertion("memory checkpoint engine missing".into()))?;
+    let restored = MemoryKvStore::from_bytes(&fs::read(
+        restored_generation.join("chainstate").join(MEMORY_KV_FILE),
+    )?)?;
     for (family, key, value) in &rows {
         let expected = if *family == ColumnFamily::UndoData {
             target_undo.as_slice()
@@ -1131,8 +1123,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
+    if dest_schema2 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
 
@@ -1143,13 +1135,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         StorageBackend::RocksDb,
         "hop 2 ordinary checkpoints",
     )?;
-    verify_nested_checkpoint_images(
-        &final_path,
-        HISTORICAL_CHECKPOINT_ROOT,
-        &historical_checkpoints,
-        StorageBackend::RocksDb,
-        "hop 2 historical checkpoints",
-    )?;
+    assert!(!final_path.join(HISTORICAL_CHECKPOINT_ROOT).exists());
 
     verify_final_rocksdb_data(&final_path, "chainstate", &expected_recoded_chainstate)?;
     verify_final_rocksdb_data(&final_path, "txindex", &txindex_data)?;
@@ -1361,8 +1347,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "6\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
+    if dest_schema2 != "7\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
 
@@ -1373,13 +1359,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         StorageBackend::RocksDb,
         "hop 2 ordinary checkpoints",
     )?;
-    verify_nested_checkpoint_images(
-        &final_path,
-        HISTORICAL_CHECKPOINT_ROOT,
-        &historical_checkpoints,
-        StorageBackend::RocksDb,
-        "hop 2 historical checkpoints",
-    )?;
+    assert!(!final_path.join(HISTORICAL_CHECKPOINT_ROOT).exists());
 
     verify_final_rocksdb_data(&final_path, "chainstate", &expected_recoded_chainstate)?;
     verify_final_rocksdb_data(&final_path, "txindex", &txindex_data)?;
@@ -1394,7 +1374,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     let dest_temp = tempdir()?;
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted_mdbx");
-    write_schema_marker(from_path, 6)?;
+    write_schema_marker(from_path, 7)?;
     let chainstate_data = vec![
         (
             ColumnFamily::UtxoMeta,
@@ -1455,9 +1435,9 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("missing txindex report".into()))?;
     verify_namespace_families(tx_report, &txindex_data, &oracle_digests, "current tx")?;
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "6\n" {
+    if dest_schema != "7\n" {
         return Err(TestError::Assertion(
-            "CURRENT_SCHEMA != 6 in current-epoch copy".into(),
+            "CURRENT_SCHEMA != 7 in current-epoch copy".into(),
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
@@ -1522,7 +1502,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
         height: historical_manifest.applied_tip.height,
         hash: historical_hash,
     };
-    let head = bitcoin_rs_storage::durable_head::DurableHead {
+    let head = bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead {
         assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
             base_height: reference.height,
             base_hash: reference.hash,
@@ -1658,10 +1638,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
 }
 
 fn assert_root_marker_survives_conversion(source_epoch: u32) -> TestResult<()> {
-    use bitcoin_rs_chain::recovery::{
-        ResumeSource, prepare_initial_state_with_engine, requires_full_revalidation,
-    };
-    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_chain::recovery::{ResumeSource, requires_full_revalidation};
     use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
     let source = tempdir()?;
@@ -1693,8 +1670,7 @@ fn assert_root_marker_survives_conversion(source_epoch: u32) -> TestResult<()> {
         vec![FULL_REVALIDATION_MARKER]
     );
     assert!(requires_full_revalidation(&to));
-    let state = prepare_initial_state_with_engine(&to, Network::Regtest, None, None)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let state = super::support::harness::read_legacy_checkpoint_fixture(&to)?;
     assert_eq!(state.initial.resume_source, ResumeSource::Cold);
     assert!(state.engine.is_none());
     Ok(())

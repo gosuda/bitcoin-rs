@@ -520,7 +520,6 @@ mod tests {
                 QueryEngineLive {
                     enabled: IndexCapabilities::TX_AND_SCRIPTS,
                     generation: std::sync::Arc::new(crate::runtime::Generation::new(1)),
-                    historical_verified: None,
                     chain_transition: None,
                 },
             );

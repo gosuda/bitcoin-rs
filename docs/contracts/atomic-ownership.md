@@ -355,35 +355,6 @@ Nothing below the owner facade can interpret or copy the same data again.
 - `ScriptLive` must not acquire the chain-transition authority.
 - `ScriptLive` must not resolve output locators through the consensus coin store.
 
-### `SNP-01`: Core AssumeUTXO format reuse
-
-- The node must reuse Bitcoin Core AssumeUTXO formats and compiled trust anchors as the sole UTXO bootstrap mechanism.
-- The node must not create a secondary UTXO snapshot system.
-
-### `SNP-02`: Snapshot manifest contents
-
-- The snapshot manifest must declare `manifest_version`. The node accepts only version 1.
-- The snapshot manifest must declare the network name and the genesis block hash.
-- The snapshot manifest must declare the base block hash and the base block height.
-- The snapshot manifest must declare one index format schema version for all index artifacts. The node refuses a manifest whose schema version is not its compiled index format version.
-- The snapshot manifest must declare the UTXO commitment, and the SHA-256 hash and size in bytes of the UTXO artifact.
-- For each index capability that the manifest commits, the snapshot manifest must declare the SHA-256 hash and size in bytes of the artifact. The node refuses a manifest whose artifact hash differs from its index commitment.
-- For each index capability, the snapshot manifest must declare a coverage floor. The coverage range of the capability runs from the floor to the base height, inclusive. A missing coverage floor counts as 0.
-- The snapshot manifest must declare `historical_verified_height` as validation provenance. The node refuses a manifest whose `historical_verified_height` is greater than the base height.
-- The coverage floor of the compact filter index must be 0. The node refuses to attach a compact filter artifact whose coverage floor is not 0.
-
-### `SNP-03`: Independent artifact authentication
-
-- The UTXO artifact and each index artifact share one base block identity.
-- Each artifact must maintain independent cryptographic authentication.
-- A UTXO hash does not authenticate transaction history, script history, or compact filters.
-
-### `SNP-04`: Manifest agreement versus trusted activation
-
-- A file checksum proves agreement with the manifest.
-- A file checksum does not prove consensus trust.
-- Activation requires an independently trusted commitment compiled into the node software.
-
 ### `SNP-05`: Streaming index segment re-encode
 
 - A verified index artifact attaches through one streaming re-encode into a sealed segment.
@@ -391,32 +362,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The node must not write artifact rows one by one into the live store.
 - Digest, header, and base verification precede the attach.
 
-### `SNP-06`: Unified streaming decode for coin store and live index
-
-- The live-output projection base must be constructed during the same streaming snapshot decode that populates the coin store.
-- The node must not traverse snapshot coins a second time.
-- Snapshot seed staging MUST bound resident rows and use fixed-size spill cursors. Spilled rows MUST NOT retain resident descriptors for each row. Delivery MUST preserve decode order.
-
-### `SNP-07`: Atomically gated snapshot publication
-
-- Neither the coin store nor the index base can be published before the UTXO commitment is verified.
-- The node must discard temporary data from an invalid snapshot.
-- Closing a rejected seed session MUST wake the worker after the abort transition, and requesting publish MUST wake it after the pending transition is visible; closing a session MUST wake the worker after `closed` is stored even when the phase already left `Seeding`. The callback MUST run without the phase, queue, or wake lock held.
-- An aborted or rejected seed MUST preserve an already-published ScriptLive base; a seed whose tip exceeds the published watermark replaces that base only at publish time.
-
-### `SNP-08`: Single historical block interpreter
-
-- Historical indexes (`TxLookup`, `ScriptHistory`, `CompactFilters`) must be built from facts produced during background historical validation.
-- The node must not implement a second historical block interpreter.
-
-### `SNP-09`: Three independent reported positions
-
-- The node must report three independent positions: active-chain application, historical verification progress, and complete coverage for each projection.
-
 ### `SNP-10`: Isolated failure domain for index commitments
 
 - A failed index commitment invalidates that projection only.
-- A failed UTXO assumption closes the affected chainstate.
 
 ### `SNP-11`: Absence of historical transaction bodies
 
@@ -484,12 +432,12 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 - A refused coin-cache charge MUST release eligible resident records before one retry. Eviction MUST release their ledger charges before the retry.
 - An owner-cap refusal must reclaim only charges of that owner. If the owner cap has room, a shared background-ceiling refusal may reclaim background owners. A refusal caused only by the node total may reclaim any registered owner. A request above its applicable owner or background ceiling or unsupported by its backend must not reclaim queued work.
 - Receive-to-image transfer preserves the node total and must reclaim only staged images. Reclaim callbacks must run without the ledger lock, and the final reservation or transfer retry decides admission.
-- Staged-image reclamation must stop once the requested ledger release or attributed eviction work is reached. Active and historical stagers share this work limit. Attributed eviction bytes are not released credit; admission still requires the ledger's reservation retry.
+- Staged-image reclamation must stop once the requested ledger release or attributed eviction work is reached. Attributed eviction bytes are not released credit; admission still requires the ledger's reservation retry.
 - The component must not add unbounded memory buffering.
 
 The node-total fallback is defensive. `BudgetCaps::total` is the sum of the owner caps, including the receive/image partition in `BUD-05`. Every public ledger mutation preserves each owner's combined charge and reservation bound. `sample_engine_cache` also caps its charge at the owner cap minus live reservations. A request that fits its owner therefore fits the node total. If the configured total saturates, the final saturating sum cannot exceed `u64::MAX`. Total-only pressure has no public-API fixture under these invariants.
 
-Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pressure_once_and_releases_partial_backing` checks terminal local receive refusal and released partial backing for both transports. `crates/p2p/src/inbound/block_memory.rs::decode_admission_refuses_without_waiting_on_retained_raw_memory` checks terminal decoder refusal without waiting on retained raw memory. `crates/p2p/src/inbound/block_memory.rs::cancellation_precedes_typed_decode_and_malformed_decode_releases_credit` checks cancellation before decoder admission and credit release after malformed decoding. `crates/node/src/p2p/block_stager.rs::reclaim_work_stays_bounded_when_admissions_replace_released_credit` checks the eviction work limit under replacement charges and zero requests. `crates/node/src/p2p/sync.rs::shared_staged_backing_bounds_reclaim_before_historical_eviction` and `crates/node/src/p2p/sync.rs::reclaimed_credit_preserves_historical_bodies_after_the_target_is_met` check historical preservation when either the work limit or actual release target is reached. `crates/node/src/budget.rs::transfer_reclaims_staged_image_and_retries_once` checks the authoritative transfer retry and conserved receive credit on refusal. `crates/node/src/facts_queue.rs::image_and_permanent_refusals_do_not_reclaim_queued_facts` checks that unrelated and permanent refusals preserve queued facts. `crates/node/src/facts_queue.rs::shared_background_pressure_reclaims_facts_for_another_owner` and `crates/node/src/facts_queue.rs::ensure_available_reclaims_queued_facts` check applicable shared and owner pressure.
+Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pressure_once_and_releases_partial_backing` checks terminal local receive refusal and released partial backing for both transports. `crates/p2p/src/inbound/block_memory.rs::decode_admission_refuses_without_waiting_on_retained_raw_memory` checks terminal decoder refusal without waiting on retained raw memory. `crates/p2p/src/inbound/block_memory.rs::cancellation_precedes_typed_decode_and_malformed_decode_releases_credit` checks cancellation before decoder admission and credit release after malformed decoding. `crates/node/src/p2p/block_stager.rs::reclaim_work_stays_bounded_when_admissions_replace_released_credit` checks the eviction work limit under replacement charges and zero requests. `crates/node/src/budget.rs::transfer_reclaims_staged_image_and_retries_once` checks the authoritative transfer retry and conserved receive credit on refusal. `crates/node/src/facts_queue.rs::image_and_permanent_refusals_do_not_reclaim_queued_facts` checks that unrelated and permanent refusals preserve queued facts. `crates/node/src/facts_queue.rs::shared_background_pressure_reclaims_facts_for_another_owner` and `crates/node/src/facts_queue.rs::ensure_available_reclaims_queued_facts` check applicable shared and owner pressure.
 
 ### `MPS-01`: Mempool dependency graph and settlement
 
@@ -505,9 +453,7 @@ Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pre
 
 - Mining template generation must consume a matched pair: one applied epoch and one settled mempool generation.
 - A template must never combine a new chain state with an obsolete dependency graph.
-- Snapshot activation replaces both the applied epoch and the empty pool's settlement commit before it reopens admission.
 
-Proof: `crates/node/src/snapshot.rs::mining_resumes_after_snapshot_replaces_a_settled_tip` builds a template and generates a block after importing a snapshot over a previously settled tip. `crates/node/src/chain_effects.rs::snapshot_reconciles_empty_pool_and_index_without_fabricating_block_events` checks that the previous nonzero settlement commit becomes zero while admission remains closed, then explicitly finishes the guard. `crates/node/src/chain_effects.rs::snapshot_clears_the_cached_epoch_with_the_block_log` checks removal of the previous applied epoch.
 
 ### `MPS-04`: Event delivery
 

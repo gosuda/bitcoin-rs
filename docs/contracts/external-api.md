@@ -32,7 +32,7 @@ wallet interoperability remain unverified.
 
 - Parameter type and coercion rules follow the pinned Core 31.1 contract.
 - Named and positional forms, declared JSON-RPC 1 and 2 envelopes, notifications, authentication, and error ordering also follow that contract.
-- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, `loadtxoutset`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
+- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
 - The server validates the envelope before dispatch (`crates/wire/src/server.rs::handle_single_json`, mirroring `src/rpc/request.cpp`).
 - A non-null `jsonrpc` field MUST be a string `"1.0"` (accepted legacy) or `"2.0"`.
 - `params` MUST be an array, object, or `null`.
@@ -691,50 +691,14 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Handler state is O(requested outputs).
 - It never scans or clones the full mempool.
 
-### `API-33`: Core snapshot import, export and lifecycle reporting
+### `API-33`: Core snapshot export and chainstate reporting
 
-- `loadtxoutset(path)` synchronously reads an unmodified Core v2 `dumptxoutset` file.
-- Positional `[path]` and named `{ "path": path }` are accepted.
-- Relative paths resolve below the datadir.
-- Input MUST be a regular file.
-- The shared UTXO codec applies finite resource limits.
-- It resolves height, commitment, and cumulative transaction count only from the compiled network anchor matching the header base hash.
-- The decoded state MUST reproduce `hash_serialized_3` (a parsed header is not authentication).
-- One file import per node may materialize at a time.
-- Portable RPC import holds the one-file permit and rejects an existing activation before opening/decoding.
-- Activation publishes the snapshot-base checkpoint and removes no operator file.
-- Activation requires an empty mempool and retains operator fee prioritisation.
-- Orphan reconsideration policy, bounds, and settlement are owned by `MPL-04` in `mempool-mutations.md`.
-- Activation runs through `AssumeUtxoManager` with consumer reconciliation and a lifecycle-protected admission recheck.
-- Success certifies the durable snapshot anchor plus consumer settlement.
-- Settlement failure closes admission for recovery and is an error even if the anchor committed.
-- Headers through the base MUST be known.
-- The installation boundary, under chain-transition exclusion, rejects invalid bases and bases outside best-work header ancestry before publishing the lifecycle record.
-- The installation boundary also rejects repeated activation, missing headers, and an existing full-revalidation requirement.
-- It also rejects a base without strictly greater cumulative work than the settled tip.
-- Height alone does not rank branches; equal work is refused (no Core block-availability tie-breaker parity).
-- Checkpoints stay internal recovery artifacts and are not accepted as import input.
-- Result: `coins_loaded` (unspent outputs, not txid records), `tip_hash`, `base_height`, and UTF-8 display of the absolute input `path`.
-- The path is rendered before activation; non-UTF-8 bytes are replaced only in this display.
-- Path and open failures return `-8`.
-- Malformed codec and trust failures return `-22`.
-- Read-I/O, lifecycle, storage, or settlement failures return `-32603` (explicit deviations, not a full parity claim).
-- A file repeating txid groups returns `-22`.
-- Core 31.1 accepts it (`coins_loaded` 400, 200 unique outputs; `ARCH-07b`).
-- `getchainstates()` attempts lifecycle exclusion before capturing both roles.
-- When activation or historical lifecycle work owns it, the query reports typed unavailability (`-32603`) instead of waiting or inventing a partial set.
-- This availability deviation differs from Core: Core can report prior committed roles while staging.
-- Ordinary active-chain transition exclusion can still wait.
-- Successful reports share one capture owner under lifecycle plus active exclusion.
+- This node does not implement `loadtxoutset`.
+- `getchainstates()` captures a single canonical chainstate under chain-transition exclusion.
 - `headers` is the best admitted header height.
-- The historical role (when present) is first, and the active role is last.
-- Each role reports `blocks`, `bestblockhash`, `validated`, and `verificationprogress` when a known cumulative count permits the transaction-based estimate.
-- Unknown progress is omitted, never rendered as a height fraction.
-- The historical role holds genesis-validated coins (`validated: true`).
-- The assumed active role reports false until finalization.
-- `snapshot_blockhash` identifies the compiled base for snapshot-derived active roles.
-- Core difficulty and cache-allocation fields are omitted.
-- State and progress survive restart via the durable head plus checkpoint and replay.
+- The chainstate reports `blocks`, `bestblockhash`, `validated`, and `verificationprogress` when a known cumulative count permits the transaction-based estimate.
+- Unknown progress is omitted. The snapshot base, Core difficulty and cache-allocation fields are omitted.
+
 - `dumptxoutset(path, "latest")` writes the applied tip UTXO set as an unmodified Core v2 snapshot.
 - Positional `[path, type]` and named `{ "path": path, "type": "latest" }` are accepted.
 - The registry marks it `Deviation`: only `"latest"` is served.
@@ -771,7 +735,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Interrupted export or full blocking quota returns `-1`.
 - Error `-32603` covers no-rename platform, closed admission, missing applied tip, unestablished chain tx count, concurrent export, and encode/write/length/sync failure.
 - Export evidence needs the pinned Core 31.1 `bitcoind`.
-- Test `e2e/tests/assumeutxo.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
+- Test `e2e/tests/snapshot_export.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
 - The test loads the export into a fresh Core node.
 - The test fails (does not skip) when the binary is missing or its digest differs per `crates/wire/core-compat.toml` (`scripts/install-bitcoind.sh`).
 - This covers regtest height-200 only; there is no mainnet memory, throughput, or commit-blocking claim.

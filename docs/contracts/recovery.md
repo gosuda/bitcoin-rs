@@ -15,9 +15,6 @@ A cold rebuild executes the scripts of every block in every validation mode.
 A replayed gap above an accepted checkpoint inherits the base script verdicts.
 That replay prepares spends from its undo records.
 Every other persisted component is derived and reconciles to it.
-For an AssumeUTXO historical role, the durable head MAY name a complete historical checkpoint in the isolated `assumeutxo-historical-checkpoints` namespace.
-Startup restores that checkpoint before replaying any remaining certified historical suffix.
-Startup ignores an unreferenced generation.
 
 Owners:
 - Authoritative durable root and ordered commit protocol (`crates/chain/src/connect.rs`, `disconnect.rs`, `durable.rs`).
@@ -58,7 +55,6 @@ struct DurableHead {
     chain_tx_count: u64,
     body_extent: Option<BodyExtent { file_no: u32, offset: u64 }>,
     undo_extent: Option<(u32, Hash256)>,
-    assumeutxo: AssumeUtxoDiskStatus,
 }
 ```
 
@@ -73,67 +69,6 @@ struct DurableHead {
 - No chainstate journal exists; coins and the durable head commit together in the engine store.
 - `commit_id` is strictly monotonic on disconnect as well as on connect.
 - A reorg lowers `height`, never `commit_id`.
-- AssumeUTXO activation and historical checkpoint updates use the same transition reservation.
-- Activation publishes the snapshot-base checkpoint in the checkpoint root. It writes no immutable coin or header snapshot archive.
-- The manager holds a required persistent data directory.
-- Activation checkpoint writes, full-revalidation marker checks, and historical checkpoint maintenance always use the data directory.
-- The required path guarantees a directory was supplied, not filesystem health.
-- Missing or corrupt files fail at use.
-- Activation publishes the snapshot-base checkpoint directly in the checkpoint root and writes no `coins.dat` or `headers.dat` snapshot archive.
-- Activation then commits the pinned base, count, and lifecycle in the head.
-- An unreferenced import is an orphan, never a checkpoint or activation authority.
-- Interrupted activation recovery MUST sync orphan checkpoint deletions in the checkpoint root before it clears the activation marker. A sync failure MUST retain the marker for retry.
-- Historical updates advance `commit_id` without changing the active tip.
-- Each new candidate body is synced and referenced as pending before validation.
-- Its locator becomes visible to derived readers only with the validated undo/progress batch.
-- An unresolved pending check is reconstructed and completed during startup, before service admission.
-- Startup completes this check even if the preceding process could not persist its terminal failure.
-- Discarding an intermediate intent could forget a consensus failure whose `Failed` receipt was lost, below the base as well.
-- When the durable head names a historical checkpoint, startup restores its UTXO, CoinStats, and applied tip.
-- Startup then replays only the validated archive suffix.
-- Checkpoint publication and its durable-head reference are ordered so an unreferenced generation is ignored after a crash.
-- Publication retains older historical generations until the durable-head batch accepts the replacement.
-- Startup opens the generation named by that head directly, even when `CURRENT` leads it.
-- Cleanup runs only after head commit.
-- A missing or corrupt named checkpoint fails closed rather than attaching an unverified height to empty coins.
-- Without an accepted checkpoint, reconstruction can still delay startup by the full historical prefix.
-- Already archived blocks replay without another pending/archive write.
-- Snapshot activation refuses while the full-revalidation marker is present.
-- Refusal includes a recheck under transition exclusion before committing its anchor.
-- The marker and pre-activation head remain intact on refusal.
-- Snapshot recovery validates the root network pin.
-- Snapshot recovery restores a compatible engine checkpoint. Active recovery requires no immutable snapshot archive (`coins.dat`/`headers.dat`).
-- Snapshot recovery replays the root-certified foreground suffix.
-- A full-revalidation marker still overrides incremental recovery.
-- No pre-activation journal exists to extend a snapshot jump; the legacy journal marker directory is only read for a leftover full-revalidation marker.
-- Historical coins are restored from the head-accepted checkpoint.
-- Retained bodies supply only the remaining suffix.
-- Durable archive progress never pretends to be a recovered coin set.
-- Finalized history supplies ordinary undo/reorg behavior.
-- A disconnect below the base clears the snapshot anchor in its head batch.
-- These bytes use datadir schema epoch 4; older datadirs are refused without offline conversion.
-- A checkpoint exactly at the pinned snapshot base MUST match its commitment and transaction count.
-- The checkpoint MUST contain no coin created above that base height.
-- Recovery checks an engine checkpoint at the pinned base with `hash_serialized_3_snapshot(snapshot, Some(pinned.height))`.
-- The recovery helper `publish_snapshot_base_checkpoint` streams engine `Coins` rows through `CoinCommitment::from_rows`.
-- That helper bounds coin heights by `pinned.height`. It checks the commitment before publishing the checkpoint.
-- Neither recovery path rebuilds a resident `UtxoSet` to check the pinned commitment.
-- Activation has a separate path in `assumeutxo.rs`. Its persist closure rescans installed coins with `CoinStore::commitment(pinned.height, None)`.
-- That activation rescan supplies the checkpoint statistics. It does not replace the recovery helpers above.
-- Valid file checksums do not waive this rule.
-- Ordinary and historical checkpoints share the same generation and manifest-digest reference and manifest/artifact verification.
-- The ordinary owner selects that reference through `CURRENT`.
-- Historical recovery uses the durable head reference directly, even when `CURRENT` is ahead.
-- Historical publication explicitly retains generations until the new reference commits.
-- Retirement runs after that commit and again at startup after the accepted generation has been validated.
-- Retirement uses the same cleanup routine without a second durable cleanup record.
-- After `Finalized` commits, the historical namespace recognized generations, staging files and `CURRENT` are removed.
-- Startup retries this cleanup for a committed `Finalized` head.
-- Cleanup failures are warnings, not recovery failures.
-- Ordinary checkpoints and unknown files are preserved.
-- Proof: `crates/chain/src/assumeutxo.rs` covers commitment verification, isolated replay, terminal-write failures, and role guards.
-- Proof: `crates/chain/src/assumeutxo.rs` (`tests::recovery`) covers real-storage restart, process-kill boundaries, and lost failure receipts.
-- The tests also cover root-preserving archive replay, checkpoint pin binding, pruning, and below-base reorg restart.
 
 ## Clauses
 
@@ -182,9 +117,6 @@ Script attestation rules:
 - A `Full` startup over a head below `Full` writes the revalidation marker and executes the cold rebuild path.
 - When the datadir is pruned, that startup stops instead with resync instructions.
 - A cold rebuild that reaches the stored head writes `Full`.
-- A second `node:script-attestation-suffix` row folds only commits made above a pending AssumeUTXO base.
-- The suffix row starts at `Full` when the base installs; an absent row, or a row naming another `commit_id`, reads as `Unattested`.
-- A finalized AssumeUTXO replay attests the head `Full` when the head is the validated base or the suffix row is `Full`; otherwise the stored level remains.
 - An `AssumeValid` startup never raises an attestation level.
 - The attestation rows do not change the head encoding, preserving schema epoch compatibility.
 

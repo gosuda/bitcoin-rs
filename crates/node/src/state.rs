@@ -334,29 +334,6 @@ impl NodeState {
         self.chainstate.start_maintenance()
     }
 
-    pub fn chainstates_summary(
-        &self,
-    ) -> Result<bitcoin_rs_chain::ChainstatesSummary, bitcoin_rs_chain::AssumeUtxoError> {
-        self.snapshots.manager.chainstates_summary()
-    }
-
-    pub fn import_manifest(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> core::result::Result<crate::snapshot::SnapshotImport, crate::snapshot::SnapshotImportError>
-    {
-        self.snapshots.import_manifest(path.as_ref())
-    }
-
-    pub fn three_positions(
-        &self,
-    ) -> core::result::Result<
-        crate::snapshot::ThreePositions,
-        bitcoin_rs_wire::context::SnapshotControlError,
-    > {
-        self.snapshots.three_positions()
-    }
-
     #[must_use]
     pub fn derived_index_query(
         &self,
@@ -409,22 +386,7 @@ impl NodeState {
 
     pub fn start_index_workers(&mut self) -> core::result::Result<(), IndexWorkerError> {
         let history = self.storage.bounded_history();
-        let manager = Arc::clone(&self.snapshots.manager);
-        let historical_verified = Arc::new(move || {
-            manager
-                .status()
-                .map(|status| match status {
-                    bitcoin_rs_chain::AssumeUtxoDiskStatus::Validating {
-                        historical_height,
-                        historical_hash,
-                        ..
-                    } => Some((historical_height, historical_hash)),
-                    _ => None,
-                })
-                .map_err(|error| bitcoin_rs_index::TxQueryError::Storage(error.to_string().into()))
-        });
-        self.derived_index
-            .start(&self.chainstate, history, historical_verified)
+        self.derived_index.start(&self.chainstate, history)
     }
 
     #[must_use]
@@ -2673,97 +2635,6 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
-            Ok(())
-        }
-
-        #[test]
-        fn assumeutxo_validating_blocks_prefix_pruning_even_above_base_height()
-        -> Result<(), TestError> {
-            use bitcoin_rs_chain::AssumeUtxoManager;
-            use bitcoin_rs_consensus::primitives::Network;
-            use bitcoin_rs_storage::FlatFileBlockStore;
-            use std::sync::atomic::AtomicU32;
-
-            let dir = tempfile::tempdir()?;
-            let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
-            config.data_dir = dir.path().join("node");
-            config.p2p.listen.clear();
-            let state = NodeState::open(config, None)?;
-            publish_applied_tip_height(&state, 200 + CORE_REORG_SAFETY_MARGIN);
-
-            let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                dir.path().join("chainstate"),
-                0,
-            )?);
-            let block_files = Arc::new(FlatFileBlockStore::open(dir.path())?);
-
-            let pinned = Network::Regtest
-                .assume_utxo_for_height(110)
-                .ok_or_else(|| TestError::message("pinned 110 missing"))?;
-            let status = bitcoin_rs_chain::AssumeUtxoDiskStatus::Validating {
-                base_height: pinned.height,
-                base_hash: pinned.block_hash,
-                expected_hash_serialized: pinned.hash_serialized,
-                chain_tx_count: pinned.chain_tx_count,
-                historical_height: 0,
-                historical_hash: Network::Regtest.genesis_block_hash(),
-                pending: None,
-                checkpoint: None,
-            };
-            let head_store = state.durable_head();
-            let prior = head_store.load()?;
-            let tip = state
-                .chainstate()
-                .applied_tip_snapshot()
-                .ok_or_else(|| TestError::message("missing fixture tip"))?;
-            state
-                .chainstate()
-                .commit_authority()
-                .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                    expected_head: prior,
-                    next_head: bitcoin_rs_storage::DurableHead {
-                        assumeutxo: status,
-                        commit_id: 1,
-                        tip: tip.hash,
-                        height: tip.height,
-                        chain_tx_count: tip.chain_tx_count.to_wire(),
-                        body_extent: None,
-                        undo_extent: None,
-                    },
-                    undo_rows: Vec::new(),
-                    body_rows: Vec::new(),
-                    attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                })
-                .map_err(|error| bitcoin_rs_storage::StorageError::backend(error.to_string()))?;
-            let _assumeutxo = AssumeUtxoManager::open(
-                Network::Regtest,
-                state.chainstate(),
-                dir.path().to_path_buf(),
-            )?;
-
-            let service = Arc::new(super::super::storage::NodePruneService::new(
-                store,
-                block_files,
-                state.chainstate().prune_authority(),
-                Arc::new(AtomicU32::new(200 + CORE_REORG_SAFETY_MARGIN)),
-                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-            )?);
-
-            for height in [100, 110, 111, 200] {
-                let Err(error) = service.prune_to_height(height) else {
-                    return Err(TestError::message(format!(
-                        "expected prune failure at height {height}"
-                    )));
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("historical validation is required")
-                );
-                assert_eq!(service.status().pruneheight, None);
-            }
-
             Ok(())
         }
     }

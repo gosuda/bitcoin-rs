@@ -35,9 +35,12 @@ use bitcoin_rs_storage::checkpoint::{
 };
 pub(crate) const UTXO_FILE: &str = "utxo-v4.dat";
 const EPOCH3_JOURNAL_DIR: &str = "chainstate-journal";
+const LEGACY_ACTIVATION_KEY: &[u8] = b"node:snapshot-activation";
+const LEGACY_SUFFIX_ATTESTATION_KEY: &[u8] = b"node:script-attestation-suffix";
 use crate::legacy_undo::decode_legacy_undo_record;
 use bitcoin_rs_storage::assumeutxo::{AssumeUtxoDiskStatus, HistoricalCheckpointRef};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead as CanonicalHead};
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::UtxoCoin;
 use bitcoin_rs_storage::utxo::contract::{
@@ -77,6 +80,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         && source_epoch != 4
         && source_epoch != 5
         && source_epoch != 6
+        && source_epoch != 7
     {
         return Err(ConvertError::UnknownEpoch(source_epoch));
     }
@@ -95,7 +99,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
 
     let target_epoch = match source_epoch {
         2 => 3,
-        6 => 6,
+        6 | 7 => 7,
         _ => return Err(ConvertError::UnknownEpoch(source_epoch)),
     };
 
@@ -157,7 +161,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         &mut copied_files,
         epoch2_extras,
     )?;
-    if source_epoch == 4 || source_epoch == 6 {
+    if source_epoch >= 6 {
         let mut ctx = NestedImageContext {
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
@@ -171,7 +175,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         };
         convert_nested_checkpoint_images(&mut ctx)?;
     }
-    let carried_markers = if source_epoch == 4 || source_epoch == 6 {
+    let carried_markers = if source_epoch >= 6 {
         copy_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?
     } else {
         Vec::new()
@@ -636,11 +640,18 @@ const GENERATION_ENGINE_DIR: &str = "chainstate";
 const CONVERT_STAGE_DIR: &str = ".convert-scratch";
 
 fn convert_nested_checkpoint_images(ctx: &mut NestedImageContext<'_>) -> Result<(), ConvertError> {
-    convert_generation_root(ctx, HISTORICAL_CHECKPOINT_ROOT)?;
+    if ctx.source_epoch < 6 {
+        convert_generation_root(ctx, HISTORICAL_CHECKPOINT_ROOT)?;
+    }
     convert_generation_root(ctx, CHECKPOINT_ROOT)?;
-    rebind_live_chainstate_head(ctx)?;
-    rebind_root_current(ctx, HISTORICAL_CHECKPOINT_ROOT)?;
+    if ctx.source_epoch < 6 {
+        rebind_live_chainstate_head(ctx)?;
+        rebind_root_current(ctx, HISTORICAL_CHECKPOINT_ROOT)?;
+    }
     rebind_root_current(ctx, CHECKPOINT_ROOT)?;
+    if ctx.source_epoch == 6 {
+        rebind_live_chainstate_head(ctx)?;
+    }
     Ok(())
 }
 
@@ -874,6 +885,7 @@ fn convert_generation_image(
         };
         if report.engine == "empty" {
             record_generation(ctx, root_name, old_reference, old_manifest_sha256, None)?;
+            drop(stage_dir);
             cleanup_scratch(&dst_gen)?;
             sync_dir(&dst_gen)?;
             return Ok(());
@@ -881,7 +893,7 @@ fn convert_generation_image(
         let store = open_destination_store(&stage_store_path, ctx.target_engine)?;
         (report, store)
     };
-    if rebind_store_historical_refs(store.as_ref(), ctx)? {
+    if ctx.source_epoch < 6 && rebind_store_historical_refs(store.as_ref(), ctx)? {
         let (count, digest) = compute_destination_digest(store.as_ref(), ColumnFamily::UtxoMeta)?;
         set_family_report(&mut report, ColumnFamily::UtxoMeta, count, digest);
     }
@@ -901,6 +913,8 @@ fn convert_generation_image(
         )?;
     }
     drop(store);
+    // Windows cannot remove the staging directory while this handle is open.
+    drop(stage_dir);
     cleanup_scratch(&dst_gen)?;
     sync_dir(&dst_gen)?;
     let chainstate_dir = dst_gen.open_dir_nofollow(GENERATION_ENGINE_DIR)?;
@@ -1062,7 +1076,11 @@ fn rebind_live_chainstate_head(ctx: &mut NestedImageContext<'_>) -> Result<(), C
     }
     let cs_dst_path = ctx.to_base.join("chainstate");
     let store = open_destination_store(&cs_dst_path, ctx.target_engine)?;
-    let rebound = rebind_store_historical_refs(store.as_ref(), ctx)?;
+    let rebound = if ctx.source_epoch == 6 {
+        convert_epoch6_head(store.as_ref(), ctx.to_root)?
+    } else {
+        rebind_store_historical_refs(store.as_ref(), ctx)?
+    };
     let rebound_utxo_meta = rebound
         .then(|| compute_destination_digest(store.as_ref(), ColumnFamily::UtxoMeta))
         .transpose()?;
@@ -1077,6 +1095,76 @@ fn rebind_live_chainstate_head(ctx: &mut NestedImageContext<'_>) -> Result<(), C
         set_family_report(report, ColumnFamily::UtxoMeta, count, digest);
     }
     Ok(())
+}
+
+fn convert_epoch6_head(store: &dyn KvStore, root: &Dir) -> Result<bool, ConvertError> {
+    // The old state is interpreted only by the offline schema converter. Never
+    // promote coins from an activation that did not finish historical validation.
+    if store
+        .get(ColumnFamily::UtxoMeta, LEGACY_ACTIVATION_KEY)?
+        .is_some()
+    {
+        return Err(unsettled_epoch6());
+    }
+    let Some(bytes) = store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)? else {
+        return Ok(false);
+    };
+    let head = DurableHead::decode(&bytes)
+        .ok_or_else(|| ConvertError::IncompatibleData("corrupt epoch 6 durable head".into()))?;
+    match head.assumeutxo {
+        AssumeUtxoDiskStatus::Uninitialized => {}
+        AssumeUtxoDiskStatus::Validating { .. } | AssumeUtxoDiskStatus::Failed { .. } => {
+            return Err(unsettled_epoch6());
+        }
+        AssumeUtxoDiskStatus::Finalized {
+            base_height,
+            base_hash,
+            validated_hash_serialized,
+        } => {
+            // A settled old node still needs an ordinary recoverable checkpoint.
+            let CheckpointOpen::Selected {
+                generation_dir,
+                reference,
+            } = open_current_checkpoint_at(root, CHECKPOINT_ROOT)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?
+            else {
+                return Err(unsettled_epoch6());
+            };
+            let bytes = read_file(&generation_dir, MANIFEST_FILE, 1024 * 1024)?;
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let manifest: CheckpointManifestV1 = sonic_rs::from_slice(&bytes)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+            let network = checkpoint_network(&manifest.network)?;
+            let anchored = network
+                .assume_utxo_for_height(base_height)
+                .is_some_and(|pin| {
+                    pin.block_hash == base_hash && pin.hash_serialized == validated_hash_serialized
+                });
+            if !anchored
+                || digest != reference.manifest_sha256
+                || manifest.engine.is_none()
+                || manifest.applied_tip.height < base_height
+                || manifest.applied_tip.height > head.height
+            {
+                return Err(unsettled_epoch6());
+            }
+        }
+    }
+    let mut batch = store.new_batch();
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        DURABLE_HEAD_KEY,
+        &CanonicalHead::from(head).encode(),
+    );
+    batch.delete(ColumnFamily::UtxoMeta, LEGACY_SUFFIX_ATTESTATION_KEY);
+    store.write_durable(batch)?;
+    Ok(true)
+}
+
+fn unsettled_epoch6() -> ConvertError {
+    ConvertError::IncompatibleData(
+        "epoch 6 datadir is not settled; finish historical validation and publish a checkpoint on the previous release before upgrading".into()
+    )
 }
 
 fn rebind_root_current(ctx: &NestedImageContext<'_>, root_name: &str) -> Result<(), ConvertError> {

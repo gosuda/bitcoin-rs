@@ -27,7 +27,7 @@ use crate::query_api::{
 use bitcoin_rs_storage::{
     PrefixScanLimit,
     block_body::BlockBodyStore,
-    pruning::{HistoryAccess, HistoryLease, HistoryUnavailable},
+    pruning::{HistoryAccess, HistoryUnavailable},
 };
 
 use compact_str::CompactString;
@@ -67,9 +67,7 @@ pub use startup::{open_derived_index_store_on_worker, open_derived_index_store_w
 pub use capability::DerivedIndexCapability;
 use query::IndexProgress;
 pub(crate) use query::QueryEngineLive;
-pub use query::{DEFAULT_SCRIPTHASH_LIMIT, DerivedIndexQueryEngine, HistoricalVerifiedReader};
-
-const NO_HISTORICAL_BASE: u64 = u64::MAX;
+pub use query::{DEFAULT_SCRIPTHASH_LIMIT, DerivedIndexQueryEngine};
 
 /// Why ScriptLive is down. `HistoryPruned` is terminal: pruned undo history
 /// does not return, so the group stays down until the artifact is replaced.
@@ -103,16 +101,12 @@ pub struct DerivedIndexRuntime {
     undo_gap: RwLock<Option<(u32, Hash256)>>,
     script_history_failure: RwLock<Option<CompactString>>,
     phase: arc_swap::ArcSwap<ReconcilePhase>,
-    script_live_seed: Arc<crate::snapshot_seed::ScriptLiveSeedState>,
-    historical_base: AtomicU64,
-    historical_next: AtomicU64,
 }
 
 impl DerivedIndexRuntime {
     #[must_use]
     pub fn new(wake_tx: Sender<()>) -> Arc<Self> {
-        let script_live_seed = Arc::new(crate::snapshot_seed::ScriptLiveSeedState::new());
-        let runtime = Arc::new(Self {
+        Arc::new(Self {
             revision: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             cancel: LatchWriter::new(),
@@ -125,22 +119,7 @@ impl DerivedIndexRuntime {
             undo_gap: RwLock::new(None),
             script_history_failure: RwLock::new(None),
             phase: arc_swap::ArcSwap::from_pointee(ReconcilePhase::FORWARD),
-            script_live_seed,
-            historical_base: AtomicU64::new(NO_HISTORICAL_BASE),
-            historical_next: AtomicU64::new(0),
-        });
-        let weak = Arc::downgrade(&runtime);
-        runtime.script_live_seed.set_wake(Arc::new(move || {
-            if let Some(runtime) = weak.upgrade() {
-                runtime.wake();
-            }
-        }));
-        runtime
-    }
-
-    #[must_use]
-    pub fn script_live_seed(&self) -> &Arc<crate::snapshot_seed::ScriptLiveSeedState> {
-        &self.script_live_seed
+        })
     }
 
     pub(crate) fn publish_phase(&self, phase: ReconcilePhase) {
@@ -161,34 +140,6 @@ impl DerivedIndexRuntime {
     pub fn wake(&self) {
         self.revision.fetch_add(1, Ordering::Release);
         let _receiver_gone = self.wake_tx.try_send(());
-    }
-
-    /// SNP-08: the snapshot base and the first height whose historical facts
-    /// are not yet produced. Heights from `next` through `base` take their
-    /// facts from historical validation instead of block bodies.
-    pub fn set_historical_window(&self, base: u32, next: u32) {
-        self.historical_next
-            .store(u64::from(next), Ordering::SeqCst);
-        self.historical_base
-            .store(u64::from(base), Ordering::SeqCst);
-        self.wake();
-    }
-
-    /// SNP-08: records that historical facts through `height` were offered to
-    /// the facts queue. Called after the offer, so a height below `next` always
-    /// has its facts queued or repaired from its body.
-    pub fn note_historical_facts(&self, height: u32) {
-        self.historical_next
-            .fetch_max(u64::from(height) + 1, Ordering::SeqCst);
-        self.wake();
-    }
-
-    pub(crate) fn awaits_historical_facts(&self, height: u32) -> bool {
-        let base = self.historical_base.load(Ordering::SeqCst);
-        let height = u64::from(height);
-        base != NO_HISTORICAL_BASE
-            && height <= base
-            && height >= self.historical_next.load(Ordering::SeqCst)
     }
 
     pub fn publish_failed(&self, message: impl Into<CompactString>) {
@@ -734,7 +685,6 @@ struct Worker {
     quiet_period: Duration,
     batch_delay: Duration,
     rollback_rebuild_cutover: u32,
-    seed_history_lease: parking_lot::Mutex<Option<HistoryLease>>,
     facts_rx: Option<Receiver<std::sync::Arc<bitcoin_rs_storage::CommittedFacts>>>,
     facts_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     facts_gap: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1258,7 +1208,6 @@ mod query_tests {
                 QueryEngineLive {
                     enabled: IndexCapabilities::ALL,
                     generation: Arc::new(Generation::new(1)),
-                    historical_verified: None,
                     chain_transition,
                 },
             );
@@ -1633,7 +1582,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         ))
@@ -2970,7 +2918,6 @@ mod query_tests {
                 QueryEngineLive {
                     enabled,
                     generation: Arc::new(Generation::new(1)),
-                    historical_verified: None,
                     chain_transition: None,
                 },
             );
@@ -3028,7 +2975,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3093,7 +3039,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3114,7 +3059,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3175,7 +3119,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3234,7 +3177,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3309,7 +3251,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3379,7 +3320,6 @@ mod query_tests {
                 QueryEngineLive {
                     enabled: IndexCapabilities::ALL,
                     generation: Arc::new(Generation::new(1)),
-                    historical_verified: None,
                     chain_transition: None,
                 },
             );
@@ -3429,7 +3369,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3489,7 +3428,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3555,7 +3493,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -3571,78 +3508,6 @@ mod query_tests {
                 IndexCapability::ScriptHistory
             )))
         ));
-        Ok(())
-    }
-
-    // SYNC-01
-    #[test]
-    fn assumed_history_view_reports_verified_frontier() -> Result<(), crate::portable::TestError> {
-        let genesis = Network::Regtest.genesis_block();
-        let child = child_block(&genesis, vec![genesis.txs[0].clone()])?;
-        let txid = child.txs[0].txid();
-        let mut tree = BlockTree::new();
-        tree.insert_header(genesis.header, NodeStatus::HeaderValid)?;
-        let child_id = tree.insert_header(child.header, NodeStatus::HeaderValid)?;
-        let tip = tip_snapshot_for(&tree, child_id)?;
-        let tip_cell = Arc::new(ArcSwapOption::empty());
-        tip_cell.store(Some(Arc::new(tip)));
-        let frontier = Arc::new(RwLock::new(None));
-        let reader_frontier = Arc::clone(&frontier);
-        let (wake_tx, _wake_rx) = crossbeam_channel::bounded(4);
-        let runtime = DerivedIndexRuntime::new(wake_tx);
-        let watermark = watermark_for(&tree, child_id)?;
-        let reader = Arc::new(HistoricalReader {
-            snapshot: HistoricalSnapshot {
-                tx_watermark: Some(watermark),
-                sh_watermark: Some(watermark),
-                tx_floor: 0,
-                sh_floor: 0,
-                scans: vec![scan_response(
-                    ColumnFamily::TxConfirmed,
-                    TxidRow::scan_prefix(&txid),
-                    vec![(TxidRow::row(&txid, 1).to_db_row().to_vec(), vec![0])],
-                    true,
-                )],
-            },
-        });
-        let engine = DerivedIndexQueryEngine::new(
-            runtime,
-            reader,
-            bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::new(RwLock::new(tree))),
-            bitcoin_rs_chain::chain::TipReader::new(tip_cell),
-            Some(Arc::new(MovingBody::new(
-                vec![(1, child.block_hash(), consensus_bytes(&child))],
-                None,
-            ))),
-            QueryEngineLive {
-                enabled: IndexCapabilities::TX_LOOKUP,
-                generation: Arc::new(Generation::new(1)),
-                historical_verified: Some(Arc::new(move || Ok(*reader_frontier.read()))),
-                chain_transition: None,
-            },
-        );
-        let verified_hash: Hash256 = genesis.block_hash().into();
-        *frontier.write() = Some((0, verified_hash));
-        let assumed = engine.transaction_at_answer(&txid)?;
-        assert_eq!(
-            assumed.verification_state,
-            crate::query_api::VerificationState::AssumedHistory {
-                verified_height: 0,
-                verified_hash,
-            }
-        );
-        *frontier.write() = Some((1, child.block_hash().into()));
-        let caught_up = engine.transaction_at_answer(&txid)?;
-        assert_eq!(
-            caught_up.verification_state,
-            crate::query_api::VerificationState::ChainVerified
-        );
-        *frontier.write() = None;
-        let verified = engine.transaction_at_answer(&txid)?;
-        assert_eq!(
-            verified.verification_state,
-            crate::query_api::VerificationState::ChainVerified
-        );
         Ok(())
     }
 
@@ -3874,7 +3739,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::HISTORICAL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         ));
@@ -4068,7 +3932,6 @@ mod query_tests {
                 QueryEngineLive {
                     enabled: capabilities,
                     generation: Arc::new(Generation::new(1)),
-                    historical_verified: None,
                     chain_transition: None,
                 },
             ));
@@ -4224,7 +4087,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::SCRIPT_HISTORY,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         ));
@@ -4795,7 +4657,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -4867,7 +4728,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -5147,7 +5007,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::clone(&generation),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -5430,7 +5289,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -5601,7 +5459,6 @@ mod query_tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
@@ -5727,7 +5584,6 @@ mod supervisor_tests {
             Arc::clone(&inputs.lifecycle),
             inputs.generation.clone(),
             bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
-            None,
             bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
             None,
             bitcoin_rs_storage::pruning::HistoryAccess::new(
@@ -5830,7 +5686,6 @@ mod supervisor_tests {
             Arc::clone(&inputs.lifecycle),
             inputs.generation.clone(),
             bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
-            None,
             bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
             None,
             bitcoin_rs_storage::pruning::HistoryAccess::new(
@@ -5932,7 +5787,6 @@ mod supervisor_tests {
             Arc::clone(&inputs.lifecycle),
             inputs.generation.clone(),
             bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
-            None,
             bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
             None,
             bitcoin_rs_storage::pruning::HistoryAccess::new(
@@ -6031,7 +5885,6 @@ mod supervisor_tests {
             Arc::clone(&inputs.lifecycle),
             inputs.generation.clone(),
             bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
-            None,
             bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
             None,
             bitcoin_rs_storage::pruning::HistoryAccess::new(
@@ -6106,7 +5959,6 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
-            seed_history_lease: parking_lot::Mutex::new(None),
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -6163,7 +6015,6 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
-            seed_history_lease: parking_lot::Mutex::new(None),
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -6281,7 +6132,6 @@ mod supervisor_tests {
                 Arc::clone(&inputs.lifecycle),
                 inputs.generation.clone(),
                 bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
-                None,
                 bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
                 None,
                 bitcoin_rs_storage::pruning::HistoryAccess::new(
@@ -6347,7 +6197,6 @@ mod recovery_tests {
     use bitcoin_rs_consensus::primitives::Hash256;
 
     use bitcoin_rs_storage::pruning::{HistoryAccess, RetentionBudget, RetentionRegistry};
-    use bitcoin_rs_storage::utxo::SnapshotCoinObserver as _;
     use bitcoin_rs_storage::{
         InMemoryUndoStore, RocksDbStore, StorageError, block_body::BlockBodyStore,
     };
@@ -6817,7 +6666,6 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover,
-                seed_history_lease: parking_lot::Mutex::new(None),
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -7214,13 +7062,13 @@ mod recovery_tests {
         }
     }
 
-    fn held_prefix() -> (ForkFixture, SeedCellHarness, BodyMap) {
+    fn held_prefix() -> (ForkFixture, LaggedIndexHarness, BodyMap) {
         let f = ForkFixture::new(4);
         f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+        let h = LaggedIndexHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
         let lost = f.take_bodies(2);
         let tip = f.tip(f.a[1]);
-        h.stage_seed_rows(&tip, 32);
+        h.set_live_watermark(&tip);
         h.set_tip(&tip);
         h.settle_stalled(&mut None);
         assert_eq!(h.watermarks().script_live, Some(at(&tip)));
@@ -7257,43 +7105,12 @@ mod recovery_tests {
         assert_eq!(h.watermarks().script_live, Some(at(&a4)));
     }
 
-    // IDX-06, SNP-09
-    #[test]
-    fn awaited_historical_facts_hold_back_only_their_own_group() {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let base = f.tip(f.a[1]);
-        h.runtime.set_historical_window(base.height, 0);
-        h.stage_seed_rows(&base, 32);
-        h.set_tip(&base);
-        h.settle_stalled(&mut None);
-        let a4 = f.tip(f.a[3]);
-        h.set_tip(&a4);
-        let mut pending = None;
-
-        h.settle_stalled(&mut pending);
-        let held = h.watermarks();
-        assert_eq!(
-            held.script_live,
-            Some(at(&a4)),
-            "the snapshot-seeded group follows the tip while history is unvalidated"
-        );
-        assert_eq!(held.tx_lookup, None);
-        assert_eq!(held.script_history, None);
-
-        h.runtime.note_historical_facts(base.height);
-        h.settle(&mut pending);
-        h.assert_at(&a4);
-        assert_eq!(h.watermarks().script_live, Some(at(&a4)));
-    }
-
     // IDX-08
     #[test]
     fn quiet_wait_ends_after_one_period_while_wakes_continue() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let f = ForkFixture::new(1);
-        let mut h = SeedCellHarness::new(&f, IndexCapabilities::TX_LOOKUP);
+        let mut h = LaggedIndexHarness::new(&f, IndexCapabilities::TX_LOOKUP);
         h.worker.quiet_period = Duration::from_millis(50);
         let stop = Arc::new(AtomicBool::new(false));
         let waking = Arc::new(AtomicBool::new(true));
@@ -7361,17 +7178,13 @@ mod recovery_tests {
         body: Vec<u8>,
     }
 
-    fn retained_prefix() -> (ForkFixture, SeedCellHarness, AbsentBody) {
+    fn retained_prefix() -> (ForkFixture, LaggedIndexHarness, AbsentBody) {
         let f = ForkFixture::new(300);
         f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+        let h = LaggedIndexHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
         let tip = f.tip(f.a[289]);
-        h.stage_seed_rows(&tip, 32);
+        h.set_live_watermark(&tip);
         h.set_tip(&tip);
-        assert!(matches!(
-            h.worker.reconcile_once(&mut None),
-            Ok(ReconcileAction::Progressed)
-        ));
         let key = f.a_key(280);
         let body = f
             .bodies
@@ -7552,7 +7365,7 @@ mod recovery_tests {
         for undo in [Undo::Present, Undo::Missing, Undo::Corrupt] {
             let f = ForkFixture::new(5);
             f.persist_undo();
-            let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+            let h = LaggedIndexHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
             let (a2, a5) = (f.tip(f.a[1]), f.tip(f.a[4]));
             let seed_blocks = committed_chain(&f, &f.a, 0, 2);
             let staged: Vec<Vec<u8>> = unspent_live_coins(&seed_blocks)
@@ -7764,7 +7577,7 @@ mod recovery_tests {
     fn script_live_pruned_terminal_keeps_worker_alive() {
         let f = ForkFixture::new(4);
         f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
+        let h = LaggedIndexHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
         h.set_tip(&f.tip(f.a[0]));
         let mut pending = None;
         h.settle(&mut pending);
@@ -7805,7 +7618,7 @@ mod recovery_tests {
         assert_eq!(
             h.watermarks().script_live,
             None,
-            "live waits for a replacement artifact after the old view is reset"
+            "live remains unavailable after its required history is gone"
         );
         let mut converged_once = false;
         for _ in 0..16 {
@@ -7827,78 +7640,9 @@ mod recovery_tests {
             }
         }
         assert!(converged_once, "other groups converge");
-
-        h.stage_seed_rows(&t, 32);
-        h.settle(&mut pending);
-        assert!(
-            h.runtime.script_live_failure().is_none(),
-            "take clears the flag"
-        );
-        assert_eq!(h.watermarks().script_live, Some(at(&t)));
-        h.assert_at(&t);
     }
 
-    // IDX-06
-    #[test]
-    fn seed_first_leg_runs_under_the_held_history_pin() {
-        let registry = Arc::new(RetentionRegistry::new());
-        let access = HistoryAccess::new(Arc::clone(&registry), RetentionBudget::Depth(288));
-        let lease = access.request_history(2).expect("grant at 2");
-        assert_eq!(lease.floor(), Some(2));
-        assert_eq!(registry.active_leases(), 1);
-        lease.advance(4);
-        assert_eq!(lease.floor(), Some(4), "progress moves the pin");
-        drop(lease);
-        assert_eq!(registry.retention_floor(), None);
-        assert_eq!(registry.active_leases(), 0);
-
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let h_tip = f.tip(f.a[1]);
-        h.stage_seed_rows(&h_tip, 32);
-        h.set_tip(&f.tip(f.a[3]));
-        let absent = f.a_key(3);
-        let withheld = f
-            .bodies
-            .bodies
-            .lock()
-            .remove(&absent)
-            .expect("withheld body");
-        let mut pending = None;
-        let first = h.worker.reconcile_once(&mut pending).expect("take");
-        assert!(
-            !matches!(first, ReconcileAction::CaughtUp),
-            "take plus seed never completes the pass"
-        );
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&h_tip)),
-            "seed commits H before the first leg"
-        );
-        for _ in 0..16 {
-            match h.worker.reconcile_once(&mut pending).expect("stalled leg") {
-                ReconcileAction::CaughtUp
-                | ReconcileAction::Progressed
-                | ReconcileAction::Buffered
-                | ReconcileAction::Stalled => {}
-            }
-            assert!(
-                h.retention.active_leases() <= 1,
-                "a stalled leg holds at most the single pin"
-            );
-            assert!(h.runtime.failure_message().is_none());
-        }
-        f.bodies.bodies.lock().insert(absent, withheld);
-        h.settle(&mut pending);
-        let t = f.tip(f.a[3]);
-        assert_eq!(h.watermarks().script_live, Some(at(&t)));
-        h.assert_at(&t);
-        assert_eq!(h.retention.active_leases(), 0, "progress past H releases");
-        assert_eq!(h.retention.retention_floor(), None);
-    }
-
-    pub(super) struct SeedCellHarness {
+    pub(super) struct LaggedIndexHarness {
         _index_dir: tempfile::TempDir,
         store: Arc<RocksDbStore>,
         writer: Arc<dyn TxIndexWriter>,
@@ -7908,7 +7652,7 @@ mod recovery_tests {
         worker: Worker,
     }
 
-    impl SeedCellHarness {
+    impl LaggedIndexHarness {
         pub(super) fn new(fixture: &ForkFixture, enabled: IndexCapabilities) -> Self {
             let index_dir = tempfile::tempdir().expect("index dir");
             let store = Arc::new(RocksDbStore::open(index_dir.path()).expect("rocksdb open"));
@@ -7939,7 +7683,6 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover: u32::MAX,
-                seed_history_lease: parking_lot::Mutex::new(None),
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -7957,32 +7700,10 @@ mod recovery_tests {
             }
         }
 
-        pub(super) fn stage_seed_rows(&self, tip: &TipSnapshot, count: u64) {
-            let session = self
-                .runtime
-                .script_live_seed()
-                .begin_session()
-                .expect("seed session open");
-            {
-                let mut observer = session.observer();
-                for i in 0..count {
-                    let mut txid = [0_u8; 32];
-                    txid[..8].copy_from_slice(&i.to_le_bytes());
-                    observer.observe_coin(bitcoin_rs_storage::utxo::SnapshotCoin {
-                        txid: Hash256::from_le_bytes(&txid),
-                        vout: 0,
-                        value: 1_000 + i,
-                        script_pubkey: &[0x51],
-                        height: tip.height,
-                        coinbase: false,
-                    });
-                }
-            }
-            assert!(session.take_error().is_none(), "staging must not fail");
-            session.publish(IndexWatermark {
-                height: tip.height,
-                hash: tip.hash.to_le_bytes(),
-            });
+        pub(super) fn set_live_watermark(&self, tip: &TipSnapshot) {
+            self.writer
+                .publish_script_live_seed(at(tip))
+                .expect("test ScriptLive watermark");
         }
 
         pub(super) fn set_tip(&self, tip: &Arc<TipSnapshot>) {
@@ -8004,21 +7725,6 @@ mod recovery_tests {
 
         pub(super) fn watermarks(&self) -> IndexWatermarks {
             self.writer.fenced_watermarks().expect("watermarks").1
-        }
-
-        pub(super) fn live_row_count(&self) -> usize {
-            self.store
-                .iter_prefix(ColumnFamily::ScriptLive, &[])
-                .expect("live scan")
-                .filter_map(std::result::Result::ok)
-                .count()
-        }
-
-        pub(super) fn stalled_pass(&self, pending: &mut Option<PendingForward>) -> bool {
-            matches!(
-                self.worker.reconcile_once(pending).expect("reconcile pass"),
-                ReconcileAction::Stalled
-            )
         }
 
         pub(super) fn assert_at(&self, tip: &TipSnapshot) {
@@ -8840,962 +8546,4 @@ mod recovery_tests {
 }
 
 #[cfg(test)]
-mod seed_session_tests {
-    use bitcoin_rs_consensus::primitives::Hash256;
-    use bitcoin_rs_storage::utxo::{SnapshotCoin, SnapshotCoinObserver as _};
-
-    use super::recovery_tests::{ForkFixture, SeedCellHarness, at};
-    use crate::snapshot_seed::ScriptLiveSeedPhase;
-    use crate::{IndexCapabilities, IndexError};
-
-    #[derive(Debug, thiserror::Error)]
-    enum SeedSessionTestError {
-        #[error(transparent)]
-        Index(#[from] crate::IndexError),
-        #[error(transparent)]
-        Int(#[from] std::num::TryFromIntError),
-    }
-
-    fn coin(index: u64, height: u32) -> SnapshotCoin<'static> {
-        let mut txid = [0_u8; 32];
-        txid[..8].copy_from_slice(&index.to_le_bytes());
-        SnapshotCoin {
-            txid: Hash256::from_le_bytes(&txid),
-            vout: 0,
-            value: 1_000 + index,
-            script_pubkey: &[0x51],
-            height,
-            coinbase: false,
-        }
-    }
-
-    // SYNC-03
-    #[test]
-    fn blocks_apply_while_a_paused_seed_is_stopped() -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let seed = h.runtime.script_live_seed();
-        let session = seed.begin_session()?;
-        {
-            let mut observer = session.observer();
-            for index in 0..4 {
-                observer.observe_coin(coin(index, 2));
-            }
-        }
-        assert!(session.take_error().is_none(), "staging must not fail");
-        assert_eq!(session.staged_rows(), 4);
-        drop(session);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::AbortPending);
-        let tip = f.tip(f.a[3]);
-        h.set_tip(&tip);
-        let mut pending = None;
-        h.settle(&mut pending);
-        h.assert_at(&tip);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0);
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn staged_seed_rows_stay_unpublished_until_the_worker_publishes()
-    -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let base = f.tip(f.a[1]);
-        h.stage_seed_rows(&base, 4);
-        assert_eq!(
-            h.watermarks().script_live,
-            None,
-            "rows exist without a watermark while decoding"
-        );
-        let tip = f.tip(f.a[3]);
-        h.set_tip(&tip);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&tip)),
-            "the worker publishes the staged base"
-        );
-        h.assert_at(&tip);
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn an_aborted_session_discards_the_staged_base() -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let seed = h.runtime.script_live_seed();
-        let session = seed.begin_session()?;
-        {
-            let mut observer = session.observer();
-            for index in 0..4 {
-                observer.observe_coin(coin(index, 2));
-            }
-        }
-        session.abort();
-        drop(session);
-        assert_eq!(h.watermarks().script_live, None);
-        let tip = f.tip(f.a[3]);
-        h.set_tip(&tip);
-        let mut pending = None;
-        h.settle(&mut pending);
-        h.assert_at(&tip);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0);
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        seed.begin_session()?;
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn stopping_a_paused_seed_discards_its_internal_data() -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let seed = h.runtime.script_live_seed();
-        let first = seed.begin_session()?;
-        assert!(matches!(
-            seed.begin_session(),
-            Err(IndexError::SeedAlreadyActive)
-        ));
-        {
-            let mut observer = first.observer();
-            for index in 0..4 {
-                observer.observe_coin(coin(index, 2));
-            }
-        }
-        assert_eq!(first.staged_rows(), 4);
-        drop(first);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::AbortPending);
-        let tip = f.tip(f.a[3]);
-        h.set_tip(&tip);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0, "a stopped seed keeps no rows");
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        let second = seed.begin_session()?;
-        assert!(
-            seed.claim_row_reset(),
-            "a fresh session starts from an empty queue"
-        );
-        {
-            let mut observer = second.observer();
-            for index in 0..2 {
-                observer.observe_coin(coin(100 + index, 3));
-            }
-        }
-        assert!(second.take_error().is_none());
-        let rows = seed.take_backlog(usize::MAX)?;
-        assert_eq!(
-            rows.len(),
-            2,
-            "the backlog holds only the second session's rows"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn staging_needs_no_draining_worker() -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(1);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let seed = h.runtime.script_live_seed();
-        let session = seed.begin_session()?;
-        const ROWS: u64 = 8_192;
-        {
-            let mut observer = session.observer();
-            for index in 0..ROWS {
-                observer.observe_coin(coin(index, 1));
-            }
-        }
-        assert!(
-            session.take_error().is_none(),
-            "decode stalls when no worker drains the seed"
-        );
-        assert_eq!(session.staged_rows(), ROWS);
-        let drained = seed.take_backlog(usize::MAX)?;
-        assert_eq!(
-            drained.len(),
-            usize::try_from(ROWS)?,
-            "every staged row survives staging"
-        );
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn a_seed_replaces_the_published_live_base() -> Result<(), SeedSessionTestError> {
-        let f = ForkFixture::new(4);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let first = f.tip(f.a[1]);
-        h.stage_seed_rows(&first, 4);
-        h.set_tip(&first);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(h.watermarks().script_live, Some(at(&first)));
-        assert_eq!(h.live_row_count(), 4, "the first seed owns the live base");
-
-        let second = f.tip(f.a[3]);
-        h.stage_seed_rows(&second, 2);
-        h.set_tip(&second);
-        h.settle(&mut pending);
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&second)),
-            "the higher seed must publish over the replaced base"
-        );
-        assert_eq!(
-            h.live_row_count(),
-            2,
-            "the replaced base holds only the new seed's rows"
-        );
-        h.assert_at(&second);
-        assert_eq!(
-            h.runtime.script_live_seed().phase(),
-            ScriptLiveSeedPhase::Idle
-        );
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn an_abort_before_decode_preserves_the_published_live_base() -> Result<(), SeedSessionTestError>
-    {
-        let f = ForkFixture::new(2);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let base = f.tip(f.a[1]);
-        h.stage_seed_rows(&base, 4);
-        h.set_tip(&base);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(h.watermarks().script_live, Some(at(&base)));
-        assert_eq!(h.live_row_count(), 4);
-
-        let seed = h.runtime.script_live_seed();
-        let session = seed.begin_session()?;
-        session.abort();
-        drop(session);
-        h.settle(&mut pending);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0);
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&base)),
-            "a seed rejected before decoding must preserve the published base"
-        );
-        assert_eq!(
-            h.live_row_count(),
-            4,
-            "the published rows must survive the abort"
-        );
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn an_abort_after_staging_preserves_the_published_live_base() -> Result<(), SeedSessionTestError>
-    {
-        let f = ForkFixture::new(3);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let first = f.tip(f.a[1]);
-        h.stage_seed_rows(&first, 4);
-        h.set_tip(&first);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(h.watermarks().script_live, Some(at(&first)));
-
-        let second = f.tip(f.a[2]);
-        let seed = h.runtime.script_live_seed();
-        let session = seed.begin_session()?;
-        {
-            let mut observer = session.observer();
-            for index in 0..3 {
-                observer.observe_coin(coin(index, 3));
-            }
-        }
-        assert!(session.take_error().is_none());
-        h.set_tip(&second);
-        assert!(
-            h.stalled_pass(&mut pending),
-            "an open seed pass must stall while the published base is present"
-        );
-        session.abort();
-        drop(session);
-        h.settle(&mut pending);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0);
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&second)),
-            "the preserved base must carry forward to the applied tip"
-        );
-        Ok(())
-    }
-
-    // SNP-07
-    #[test]
-    fn a_seed_at_or_below_the_published_base_is_already_covered() -> Result<(), SeedSessionTestError>
-    {
-        let f = ForkFixture::new(3);
-        f.persist_undo();
-        let h = SeedCellHarness::new(&f, IndexCapabilities::TX_AND_SCRIPTS);
-        let tip = f.tip(f.a[2]);
-        h.stage_seed_rows(&tip, 4);
-        h.set_tip(&tip);
-        let mut pending = None;
-        h.settle(&mut pending);
-        assert_eq!(h.watermarks().script_live, Some(at(&tip)));
-        let rows_before = h.live_row_count();
-        assert!(rows_before > 0, "the published base must hold rows");
-
-        let seed = h.runtime.script_live_seed();
-        let lower = f.tip(f.a[1]);
-        let session = seed.begin_session()?;
-        {
-            let mut observer = session.observer();
-            for index in 0..2 {
-                observer.observe_coin(coin(index, lower.height));
-            }
-        }
-        session.publish(at(&lower));
-        assert!(h.stalled_pass(&mut pending));
-        assert_eq!(
-            seed.phase(),
-            ScriptLiveSeedPhase::PublishPending { tip: at(&lower) }
-        );
-        drop(session);
-        h.settle(&mut pending);
-        assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        assert_eq!(seed.staged_rows(), 0);
-        assert!(seed.take_backlog(usize::MAX)?.is_empty());
-        assert_eq!(
-            h.watermarks().script_live,
-            Some(at(&tip)),
-            "a seed at or below the published base must not move the watermark"
-        );
-        assert_eq!(
-            h.live_row_count(),
-            rows_before,
-            "a covered seed must leave the published rows untouched"
-        );
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    mod historical_window {
-        use crate::runtime::DerivedIndexRuntime;
-
-        // SNP-08
-        #[test]
-        fn only_heights_without_historical_facts_await_them() -> Result<(), TestError> {
-            let (wake_tx, _wake_rx) = crossbeam_channel::bounded(1);
-            let runtime = DerivedIndexRuntime::new(wake_tx);
-            assert!(!runtime.awaits_historical_facts(0));
-
-            runtime.set_historical_window(200, 50);
-            assert!(!runtime.awaits_historical_facts(49));
-            assert!(runtime.awaits_historical_facts(50));
-            assert!(runtime.awaits_historical_facts(200));
-            assert!(!runtime.awaits_historical_facts(201));
-
-            runtime.note_historical_facts(60);
-            assert!(!runtime.awaits_historical_facts(60));
-            assert!(runtime.awaits_historical_facts(61));
-
-            runtime.note_historical_facts(10);
-            assert!(runtime.awaits_historical_facts(61));
-            Ok(())
-        }
-
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::Duration;
-
-        use arc_swap::ArcSwapOption;
-        use bitcoin::{
-            Amount, Block, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Witness,
-            absolute::LockTime,
-            block::{Header as BlockHeader, Version},
-            consensus::encode::serialize,
-            hashes::Hash as _,
-            pow::CompactTarget,
-            script::Builder,
-            transaction::Version as TxVersion,
-        };
-        use bitcoin_rs_chain::chain::{
-            BlockTree, BlockTreeReader, NodeStatus, TipReader, TipSnapshot,
-        };
-        use bitcoin_rs_consensus::latch::LatchReader;
-        use bitcoin_rs_consensus::primitives::Hash256;
-        use bitcoin_rs_consensus::primitives::layout::{
-            parse_exact_call_count, reset_parse_exact_call_count,
-        };
-        use bitcoin_rs_storage::block_body::BlockBodyStore;
-        use bitcoin_rs_storage::budget::CpuShares;
-        use bitcoin_rs_storage::pruning::{HistoryAccess, RetentionBudget, RetentionRegistry};
-        use bitcoin_rs_storage::{
-            CommittedBlock, CommittedFacts, RocksDbStore, StorageError, TxFacts,
-        };
-        use parking_lot::{Mutex, RwLock};
-
-        use crate::IndexCapabilities;
-        use crate::portable::TestError;
-        use crate::reconcile::{ChainCursorSource, ConsumerCursor};
-        use crate::runtime::{DEFAULT_BATCH_LIMITS, IndexAheadError, IndexAheadSink, Worker};
-
-        type BodyMap = hashbrown::HashMap<(u32, [u8; 32]), Vec<u8>>;
-
-        struct CountingBodies {
-            bodies: Mutex<BodyMap>,
-            loads: AtomicU64,
-        }
-
-        impl BlockBodyStore for CountingBodies {
-            fn persist_block_body(
-                &self,
-                height: u32,
-                hash: Hash256,
-                body: &[u8],
-            ) -> Result<(), StorageError> {
-                self.bodies
-                    .lock()
-                    .insert((height, hash.to_le_bytes()), body.to_vec());
-                Ok(())
-            }
-
-            fn load_block_body(
-                &self,
-                height: u32,
-                hash: Hash256,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                self.loads.fetch_add(1, Ordering::SeqCst);
-                Ok(self
-                    .bodies
-                    .lock()
-                    .get(&(height, hash.to_le_bytes()))
-                    .cloned())
-            }
-
-            fn undo_record(
-                &self,
-                _height: u32,
-                _hash: Hash256,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                Ok(None)
-            }
-
-            fn sync(&self) -> Result<(), StorageError> {
-                Ok(())
-            }
-        }
-
-        struct StillCursor;
-
-        impl ChainCursorSource for StillCursor {
-            fn cursor(&self) -> ConsumerCursor {
-                ConsumerCursor {
-                    epoch: 0,
-                    sequence: 0,
-                    height: 0,
-                    hash: Hash256::from_le_bytes(&[0; 32]),
-                }
-            }
-        }
-
-        struct DropEvidence;
-
-        impl IndexAheadSink for DropEvidence {
-            fn report_index_ahead(
-                &self,
-                _capability: &str,
-                _index_height: u32,
-                _tip_height: u32,
-                _tip_hash_be: &str,
-                _index_hash_be: &str,
-                _depth: u32,
-                _unix_secs: u64,
-            ) -> Result<(), IndexAheadError> {
-                Ok(())
-            }
-        }
-
-        fn snp08_block(prev: Hash256, height: u32) -> Block {
-            let coinbase = Transaction {
-                version: TxVersion::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: bitcoin::OutPoint::null(),
-                    script_sig: Builder::new().push_int(i64::from(height)).into_script(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(50_000_000),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                }],
-            };
-            let mut block = Block {
-                header: BlockHeader {
-                    version: Version::ONE,
-                    prev_blockhash: bitcoin::BlockHash::from_byte_array(prev.to_le_bytes()),
-                    merkle_root: TxMerkleNode::all_zeros(),
-                    time: height,
-                    bits: CompactTarget::from_consensus(0x207f_ffff),
-                    nonce: 0,
-                },
-                txdata: vec![coinbase],
-            };
-            block.header.merkle_root = block
-                .compute_merkle_root()
-                .unwrap_or(TxMerkleNode::all_zeros());
-            block
-        }
-
-        fn snp08_facts(
-            block: &Block,
-            height: u32,
-            parent: [u8; 32],
-        ) -> Result<CommittedBlock, TestError> {
-            let header: [u8; 80] = serialize(&block.header)[..80]
-                .try_into()
-                .map_err(|_| TestError::Missing("80-byte header"))?;
-            Ok(CommittedBlock {
-                height,
-                hash: block.block_hash().to_byte_array(),
-                parent_hash: parent,
-                header,
-                txs: block
-                    .txdata
-                    .iter()
-                    .map(|tx| TxFacts {
-                        txid: tx.compute_txid().to_byte_array(),
-                        offset: 81,
-                        len: 60,
-                        inputs: Vec::new(),
-                        outputs: Vec::new(),
-                    })
-                    .collect(),
-            })
-        }
-
-        // SNP-08
-        #[test]
-        fn heights_above_the_base_come_only_from_committed_facts() -> Result<(), TestError> {
-            use bitcoin_rs_consensus::primitives::deserialize;
-
-            let bodies = Arc::new(CountingBodies {
-                bodies: Mutex::new(hashbrown::HashMap::new()),
-                loads: AtomicU64::new(0),
-            });
-            let mut tree = BlockTree::new();
-            let mut facts: Vec<CommittedBlock> = Vec::new();
-            let mut prev = Hash256::from_le_bytes(&[0; 32]);
-            let mut tip_id = None;
-            for height in 0..=3 {
-                let block = snp08_block(prev, height);
-                let bytes = serialize(&block);
-                let hash = Hash256::from_le_bytes(&block.block_hash().to_byte_array());
-                let header = deserialize::<bitcoin_rs_consensus::primitives::Header>(&serialize(
-                    &block.header,
-                ))?;
-                let node_id = tree.insert_header(header, NodeStatus::HeaderValid)?;
-                bodies
-                    .bodies
-                    .lock()
-                    .insert((height, hash.to_le_bytes()), bytes);
-                facts.push(snp08_facts(&block, height, prev.to_le_bytes())?);
-                prev = hash;
-                if height == 3 {
-                    tip_id = Some(node_id);
-                }
-            }
-            let tip_id = tip_id.ok_or("height three inserted")?;
-            let node = tree.node(tip_id)?;
-            let tip = Arc::new(TipSnapshot {
-                tip_id,
-                height: node.height,
-                chainwork: node.chainwork,
-                hash: node.hash,
-                chain_tx_count: node.chain_tx_count,
-            });
-            let index_dir = tempfile::tempdir()?;
-            let store = Arc::new(RocksDbStore::open(index_dir.path())?);
-            let writer: Arc<dyn crate::TxIndexWriter> = Arc::new(parking_lot::RwLock::new(
-                crate::IndexWriter::open(Arc::clone(&store), 1)?
-                    .with_seal_scratch(index_dir.path().join("seal-scratch")),
-            ));
-            let applied_tip = Arc::new(ArcSwapOption::empty());
-            applied_tip.store(Some(Arc::clone(&tip)));
-            let (wake_tx, wake_rx) = crossbeam_channel::bounded(16);
-            let runtime = Arc::new(DerivedIndexRuntime::new(wake_tx));
-            runtime.set_historical_window(1, 0);
-            let (facts_tx, facts_rx) = crossbeam_channel::bounded(8);
-            let shared_bodies = Arc::clone(&bodies);
-            let body_store: Arc<dyn BlockBodyStore> = shared_bodies;
-            let mut worker = Worker {
-                runtime: Arc::clone(&runtime),
-                writer: Arc::clone(&writer),
-                applied_tip: TipReader::new(Arc::clone(&applied_tip)),
-                block_tree: BlockTreeReader::new(Arc::new(RwLock::new(tree))),
-                body_store: Some(body_store),
-                history: HistoryAccess::new(
-                    Arc::new(RetentionRegistry::new()),
-                    RetentionBudget::Unlimited,
-                ),
-                batch_limits: DEFAULT_BATCH_LIMITS,
-                enabled: IndexCapabilities::TX_LOOKUP,
-                chain_events: Arc::new(StillCursor),
-                reporter: Arc::new(DropEvidence),
-                shutdown: LatchReader::fixture_never(),
-                wake_rx,
-                quiet_period: Duration::ZERO,
-                batch_delay: Duration::ZERO,
-                rollback_rebuild_cutover: u32::MAX,
-                seed_history_lease: parking_lot::Mutex::new(None),
-                facts_rx: None,
-                facts_charge: None,
-                facts_gap: None,
-                cpu: Some(Arc::new(CpuShares::new(1, 1))),
-                buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
-            };
-            worker.facts_rx = Some(facts_rx);
-            reset_parse_exact_call_count();
-            let mut pending = None;
-            let mut stalled = false;
-            for _ in 0..8 {
-                match worker
-                    .reconcile_once(&mut pending)
-                    .map_err(|_| TestError::Missing("reconcile_once"))?
-                {
-                    crate::runtime::ReconcileAction::Stalled => {
-                        stalled = true;
-                        break;
-                    }
-                    crate::runtime::ReconcileAction::Progressed
-                    | crate::runtime::ReconcileAction::Buffered
-                    | crate::runtime::ReconcileAction::CaughtUp => continue,
-                }
-            }
-            assert!(
-                stalled,
-                "the worker must stall while heights await historical facts"
-            );
-            assert_eq!(
-                bodies.loads.load(Ordering::SeqCst),
-                0,
-                "heights awaiting historical facts must not read block bodies"
-            );
-            for (index, block) in facts.iter().enumerate() {
-                facts_tx
-                    .send(Arc::new(CommittedFacts {
-                        commit_id: u64::try_from(index)? + 1,
-                        blocks: vec![block.clone()],
-                    }))
-                    .map_err(|_| TestError::Missing("facts send"))?;
-                if block.height <= 1 {
-                    runtime.note_historical_facts(block.height);
-                }
-                runtime.wake();
-            }
-            for _ in 0..64 {
-                match worker
-                    .reconcile_once(&mut pending)
-                    .map_err(|_| TestError::Missing("reconcile_once"))?
-                {
-                    crate::runtime::ReconcileAction::CaughtUp => break,
-                    crate::runtime::ReconcileAction::Progressed
-                    | crate::runtime::ReconcileAction::Buffered
-                    | crate::runtime::ReconcileAction::Stalled => continue,
-                }
-            }
-            let watermarks = writer.fenced_watermarks()?.1;
-            assert_eq!(
-                watermarks.tx_lookup,
-                Some(crate::IndexWatermark {
-                    height: 3,
-                    hash: facts[3].hash,
-                }),
-                "catch-up must reach the tip"
-            );
-            assert_eq!(
-                bodies.loads.load(Ordering::SeqCst),
-                0,
-                "heights above the base fed by facts must make zero block-body reads"
-            );
-            assert_eq!(
-                parse_exact_call_count(),
-                0,
-                "the facts-only catch-up must not parse a block body"
-            );
-            Ok(())
-        }
-    }
-    #[expect(clippy::expect_used)]
-    mod seed_paused {
-        use std::sync::Arc;
-
-        use bitcoin_rs_storage::ColumnFamily;
-        use bitcoin_rs_storage::KvStore as _;
-        use bitcoin_rs_storage::utxo::SnapshotCoinObserver as _;
-
-        use crate::IndexCapabilities;
-        use crate::IndexError;
-        use crate::IndexWatermark;
-        use crate::snapshot_seed::{ScriptLiveSeedPhase, ScriptLiveSeedState};
-        use crate::{IndexWriter, ScriptHash};
-        use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
-        use bitcoin_rs_storage::RocksDbStore;
-        use bitcoin_rs_storage::utxo::SnapshotCoin;
-
-        type Harness = (
-            tempfile::TempDir,
-            Arc<RocksDbStore>,
-            Arc<parking_lot::RwLock<IndexWriter<RocksDbStore>>>,
-            Arc<ScriptLiveSeedState>,
-        );
-
-        fn harness() -> Harness {
-            let dir = tempfile::tempdir().expect("index dir");
-            let store = Arc::new(RocksDbStore::open(dir.path()).expect("rocksdb open"));
-            let writer = Arc::new(parking_lot::RwLock::new(
-                IndexWriter::open(Arc::clone(&store), 1).expect("index writer open"),
-            ));
-            let seed = Arc::new(ScriptLiveSeedState::new());
-            (dir, store, writer, seed)
-        }
-
-        fn coin(index: u64, height: u32) -> SnapshotCoin<'static> {
-            let mut txid = [0_u8; 32];
-            txid[..8].copy_from_slice(&index.to_le_bytes());
-            SnapshotCoin {
-                txid: Hash256::from_le_bytes(&txid),
-                vout: 0,
-                value: 1_000 + index,
-                script_pubkey: &[0x51],
-                height,
-                coinbase: false,
-            }
-        }
-
-        fn watermark(height: u32) -> IndexWatermark {
-            let byte = u8::try_from(height).unwrap_or(0);
-            IndexWatermark {
-                height,
-                hash: Hash256::from_le_bytes(&[byte; 32]).to_le_bytes(),
-            }
-        }
-
-        #[test]
-        fn a_second_session_is_refused_while_one_is_active() {
-            let (_dir, _store, _writer, seed) = harness();
-            let session = seed.begin_session().expect("first session");
-            assert_eq!(seed.phase(), ScriptLiveSeedPhase::Seeding);
-            assert!(matches!(
-                seed.begin_session(),
-                Err(IndexError::SeedAlreadyActive)
-            ));
-            drop(session);
-            assert_eq!(seed.phase(), ScriptLiveSeedPhase::AbortPending);
-            seed.complete_abort();
-            assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-            seed.begin_session().expect("session after abort");
-        }
-
-        #[test]
-        fn staged_rows_stay_unpublished_until_the_worker_publishes() {
-            let (_dir, _store, writer, seed) = harness();
-            let session = seed.begin_session().expect("session");
-            {
-                let mut observer = session.observer();
-                for i in 0..4 {
-                    observer.observe_coin(coin(i, 10));
-                }
-            }
-            assert!(session.take_error().is_none());
-            assert_eq!(session.staged_rows(), 4);
-            assert_eq!(
-                writer.read().watermarks().expect("watermarks").script_live,
-                None,
-                "SNP-07: rows exist without a watermark while decoding"
-            );
-
-            session.publish(watermark(10));
-            assert_eq!(
-                seed.phase(),
-                ScriptLiveSeedPhase::PublishPending { tip: watermark(10) }
-            );
-            writer
-                .write()
-                .publish_script_live_seed(watermark(10))
-                .expect("publish staged rows");
-            seed.complete_publish();
-            assert_eq!(
-                writer.read().watermarks().expect("watermarks").script_live,
-                Some(watermark(10))
-            );
-            assert_eq!(seed.phase(), ScriptLiveSeedPhase::Idle);
-        }
-
-        #[test]
-        fn an_aborted_session_discards_the_staged_base() {
-            let (_dir, store, writer, seed) = harness();
-            let session = seed.begin_session().expect("session");
-            {
-                let mut observer = session.observer();
-                for i in 0..4 {
-                    observer.observe_coin(coin(i, 10));
-                }
-            }
-            session.abort();
-            writer
-                .write()
-                .reset_capabilities(IndexCapabilities::SCRIPT_LIVE)
-                .expect("reset staged rows");
-            seed.complete_abort();
-            let probe = writer
-                .write()
-                .fenced_watermarks()
-                .expect("watermarks")
-                .1
-                .script_live;
-            assert_eq!(probe, None);
-            assert_eq!(
-                count_live_rows(&store),
-                0,
-                "SNP-07: discarded staging must leave no rows"
-            );
-        }
-
-        #[test]
-        fn a_closed_session_is_a_sticky_stage_error() {
-            let (_dir, _store, _writer, seed) = harness();
-            let session = seed.begin_session().expect("session");
-            seed.close_session();
-            {
-                let mut observer = session.observer();
-                observer.observe_coin(coin(1, 1));
-            }
-            assert!(matches!(
-                session.take_error(),
-                Some(IndexError::SeedChannelClosed)
-            ));
-        }
-
-        // SNP-07
-        #[test]
-        fn a_new_session_publishes_only_its_own_rows() {
-            let (_dir, store, writer, seed) = harness();
-            let first = seed.begin_session().expect("first session");
-            {
-                let mut observer = first.observer();
-                for index in 0..4 {
-                    observer.observe_coin(coin(index, 10));
-                }
-            }
-            assert!(first.take_error().is_none());
-            drop(first);
-            let stale = seed.take_backlog(usize::MAX).expect("stale rows");
-            writer
-                .read()
-                .stage_script_live_rows(&mut stale.into_iter())
-                .expect("stage stale rows");
-            assert_eq!(count_live_rows(&store), 4);
-            seed.complete_abort();
-
-            let second = seed.begin_session().expect("second session");
-            assert!(
-                seed.claim_row_reset(),
-                "a fresh session must claim exactly one reset"
-            );
-            let cleared = writer
-                .read()
-                .reset_interrupted_script_live_seed()
-                .expect("interrupted probe");
-            assert!(cleared, "rows without a watermark are stale staging");
-            {
-                let mut observer = second.observer();
-                observer.observe_coin(coin(99, 20));
-            }
-            assert!(second.take_error().is_none());
-            drop(second);
-            let rows = seed.take_backlog(usize::MAX).expect("second rows");
-            writer
-                .read()
-                .stage_script_live_rows(&mut rows.into_iter())
-                .expect("stage second rows");
-            writer
-                .write()
-                .publish_script_live_seed(watermark(20))
-                .expect("publish one row");
-            seed.complete_publish();
-            assert_eq!(
-                count_live_rows(&store),
-                1,
-                "the published base must hold exactly the second session's row"
-            );
-        }
-
-        #[test]
-        fn rows_without_a_watermark_are_recovered_as_an_interrupted_seed() {
-            let (_dir, store, writer, _seed) = harness();
-            let rows = (0..3_u64)
-                .map(|i| -> Result<Vec<u8>, IndexError> {
-                    let scripthash = ScriptHash::from_script_bytes(&[0x51]);
-                    let outpoint = OutPoint::new(
-                        Txid(Hash256::from_le_bytes(&{
-                            let mut bytes = [0_u8; 32];
-                            bytes[..8].copy_from_slice(&i.to_le_bytes());
-                            bytes
-                        })),
-                        0,
-                    );
-                    let row = crate::types::ScriptLiveRow::new(scripthash, &outpoint);
-                    let coin = crate::types::ScriptLiveCoin::new(scripthash, 1_000 + i, 1, false);
-                    let mut bytes = row.as_bytes().to_vec();
-                    bytes.extend_from_slice(&coin.encode_value()?);
-                    Ok(bytes)
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .expect("encode rows");
-            let staged = writer
-                .read()
-                .stage_script_live_rows(&mut rows.into_iter())
-                .expect("stage rows");
-            assert_eq!(staged, 3);
-            let cleared = writer
-                .read()
-                .reset_interrupted_script_live_seed()
-                .expect("interrupted probe");
-            assert!(cleared, "unwatermarked rows must be cleared before replay");
-            assert_eq!(count_live_rows(&store), 0);
-        }
-
-        fn count_live_rows(store: &RocksDbStore) -> usize {
-            let mut count = 0;
-            let iter = store
-                .iter_prefix(ColumnFamily::ScriptLive, &[])
-                .expect("live scan");
-            for entry in iter {
-                let _ = entry.expect("live row");
-                count += 1;
-            }
-            count
-        }
-    }
-}
+mod tests {}
