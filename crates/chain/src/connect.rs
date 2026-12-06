@@ -2152,7 +2152,9 @@ use super::{
 use crate::chain::TipSnapshot;
 use crate::chain::node::NodeId;
 use crate::error::ApplyError;
-use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header, Txid};
+use bitcoin_rs_consensus::primitives::{
+    BlockImage, Hash256, Header, TransactionView, TxOut, TxView, Txid,
+};
 use bitcoin_rs_consensus::{MAX_SCRIPT_SIZE, UtxoView};
 use bitcoin_rs_storage::ScriptAttestation;
 use bitcoin_rs_storage::utxo::contract::{
@@ -2521,67 +2523,165 @@ impl ScriptVerification<'_, '_> {
     }
 }
 
-struct BudgetChecks<'a, 'b> {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SpendRule {
+    Sigops,
+    Maturity,
+    SequenceLocks,
+}
+
+#[derive(Default)]
+struct FirstFailure(Option<(SpendRule, ApplyError)>);
+
+impl FirstFailure {
+    fn admits(&self, rule: SpendRule) -> bool {
+        self.0.as_ref().is_none_or(|(held, _)| rule < *held)
+    }
+
+    fn hold(&mut self, rule: SpendRule, error: impl Into<ApplyError>) {
+        self.0 = Some((rule, error.into()));
+    }
+
+    fn holds(&self, rule: SpendRule) -> bool {
+        self.0.as_ref().is_some_and(|(held, _)| *held == rule)
+    }
+
+    fn into_result(self) -> core::result::Result<(), ApplyError> {
+        self.0.map_or(Ok(()), |(_, error)| Err(error))
+    }
+}
+
+struct SpendChecks<'a, 'b> {
     handles: &'a Chainstate,
     image: &'b BlockImage,
     block_hash: Hash256,
     tx_plan: &'b BlockTxPlan,
     txids: &'b [Txid],
-    resolved: Arc<ResolvedUtxoView>,
+    resolved: &'b Arc<ResolvedUtxoView>,
     context: &'b BlockValidationContext,
     median_time_past: u32,
     softfork: crate::chain::SoftforkState,
     previous_tip_id: Option<NodeId>,
+    scripts: ScriptsRan,
 }
 
-impl BudgetChecks<'_, '_> {
-    fn run(&self) -> core::result::Result<(), ApplyError> {
-        check_block_sigops(
-            self.image,
-            self.tx_plan,
-            self.txids,
-            Arc::clone(&self.resolved),
-            self.context.height,
-            self.context.flags,
-        )?;
-
-        let coinbase_maturity_started =
-            tracing::enabled!(tracing::Level::DEBUG).then(quanta::Instant::now);
-        let coinbase_maturity_result = check_coinbase_maturity(
-            self.image,
-            self.tx_plan,
-            self.txids,
-            Arc::clone(&self.resolved),
-            self.context.height,
-        );
+impl SpendChecks<'_, '_> {
+    fn check(&self) -> core::result::Result<(BlockChanges<TxOut>, UndoBatch), ApplyError> {
+        let walk_started = tracing::enabled!(tracing::Level::DEBUG).then(quanta::Instant::now);
+        let walk_result = self.walk();
         tracing::debug!(
             height = self.context.height,
             %self.block_hash,
-            coinbase_maturity_us = coinbase_maturity_started.map(|start| start.elapsed().as_micros()),
+            spend_checks_us = walk_started.map(|start| start.elapsed().as_micros()),
             "apply_block: profile"
         );
-        coinbase_maturity_result?;
-        let bip68_started = tracing::enabled!(tracing::Level::DEBUG).then(quanta::Instant::now);
-        let bip68_result = check_bip68_sequence_locks(
-            self.handles,
+        walk_result?;
+        let (changes, undo, value_totals) = build_block_changes_checked(&ChangeRequest {
+            image: self.image,
+            block_hash: self.block_hash,
+            height: self.context.height,
+            txids: self.txids,
+            tx_plan: self.tx_plan,
+            resolved: self.resolved,
+        })?;
+        check_coinbase_value(self.handles, self.context.height, &value_totals)?;
+        Ok((changes, undo))
+    }
+
+    /// A failure of an earlier `SpendRule` wins over a failure of a later rule in any
+    /// transaction, and within one rule the first failing transaction wins. When scripts
+    /// were skipped, the input and value checks of every transaction come before all rules.
+    fn walk(&self) -> core::result::Result<(), ApplyError> {
+        let height = self.context.height;
+        let overlay = self.tx_plan.needs_local_utxo_overlay;
+        let check_inputs = self.scripts == ScriptsRan::Skipped;
+        let bip68 = Bip68Context {
+            validation: self.context,
+            median_time_past: self.median_time_past,
+            softfork_state: self.softfork,
+            previous_tip_id: self.previous_tip_id,
+        };
+        let sequence_locks =
+            bip68.softfork_state.csv_active && self.tx_plan.has_bip68_sequence_locks;
+        let mut view = BlockLocalUtxoView::new(
+            Arc::clone(self.resolved),
             self.image,
-            self.tx_plan,
-            self.txids,
-            Arc::clone(&self.resolved),
-            Bip68Context {
-                validation: self.context,
-                median_time_past: self.median_time_past,
-                softfork_state: self.softfork,
-                previous_tip_id: self.previous_tip_id,
+            height,
+            if overlay {
+                self.tx_plan.overlay_capacity
+            } else {
+                0
             },
         );
-        tracing::debug!(
-            height = self.context.height,
-            %self.block_hash,
-            bip68_us = bip68_started.map(|start| start.elapsed().as_micros()),
-            "apply_block: profile"
-        );
-        bip68_result
+        let mut failure = FirstFailure::default();
+        let mut cost = 0_u32;
+        let mut prevouts = Vec::new();
+        let mut prevout_mtp_by_height = HashMap::new();
+        for (tx_index, txid) in self.txids.iter().enumerate() {
+            let tx = self.image.tx(tx_index);
+            let coinbase = tx.is_coinbase();
+            if check_inputs && !coinbase {
+                bitcoin_rs_consensus::verify_tx::verify_transaction_non_script_view(
+                    TxView::View(tx),
+                    &view,
+                    height,
+                    self.context.locktime_cutoff,
+                    self.context.flags,
+                )?;
+            }
+            if failure.admits(SpendRule::Sigops) {
+                prevouts.clear();
+                prevouts.extend((0..tx.input_count()).filter_map(|input_index| {
+                    let previous_output = tx.input_outpoint(input_index);
+                    view.lookup(&previous_output)
+                        .map(|output| (previous_output, output))
+                }));
+                cost = cost.saturating_add(bitcoin_rs_consensus::transaction_sigop_cost_view(
+                    tx.into(),
+                    &prevouts,
+                    self.context.flags,
+                ));
+                if cost > bitcoin_rs_consensus::MAX_BLOCK_SIGOPS_COST {
+                    failure.hold(
+                        SpendRule::Sigops,
+                        bitcoin_rs_consensus::ConsensusError::SigopsLimit {
+                            cost,
+                            max: bitcoin_rs_consensus::MAX_BLOCK_SIGOPS_COST,
+                        },
+                    );
+                }
+            }
+            if !coinbase
+                && failure.admits(SpendRule::Maturity)
+                && let Err(error) = check_tx_maturity(&view, &tx, height)
+            {
+                failure.hold(SpendRule::Maturity, error);
+            }
+            if sequence_locks
+                && !coinbase
+                && tx.version() >= 2
+                && failure.admits(SpendRule::SequenceLocks)
+                && let Err(error) = check_tx_sequence_locks(
+                    self.handles,
+                    &view,
+                    &tx,
+                    bip68,
+                    &mut prevout_mtp_by_height,
+                )
+            {
+                failure.hold(SpendRule::SequenceLocks, error);
+            }
+            if !check_inputs && failure.holds(SpendRule::Sigops) {
+                break;
+            }
+            if overlay {
+                let tx_index_u32 = u32::try_from(tx_index)
+                    .map_err(|_| ApplyError::VoutOverflow { txid: *txid })?;
+                view.spend_inputs(&tx);
+                view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+            }
+        }
+        failure.into_result()
     }
 }
 
@@ -3105,18 +3205,16 @@ struct BlockValidation<'a, 'b, 'c> {
     prepared: PreparedApply<'b>,
 }
 
-type BlockValidationOutcome = (
-    Vec<Txid>,
-    BlockTxPlan,
-    Arc<ResolvedUtxoView>,
-    Option<ScriptAttestation>,
-);
+struct ValidatedBlock {
+    txids: Vec<Txid>,
+    resolved: Arc<ResolvedUtxoView>,
+    attestation: Option<ScriptAttestation>,
+    changes: BlockChanges<TxOut>,
+    undo: UndoBatch,
+}
 
 impl BlockValidation<'_, '_, '_> {
-    fn run(
-        self,
-        timings: &mut ApplyTimings,
-    ) -> core::result::Result<BlockValidationOutcome, ApplyError> {
+    fn run(self, timings: &mut ApplyTimings) -> core::result::Result<ValidatedBlock, ApplyError> {
         let PreparedApply {
             script_source,
             mut view,
@@ -3154,21 +3252,28 @@ impl BlockValidation<'_, '_, '_> {
             (_, ScriptsRan::Executed) => Some(ScriptAttestation::Full),
         };
 
-        BudgetChecks {
+        let (changes, undo) = SpendChecks {
             handles: self.handles,
             image: self.image,
             block_hash: self.block_hash,
             tx_plan: &tx_plan,
             txids: view.txids(),
-            resolved: Arc::clone(&resolved),
+            resolved: &resolved,
             context: self.context,
             median_time_past: self.median_time_past,
             softfork: self.softfork,
             previous_tip_id: self.prior_tip_id,
+            scripts: scripts_ran,
         }
-        .run()?;
+        .check()?;
 
-        Ok((view.into_txids(), tx_plan, resolved, attestation))
+        Ok(ValidatedBlock {
+            txids: view.into_txids(),
+            resolved,
+            attestation,
+            changes,
+            undo,
+        })
     }
 }
 
@@ -3180,10 +3285,7 @@ struct CommitRequest<'a, 'p, 'b> {
     height: u32,
     intent: ApplyIntent,
     flags: bitcoin_rs_consensus::script::VerifyFlags,
-    txids: Vec<Txid>,
-    resolved: Arc<ResolvedUtxoView>,
-    tx_plan: BlockTxPlan,
-    attestation: Option<ScriptAttestation>,
+    validated: ValidatedBlock,
     publication: PublishMode<'p>,
     total_started: quanta::Instant,
 }
@@ -3200,22 +3302,17 @@ fn commit_application(
         height,
         intent,
         flags,
-        txids,
-        resolved,
-        tx_plan,
-        attestation,
+        validated:
+            ValidatedBlock {
+                txids,
+                resolved,
+                attestation,
+                changes,
+                undo,
+            },
         publication,
         total_started,
     } = request;
-    let (changes, undo, value_totals) = build_block_changes_checked(&ChangeRequest {
-        image: payload,
-        block_hash,
-        height,
-        txids: &txids,
-        tx_plan: &tx_plan,
-        resolved: &resolved,
-    })?;
-    check_coinbase_value(handles, height, &value_totals)?;
     if intent == ApplyIntent::Propose {
         return Ok(ApplyFinish::Proposed);
     }
@@ -3272,7 +3369,7 @@ pub(super) fn apply_block_admitted<'b>(
     } = validation_contexts(handles, &header, height, block_hash, prior.as_deref());
     let (prepared, transactions_proven) = prepare_block(handles, payload, proven, &validation)?;
     let mut timings = ApplyTimings::default();
-    let (txids, tx_plan, resolved, attestation) = BlockValidation {
+    let validated = BlockValidation {
         handles,
         image: payload,
         block_hash,
@@ -3296,10 +3393,7 @@ pub(super) fn apply_block_admitted<'b>(
             height,
             intent,
             flags: validation.flags,
-            txids,
-            resolved,
-            tx_plan,
-            attestation,
+            validated,
             publication,
             total_started,
         },
@@ -3352,168 +3446,48 @@ fn emit_block_connected(
     });
 }
 
-fn check_block_sigops(
-    image: &BlockImage,
-    tx_plan: &BlockTxPlan,
-    txids: &[Txid],
-    resolved: Arc<ResolvedUtxoView>,
-    height: u32,
-    flags: bitcoin_rs_consensus::script::VerifyFlags,
-) -> Result<(), ApplyError> {
-    let mut view = BlockLocalUtxoView::new(resolved, image, height, 0);
-    let mut cost = 0_u32;
-    let mut prevouts = Vec::new();
-    for (index, txid) in txids.iter().enumerate() {
-        let tx = image.tx(index);
-        prevouts.clear();
-        prevouts.extend((0..tx.input_count()).filter_map(|input_index| {
-            let previous_output = tx.input_outpoint(input_index);
-            view.lookup(&previous_output)
-                .map(|output| (previous_output, output))
-        }));
-        cost = cost.saturating_add(bitcoin_rs_consensus::transaction_sigop_cost_view(
-            tx.into(),
-            &prevouts,
-            flags,
-        ));
-        if cost > bitcoin_rs_consensus::MAX_BLOCK_SIGOPS_COST {
-            return Err(bitcoin_rs_consensus::ConsensusError::SigopsLimit {
-                cost,
-                max: bitcoin_rs_consensus::MAX_BLOCK_SIGOPS_COST,
-            }
-            .into());
-        }
-        if tx_plan.needs_local_utxo_overlay {
-            view.spend_inputs(&tx);
-            view.add_outputs(
-                u32::try_from(index).unwrap_or(u32::MAX),
-                *txid,
-                tx.output_count(),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn check_coinbase_maturity(
-    image: &BlockImage,
-    tx_plan: &BlockTxPlan,
-    txids: &[Txid],
-    resolved: Arc<ResolvedUtxoView>,
+fn check_tx_maturity(
+    view: &BlockLocalUtxoView<'_>,
+    tx: &TransactionView<'_>,
     height: u32,
 ) -> core::result::Result<(), ApplyError> {
-    debug_assert_eq!(image.tx_count(), txids.len());
-    if tx_plan.only_coinbase {
-        return Ok(());
-    }
-    if !tx_plan.needs_local_utxo_overlay {
-        for index in 0..image.tx_count() {
-            let tx = image.tx(index);
-            if tx.is_coinbase() {
-                continue;
-            }
-            for input_index in 0..tx.input_count() {
-                let previous_output = tx.input_outpoint(input_index);
-                let Some(entry) = resolved.lookup_meta(&previous_output) else {
-                    continue;
-                };
-                bitcoin_rs_consensus::check_coinbase_maturity(
-                    entry.coinbase,
-                    entry.height,
-                    height,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-
-    let mut view = BlockLocalUtxoView::new(resolved, image, height, tx_plan.overlay_capacity);
-    for (tx_index, txid) in txids.iter().enumerate() {
-        let tx = image.tx(tx_index);
-        let tx_index_u32 = u32::try_from(tx_index).unwrap_or(u32::MAX);
-        if tx.is_coinbase() {
-            view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+    for input_index in 0..tx.input_count() {
+        let Some(entry) = view.lookup_meta(&tx.input_outpoint(input_index)) else {
             continue;
-        }
-        for input_index in 0..tx.input_count() {
-            let previous_output = tx.input_outpoint(input_index);
-            let Some(entry) = view.lookup_meta(&previous_output) else {
-                continue;
-            };
-            bitcoin_rs_consensus::check_coinbase_maturity(entry.coinbase, entry.height, height)?;
-        }
-        view.spend_inputs(&tx);
-        view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+        };
+        bitcoin_rs_consensus::check_coinbase_maturity(entry.coinbase, entry.height, height)?;
     }
     Ok(())
 }
 
-fn check_bip68_sequence_locks(
+fn check_tx_sequence_locks(
     handles: &Chainstate,
-    image: &BlockImage,
-    tx_plan: &BlockTxPlan,
-    txids: &[Txid],
-    resolved: Arc<ResolvedUtxoView>,
+    view: &BlockLocalUtxoView<'_>,
+    tx: &TransactionView<'_>,
     context: Bip68Context<'_>,
+    prevout_mtp_by_height: &mut HashMap<u32, u32>,
 ) -> core::result::Result<(), ApplyError> {
-    if !context.softfork_state.csv_active
-        || tx_plan.only_coinbase
-        || !tx_plan.has_bip68_sequence_locks
-    {
-        return Ok(());
-    }
-    let height = context.validation.height;
-    let mtp = context.median_time_past;
-    debug_assert_eq!(image.tx_count(), txids.len());
-    let mut view = BlockLocalUtxoView::new(resolved, image, height, tx_plan.overlay_capacity);
-    let mut prevout_mtp_by_height = HashMap::new();
-    for (tx_index, txid) in txids.iter().enumerate() {
-        let tx = image.tx(tx_index);
-        let tx_index_u32 = u32::try_from(tx_index).unwrap_or(u32::MAX);
-        if tx.is_coinbase() {
-            view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+    for input_index in 0..tx.input_count() {
+        let sequence = tx.input_sequence(input_index).to_consensus();
+        if sequence & bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_DISABLE_FLAG != 0 {
             continue;
         }
-        if tx.version() < 2 {
-            view.spend_inputs(&tx);
-            view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+        let Some(entry) = view.lookup_meta(&tx.input_outpoint(input_index)) else {
             continue;
-        }
-        for input_index in 0..tx.input_count() {
-            let sequence = tx.input_sequence(input_index);
-            if sequence.to_consensus()
-                & bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_DISABLE_FLAG
-                != 0
-            {
-                continue;
-            }
-            let previous_output = tx.input_outpoint(input_index);
-            let Some(entry) = view.lookup_meta(&previous_output) else {
-                continue;
-            };
-            let prevout_mtp = if bitcoin_rs_consensus::bip68::sequence_lock_is_time_based(
-                sequence.to_consensus(),
-            ) {
-                prevout_median_time_past(
-                    handles,
-                    context,
-                    entry.height,
-                    &mut prevout_mtp_by_height,
-                )?
-            } else {
-                0
-            };
-            bitcoin_rs_consensus::bip68::check_sequence_lock(
-                tx.version(),
-                sequence.to_consensus(),
-                entry.height,
-                prevout_mtp,
-                height,
-                mtp,
-            )?;
-        }
-        view.spend_inputs(&tx);
-        view.add_outputs(tx_index_u32, *txid, tx.output_count())?;
+        };
+        let prevout_mtp = if bitcoin_rs_consensus::bip68::sequence_lock_is_time_based(sequence) {
+            prevout_median_time_past(handles, context, entry.height, prevout_mtp_by_height)?
+        } else {
+            0
+        };
+        bitcoin_rs_consensus::bip68::check_sequence_lock(
+            tx.version(),
+            sequence,
+            entry.height,
+            prevout_mtp,
+            context.validation.height,
+            context.median_time_past,
+        )?;
     }
     Ok(())
 }
