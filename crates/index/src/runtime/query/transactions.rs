@@ -193,10 +193,11 @@ impl DerivedIndexQueryEngine {
         let positions = Self::validated_positions(&row.value)?;
         let hash = self.resolve_hash_at_height(height, prefix)?;
         if let Some(positions) = positions {
-            if let Some(transaction) =
-                self.resolve_positioned_transaction(budget, height, hash, positions[0])?
-            {
-                if transaction.txid() == *txid {
+            for &position in positions {
+                if let Some(transaction) =
+                    self.resolve_positioned_transaction(budget, height, hash, position)?
+                    && transaction.txid() == *txid
+                {
                     return Ok(Some(transaction));
                 }
             }

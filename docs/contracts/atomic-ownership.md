@@ -278,6 +278,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `PRJ-07`: Logical directory for segment references
 
 - Segment-local references must resolve through a directory of exact logical identities.
+- A directory key can name a transaction by a prefix of its transaction id. A reader must compare the full transaction id before it reports that transaction.
 - A local file offset must never become a portable identity or a consensus identity.
 
 ### `PRJ-08`: Deduplicated script dictionary and posting entries
