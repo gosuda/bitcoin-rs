@@ -57,7 +57,6 @@ fn-dsa-vrfy = { workspace = true, optional = true }
 [dev-dependencies]
 bitcoin.workspace = true
 sonic-rs.workspace = true
-bitcoin-rs-e2e.workspace = true
 proptest.workspace = true
 ml-dsa.workspace = true
 fn-dsa-kgen.workspace = true

@@ -9125,10 +9125,17 @@ mod script_stack_limits {
         Ok(())
     }
 }
+#[path = "../../testdata/consensus/taproot_spend_cases.rs"]
+#[expect(
+    unreachable_pub,
+    reason = "the shared fixture also serves the public E2E test helper"
+)]
+mod taproot_spend_fixture;
+
 mod script_taproot_spend_rules {
     #![expect(clippy::expect_used)]
 
-    use bitcoin_rs_e2e::helpers::taproot as fixture;
+    use super::taproot_spend_fixture as fixture;
 
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::primitives::{Script, Tx, TxOut, Witness};
