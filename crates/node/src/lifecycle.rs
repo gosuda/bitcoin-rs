@@ -1120,6 +1120,7 @@ mod tests {
                 Err(error) => return Err(error.into()),
             }
         };
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(WITNESS_BOUND))?;
         stream.set_write_timeout(Some(WITNESS_BOUND))?;
         let mut peer = Peer::new(stream, magic);
