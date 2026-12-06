@@ -38,7 +38,7 @@ jobs:
       - run: ./scripts/ci-pr.sh contracts
       - name: Script tools
         run: |
-          for f in fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
+          for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   # Path-gated on pull requests (all paths on manual runs), as the old fuzz-build,
@@ -117,6 +117,24 @@ jobs:
           docker rm -f "$cid"
           trap - EXIT
 
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose and Helm deployment checks
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          bash scripts/ci-setup.sh helm kind kubeconform
+          ./scripts/deploy-check.sh lint
+          docker build -t bitcoin-rs:ci .
+          ./scripts/deploy-check.sh compose bitcoin-rs:ci
+          ./scripts/deploy-check.sh kind bitcoin-rs:ci
+
   lane:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: depot-ubuntu-24.04-4
@@ -139,7 +157,7 @@ jobs:
           case "$L" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
 
   ci-gate:
-    needs: [lint, fuzz, template-provider, template-provider-image, lane]
+    needs: [lint, fuzz, template-provider, template-provider-image, deploy, lane]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
@@ -147,9 +165,9 @@ jobs:
       - name: Require the gate jobs
         run: |
           set -euo pipefail
-          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} lane=${{ needs.lane.result }}"
+          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} deploy=${{ needs.deploy.result }} lane=${{ needs.lane.result }}"
           [ "${{ needs.lint.result }}" = "success" ]
           [ "${{ needs.lane.result }}" = "success" ]
-          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}"; do
+          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}" "${{ needs.deploy.result }}"; do
             [ "$result" = "success" ] || [ "$result" = "skipped" ] || exit 1
           done
