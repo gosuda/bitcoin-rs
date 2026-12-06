@@ -595,7 +595,7 @@ fn first_with_more_work(
 }
 
 pub(crate) fn stalled(window: &[(u64, u64)], polls: usize) -> bool {
-    let (Some(first), Some(last)) = (window.first(), window.last()) else {
+    let Some(first) = window.first() else {
         return false;
     };
     polls >= 2
@@ -603,7 +603,6 @@ pub(crate) fn stalled(window: &[(u64, u64)], polls: usize) -> bool {
         && window
             .iter()
             .all(|(local, reference)| *local == first.0 && reference > local)
-        && last.1 > first.1
 }
 
 fn compare(
@@ -1712,7 +1711,7 @@ mod tests {
 
     // CORE-08
     #[test]
-    fn a_local_tip_held_for_the_stall_window_while_the_reference_advances_is_suspected()
+    fn a_local_tip_held_below_the_reference_for_the_stall_window_is_suspected_while_the_stall_lasts()
     -> Result<(), TestError> {
         let local = FakeNode::start(Model::new(chain(6, 0, 5)))?;
         let reference = FakeNode::start(Model::new(chain(6, 0, 5)))?;
@@ -1723,7 +1722,7 @@ mod tests {
             SETTINGS,
         );
         let mut statuses = Vec::new();
-        for tip in [5, 6, 7, 8] {
+        for tip in [5, 6, 7, 8, 8, 8, 8] {
             reference.with(|model| model.active = chain(tip + 1, 0, tip));
             let report = monitor.poll(1);
             statuses.push(report.status);
@@ -1748,6 +1747,9 @@ mod tests {
                 Status::Clear,
                 Status::Clear,
                 Status::Clear,
+                Status::Suspected,
+                Status::Suspected,
+                Status::Suspected,
                 Status::Suspected
             ]
         );
@@ -2017,13 +2019,14 @@ mod tests {
 
     // CORE-08
     #[test]
-    fn a_local_tip_that_stays_while_the_reference_advances_is_a_stall() {
+    fn a_local_tip_that_stays_below_the_reference_for_the_window_is_a_stall() {
         assert!(stalled(&[(5, 6), (5, 6), (5, 7)], 3));
+        assert!(stalled(&[(5, 7), (5, 7), (5, 7)], 3));
         assert!(!stalled(&[(5, 5), (5, 5), (5, 6)], 3));
         assert!(!stalled(&[(5, 5), (5, 6), (5, 7)], 3));
         assert!(!stalled(&[(5, 6), (5, 7)], 3));
         assert!(!stalled(&[(5, 5), (6, 6), (6, 7)], 3));
-        assert!(!stalled(&[(5, 7), (5, 7), (5, 7)], 3));
+        assert!(!stalled(&[(5, 8), (6, 8), (6, 8)], 3));
         assert!(!stalled(&[(9, 5), (9, 6), (9, 7)], 3));
     }
 

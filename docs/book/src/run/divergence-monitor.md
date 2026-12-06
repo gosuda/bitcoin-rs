@@ -35,7 +35,7 @@ Useful options:
 | `--interval-secs` | 30 | Seconds between polls. The poll time budget is twice this time, or `--request-timeout-secs` when that is longer. A node that the poll did not read in time is `inconclusive`. |
 | `--polls` | none | Stop after this many polls and exit with the worst status seen. Without it the monitor runs until you stop it. |
 | `--confirm-depth` | 6 | How deep a block must be in the accepting chain before a disagreement about it can be confirmed. Also the depth used to compare the two active chains. Also the lag limit: a reference this many blocks or more below your node is `inconclusive`, unless it has a finding. A value of 1 makes a one-block lead of your node `inconclusive`. |
-| `--stall-polls` | 10 | How many polls in a row the reference must stay ahead of your node, with your tip still and the reference still moving, before the monitor reports a stall. Only polls in which both nodes answered count. |
+| `--stall-polls` | 10 | How many polls in a row the reference must stay ahead of your node, with your tip still, before the monitor reports a stall. The finding stays until your tip moves or the reference is no longer ahead. Only polls in which both nodes answered count. |
 | `--request-timeout-secs` | 10 | Time limit for each RPC call, from connecting to the end of the reply. Looking up a host name is not counted, so use an IP address such as `127.0.0.1`. |
 | `--set-quarantine` | off | On a confirmed divergence, ask the local node to enter consensus quarantine. |
 | `--verbose` | off | Also log clear polls. |
@@ -69,7 +69,7 @@ If a call fails, a reply is malformed, or the poll time budget ends while the mo
 ### Suspected findings
 
 - `chains-differ-at-buried-height`: the two active chains have different blocks at a height that both sides have buried. The finding includes the last height where they still agree.
-- `local-tip-stalled`: for `--stall-polls` polls in a row, your node stayed at one height, the reference was ahead of it in every poll, and the reference kept moving. A reference that gets the next block one poll before your node does not count.
+- `local-tip-stalled`: for `--stall-polls` polls in a row, your node stayed at one height and the reference was ahead of it in every poll. The finding stays until your node moves or the reference is no longer ahead. A reference that gets the next block one poll before your node does not count.
 - A verdict conflict that does not meet every condition for `confirmed` below.
 
 ### Confirmed findings

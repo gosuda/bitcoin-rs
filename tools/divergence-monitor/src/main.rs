@@ -125,7 +125,7 @@ fn describe_finding(finding: &Finding) -> String {
             reference_height,
             polls,
         } => format!(
-            "the local tip stayed at height {local_height} for {polls} polls while the reference advanced to {reference_height}"
+            "the local tip stayed at height {local_height} for {polls} polls while the reference tip was above it, at height {reference_height}"
         ),
     }
 }
