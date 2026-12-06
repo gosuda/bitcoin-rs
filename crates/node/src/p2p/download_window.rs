@@ -822,14 +822,6 @@ impl DownloadWindow {
                 }
                 self.cold_hedged_fronts.push(hash);
             }
-        } else if let Some(state) = self.stalled_front_hedge.as_mut()
-            && state.owner == owner
-            && state.hash == hash
-        {
-            if state.attempts >= MAX_STALLED_FRONT_HEDGES_PER_EPISODE {
-                return;
-            }
-            state.attempts = state.attempts.saturating_add(1);
         }
         self.cold_front = Some(ColdFrontState::Racing {
             owner,
@@ -866,13 +858,14 @@ impl DownloadWindow {
         });
         match &mut self.stalled_front_hedge {
             Some(state) if state.owner == episode.owner && state.hash == episode.front_hash => {
+                state.attempts = state.attempts.saturating_add(1);
                 state.last_attempt_at = now;
             }
             slot => {
                 *slot = Some(StalledFrontHedge {
                     owner: episode.owner,
                     hash: episode.front_hash,
-                    attempts: 0,
+                    attempts: 1,
                     last_attempt_at: now,
                 });
             }
@@ -5521,5 +5514,44 @@ mod tests {
         assert_eq!(window.peer_priority_key(newcomer, t0).0, 1);
         assert_eq!(window.peer_priority_key(repeat, t0).0, 2);
         assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(newcomer, t0));
+    }
+
+    #[test]
+    fn stalled_front_hedge_offers_stop_at_cap_without_confirmation() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let mut offers = 0_usize;
+        for secs in 0..=16_u64 {
+            if window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)) == hedge
+            {
+                offers += 1;
+            }
+        }
+        assert_eq!(
+            usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE),
+            offers,
+            "offers without an alternate must still count against the cap"
+        );
     }
 }
