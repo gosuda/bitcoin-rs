@@ -212,3 +212,20 @@ fn consensus_tests_cannot_depend_on_e2e() {
         .push(dependency("bitcoin-rs-e2e", Some("dev"), &[]));
     assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
 }
+
+// ARCH-01
+#[test]
+fn e2e_cannot_depend_on_wire() {
+    for kind in [None, Some("build"), Some("dev")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-e2e",
+                "dependencies": [dependency("bitcoin-rs-wire", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
+}
