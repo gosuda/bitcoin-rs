@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   package:
+    # A manual run publishes only from main, so it cannot use up a version.
+    if: github.ref == 'refs/heads/main'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
     steps:
