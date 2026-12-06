@@ -1606,33 +1606,32 @@ mod rollback_retire_tests {
                     None => 0,
                 };
                 assert_frontier_queries(&self.writer, &self.blocks, present)?;
-                if let Some(live) = at.live {
-                    let scripthash = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
-                    let scan = self
-                        .writer
-                        .snapshot()?
-                        .live_rows(scripthash, FRONTIER_LIMIT)?;
-                    assert!(scan.complete);
-                    let actual: Vec<Vec<u8>> = scan
-                        .rows
-                        .iter()
-                        .map(|row| row.as_bytes().to_vec())
-                        .collect();
-                    let expected: Vec<Vec<u8>> = if live == 0 {
-                        Vec::new()
-                    } else {
+                let scripthash = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
+                let scan = self
+                    .writer
+                    .snapshot()?
+                    .live_rows(scripthash, FRONTIER_LIMIT)?;
+                assert!(scan.complete);
+                let actual: Vec<Vec<u8>> = scan
+                    .rows
+                    .iter()
+                    .map(|row| row.as_bytes().to_vec())
+                    .collect();
+                let expected: Vec<Vec<u8>> = match at.live {
+                    None | Some(0) => Vec::new(),
+                    Some(live) => {
                         let txid = self.coins.0[usize::try_from(live)?];
                         vec![
                             crate::ScriptLiveRow::new(scripthash, &OutPoint::new(txid, 0))
                                 .as_bytes()
                                 .to_vec(),
                         ]
-                    };
-                    assert_eq!(
-                        actual, expected,
-                        "exactly the live frontier's output is live"
-                    );
-                }
+                    }
+                };
+                assert_eq!(
+                    actual, expected,
+                    "exactly the live frontier's output is live"
+                );
                 let tail = {
                     let snapshot = self.store.snapshot()?;
                     crate::segment::tail::load(snapshot.as_ref())?
