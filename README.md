@@ -48,7 +48,7 @@ Contents: [Install](#install) · [Quick start](#quick-start) · [Why bitcoin-rs]
 
 ## Install
 
-`bitcoin-rs` is built from source. No GitHub Release binary is published, so source checkout is the path below.
+`bitcoin-rs` is built from source. No GitHub Release binary is published, so source checkout is the path below. A container image is published as `ghcr.io/gosuda/bitcoin-rs`, and the book covers [Docker Compose](docs/book/src/run/docker-compose.md) and [Kubernetes with Helm](docs/book/src/run/kubernetes.md) deployments.
 
 ### Prerequisites
 

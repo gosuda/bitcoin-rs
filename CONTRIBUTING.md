@@ -112,15 +112,19 @@ commands. Their pull-request conditions do not overlap.
 
 GitHub Actions also owns Pages publication, which uses the `github-pages`
 environment, and the daily fuzz campaign, which publishes to the separate
-corpus repository with `FUZZ_CORPUS_TOKEN`. Both use Depot runners. Keep
-these publication permissions separate from read-only validation.
+corpus repository with `FUZZ_CORPUS_TOKEN`. It also owns the container image
+and Helm chart publication in [`image.yml`](.github/workflows/image.yml) and
+[`chart.yml`](.github/workflows/chart.yml), which push to GHCR with
+`GITHUB_TOKEN`. All of them use Depot runners. Keep these publication
+permissions separate from read-only validation: only the publish job of each
+workflow gets write permissions.
 
 [`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) publishes the `ci-gate`
-aggregate job: it needs `lint`, `fuzz`, `template-provider`, and `lane`, fails
-unless `lint` and `lane` succeed, and accepts `fuzz` and `template-provider`
-as `success` or `skipped` because both are event-gated to pull requests and
-manual runs (on pull requests their jobs return early success when the
-touched paths do not match).
+aggregate job: it needs `lint`, `fuzz`, `template-provider`,
+`template-provider-image`, `deploy`, and `lane`. It fails unless `lint` and
+`lane` succeed. It accepts the other four as `success` or `skipped` because
+they are event-gated to pull requests and manual runs (on pull requests their
+jobs return early success when the touched paths do not match).
 
 [`.depot/workflows/deep.yml`](.depot/workflows/deep.yml) publishes the
 `deep-gate` aggregate job: it needs `tests`, `book`, `kernel`, and `pinned`,
@@ -131,6 +135,34 @@ The repository rulesets do not currently require these gates by name. The
 remaining owner step is requiring `ci-gate` on pull requests and `deep-gate`
 with `kernel` on the merge queue; `deep.yml` never runs on pull requests, so
 its jobs cannot be required as pull-request checks.
+
+### Deployment files
+
+`deploy/compose` holds the Docker Compose files and `deploy/helm/bitcoin-rs`
+holds the Helm chart. [`scripts/deploy-check.sh`](scripts/deploy-check.sh)
+tests them:
+
+```sh
+./scripts/deploy-check.sh lint            # helm lint, kubeconform, and refused values
+./scripts/deploy-check.sh compose IMAGE   # regtest node: health, clean stop, restart, volume
+./scripts/deploy-check.sh kind IMAGE      # kind cluster: install, helm test, pod replacement, upgrade
+```
+
+The `compose` and `kind` stages need Docker. The `lint` and `kind` stages also
+need `helm`, `kubeconform`, and `kind`. On Linux, `scripts/ci-setup.sh helm
+kind kubeconform` installs the pinned versions. Each stage uses its own
+Compose project, cluster, and kubeconfig, and removes them at the end.
+
+The `deploy` CI job runs all three stages when a pull request changes
+`Dockerfile`, `.dockerignore`, `deploy/`, or `scripts/deploy-check.sh`. The
+image workflow also runs the `compose` stage on each candidate image before it
+pushes the image.
+
+A change to the deployment files must also update the book chapters
+[Run with Docker Compose](docs/book/src/run/docker-compose.md) and
+[Run on Kubernetes with Helm](docs/book/src/run/kubernetes.md), and the
+agent skills in [`.agents/skills`](.agents/skills). The skills repeat the
+commands of the chapters, so they go stale together.
 
 ## Post-merge CI lanes
 

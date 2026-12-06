@@ -13,6 +13,8 @@
 - [Sync, recovery, and pruning](run/sync-and-recovery.md)
 - [Shutdown and upgrades](run/shutdown-and-upgrade.md)
 - [Logs, metrics, and stalls](run/observability.md)
+- [Run with Docker Compose](run/docker-compose.md)
+- [Run on Kubernetes with Helm](run/kubernetes.md)
 
 # Use the node
 
