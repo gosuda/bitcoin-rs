@@ -234,6 +234,7 @@ const STALL_EPISODE_LOG_AGE: Duration = Duration::from_secs(1);
 const MAX_COLD_FRONT_HEDGES: usize = 2;
 const MAX_STALLED_FRONT_HEDGES_PER_EPISODE: u8 = 2;
 const MAX_STALLER_STRIKES_TRACKED: usize = 1024;
+const STALLER_STRIKE_DECAY_COOLDOWNS: u32 = 8;
 const PREFIX_PROBE_BLOCK_LIMIT: usize = 8;
 const PREFIX_PROBE_WIN_BLOCKS: usize = 4;
 const _: () = assert!(PREFIX_PROBE_WIN_BLOCKS > 0);
@@ -275,7 +276,13 @@ pub(crate) struct DownloadWindow {
     prefix_probe_attempted_owner: Option<PeerSource>,
     pending_timeout_observation: Option<PendingTimeoutObservation>,
     recent_stallers: HashMap<StallerKey, Instant>,
-    staller_strikes: HashMap<StallerKey, u32>,
+    staller_strikes: HashMap<StallerKey, StallerStrikes>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StallerStrikes {
+    count: u32,
+    last_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -990,23 +997,44 @@ impl DownloadWindow {
             .retain(|_, fired_at| now.duration_since(*fired_at) < cooldown);
         let key = StallerKey::from(source);
         self.recent_stallers.insert(key, now);
-        if self.staller_strikes.contains_key(&key)
-            || self.staller_strikes.len() < MAX_STALLER_STRIKES_TRACKED
+        let decay = self.staller_strike_decay();
+        self.staller_strikes
+            .retain(|_, strikes| now.duration_since(strikes.last_at) < decay);
+        if !self.staller_strikes.contains_key(&key)
+            && self.staller_strikes.len() >= MAX_STALLER_STRIKES_TRACKED
+            && let Some(weakest) = self
+                .staller_strikes
+                .iter()
+                .min_by_key(|(_, strikes)| (strikes.count, strikes.last_at))
+                .map(|(key, _)| *key)
         {
-            let entry = self.staller_strikes.entry(key).or_insert(0);
-            *entry = entry.saturating_add(1);
+            self.staller_strikes.remove(&weakest);
         }
+        let entry = self.staller_strikes.entry(key).or_insert(StallerStrikes {
+            count: 0,
+            last_at: now,
+        });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_at = now;
+    }
+
+    fn staller_strike_decay(&self) -> Duration {
+        self.budget
+            .staller_cooldown
+            .saturating_mul(STALLER_STRIKE_DECAY_COOLDOWNS)
     }
 
     pub(crate) fn peer_priority_key(
         &self,
         source: PeerSource,
+        now: Instant,
     ) -> (u32, usize, core::cmp::Reverse<Option<Instant>>) {
+        let decay = self.staller_strike_decay();
         let strikes = self
             .staller_strikes
             .get(&StallerKey::from(source))
-            .copied()
-            .unwrap_or(0);
+            .filter(|strikes| now.duration_since(strikes.last_at) < decay)
+            .map_or(0, |strikes| strikes.count);
         let inflight = self
             .pending
             .values()
@@ -5425,11 +5453,73 @@ mod tests {
         let delivered_at = t0 + Duration::from_secs(3);
         window.mark_received_from(hash(0x01), 80, Some(fast), delivered_at);
         assert!(window.peer_in_staller_cooldown(slow, delivered_at));
-        assert!(window.peer_priority_key(fast) < window.peer_priority_key(slow));
+        assert!(
+            window.peer_priority_key(fast, delivered_at)
+                < window.peer_priority_key(slow, delivered_at)
+        );
         assert_eq!(
             window.preferred_peer(),
             None,
             "a warm hedge win must not pin request selection to one peer"
         );
+    }
+
+    #[test]
+    fn staller_strikes_expire_after_decay_window() {
+        let t0 = Instant::now();
+        let budget = stall_budget();
+        let mut window = DownloadWindow::new(budget);
+        let struck = test_source(staller_addr());
+        let clean = test_source(healthy_addr());
+        window.mark_peer_unresponsive(struck, t0);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(struck, t0));
+
+        let decay = budget
+            .staller_cooldown
+            .saturating_mul(super::STALLER_STRIKE_DECAY_COOLDOWNS);
+        let expired = t0 + decay;
+        assert_eq!(
+            window.peer_priority_key(struck, expired).0,
+            0,
+            "an old strike must not demote a peer for the whole process life"
+        );
+        window.mark_peer_unresponsive(clean, expired);
+        assert!(
+            !window
+                .staller_strikes
+                .contains_key(&super::StallerKey::from(struck)),
+            "expired strikes are pruned on the next record"
+        );
+    }
+
+    #[test]
+    fn full_strike_table_records_new_staller_by_evicting_weakest() {
+        let t0 = Instant::now();
+        let mut window = DownloadWindow::new(stall_budget());
+        let repeat = test_source(staller_addr());
+        window.mark_peer_unresponsive(repeat, t0);
+        window.mark_peer_unresponsive(repeat, t0);
+        for idx in 1..super::MAX_STALLER_STRIKES_TRACKED {
+            let port = u16::try_from(idx).unwrap_or(u16::MAX);
+            let filler = test_source(bitcoin_rs_p2p::PeerEndpoint::Ip(
+                std::net::SocketAddr::from(([10, 1, 0, 1], port)),
+            ));
+            window.mark_peer_unresponsive(filler, t0);
+        }
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+
+        let newcomer = test_source(healthy_addr());
+        let clean = test_source(peer_addr(3));
+        window.mark_peer_unresponsive(newcomer, t0);
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+        assert_eq!(window.peer_priority_key(newcomer, t0).0, 1);
+        assert_eq!(window.peer_priority_key(repeat, t0).0, 2);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(newcomer, t0));
     }
 }

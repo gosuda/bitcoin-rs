@@ -462,7 +462,7 @@ impl BlockSync {
                         && !scheduler.body_unavailable.refuses(*source, front_hash, now)
                 })
                 .collect();
-            filtered.sort_by_key(|source| window.peer_priority_key(*source));
+            filtered.sort_by_key(|source| window.peer_priority_key(*source, now));
             filtered
         };
         let mut message = Message::GetData(vec![Inventory::WitnessBlock(

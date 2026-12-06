@@ -469,7 +469,7 @@ impl BlockSync {
             candidates.sort_by_key(|candidate| {
                 (
                     std::cmp::Reverse(candidate.peer.best_known_height),
-                    window.peer_priority_key(candidate.peer.source),
+                    window.peer_priority_key(candidate.peer.source, now),
                 )
             });
         }

@@ -4689,14 +4689,17 @@ mod tests {
             let slow_source = current_source(&peers, slow_owner);
             let winner_source = current_source(&peers, winner);
             let scheduler = sync.scheduler.lock();
+            let checked_at = Instant::now();
             assert!(
                 scheduler
                     .window
-                    .peer_in_staller_cooldown(slow_source, Instant::now())
+                    .peer_in_staller_cooldown(slow_source, checked_at)
             );
             assert!(
-                scheduler.window.peer_priority_key(winner_source)
-                    < scheduler.window.peer_priority_key(slow_source)
+                scheduler
+                    .window
+                    .peer_priority_key(winner_source, checked_at)
+                    < scheduler.window.peer_priority_key(slow_source, checked_at)
             );
             Ok(())
         }
