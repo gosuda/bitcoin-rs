@@ -1055,7 +1055,9 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         ) else {
             continue;
         };
-        state.txid_to_ordinal.insert(row.txid, ordinal);
+        if row.txid != [0u8; 32] {
+            state.txid_to_ordinal.insert(row.txid, ordinal);
+        }
         state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
     }
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
