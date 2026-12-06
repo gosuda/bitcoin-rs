@@ -761,7 +761,6 @@ mod tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::SCRIPT_HISTORY,
                 generation: Arc::new(Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         );
