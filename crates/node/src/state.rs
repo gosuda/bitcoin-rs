@@ -4955,6 +4955,23 @@ mod tests {
             })
         }
 
+        fn template_txids(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<Vec<bitcoin_rs_consensus::primitives::Txid>, TestError> {
+            use bitcoin::hex::FromHex as _;
+            let generated = test_template(state, tx)?;
+            let [block] = generated.as_slice() else {
+                return Err(TestError::Missing("one generated block"));
+            };
+            let raw = Vec::<u8>::from_hex(&block.hex)?;
+            Ok(
+                bitcoin_rs_consensus::primitives::BlockImage::from_raw(raw.into())?
+                    .materialize()
+                    .txids(),
+            )
+        }
+
         struct PqCoin {
             signer: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>,
             leaf: Vec<u8>,
@@ -5052,7 +5069,10 @@ mod tests {
                 submit(&default_state, &pq_spend),
                 non_standard(StandardnessError::NonStandardInput)
             );
-            assert_eq!(test_template(&default_state, &forged)?.len(), 1);
+            assert_eq!(
+                template_txids(&default_state, &forged)?.get(1..),
+                Some(&[forged.txid()][..])
+            );
             drop(default_state);
 
             let dir = tempfile::tempdir()?;
@@ -5064,7 +5084,10 @@ mod tests {
                 test_template(&state, &forged),
                 Err(MiningControlError::Rejected(_))
             ));
-            assert_eq!(test_template(&state, &pq_spend)?.len(), 1);
+            assert_eq!(
+                template_txids(&state, &pq_spend)?.get(1..),
+                Some(&[pq_spend.txid()][..])
+            );
             for admitted in [&pq_spend, &p2mr_spend] {
                 let outcome = submit(&state, admitted);
                 assert!(
