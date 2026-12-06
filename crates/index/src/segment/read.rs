@@ -1712,7 +1712,7 @@ mod tests {
         }
     }
 
-    // PRJ-07
+    // IDX-02, PRJ-07
     #[test]
     fn transactions_with_one_txid_prefix_at_one_height_keep_both_positions() {
         let requested = txid(7);

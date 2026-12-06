@@ -13,10 +13,12 @@ use tracing::debug;
 /// data row keys begin with ASCII letters and can never collide.
 pub(super) const FORMAT_VERSION_KEY: &[u8] = crate::types::INDEX_FORMAT_VERSION_KEY;
 
-/// On-disk format 11: `TxDir` txid rows keyed by the first eight bytes of
-/// the transaction id and the ordinal, `SpendDir` events keyed by the first
-/// eight bytes of the spent transaction id, the output index, the spending
-/// height, and the spending ordinal, with an empty value,
+/// On-disk format 11: `TxDir` txid rows with the key
+/// `gen_id_BE8 || 0x01 || txid_prefix_8 || ordinal_BE4`, where `txid_prefix_8`
+/// is the first eight bytes of the transaction id, `SpendDir` events with the
+/// key `gen_id_BE8 || funding_txid_prefix_8 || vout_BE4 || spending_height_BE4 ||
+/// spending_ordinal_BE4` and an empty value, where `funding_txid_prefix_8` is
+/// the first eight bytes of the spent transaction id,
 /// newest-first exact `ScriptHistory` occurrences, 43-byte
 /// `ScriptLive` keys with u24 `vout`, 6-byte `TxPosition` locators, and
 /// self-contained `ScriptLive` rows whose column value carries the full

@@ -227,7 +227,7 @@ struct Spend {
 }
 
 #[cfg(test)]
-fn parse_spend(key: &[u8], value: &[u8]) -> Result<Spend, ScriptHistoryImportError> {
+fn parse_spend(key: &[u8], value: &[u8]) -> Result<Vec<Spend>, ScriptHistoryImportError> {
     if key.len() != SPENDING_RECORD_KEY_LEN {
         return Err(record_error(0, "spending key has the wrong length"));
     }
@@ -237,24 +237,27 @@ fn parse_spend(key: &[u8], value: &[u8]) -> Result<Spend, ScriptHistoryImportErr
     let height = u32::from_be_bytes([key[12], key[13], key[14], key[15]]);
     let positions = TxPositionValue::decode(value)
         .ok_or_else(|| record_error(height, "entries are not positions"))?;
-    let [position] = positions else {
+    if positions.is_empty() {
         return Err(record_error(
             height,
-            "a spent outpoint names exactly one spending transaction",
+            "a spending record names at least one spending transaction",
         ));
-    };
+    }
     if vout > U24_MAX {
         return Err(record_error(
             height,
             "vout exceeds the spend directory range",
         ));
     }
-    Ok(Spend {
-        txid_prefix,
-        vout,
-        height,
-        spender: identity_of(height, *position),
-    })
+    Ok(positions
+        .iter()
+        .map(|position| Spend {
+            txid_prefix,
+            vout,
+            height,
+            spender: identity_of(height, *position),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -292,10 +295,10 @@ pub(crate) fn script_history_segment(
         identities: BTreeMap::new(),
     };
     let funded = collect_funded(funding, &mut transactions)?;
-    let spends = spending
-        .iter()
-        .map(|(key, value)| parse_spend(key, value))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut spends = Vec::with_capacity(spending.len());
+    for (key, value) in spending {
+        spends.extend(parse_spend(key, value)?);
+    }
     for spend in &spends {
         transactions
             .name(spend.spender, None)

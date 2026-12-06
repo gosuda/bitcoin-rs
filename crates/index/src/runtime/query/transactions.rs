@@ -194,12 +194,10 @@ impl DerivedIndexQueryEngine {
         let hash = self.resolve_hash_at_height(height, prefix)?;
         if let Some(positions) = positions {
             for &position in positions {
-                let Some(transaction) =
+                if let Some(transaction) =
                     self.resolve_positioned_transaction(budget, height, hash, position)?
-                else {
-                    break;
-                };
-                if transaction.txid() == *txid {
+                    && transaction.txid() == *txid
+                {
                     return Ok(Some(transaction));
                 }
             }
