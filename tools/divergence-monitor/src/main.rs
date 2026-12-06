@@ -156,10 +156,10 @@ fn log_report(report: &Report) {
     if let Some(request) = &report.quarantine {
         match (&request.error, request.quarantined, &request.unsaved_record) {
             (_, Some(true), Some(reason)) if request.unanswered => log::error!(
-                "the local node is in consensus quarantine, but its record is not written and a restart would lose it ({reason}); the request has no answer because the node answers only after its work in progress ends, so the monitor does not repeat it while the node is quarantined"
+                "the local node is in consensus quarantine, but its record is not written and a restart would lose it ({reason}); the request has no answer, and the node can still be waiting for its work in progress to end, so the monitor does not repeat it while the node is quarantined"
             ),
             (_, Some(true), None) if request.unanswered => log::error!(
-                "the local node is in consensus quarantine, but the request has no answer because the node answers only after its work in progress ends; the monitor does not repeat it while the node is quarantined"
+                "the local node is in consensus quarantine, but the request has no answer, and the node can still be waiting for its work in progress to end; the monitor does not repeat it while the node is quarantined"
             ),
             (None, Some(true), None) => {
                 log::error!("the local node is in consensus quarantine at this monitor's request");

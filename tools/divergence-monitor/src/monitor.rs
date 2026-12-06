@@ -13,7 +13,6 @@ const MAX_REASON_BYTES: usize = 512;
 const MAX_DETAIL_BYTES: usize = 1024;
 const MAX_HEIGHT: u64 = 0x7fff_ffff;
 pub(crate) const SOURCE: &str = "divergence-monitor";
-const NO_ANSWER: &str = "no answer before the request deadline";
 const NOT_SENT: &str = "no request sent because an earlier request has no answer";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -948,12 +947,8 @@ impl Monitor {
         {
             Ok(status) => QuarantineRequest::new(status, None),
             Err(error) => {
-                let unanswered = error.is_timeout();
-                let text = if unanswered {
-                    NO_ANSWER.to_owned()
-                } else {
-                    describe(&error)
-                };
+                let unanswered = error.is_unanswered();
+                let text = describe(&error);
                 match read_quarantine(&self.local) {
                     Ok(status) => QuarantineRequest {
                         unanswered,
@@ -1037,6 +1032,7 @@ mod tests {
         silent: bool,
         refuse_set: bool,
         hold_set: bool,
+        close_set: bool,
         unreadable_after_set: bool,
         work_offset: u64,
         ibd: bool,
@@ -1282,6 +1278,13 @@ mod tests {
             .hold_set
     }
 
+    fn set_is_closed(model: &Mutex<Model>) -> bool {
+        model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close_set
+    }
+
     fn serve(stream: TcpStream, model: &Mutex<Model>) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut length = 0;
@@ -1350,6 +1353,9 @@ mod tests {
             }
         };
         if method == "setconsensusquarantine" {
+            if set_is_closed(model) {
+                return Ok(());
+            }
             let patience = Instant::now() + Duration::from_secs(30);
             while Instant::now() < patience && set_is_held(model) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -1951,6 +1957,35 @@ mod tests {
                 && request.error.is_none()
                 && !request.unanswered
         }));
+        Ok(())
+    }
+
+    // CORE-09
+    #[test]
+    fn a_request_whose_connection_closes_before_a_reply_byte_has_no_answer_and_is_not_repeated()
+    -> Result<(), TestError> {
+        let (local, reference) = local_rejects(Some("consensus-invalid"))?;
+        local.with(|model| {
+            model.close_set = true;
+            model.write_fault = true;
+        });
+        let auth = auth()?;
+        let mut monitor = Monitor::new(
+            local.endpoint(&auth)?,
+            vec![reference.endpoint(&auth)?],
+            SETTINGS,
+        );
+        for _ in 0..3 {
+            let report = monitor.poll(1);
+            assert_eq!(report.status, Status::Confirmed);
+            assert!(report.quarantine.is_some_and(|request| {
+                request.unanswered
+                    && request.quarantined == Some(true)
+                    && request.unsaved_record.is_some()
+                    && request.error.is_some()
+            }));
+        }
+        assert_eq!(quarantine_calls(&local), 1);
         Ok(())
     }
 

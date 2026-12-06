@@ -34,6 +34,8 @@ pub(crate) enum ConfigError {
 pub(crate) enum RpcError {
     #[error("transport failure")]
     Io(#[from] std::io::Error),
+    #[error("the node sent no reply to the request")]
+    Unanswered(#[source] std::io::Error),
     #[error("the host name resolves to no address")]
     NoAddress,
     #[error("the poll time budget ended")]
@@ -67,10 +69,14 @@ impl RpcError {
         matches!(self, Self::Rpc { code, .. } if *code == RPC_NOT_FOUND)
     }
 
+    pub(crate) const fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Unanswered(_))
+    }
+
     pub(crate) fn is_timeout(&self) -> bool {
         matches!(
             self,
-            Self::Io(error) if matches!(
+            Self::Io(error) | Self::Unanswered(error) if matches!(
                 error.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             )
@@ -297,6 +303,14 @@ enum Framing {
     Close,
 }
 
+fn before_reply(error: std::io::Error, reply: &[u8]) -> RpcError {
+    if reply.is_empty() {
+        RpcError::Unanswered(error)
+    } else {
+        RpcError::Io(error)
+    }
+}
+
 fn read_reply(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, RpcError> {
     let mut reply = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
@@ -321,9 +335,16 @@ fn read_reply(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, RpcE
         if matches!(framing, Framing::Sized { total } if reply.len() >= total) {
             return Ok(reply);
         }
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        let count = stream.read(&mut chunk)?;
+        let count = remaining(deadline)
+            .and_then(|wait| stream.set_read_timeout(Some(wait)))
+            .and_then(|()| stream.read(&mut chunk))
+            .map_err(|error| before_reply(error, &reply))?;
         if count == 0 {
+            if reply.is_empty() {
+                return Err(RpcError::Unanswered(
+                    std::io::ErrorKind::UnexpectedEof.into(),
+                ));
+            }
             return Ok(reply);
         }
         reply.extend_from_slice(&chunk[..count]);
@@ -406,7 +427,7 @@ fn parse_reply(reply: &[u8]) -> Result<Value, RpcError> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -528,6 +549,84 @@ mod tests {
         let _released = release.send(());
         let _joined = worker.join();
         Ok(reply)
+    }
+
+    fn call_that_gets_no_reply(
+        close: bool,
+        timeout: Duration,
+    ) -> Result<(Result<sonic_rs::Value, RpcError>, String), TestError> {
+        let (seen, request) = mpsc::channel();
+        let (url, release, worker) = serve_until_released(move |stream, released| {
+            let mut bytes = [0_u8; 4096];
+            let count = stream.read(&mut bytes)?;
+            let _sent = seen.send(String::from_utf8_lossy(&bytes[..count]).into_owned());
+            if !close {
+                let _held = released.recv_timeout(HOLD);
+            }
+            Ok(())
+        })?;
+        let (node, _dir) = connect(&url, timeout)?;
+        let reply = node.call(
+            "setconsensusquarantine",
+            &sonic_rs::json!(["divergence-monitor", "test"]),
+        );
+        let _released = release.send(());
+        let _joined = worker.join();
+        Ok((reply, request.try_recv().unwrap_or_default()))
+    }
+
+    // CORE-09
+    #[test]
+    fn a_request_that_was_sent_and_got_no_reply_byte_has_no_answer() -> Result<(), TestError> {
+        for close in [true, false] {
+            let (reply, request) = call_that_gets_no_reply(close, Duration::from_millis(300))?;
+            assert!(
+                request.contains("\"method\":\"setconsensusquarantine\""),
+                "close {close}: {request}"
+            );
+            assert!(
+                matches!(&reply, Err(error) if error.is_unanswered()),
+                "close {close}"
+            );
+        }
+        Ok(())
+    }
+
+    // CORE-09
+    #[test]
+    fn a_reply_that_began_is_an_answer_even_when_it_is_cut_short_or_refused()
+    -> Result<(), TestError> {
+        let cut = call_after_sending(
+            b"HTTP/1.1 200 OK\r\nContent-Le".to_vec(),
+            Duration::from_millis(300),
+        )?;
+        let refused = call_after_sending(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            DEADLINE,
+        )?;
+        for reply in [cut, refused] {
+            assert!(matches!(&reply, Err(error) if !error.is_unanswered()));
+        }
+        Ok(())
+    }
+
+    // CORE-09
+    #[test]
+    fn a_deadline_that_ends_before_the_request_is_sent_is_not_a_missing_answer()
+    -> Result<(), TestError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let (node, _dir) = connect(
+            &format!("http://{}", listener.local_addr()?),
+            Duration::ZERO,
+        )?;
+        let reply = node.call("setconsensusquarantine", &sonic_rs::json!([]));
+        assert!(matches!(&reply, Err(error) if error.is_timeout() && !error.is_unanswered()));
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        Ok(())
     }
 
     // CORE-08
