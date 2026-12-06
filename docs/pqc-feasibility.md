@@ -693,10 +693,9 @@ and signing in external processes.
    Startup refuses the profile with the `kernel` engine, on each network
    other than regtest, and in a build without the post-quantum verifiers.
 5. Partly established. Regtest node tests cover block validation and restart
-   for P2MR spends, and block validation for a post-quantum signed spend.
-   Mempool admission refuses P2MR spends as non-standard. Block template
-   assembly does not apply this rule itself. The mining and wallet paths are
-   not covered.
+   for P2MR spends, and block validation for a post-quantum signed spend. They
+   also cover admission and mining of P2MR and post-quantum signed spends. The
+   wallet path is not covered.
 6. Partly established. One host measured the script validation time and the
    peak memory of full blocks
    ([measurement](#measured-script-validation-of-full-blocks-on-one-host)).

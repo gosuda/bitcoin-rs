@@ -4141,39 +4141,6 @@ mod tests {
             }
             assert_unchanged(&before, &observe(&state)?);
 
-            let mut relayed_spend = spends.valid(spends.two_leaf);
-            let mut p2wpkh = vec![0x00, 0x14];
-            p2wpkh.extend_from_slice(&[0x11; 20]);
-            relayed_spend.outputs[0].script_pubkey = Script::from_bytes(p2wpkh);
-            let relayed = {
-                let admission = bitcoin_rs_wire::context::ChainAdmissionView::new(
-                    state.chainstate().utxo_reader(),
-                    state.chainstate().applied_tip_reader(),
-                    state.chainstate().block_tree_reader(),
-                    state.chainstate().network(),
-                    state.chainstate().rule_profile(),
-                );
-                state.mempool_gateway().submit_transaction(
-                    Arc::new(relayed_spend.clone()),
-                    bitcoin_rs_mempool::AdmissionOrigin::Rpc,
-                    None,
-                    bitcoin_rs_consensus::primitives::unix_time_secs(),
-                    &admission,
-                )
-            };
-            assert!(
-                matches!(
-                    relayed,
-                    Err(bitcoin_rs_mempool::SubmitError::Policy(
-                        bitcoin_rs_mempool::standardness::AcceptanceRejectReason::NonStandard(
-                            bitcoin_rs_mempool::standardness::StandardnessError::NonStandardInput
-                        )
-                    ))
-                ),
-                "version 2 spends stay non-standard: {relayed:?}"
-            );
-            assert!(!state.mempool().read().contains_txid(&relayed_spend.txid()));
-
             let spent = block(
                 tip_102,
                 103,
@@ -4586,18 +4553,7 @@ mod tests {
         #[test]
         fn a_post_quantum_signed_p2mr_spend_connects_and_a_forged_one_changes_nothing()
         -> Result<(), TestError> {
-            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
-                &ml_dsa::Seed::from([0x42; 32]),
-            );
-            let pubkey = signer.verifying_key().encode().to_vec();
-            let leaf = ml_dsa_leaf(&pubkey)?;
-            let sibling = tap_leaf(&[OP_2]);
-            let mut control = vec![P2MR_CONTROL_BYTE];
-            control.extend_from_slice(&sibling.to_byte_array());
-            let pq_output = p2mr_output(TapNodeHash::from_node_hashes(
-                tap_leaf(&leaf).into(),
-                sibling.into(),
-            ));
+            let pq = PqCoin::new()?;
             let (taproot_output, taproot_witness) = taproot_op_success_output()?;
 
             let (prefix, _) = funded_prefix()?;
@@ -4614,24 +4570,18 @@ mod tests {
                     sequence: Sequence::MAX,
                     witness: Witness::new(),
                 }],
-                outputs: vec![pq_output.clone(), taproot_output],
+                outputs: vec![pq.output.clone(), taproot_output],
             };
             let pq_coin = OutPoint::new(funding.txid(), 0);
             let taproot_coin = OutPoint::new(funding.txid(), 1);
             let funded = block(tip_102, 103, 0, vec![funding])?;
             let funded_hash = hash_of(&funded);
 
-            let unsigned = spend(pq_coin, Vec::new());
-            let sighash = ml_dsa_sighash(&unsigned, &pq_output, &leaf)?;
-            let signature = signer
-                .sign_deterministic(&sighash, &[])
-                .map_err(|_| TestError::Missing("ML-DSA signature"))?
-                .encode()
-                .to_vec();
-            let mut forged_signature = signature.clone();
-            forged_signature[1_000] ^= 0x01;
-            let signed = spend(pq_coin, vec![signature, leaf.clone(), control.clone()]);
-            let forged = spend(pq_coin, vec![forged_signature, leaf, control]);
+            let witness = pq.witness(&spend(pq_coin, Vec::new()))?;
+            let mut forged_witness = witness.clone();
+            forged_witness[0][1_000] ^= 0x01;
+            let signed = spend(pq_coin, witness);
+            let forged = spend(pq_coin, forged_witness);
             let taproot_spend = spend(taproot_coin, taproot_witness);
 
             let dir = tempfile::tempdir()?;
@@ -4674,6 +4624,318 @@ mod tests {
             assert_eq!(apply(&default_state, &anyone)?.hash, hash_of(&anyone));
             assert!(!coin_exists(&default_state, &pq_coin)?);
             assert!(!coin_exists(&default_state, &taproot_coin)?);
+            Ok(())
+        }
+        fn admission_view(state: &NodeState) -> bitcoin_rs_wire::context::ChainAdmissionView {
+            bitcoin_rs_wire::context::ChainAdmissionView::new(
+                state.chainstate().utxo_reader(),
+                state.chainstate().applied_tip_reader(),
+                state.chainstate().block_tree_reader(),
+                state.chainstate().network(),
+                state.chainstate().rule_profile(),
+            )
+        }
+
+        fn submit(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<bitcoin_rs_mempool::SubmitOutcome, bitcoin_rs_mempool::SubmitError> {
+            state.mempool_gateway().submit_transaction(
+                Arc::new(tx.clone()),
+                bitcoin_rs_mempool::AdmissionOrigin::Rpc,
+                None,
+                bitcoin_rs_consensus::primitives::unix_time_secs(),
+                &admission_view(state),
+            )
+        }
+
+        fn paying_to(
+            previous_output: OutPoint,
+            witness: Vec<Vec<u8>>,
+            script_pubkey: &Script,
+        ) -> Tx {
+            let mut tx = spend(previous_output, witness);
+            tx.outputs[0].script_pubkey = script_pubkey.clone();
+            tx
+        }
+
+        fn p2wpkh() -> Script {
+            let mut script = vec![0x00, 0x14];
+            script.extend_from_slice(&[0x11; 20]);
+            Script::from_bytes(script)
+        }
+
+        fn miner(state: &NodeState) -> crate::mining::MiningCoordinator {
+            crate::mining::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![OP_TRUE],
+                bitcoin_rs_wire::mining::CoinbaseReserve::default(),
+            )
+        }
+
+        fn test_template(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<
+            Vec<bitcoin_rs_wire::mining::GeneratedBlock>,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            use bitcoin_rs_wire::mining::{
+                GenerateRequest, GenerateSelection, GenerateTx, MiningControl as _,
+            };
+            miner(state).generate(GenerateRequest {
+                payout: vec![OP_TRUE],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]),
+                submit: false,
+            })
+        }
+
+        fn template_txids(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<Vec<bitcoin_rs_consensus::primitives::Txid>, TestError> {
+            use bitcoin::hex::FromHex as _;
+            let generated = test_template(state, tx)?;
+            let [block] = generated.as_slice() else {
+                return Err(TestError::Missing("one generated block"));
+            };
+            let raw = Vec::<u8>::from_hex(&block.hex)?;
+            Ok(
+                bitcoin_rs_consensus::primitives::BlockImage::from_raw(raw.into())?
+                    .materialize()
+                    .txids(),
+            )
+        }
+
+        struct PqCoin {
+            signer: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>,
+            leaf: Vec<u8>,
+            control: Vec<u8>,
+            output: TxOut,
+        }
+
+        impl PqCoin {
+            fn new() -> Result<Self, TestError> {
+                let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                    &ml_dsa::Seed::from([0x42; 32]),
+                );
+                let leaf = ml_dsa_leaf(&signer.verifying_key().encode())?;
+                let sibling = tap_leaf(&[OP_2]);
+                let mut control = vec![P2MR_CONTROL_BYTE];
+                control.extend_from_slice(&sibling.to_byte_array());
+                let output = p2mr_output(TapNodeHash::from_node_hashes(
+                    tap_leaf(&leaf).into(),
+                    sibling.into(),
+                ));
+                Ok(Self {
+                    signer,
+                    leaf,
+                    control,
+                    output,
+                })
+            }
+
+            fn witness(&self, unsigned: &Tx) -> Result<Vec<Vec<u8>>, TestError> {
+                let sighash = ml_dsa_sighash(unsigned, &self.output, &self.leaf)?;
+                let signature = self
+                    .signer
+                    .sign_deterministic(&sighash, &[])
+                    .map_err(|_| TestError::Missing("ML-DSA signature"))?
+                    .encode()
+                    .to_vec();
+                Ok(vec![signature, self.leaf.clone(), self.control.clone()])
+            }
+        }
+
+        // POL-07, SCR-07
+        #[test]
+        fn the_experiment_relays_and_mines_p2mr_and_post_quantum_spends() -> Result<(), TestError> {
+            use bitcoin_rs_mempool::standardness::{AcceptanceRejectReason, StandardnessError};
+            use bitcoin_rs_mempool::{SubmitError, SubmitOutcome};
+            use bitcoin_rs_wire::mining::{
+                GenerateRequest, GenerateSelection, MiningControl as _, MiningControlError,
+            };
+
+            let non_standard = |error| {
+                Err::<SubmitOutcome, _>(SubmitError::Policy(AcceptanceRejectReason::NonStandard(
+                    error,
+                )))
+            };
+            let pq = PqCoin::new()?;
+            let (prefix, spends) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let funding = Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(prefix[1].txs[0].txid(), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![pq.output.clone()],
+            };
+            let pq_outpoint = OutPoint::new(funding.txid(), 0);
+            let funded = block(tip_102, 103, 0, vec![funding])?;
+
+            let unsigned = paying_to(pq_outpoint, Vec::new(), &p2wpkh());
+            let witness = pq.witness(&unsigned)?;
+            let mut forged_witness = witness.clone();
+            forged_witness[0][1_000] ^= 0x01;
+            let pq_spend = paying_to(pq_outpoint, witness, &p2wpkh());
+            let forged = paying_to(pq_outpoint, forged_witness, &p2wpkh());
+            let p2mr_spend = paying_to(
+                spends.two_leaf,
+                vec![vec![OP_TRUE], spends.control.clone()],
+                &p2mr_output(tap_leaf(&[OP_TRUE]).into()).script_pubkey,
+            );
+
+            let default_dir = tempfile::tempdir()?;
+            let default_state = open_with(config(default_dir.path(), false), &prefix)?;
+            apply(&default_state, &funded)?;
+            assert_eq!(
+                submit(&default_state, &p2mr_spend),
+                non_standard(StandardnessError::NonStandardOutput)
+            );
+            assert_eq!(
+                submit(&default_state, &pq_spend),
+                non_standard(StandardnessError::NonStandardInput)
+            );
+            assert_eq!(
+                template_txids(&default_state, &forged)?.get(1..),
+                Some(&[forged.txid()][..])
+            );
+            drop(default_state);
+
+            let dir = tempfile::tempdir()?;
+            let state = open_with(config(dir.path(), true), &prefix)?;
+            apply(&state, &funded)?;
+            assert_eq!(submit(&state, &forged), Err(SubmitError::Consensus));
+            assert!(!state.mempool().read().contains_txid(&forged.txid()));
+            assert!(matches!(
+                test_template(&state, &forged),
+                Err(MiningControlError::Rejected(_))
+            ));
+            assert_eq!(
+                template_txids(&state, &pq_spend)?.get(1..),
+                Some(&[pq_spend.txid()][..])
+            );
+            for admitted in [&pq_spend, &p2mr_spend] {
+                let outcome = submit(&state, admitted);
+                assert!(
+                    matches!(outcome, Ok(SubmitOutcome::Committed(_))),
+                    "the experiment relays the spend: {outcome:?}"
+                );
+            }
+            let generated = miner(&state).generate(GenerateRequest {
+                payout: vec![OP_TRUE],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Mempool,
+                submit: true,
+            })?;
+            let [mined] = generated.as_slice() else {
+                return Err(TestError::Missing("one generated block"));
+            };
+            let mined_hash: Hash256 = mined.hash.into();
+            let tip = state
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("tip"))?;
+            assert_eq!((tip.height, tip.hash), (104, mined_hash));
+            assert!(!coin_exists(&state, &pq_outpoint)?);
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(coin_exists(&state, &OutPoint::new(pq_spend.txid(), 0))?);
+            assert!(coin_exists(&state, &OutPoint::new(p2mr_spend.txid(), 0))?);
+            Ok(())
+        }
+
+        // POL-07
+        #[test]
+        fn the_experiment_allows_one_consensus_sized_item_per_post_quantum_signature_opcode()
+        -> Result<(), TestError> {
+            use bitcoin_rs_mempool::standardness::{StandardnessError, is_standard_spend};
+
+            let Ok(profile) = bitcoin_rs_consensus::verify_block::RuleProfile::bip360_p2mr(
+                crate::Network::Regtest,
+            ) else {
+                return Err(TestError::Missing("the regtest bip360-p2mr-pqsig profile"));
+            };
+            let rules = bitcoin_rs_consensus::verify_flags(
+                crate::Network::Regtest,
+                profile,
+                1,
+                Hash256::default(),
+                bitcoin_rs_consensus::SoftforkState {
+                    csv_active: true,
+                    segwit_active: true,
+                },
+            );
+            let pq = PqCoin::new()?;
+            let coin = OutPoint::new(
+                bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[3; 32])),
+                0,
+            );
+            let small = vec![0x01; 80];
+            for (label, mut arguments, expected) in [
+                ("one 8,000-byte item", vec![vec![0x01; 8_000]], Ok(())),
+                (
+                    "one 8,001-byte item",
+                    vec![vec![0x01; 8_001]],
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+                (
+                    "one large item and 80-byte items",
+                    vec![
+                        small.clone(),
+                        small.clone(),
+                        vec![0x01; 8_000],
+                        small.clone(),
+                    ],
+                    Ok(()),
+                ),
+                (
+                    "two large items for one signature opcode",
+                    vec![vec![0x01; 81], vec![0x01; 8_000]],
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+            ] {
+                arguments.extend([pq.leaf.clone(), pq.control.clone()]);
+                let tx = paying_to(coin, arguments, &p2wpkh());
+                assert_eq!(
+                    is_standard_spend(&tx, &[(coin, pq.output.clone())], rules),
+                    expected,
+                    "{label}"
+                );
+            }
+            let mut two_key_leaf = pq.leaf.clone();
+            two_key_leaf.extend_from_slice(&pq.leaf);
+            for (label, large_items, expected) in [
+                ("two large items for two signature opcodes", 2, Ok(())),
+                (
+                    "three large items for two signature opcodes",
+                    3,
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+            ] {
+                let mut arguments = vec![vec![0x01; 8_000]; large_items];
+                arguments.extend([two_key_leaf.clone(), pq.control.clone()]);
+                let tx = paying_to(coin, arguments, &p2wpkh());
+                assert_eq!(
+                    is_standard_spend(&tx, &[(coin, pq.output.clone())], rules),
+                    expected,
+                    "{label}"
+                );
+            }
             Ok(())
         }
     }

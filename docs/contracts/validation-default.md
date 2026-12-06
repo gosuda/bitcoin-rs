@@ -85,8 +85,16 @@
 #### Admission signature cache
 
 - `PreparedAdmission::verify_scripts` constructs a local `SignatureCache`.
-- Native verification shares this cache across the `STANDARD` pass and the next-block script pass.
-- This cache reuses positive cryptographic signature results for one transaction across both passes.
+- Native verification shares this cache across the standard pass and the next-block script pass.
+- The standard pass uses `STANDARD` together with the next-block script flags.
+- The next-block script pass runs only for the native engine and only when the caller gives a `ScriptExecutionCache`.
+- This cache reuses positive ECDSA and Schnorr signature results for one transaction across both passes.
+- The cache does not store post-quantum signature results.
+- Under the `bip360-p2mr-pqsig` rule profile, admission thus verifies each post-quantum signature again when the second pass runs.
+- A standard transaction has a weight of at most 400,000.
+- Such a transaction holds at most about 107 ML-DSA-44, 51 SLH-DSA-SHA2-128s, or 255 Falcon-512 checks.
+- [The feasibility study](../pqc-feasibility.md#measured-script-validation-of-full-blocks-on-one-host) records the script validation time of full blocks of these checks on one host.
+- That record is not a measurement of admission, and this contract makes no performance claim from it.
 - `PreparedTransaction::verify_input` accepts an optional `&SignatureCache` argument.
 - The prepared transaction does not store the cache reference.
 - The prepared transaction remains `Sync` and shareable across parallel block input checks.
@@ -96,7 +104,7 @@
 - At capacity, existing entries remain valid and continue to hit.
 - The cache refuses new distinct entries at capacity and never evicts entries.
 - The trust boundary is strictly positive-only.
-- The cache stores only keys for successful signature verifications.
+- The cache stores only keys for successful ECDSA and Schnorr signature verifications.
 - Verification failures MUST never be stored.
 - A cache hit skips only the `secp256k1` group operation.
 - Every check still executes flag-dependent rules, signature and public key encodings, and sighash calculations.

@@ -7,7 +7,7 @@ use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin_rs_consensus::{
     UtxoView, ValidationEngine, verify_transaction, verify_transaction_non_script,
 };
-use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_tx};
+use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_spend, is_standard_tx};
 use bitcoin_rs_consensus::primitives::{
     Amount, Hash256, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
     deserialize as native_deserialize,
@@ -68,6 +68,21 @@ fn witness_aware_prevout(input: &TxIn) -> TxOut {
     }
 }
 
+fn p2mr_prevouts(tx: &Tx) -> Vec<(OutPoint, TxOut)> {
+    tx.inputs
+        .iter()
+        .map(|input| {
+            let seed = input.witness.last().unwrap_or_default();
+            let script_pubkey = [vec![0x52, 0x20], cycled(seed, 32)].concat();
+            let output = TxOut {
+                value: Amount::from_sat(50_000_000),
+                script_pubkey: Script::from_bytes(script_pubkey),
+            };
+            (input.previous_output, output)
+        })
+        .collect()
+}
+
 fn resolve_prevouts(tx: &Tx) -> Vec<(OutPoint, TxOut)> {
     tx.inputs
         .iter()
@@ -113,12 +128,25 @@ fn validate_native(tx: Tx) {
         format!("{v2:?}"),
         "verify_transaction determinism"
     );
-    let s1 = is_standard_tx(&tx, &StandardnessPolicy::default());
-    let s2 = is_standard_tx(&tx, &StandardnessPolicy::default());
+    let p2mr_rules = VerifyFlags::STANDARD
+        .union(VerifyFlags::P2MR)
+        .union(VerifyFlags::P2MR_PQSIG);
+    for flags in [VerifyFlags::STANDARD, p2mr_rules] {
+        let s1 = is_standard_tx(&tx, &StandardnessPolicy::default(), flags);
+        let s2 = is_standard_tx(&tx, &StandardnessPolicy::default(), flags);
+        assert_eq!(
+            format!("{s1:?}"),
+            format!("{s2:?}"),
+            "is_standard_tx determinism"
+        );
+    }
+    let p2mr_prevouts = p2mr_prevouts(&tx);
+    let p1 = is_standard_spend(&tx, &p2mr_prevouts, p2mr_rules);
+    let p2 = is_standard_spend(&tx, &p2mr_prevouts, p2mr_rules);
     assert_eq!(
-        format!("{s1:?}"),
-        format!("{s2:?}"),
-        "is_standard_tx determinism"
+        format!("{p1:?}"),
+        format!("{p2:?}"),
+        "is_standard_spend determinism"
     );
 }
 
