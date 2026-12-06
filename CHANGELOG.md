@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- BREAKING CHANGE: AssumeUTXO activation and background validation are removed. The node uses one canonical chainstate. Epoch 7 replaces epoch 6; finish historical validation and publish a canonical checkpoint on the previous release, then use standard offline storage conversion. UTXO export remains available.
+- AssumeUTXO activation and background validation are removed. The node uses one canonical chainstate and retains datadir schema 6. Ordinary datadirs need no conversion. Previously finalized nodes require a verified canonical checkpoint at their durable tip and sufficient script attestation. UTXO export remains available.
 
 - Portable script-history export streams sealed postings by chunk and closes each height across colliding scripts and generations before emission. Row and byte limits stop a page before the next height; a single oversized row remains permitted. Resumed pages seek below the cursor height instead of rereading newer sealed history.
 - BREAKING CHANGE: runtime `fjall` and `redb` backends and the `rocksdb` feature switch are removed. RocksDB is the mandatory, unconditionally compiled default; existing Fjall/Redb datadirs require offline conversion with `bitcoin-rs-storage-convert`, not an in-place reset.

@@ -751,7 +751,7 @@ mod tests {
     fn pending_startup_reset_refuses_offline_rebuild_without_mutation() -> Result<(), ConvertError>
     {
         let root = tempfile::tempdir()?;
-        std::fs::write(root.path().join("CURRENT_SCHEMA"), b"7\n")?;
+        std::fs::write(root.path().join("CURRENT_SCHEMA"), b"6\n")?;
         let namespace = root.path().join("txindex");
         std::fs::create_dir(&namespace)?;
         std::fs::write(namespace.join("keep"), b"offline index bytes")?;

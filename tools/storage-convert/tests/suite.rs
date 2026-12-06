@@ -11,7 +11,6 @@ mod engine_rejection;
 mod epoch3_to_4;
 mod epoch4_to_5;
 mod epoch5_copy;
-mod epoch6_to_7;
 mod full_revalidation;
 mod historical_checkpoint;
 mod large_row;

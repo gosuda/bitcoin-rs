@@ -684,7 +684,7 @@ fn copy_memory_fixture_tree(from: &Path, to: &Path) -> TestResult<()> {
 // RCV-09, RCV-10
 #[test]
 fn engine_copy_preserves_memory_checkpoint_for_historical_restore() -> TestResult<()> {
-    for epoch in [4, 5] {
+    for epoch in [4, 5, 6] {
         check_memory_checkpoint_for_historical_restore(epoch)?;
     }
     Ok(())
@@ -1123,8 +1123,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
+    if dest_schema2 != "6\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
 
@@ -1135,7 +1135,13 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         StorageBackend::RocksDb,
         "hop 2 ordinary checkpoints",
     )?;
-    assert!(!final_path.join(HISTORICAL_CHECKPOINT_ROOT).exists());
+    verify_nested_checkpoint_images(
+        &final_path,
+        HISTORICAL_CHECKPOINT_ROOT,
+        &historical_checkpoints,
+        StorageBackend::RocksDb,
+        "hop 2 historical checkpoints",
+    )?;
 
     verify_final_rocksdb_data(&final_path, "chainstate", &expected_recoded_chainstate)?;
     verify_final_rocksdb_data(&final_path, "txindex", &txindex_data)?;
@@ -1347,8 +1353,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
+    if dest_schema2 != "6\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 6 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
 
@@ -1359,7 +1365,13 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         StorageBackend::RocksDb,
         "hop 2 ordinary checkpoints",
     )?;
-    assert!(!final_path.join(HISTORICAL_CHECKPOINT_ROOT).exists());
+    verify_nested_checkpoint_images(
+        &final_path,
+        HISTORICAL_CHECKPOINT_ROOT,
+        &historical_checkpoints,
+        StorageBackend::RocksDb,
+        "hop 2 historical checkpoints",
+    )?;
 
     verify_final_rocksdb_data(&final_path, "chainstate", &expected_recoded_chainstate)?;
     verify_final_rocksdb_data(&final_path, "txindex", &txindex_data)?;
@@ -1374,7 +1386,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     let dest_temp = tempdir()?;
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted_mdbx");
-    write_schema_marker(from_path, 7)?;
+    write_schema_marker(from_path, 6)?;
     let chainstate_data = vec![
         (
             ColumnFamily::UtxoMeta,
@@ -1435,9 +1447,9 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("missing txindex report".into()))?;
     verify_namespace_families(tx_report, &txindex_data, &oracle_digests, "current tx")?;
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
+    if dest_schema != "6\n" {
         return Err(TestError::Assertion(
-            "CURRENT_SCHEMA != 7 in current-epoch copy".into(),
+            "CURRENT_SCHEMA != 6 in current-epoch copy".into(),
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
