@@ -69,7 +69,7 @@ If a call fails, a reply is malformed, or the poll time budget ends while the mo
 ### Suspected findings
 
 - `chains-differ-at-buried-height`: the two active chains have different blocks at a height that both sides have buried. The finding includes the last height where they still agree.
-- `local-tip-stalled`: for `--stall-polls` polls in a row, your node stayed at one height and the reference was ahead of it in every poll. The finding stays until your node moves or the reference is no longer ahead. A reference that gets the next block one poll before your node does not count.
+- `local-tip-stalled`: for `--stall-polls` polls in a row, your node stayed at one height and the reference was ahead of it in every poll. The finding ends when your node moves or the reference is no longer ahead. A poll in which the reference is inconclusive shows no finding and does not add to the count. A reference that gets the next block one poll before your node does not count.
 - A verdict conflict that does not meet every condition for `confirmed` below.
 
 ### Confirmed findings
