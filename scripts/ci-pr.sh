@@ -72,9 +72,9 @@ clippy_lane_node_runtime() {
   profile "clippy: bitcoin-rs-chain (native)" \
     cargo clippy --locked -p bitcoin-rs-chain \
       --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-node (zmq,silent-payments)" \
+  profile "clippy: bitcoin-rs-node (zmq,silent-payments; library and tests)" \
     cargo clippy --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq,silent-payments --all-targets -- -D warnings
+      --no-default-features --features zmq,silent-payments --lib --tests -- -D warnings
   # All-target builds unify test-seam features through dev-dependencies. Check
   # the operator build separately so test-only capabilities cannot hide here.
   profile "check: bitcoin-rs (production silent-payments)" \
@@ -153,12 +153,6 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
-  profile "bench-smoke: bitcoin-rs-node (evidence)" \
-    cargo test --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq --bench evidence
-  profile "bench-smoke: bitcoin-rs-node (sync_pipeline)" \
-    cargo test --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq --bench sync_pipeline
   profile "test: bitcoin-rs-node (pool-sv2)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features pool-sv2

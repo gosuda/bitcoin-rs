@@ -108,6 +108,15 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/ci-setup.sh apt
+      - name: Smoke-test and lint IBD benchmark targets
+        run: |
+          cargo test --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq --bench evidence
+          cargo test --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq --bench sync_pipeline
+          cargo clippy --locked -p bitcoin-rs-node \
+            --no-default-features --features zmq \
+            --bench evidence --bench sync_pipeline -- -D warnings
       - name: Run IBD benchmark harness across all three workload variants
         run: |
           mkdir -p target/benchmarks
