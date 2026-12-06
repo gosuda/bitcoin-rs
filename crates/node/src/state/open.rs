@@ -801,9 +801,6 @@ impl NodeState {
             Some(Arc::clone(&derived_index_status)),
         ));
         snapshots.wire_historical_facts(facts_queue.clone());
-        if let Some(manifest_path) = config.assumeutxo_manifest.as_ref() {
-            snapshots.admit_startup_manifest(manifest_path)?;
-        }
         snapshots.sync_historical_window()?;
         verify_startup_window(&chainstate, &config.data_dir)?;
         let shutdown = Arc::new(chainstate.shutdown_reader().child());

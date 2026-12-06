@@ -228,7 +228,7 @@ impl From<SnapshotImportError> for SnapshotControlError {
     }
 }
 
-pub(crate) fn read_bounded_manifest(path: &Path) -> Result<Vec<u8>, SnapshotImportError> {
+fn read_bounded_manifest(path: &Path) -> Result<Vec<u8>, SnapshotImportError> {
     const MAX_MANIFEST_BYTES: u64 = 1 << 20;
     let file = File::open(path)?;
     let mut bytes = Vec::new();
@@ -764,45 +764,6 @@ impl SnapshotControl {
             "snapshot manifest import phases"
         );
         Ok(result)
-    }
-
-    pub(crate) fn admit_startup_manifest(&self, path: &Path) -> Result<(), SnapshotImportError> {
-        match self.manager.status()? {
-            AssumeUtxoDiskStatus::Uninitialized => self.import_manifest(path).map(|_| ()),
-            AssumeUtxoDiskStatus::Validating {
-                base_height,
-                base_hash,
-                ..
-            }
-            | AssumeUtxoDiskStatus::Finalized {
-                base_height,
-                base_hash,
-                ..
-            } => {
-                let path = self.data_dir.join(path);
-                let bytes = read_bounded_manifest(&path)?;
-                let manifest = bitcoin_rs_chain::manifest::SnapshotManifest::parse(&bytes)?;
-                if manifest.base_height == base_height
-                    && manifest.base_hash == base_hash.to_le_bytes()
-                {
-                    Ok(())
-                } else {
-                    Err(AssumeUtxoError::AlreadyActive.into())
-                }
-            }
-            AssumeUtxoDiskStatus::Failed {
-                base_height,
-                expected_hash_serialized,
-                actual_hash_serialized,
-                ..
-            } => Err(SnapshotImportError::Activation(
-                AssumeUtxoError::PreviouslyFailed {
-                    base_height,
-                    expected_hash_serialized,
-                    actual_hash_serialized,
-                },
-            )),
-        }
     }
 
     pub(crate) fn sync_historical_window(&self) -> Result<(), SnapshotImportError> {
@@ -2699,11 +2660,11 @@ mod tests {
 
     // SNP-07
     #[test]
-    fn reopening_with_the_manifest_configuration_succeeds() -> Result<(), TestError> {
+    fn reopening_a_manifest_activated_datadir_preserves_its_base() -> Result<(), TestError> {
         let pinned = regtest_pin()?;
         let dir = tempfile::tempdir()?;
-        let mut config = node_config(dir.path());
-        let manifest_path = {
+        let config = node_config(dir.path());
+        {
             let state = crate::state::NodeState::open(config.clone(), None)?;
             state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
                 Network::Regtest.genesis_block(),
@@ -2717,9 +2678,7 @@ mod tests {
             let core_bytes = std::fs::read(&core_path)?;
             let manifest_path = write_valid_manifest(dir.path(), pinned, &core_bytes)?;
             state.import_manifest(&manifest_path)?;
-            manifest_path
-        };
-        config.assumeutxo_manifest = Some(manifest_path);
+        }
 
         let state = crate::state::NodeState::open(config, None)?;
         assert_eq!(
@@ -2834,27 +2793,6 @@ mod tests {
             tip_identity(&state),
             Some((pinned.height, pinned.block_hash))
         );
-        state
-            .snapshots
-            .admit_startup_manifest(std::path::Path::new(relative_name))?;
-        let mismatched_name = "mismatched_snapshot_manifest.json";
-        let mismatched_path = write_manifest_bytes(
-            &data_dir,
-            pinned.height.saturating_add(1),
-            pinned.block_hash.to_le_bytes(),
-            pinned.hash_serialized.to_le_bytes(),
-            &core_bytes,
-        )?;
-        std::fs::rename(&mismatched_path, data_dir.join(mismatched_name))?;
-        let mismatched = state
-            .snapshots
-            .admit_startup_manifest(std::path::Path::new(mismatched_name));
-        assert!(matches!(
-            mismatched,
-            Err(SnapshotImportError::Activation(
-                AssumeUtxoError::AlreadyActive
-            ))
-        ));
         Ok(())
     }
 }
