@@ -118,6 +118,14 @@ impl MiningCoordinator {
         }
     }
 
+    fn hold_clear(
+        &self,
+    ) -> Result<bitcoin_rs_chain::quarantine::ClearGuard<'_>, MiningControlError> {
+        self.quarantine
+            .clear_guard()
+            .ok_or(MiningControlError::Quarantined)
+    }
+
     fn refuse_while_quarantined(&self) -> Result<(), MiningControlError> {
         if self.quarantine.is_quarantined() {
             return Err(MiningControlError::Quarantined);
@@ -621,7 +629,7 @@ impl MiningControl for MiningCoordinator {
         &self,
         payload: BlockImage,
     ) -> Result<BlockValidationResult, MiningControlError> {
-        self.refuse_while_quarantined()?;
+        let _clear = self.hold_clear()?;
         self.submit_block(payload)
     }
 
@@ -736,8 +744,10 @@ impl MiningControl for MiningCoordinator {
                     continue;
                 }
                 if request.submit {
-                    self.refuse_while_quarantined()?;
-                    match self.submit(&payload, generation) {
+                    let clear = self.hold_clear()?;
+                    let submitted = self.submit(&payload, generation);
+                    drop(clear);
+                    match submitted {
                         Ok(BlockValidationResult::Accepted) => {}
                         Err(error)
                             if generation.is_some() && error.is_template_generation_race() =>
@@ -1006,6 +1016,113 @@ mod tests {
                 .applied_tip_snapshot()
                 .map(|tip| tip.hash),
             Some(Hash256::from(prepared[0].hash))
+        );
+        Ok(())
+    }
+
+    fn set_while_a_commit_is_parked<Commit: Send>(
+        state: &crate::state::NodeState,
+        commit: impl FnOnce() -> Commit + Send,
+    ) -> Result<
+        crate::test_support::SetWhileParked<
+            Commit,
+            Result<Option<Hash256>, crate::test_support::TestError>,
+        >,
+        crate::test_support::TestError,
+    > {
+        let (point, handle) = crate::test_support::park_point();
+        state
+            .chainstate()
+            .set_pow_valid_block(std::sync::Arc::new(move |_, _, _| point.park()))
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("one raw owner hook"))?;
+        let chain = state.chainstate();
+        let quarantine = chain.consensus_quarantine_reader();
+        handle.set_while_parked(
+            || quarantine.is_quarantined(),
+            commit,
+            || {
+                chain
+                    .set_consensus_quarantine(
+                        bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                            source: "operator".to_owned(),
+                            reason: "suspected split".to_owned(),
+                            block_hash: None,
+                            block_height: None,
+                            detail: String::new(),
+                        },
+                    )
+                    .map_err(|_| {
+                        crate::test_support::TestError::ExpectationFailed("quarantine set")
+                    })?;
+                Ok(chain.applied_tip_snapshot().map(|tip| tip.hash))
+            },
+        )
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_pool_block_submission_in_progress()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin::hex::FromHex as _;
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::{GenerateRequest, GenerateSelection, MiningControl};
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let prepared = mining.generate(GenerateRequest {
+            payout: vec![0x51],
+            count: 1,
+            max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+            selection: GenerateSelection::Mempool,
+            submit: false,
+        })?;
+        let raw = Vec::<u8>::from_hex(&prepared[0].hex)
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated hex"))?;
+        let image = BlockImage::from_raw(raw.into())
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated block"))?;
+
+        let staged = set_while_a_commit_is_parked(&state, || mining.submit_pool_block(image))?;
+
+        assert!(
+            !staged.returned_while_parked,
+            "a set answered while a pool block was still being applied"
+        );
+        assert_eq!(staged.guarded?, BlockValidationResult::Accepted);
+        assert_eq!(
+            staged.set?,
+            Some(Hash256::from(prepared[0].hash)),
+            "the set answered before the pool block committed"
+        );
+        Ok(())
+    }
+
+    // API-39
+    #[test]
+    fn a_set_waits_for_a_generated_block_submission_in_progress()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin_rs_wire::mining::{GenerateRequest, GenerateSelection, MiningControl};
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+
+        let staged = set_while_a_commit_is_parked(&state, || {
+            mining.generate(GenerateRequest {
+                payout: vec![0x51],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Mempool,
+                submit: true,
+            })
+        })?;
+
+        assert!(
+            !staged.returned_while_parked,
+            "a set answered while a generated block was still being applied"
+        );
+        let generated = staged.guarded?;
+        assert_eq!(generated.len(), 1);
+        assert_eq!(
+            staged.set?,
+            Some(Hash256::from(generated[0].hash)),
+            "the set answered before the generated block committed"
         );
         Ok(())
     }

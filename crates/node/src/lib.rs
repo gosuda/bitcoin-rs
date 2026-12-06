@@ -267,6 +267,93 @@ pub mod test_support {
             Self::Open(Box::new(error))
         }
     }
+
+    #[cfg(test)]
+    const PARK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    #[cfg(test)]
+    const SET_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    #[cfg(test)]
+    pub(crate) struct ParkPoint {
+        entered: std::sync::mpsc::Sender<()>,
+        release: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    #[cfg(test)]
+    impl ParkPoint {
+        pub(crate) fn park(&self) {
+            self.entered.send(()).ok();
+            let release = self.release.lock().take();
+            if let Some(release) = release {
+                release.recv().ok();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) struct ParkHandle {
+        entered: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn park_point() -> (std::sync::Arc<ParkPoint>, ParkHandle) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        (
+            std::sync::Arc::new(ParkPoint {
+                entered: entered_tx,
+                release: parking_lot::Mutex::new(Some(release_rx)),
+            }),
+            ParkHandle {
+                entered: entered_rx,
+                release: release_tx,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) struct SetWhileParked<Guarded, Set> {
+        pub(crate) guarded: Guarded,
+        pub(crate) set: Set,
+        pub(crate) returned_while_parked: bool,
+    }
+
+    #[cfg(test)]
+    impl ParkHandle {
+        pub(crate) fn set_while_parked<Guarded: Send, Set: Send>(
+            &self,
+            quarantined: impl Fn() -> bool,
+            guarded: impl FnOnce() -> Guarded + Send,
+            set: impl FnOnce() -> Set + Send,
+        ) -> Result<SetWhileParked<Guarded, Set>, TestError> {
+            std::thread::scope(|scope| {
+                let guarded = scope.spawn(guarded);
+                let staged: Result<_, TestError> = (|| {
+                    self.entered.recv_timeout(PARK_WAIT)?;
+                    let set = scope.spawn(set);
+                    let deadline = std::time::Instant::now() + PARK_WAIT;
+                    while !quarantined() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(TestError::Timeout("the set did not start"));
+                        }
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(SET_SETTLE);
+                    let returned_while_parked = set.is_finished();
+                    Ok((set, returned_while_parked))
+                })();
+                self.release.send(()).ok();
+                let (set, returned_while_parked) = staged?;
+                Ok(SetWhileParked {
+                    guarded: guarded.join().map_err(|_| TestError::ThreadPanicked)?,
+                    set: set.join().map_err(|_| TestError::ThreadPanicked)?,
+                    returned_while_parked,
+                })
+            })
+        }
+    }
 }
 #[cfg(any(test, feature = "test-seam"))]
 #[doc(hidden)]
