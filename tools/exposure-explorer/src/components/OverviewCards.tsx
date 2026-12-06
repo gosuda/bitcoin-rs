@@ -35,9 +35,11 @@ export function OverviewCards({ report, metric, activeLevel, onToggleLevel }: Ov
             onClick={() => onToggleLevel(level)}
             aria-pressed={activeLevel === level}
             className={`kpi-card ${activeLevel === level ? 'kpi-card-selected' : ''}`}
-            style={{ borderTopColor: LEVEL_COLORS[level] }}
           >
-            <span className="kpi-label">{LEVEL_LABELS[level]}</span>
+            <span className="kpi-label">
+              <span className="kpi-dot" style={{ background: LEVEL_COLORS[level] }} />
+              {LEVEL_LABELS[level]}
+            </span>
             <span className="kpi-primary">{percent}</span>
             <span className="kpi-value mono">
               {metric === 'sats'

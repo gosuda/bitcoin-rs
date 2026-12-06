@@ -4,6 +4,7 @@ import {
   LEVEL_DESCRIPTIONS,
   LEVEL_LABELS,
   LEVEL_SHORT_CODES,
+  LEVEL_TEXT_COLORS,
   formatBtcExact,
   formatInteger,
 } from '../lib/format';
@@ -104,11 +105,7 @@ export function EvidenceAndCoverage({ report }: EvidenceAndCoverageProps) {
               <strong>{LEVEL_LABELS[level]}</strong>
               <span
                 className="level-tag"
-                style={{
-                  backgroundColor: `${LEVEL_COLORS[level]}22`,
-                  color: LEVEL_COLORS[level],
-                  borderColor: `${LEVEL_COLORS[level]}66`,
-                }}
+                style={{ backgroundColor: LEVEL_COLORS[level], color: LEVEL_TEXT_COLORS[level] }}
               >
                 {LEVEL_SHORT_CODES[level]}
               </span>

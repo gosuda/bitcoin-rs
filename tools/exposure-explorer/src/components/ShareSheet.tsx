@@ -1,0 +1,109 @@
+import { useEffect, useRef, useState } from 'react';
+import type { CensusReport } from '../types/census';
+import { triggerDataUrlDownload } from '../lib/export';
+import { renderShareCard } from '../lib/shareCard';
+import { buildShareText, type ExposureSegment } from '../lib/story';
+
+interface ShareSheetProps {
+  open: boolean;
+  onClose: () => void;
+  report: CensusReport;
+  segments: readonly ExposureSegment[];
+  usdPerBtc: number | null;
+}
+
+export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: ShareSheetProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const pageUrl = `${window.location.origin}${window.location.pathname}`;
+  const shareText = buildShareText(report);
+  const postUrl = `https://x.com/intent/post?${new URLSearchParams({ text: shareText, url: pageUrl }).toString()}`;
+  const fileName = `bitcoin-exposure-${report.height}.png`;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    let cancelled = false;
+    void renderShareCard({ report, segments, usdPerBtc, host: window.location.host }).then(
+      (canvas) => {
+        if (!cancelled) {
+          setImageUrl(canvas.toDataURL('image/png'));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [open, report, segments, usdPerBtc]);
+
+  const handleCopyLink = async () => {
+    await navigator.clipboard.writeText(pageUrl);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="share-sheet"
+      aria-labelledby="share-title"
+      onClose={onClose}
+      onClick={(event) => {
+        if (event.target === dialogRef.current) {
+          onClose();
+        }
+      }}
+    >
+      <div className="share-body">
+        <div className="share-head">
+          <h2 id="share-title">Share the map</h2>
+          <button type="button" className="share-close" aria-label="Close" onClick={onClose}>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="m3.5 3.5 9 9m0-9-9 9"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+        <div className="share-preview">
+          {imageUrl && <img src={imageUrl} alt={shareText} width={1200} height={675} />}
+        </div>
+        <div className="share-actions">
+          <a className="btn-ink" href={postUrl} target="_blank" rel="noreferrer">
+            Post on X
+          </a>
+          <button
+            type="button"
+            className="btn-quiet"
+            disabled={!imageUrl}
+            onClick={() => imageUrl && triggerDataUrlDownload(fileName, imageUrl)}
+          >
+            Download image
+          </button>
+          <button type="button" className="btn-quiet" onClick={() => void handleCopyLink()}>
+            {copied ? 'Link copied' : 'Copy link'}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+

@@ -2,7 +2,11 @@
 
 A mainnet viewer for anchored reports from [exposure-census](../exposure-census/README.md).
 
-The dashboard shows exposure shares, a filterable treemap and a sortable script table. Open **About this data** for coverage, methodology, legacy comparisons and exports. The bar chart is optional.
+The page opens with the bitcoin that is exposed at rest, as a BTC total, a share of the UTXO set and a USD estimate. A map of 1,000 tiles shows where that exposure comes from: P2PK outputs, reused addresses, Taproot and other exposed scripts. Each tile is 0.1% of the report total. **Share** builds a 1200 × 675 image of the same figures and a prefilled post.
+
+Below that, the census section shows exposure shares, a filterable treemap and a sortable script table. Open **About this data** for coverage, methodology, legacy comparisons and exports. The bar chart is optional.
+
+The USD estimate uses the current price from the public mempool.space API. Without a response from that API the page hides the estimate. Fonts ship with the bundle.
 
 The app loads /mainnet/census.json on startup. Without a report, the app shows an empty state. Regtest and testnet reports are rejected.
 

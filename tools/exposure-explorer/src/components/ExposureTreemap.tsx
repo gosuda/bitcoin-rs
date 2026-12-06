@@ -11,9 +11,11 @@ import {
 } from '../types/census';
 import { buildTreemapData, type FilterState } from '../lib/aggregate';
 import {
+  CHART_FONT_FAMILY,
   LEVEL_COLORS,
   LEVEL_LABELS,
   LEVEL_SHORT_CODES,
+  LEVEL_TEXT_COLORS,
   SOURCE_LABELS,
   formatBtcExact,
   formatInteger,
@@ -21,6 +23,8 @@ import {
   formatScriptType,
 } from '../lib/format';
 import type { Totals } from '../types/census';
+
+const MIN_HEADED_BRANCH_SHARE = 0.04;
 
 interface ExposureTreemapProps {
   rows: readonly CensusRow[];
@@ -78,16 +82,19 @@ export function ExposureTreemap({
       return;
     }
 
+    const mapValue = branches.reduce((acc, branch) => acc + branch.value, 0);
     const seriesData = branches.map((branch) => ({
       name: branch.name,
       value: branch.value,
       scriptType: branch.scriptType,
       outputs: branch.outputs.toString(),
       sats: branch.sats.toString(),
+      upperLabel: { show: branch.value >= mapValue * MIN_HEADED_BRANCH_SHARE },
       children: branch.children.map((leaf) => ({
         name: leaf.name,
         value: leaf.value,
         scriptType: leaf.scriptType,
+        headed: branch.value >= mapValue * MIN_HEADED_BRANCH_SHARE,
         level: leaf.level,
         source: leaf.source,
         p2mrPreActivation: leaf.p2mrPreActivation,
@@ -95,25 +102,28 @@ export function ExposureTreemap({
         sats: leaf.sats.toString(),
         itemStyle: {
           color: LEVEL_COLORS[leaf.level],
-          borderColor: '#25283e',
-          borderWidth: 2,
+          borderColor: '#ffffff',
+          borderWidth: 0,
           gapWidth: 2,
         },
+        label: { color: LEVEL_TEXT_COLORS[leaf.level] },
       })),
       itemStyle: {
-        borderColor: '#393c55',
-        borderWidth: 2,
+        color: '#f4f4f5',
+        borderColor: '#f4f4f5',
+        borderWidth: 3,
         gapWidth: 3,
       },
     }));
 
     chart.setOption({
       backgroundColor: 'transparent',
+      textStyle: { fontFamily: CHART_FONT_FAMILY },
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#202237',
-        borderColor: '#2d3f5e',
-        textStyle: { color: '#e6edf7', fontSize: 12 },
+        backgroundColor: '#ffffff',
+        borderColor: 'rgba(14, 15, 18, 0.12)',
+        textStyle: { color: '#0e0f12', fontSize: 12 },
         formatter: (params: unknown) => {
           const p = params as {
             data?: {
@@ -161,35 +171,44 @@ export function ExposureTreemap({
           label: {
             show: true,
             formatter: (params: unknown) => {
-              const data = (params as { data?: { level?: ExposureLevel } }).data;
-              return data?.level ? LEVEL_LABELS[data.level] : '';
+              const data = (
+                params as {
+                  data?: { level?: ExposureLevel; scriptType?: ScriptType; headed?: boolean };
+                }
+              ).data;
+              if (!data?.level) {
+                return '';
+              }
+              return data.headed || !data.scriptType
+                ? LEVEL_LABELS[data.level]
+                : formatScriptType(data.scriptType);
             },
-            color: '#f8fafc',
             fontSize: 12,
-            fontWeight: 600,
+            fontWeight: 500,
           },
           upperLabel: {
             show: true,
-            height: 24,
-            color: '#d8e3f5',
-            backgroundColor: '#30334b',
+            height: 26,
+            formatter: (params: unknown) => {
+              const node = params as { name?: string; data?: { scriptType?: ScriptType } };
+              return node.data?.scriptType ? (node.name ?? '') : '';
+            },
+            color: '#0e0f12',
             fontSize: 12,
             fontWeight: 600,
           },
           levels: [
             {
-              upperLabel: { show: false },
               itemStyle: {
-                borderColor: '#24344d',
-                borderWidth: 2,
-                gapWidth: 4,
+                borderColor: '#ffffff',
+                borderWidth: 0,
+                gapWidth: 6,
               },
             },
             {
-              colorSaturation: [0.85, 1],
               itemStyle: {
-                borderColor: '#202237',
-                borderWidth: 1,
+                borderColor: '#ffffff',
+                borderWidth: 0,
                 gapWidth: 2,
               },
             },
@@ -358,9 +377,8 @@ export function ExposureTreemap({
                     <span
                       className="level-tag"
                       style={{
-                        backgroundColor: `${LEVEL_COLORS[row.level]}22`,
-                        color: LEVEL_COLORS[row.level],
-                        borderColor: `${LEVEL_COLORS[row.level]}66`,
+                        backgroundColor: LEVEL_COLORS[row.level],
+                        color: LEVEL_TEXT_COLORS[row.level],
                       }}
                     >
                       {LEVEL_SHORT_CODES[row.level]}

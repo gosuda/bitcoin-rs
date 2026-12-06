@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type * as echarts from 'echarts';
 import { EvidenceAndCoverage } from './components/EvidenceAndCoverage';
 import { ExposureTreemap } from './components/ExposureTreemap';
+import { Hero } from './components/Hero';
 import { LegacyComparison } from './components/LegacyComparison';
 import { OverviewCards } from './components/OverviewCards';
 import { ProvenanceFooter } from './components/ProvenanceFooter';
 import { ScriptTypeBreakdown } from './components/ScriptTypeBreakdown';
+import { ShareSheet } from './components/ShareSheet';
+import { StoryCards } from './components/StoryCards';
+import { SupplyMap } from './components/SupplyMap';
 import { parseOptionalLiveMainnet } from './data/datasets';
 import {
   extractShareableSearchParams,
@@ -15,6 +19,7 @@ import {
 } from './lib/aggregate';
 import { CensusContractError, parseCensusJsonText } from './lib/contract';
 import { formatBtcCompact, formatInteger } from './lib/format';
+import { buildExposureSegments } from './lib/story';
 import type {
   DatasetDescriptor,
   ExposureLevel,
@@ -40,6 +45,8 @@ export default function App() {
   const [loadIssues, setLoadIssues] = useState<string[]>([]);
   const [liveStatus, setLiveStatus] = useState<NodeLiveStatus | null>(null);
   const [treemapChart, setTreemapChart] = useState<echarts.ECharts | null>(null);
+  const [usdPerBtc, setUsdPerBtc] = useState<number | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.id === selectedId) ?? datasets[0],
@@ -50,6 +57,26 @@ export default function App() {
     () => filterRows(activeDataset?.report.rows ?? [], filter),
     [activeDataset?.report.rows, filter],
   );
+
+  const segments = useMemo(
+    () => buildExposureSegments(activeDataset?.report.rows ?? []),
+    [activeDataset?.report.rows],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('https://mempool.space/api/v1/prices')
+      .then((res) => (res.ok ? (res.json() as Promise<{ USD?: unknown }>) : null))
+      .then((payload) => {
+        if (!cancelled && typeof payload?.USD === 'number' && payload.USD > 0) {
+          setUsdPerBtc(payload.USD);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const query = extractShareableSearchParams(selectedId, metric, filter);
@@ -150,35 +177,51 @@ export default function App() {
     setLoadIssues([]);
   };
 
+  const handleViewRows = useCallback((next: FilterState) => {
+    setFilter(next);
+    document.getElementById('census')?.scrollIntoView({ behavior: 'smooth' });
+  }, []);
+
+  const handleOpenShare = useCallback(() => setShareOpen(true), []);
+  const handleCloseShare = useCallback(() => setShareOpen(false), []);
+
   const report = activeDataset?.report;
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <a className="brand" href="./">
-          <span className="brand-mark" aria-hidden="true">
-            ₿
-          </span>{' '}
-          Exposure<span className="brand-caption">bitcoin-rs</span>
-        </a>
-        <div className="report-controls">
-          <select
-            aria-label="Census dataset"
-            value={activeDataset?.id ?? ''}
-            disabled={datasets.length === 0}
-            onChange={(event) => handleSelectDataset(event.target.value)}
-          >
-            {datasets.length === 0 && <option value="">Mainnet</option>}
-            {datasets.map((dataset) => (
-              <option key={dataset.id} value={dataset.id}>
-                {dataset.shortLabel}
-              </option>
-            ))}
-          </select>
-        </div>
-      </header>
+      <div className="stage">
+        <header className="topbar">
+          <a className="brand" href="./">
+            <span className="brand-mark" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
+            </span>
+            exposure
+          </a>
+          <div className="report-controls">
+            <select
+              aria-label="Census dataset"
+              value={activeDataset?.id ?? ''}
+              disabled={datasets.length === 0}
+              onChange={(event) => handleSelectDataset(event.target.value)}
+            >
+              {datasets.length === 0 && <option value="">Mainnet</option>}
+              {datasets.map((dataset) => (
+                <option key={dataset.id} value={dataset.id}>
+                  {dataset.shortLabel}
+                </option>
+              ))}
+            </select>
+            {report && (
+              <button type="button" className="btn-ink" onClick={handleOpenShare}>
+                Share
+              </button>
+            )}
+          </div>
+        </header>
 
-      <main>
         {loadError && (
           <div className="callout callout-error" role="alert">
             <strong>Rejected Census Report:</strong> {loadError}
@@ -193,35 +236,50 @@ export default function App() {
         )}
         {activeDataset && report ? (
           <>
-            <div className="page-heading">
-              <div>
-                <h1>Bitcoin Exposure Map</h1>
-                <p className="muted">Public-key exposure · BIP 362</p>
+            <Hero report={report} usdPerBtc={usdPerBtc} onShare={handleOpenShare} />
+            <SupplyMap segments={segments} total={report.total} />
+          </>
+        ) : (
+          <section className="empty-state empty-report">
+            <span className="network-label">Mainnet</span>
+            <h1>{loading ? 'Loading report…' : 'No mainnet report available'}</h1>
+            <p>
+              Waiting for the anchored mainnet census report at <code>/mainnet/census.json</code>.
+            </p>
+          </section>
+        )}
+      </div>
+
+      {activeDataset && report && (
+        <main className="sheet">
+          <StoryCards
+            dataset={activeDataset}
+            segments={segments}
+            total={report.total}
+            onViewRows={handleViewRows}
+          />
+
+          <section id="census" className="census" aria-labelledby="census-title">
+            <div className="section-head">
+              <h2 id="census-title">The full census</h2>
+              <p>Every row of the report, by script type, exposure level and disclosure source.</p>
+              <div className="dataset-summary mono">
+                <span>{report.network}</span>
+                <span>block {formatInteger(BigInt(report.height))}</span>
+                <span>{formatInteger(report.total.outputs)} UTXOs</span>
+                <span>{formatBtcCompact(report.total.sats)}</span>
+                <span>{report.history_complete ? 'full history' : 'partial history'}</span>
               </div>
-              <div className="anchor-summary">
-                <span className="network-label">{report.network}</span>
-                <span className="mono">Block {formatInteger(BigInt(report.height))}</span>
-              </div>
-            </div>
-            <div className="dataset-summary">
-              <span>{formatInteger(report.total.outputs)} UTXOs</span>
-              <span>{formatBtcCompact(report.total.sats)}</span>
-              <span>{report.history_complete ? 'Full history' : 'Partial history'}</span>
-            </div>
-            {liveStatus && (
-              <div className="node-status" role="status">
-                <span className="status-dot" />
-                {liveStatus.network} node{' '}
-                <span className="mono">
-                  {liveStatus.blocks.toLocaleString('en-US')} /{' '}
-                  {liveStatus.headers.toLocaleString('en-US')}
-                </span>
-                <span>
-                  {liveStatus.initialblockdownload ? 'Syncing' : 'Synced'} ·{' '}
+              {liveStatus && (
+                <div className="node-status mono" role="status">
+                  <span className="status-dot" />
+                  {liveStatus.network} node {liveStatus.blocks.toLocaleString('en-US')} /{' '}
+                  {liveStatus.headers.toLocaleString('en-US')} ·{' '}
+                  {liveStatus.initialblockdownload ? 'syncing' : 'synced'} ·{' '}
                   {(liveStatus.verificationprogress * 100).toFixed(2)}%
-                </span>
-              </div>
-            )}
+                </div>
+              )}
+            </div>
 
             <OverviewCards
               report={report}
@@ -257,22 +315,25 @@ export default function App() {
               {report.legacy && <LegacyComparison report={report} />}
               <ProvenanceFooter dataset={activeDataset} treemapChart={treemapChart} />
             </details>
-          </>
-        ) : (
-          <section className="empty-state empty-report">
-            <span className="network-label">Mainnet</span>
-            <h1>{loading ? 'Loading report…' : 'No mainnet report available'}</h1>
-            <p>
-              Waiting for the anchored mainnet census report at <code>/mainnet/census.json</code>.
-            </p>
           </section>
-        )}
-      </main>
+        </main>
+      )}
+
       <footer className="site-footer">
-        <span>bitcoin-rs</span>
-        <span>On-chain exposure at the selected block</span>
+        <span>bitcoin-rs · BIP 362 draft census</span>
+        <span>On-chain public-key exposure at the anchored block</span>
         <a href="https://github.com/gosuda/bitcoin-rs/tree/dev/tools/exposure-census">Source</a>
       </footer>
+
+      {report && (
+        <ShareSheet
+          open={shareOpen}
+          onClose={handleCloseShare}
+          report={report}
+          segments={segments}
+          usdPerBtc={usdPerBtc}
+        />
+      )}
     </div>
   );
 }

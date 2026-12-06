@@ -38,7 +38,7 @@ export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProp
     const url = treemapChart.getDataURL({
       type: 'png',
       pixelRatio: 2,
-      backgroundColor: '#0b1220',
+      backgroundColor: '#ffffff',
     });
     triggerDataUrlDownload(
       `exposure-map-${report.network}-${report.height}.png`,

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { aggregateByScriptType } from '../lib/aggregate';
 import {
+  CHART_FONT_FAMILY,
   LEVEL_COLORS,
   LEVEL_LABELS,
   LEVEL_SHORT_CODES,
@@ -85,44 +86,45 @@ export function ScriptTypeBreakdown({
 
     chart.setOption({
       backgroundColor: 'transparent',
+      textStyle: { fontFamily: CHART_FONT_FAMILY },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
-        backgroundColor: '#0c1320',
-        borderColor: '#2d3f5e',
-        textStyle: { color: '#e6edf7', fontSize: 12 },
+        backgroundColor: '#ffffff',
+        borderColor: 'rgba(14, 15, 18, 0.12)',
+        textStyle: { color: '#0e0f12', fontSize: 12 },
       },
       legend: {
         top: 0,
-        textStyle: { color: '#bfd0e8', fontSize: 11 },
+        textStyle: { color: '#3b3e46', fontSize: 11 },
       },
-      grid: { left: 90, right: 24, top: 40, bottom: 32 },
+      grid: { left: 8, right: 48, top: 40, bottom: 8, containLabel: true },
       xAxis: {
         type: 'value',
         name: metric === 'sats' ? 'BTC' : 'UTXOs',
-        nameTextStyle: { color: '#9ab0cc' },
-        axisLabel: { color: '#9ab0cc' },
-        splitLine: { lineStyle: { color: '#1f2d44' } },
+        nameTextStyle: { color: '#7b808b' },
+        axisLabel: { color: '#7b808b' },
+        splitLine: { lineStyle: { color: '#ececee' } },
       },
       yAxis: {
         type: 'category',
         inverse: true,
         data: aggregates.map((a) => a.label),
-        axisLabel: { color: '#dbe7f7' },
+        axisLabel: { color: '#3b3e46' },
       },
       series: [
         {
           name: 'Exposed at Rest (Direct)',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: LEVEL_COLORS.EXPOSED_AT_REST },
+          itemStyle: { color: '#c20f2c' },
           data: aggregates.map((a) => val(a.directExposedAtRest)),
         },
         {
           name: 'Exposed at Rest (Historical)',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: '#b8324f' },
+          itemStyle: { color: '#ec3d54' },
           data: aggregates.map((a) => val(a.historicalExposedAtRest)),
         },
         {

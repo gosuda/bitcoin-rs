@@ -12,15 +12,24 @@ export const LEVEL_LABELS: Record<ExposureLevel, string> = {
 export const LEVEL_SHORT_CODES: Record<ExposureLevel, string> = {
   EXPOSED_AT_REST: 'REST',
   EXPOSED_ON_SPEND: 'SPEND',
-  NOT_EXPOSED: 'SAFE',
+  NOT_EXPOSED: 'NONE',
   UNDETERMINED: 'UNK',
 };
 
 export const LEVEL_COLORS: Record<ExposureLevel, string> = {
-  EXPOSED_AT_REST: '#e05252',
-  EXPOSED_ON_SPEND: '#e59f28',
-  NOT_EXPOSED: '#23a679',
-  UNDETERMINED: '#7289a8',
+  EXPOSED_AT_REST: '#dc2f45',
+  EXPOSED_ON_SPEND: '#e9e5e0',
+  NOT_EXPOSED: '#a9d3c5',
+  UNDETERMINED: '#c3c7d0',
+};
+
+export const CHART_FONT_FAMILY = "'Geist Variable', system-ui, sans-serif";
+
+export const LEVEL_TEXT_COLORS: Record<ExposureLevel, string> = {
+  EXPOSED_AT_REST: '#ffffff',
+  EXPOSED_ON_SPEND: '#3b3e46',
+  NOT_EXPOSED: '#1f3d34',
+  UNDETERMINED: '#2c303a',
 };
 
 export const LEVEL_DESCRIPTIONS: Record<ExposureLevel, string> = {
@@ -68,6 +77,24 @@ export function formatBtcExact(sats: bigint): string {
   const whole = abs / SATS_PER_BTC;
   const frac = (abs % SATS_PER_BTC).toString().padStart(8, '0');
   return `${sign}${formatInteger(whole)}.${frac} BTC`;
+}
+
+export function formatBtcWhole(sats: bigint): string {
+  return formatInteger(sats / SATS_PER_BTC);
+}
+
+export function formatUsdApprox(sats: bigint, usdPerBtc: number): string {
+  const usd = (Number(sats) / 1e8) * usdPerBtc;
+  if (usd >= 1e12) {
+    return `$${(usd / 1e12).toFixed(2)} trillion`;
+  }
+  if (usd >= 1e9) {
+    return `$${(usd / 1e9).toFixed(usd >= 1e11 ? 0 : 1)} billion`;
+  }
+  if (usd >= 1e6) {
+    return `$${(usd / 1e6).toFixed(usd >= 1e8 ? 0 : 1)} million`;
+  }
+  return `$${formatInteger(BigInt(Math.round(usd)))}`;
 }
 
 export function formatBtcCompact(sats: bigint): string {
