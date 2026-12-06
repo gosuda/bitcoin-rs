@@ -1019,17 +1019,6 @@ impl DownloadWindow {
             }
             Some(_) => {}
         }
-        if !self.completed_elsewhere.is_empty() {
-            let first_order = self
-                .pending
-                .values()
-                .filter(|pending| pending.owner == owner)
-                .map(|pending| pending.request_order)
-                .min();
-            self.completed_elsewhere.retain(|_, completed| {
-                completed.owner != owner || first_order.is_some_and(|first| completed.order > first)
-            });
-        }
     }
 
     pub(crate) fn retain_owned_by(&mut self, owns: impl Fn(&PeerSource) -> bool) {
@@ -1526,8 +1515,18 @@ impl DownloadWindow {
         for entry in &request.entries {
             debug_assert!(!self.pending.contains_key(&entry.hash));
             debug_assert!(!stager.contains(&entry.hash));
-            let request_order = self.next_request_order;
-            self.next_request_order = request_order.saturating_add(1);
+            let request_order = match self.completed_elsewhere.get(&entry.hash) {
+                Some(completed) if completed.owner == owner => {
+                    let order = completed.order;
+                    self.completed_elsewhere.remove(&entry.hash);
+                    order
+                }
+                _ => {
+                    let order = self.next_request_order;
+                    self.next_request_order = order.saturating_add(1);
+                    order
+                }
+            };
             let previous = self.pending.insert(
                 entry.hash,
                 PendingBlock {
@@ -1610,9 +1609,10 @@ impl DownloadWindow {
                 self.note_answered_order(source, answered.order, now);
             }
             Some(answered)
-                if self.pending.values().any(|pending| {
-                    pending.owner == answered.owner && pending.request_order < answered.order
-                }) =>
+                if self
+                    .owner_answers
+                    .get(&answered.owner)
+                    .is_none_or(|answer| answer.order < answered.order) =>
             {
                 self.completed_elsewhere.insert(hash, answered);
             }
@@ -1656,13 +1656,17 @@ impl DownloadWindow {
     }
 
     fn note_answered_order(&mut self, owner: PeerSource, order: u64, now: Instant) {
-        self.owner_answers
+        let answered = self
+            .owner_answers
             .entry(owner)
             .and_modify(|answer| {
                 answer.order = answer.order.max(order);
                 answer.at = now;
             })
-            .or_insert(OwnerAnswer { order, at: now });
+            .or_insert(OwnerAnswer { order, at: now })
+            .order;
+        self.completed_elsewhere
+            .retain(|_, completed| completed.owner != owner || completed.order > answered);
     }
 
     fn record_delivery_progress(
@@ -1821,6 +1825,10 @@ impl DownloadWindow {
         }
         for (owner, requested_at) in removed {
             self.reset_owner_queue_start(owner, requested_at, now);
+        }
+        if !expired_owners.is_empty() {
+            self.completed_elsewhere
+                .retain(|_, completed| !expired_owners.contains(&completed.owner));
         }
         entries
     }
@@ -5310,6 +5318,53 @@ mod tests {
             .map(|entry| entry.height)
             .collect::<Vec<_>>();
         assert_eq!(released, vec![3]);
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_answer_from_an_older_getdata_does_not_release_its_later_requests() {
+        let mut window = DownloadWindow::new(test_budget());
+        let owner = test_source(staller_addr());
+        let racer = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=4)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(racer), now);
+        window.requeue_for_retry(&hash(2), Some(2), now);
+        let again = super::non_empty_request(
+            owner,
+            vec![super::PeerRequestEntry {
+                hash: hash(2),
+                height: 2,
+            }],
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &again, owner, now);
+        let answered_at = now + Duration::from_secs(1);
+        window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
+        let past_backoff = now + Duration::from_secs(3);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), past_backoff),
+            "the 30 s owner override must still hold the owner live"
+        );
+        assert!(
+            window.expire_pending(past_backoff).is_empty(),
+            "the owner answered its first getdata for height 2 and has not reached heights 3 and 4"
+        );
+        assert_eq!(window.pending_owner(&hash(3)), Some(owner));
+        assert_eq!(window.pending_owner(&hash(4)), Some(owner));
     }
 
     fn tip_at(tree: &bitcoin_rs_chain::chain::BlockTree, height: u8) -> super::TipSnapshot {
