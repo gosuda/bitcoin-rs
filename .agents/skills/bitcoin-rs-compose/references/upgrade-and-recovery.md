@@ -55,18 +55,23 @@ The log shows `CURRENT_SCHEMA is not the current datadir schema epoch`, and the 
 Ask the operator before a restore, because it replaces the current data. The volume needs free space for one more copy of the data.
 
 ```sh
-docker compose stop
+docker compose stop &&
 docker run --rm -v bitcoin-rs-<network>_data:/data -v "$PWD":/backup:ro debian:bookworm-slim sh -euc '
-  rm -rf /data/.restore && mkdir /data/.restore
+  test ! -e /data/.restore
+  test ! -e /data/.old
+  mkdir /data/.restore /data/.old
   tar -C /data/.restore -xzf /backup/bitcoin-rs-<network>-data.tgz
   test -s /data/.restore/CURRENT_SCHEMA
-  find /data -mindepth 1 -maxdepth 1 ! -name .restore -exec rm -rf {} +
+  find /data -mindepth 1 -maxdepth 1 ! -name .restore ! -name .old -exec mv -t /data/.old {} +
   find /data/.restore -mindepth 1 -maxdepth 1 -exec mv -t /data {} +
   rmdir /data/.restore
-  chown -R 10001:10001 /data'
+  rm -rf /data/.old
+  chown -R 10001:10001 /data' &&
 docker compose up --detach
 ```
 
-The command extracts the archive next to the current data, and it deletes the current data only after the extraction succeeds and `CURRENT_SCHEMA` exists. If a step fails, the command stops, and the current data stays. Then remove `/data/.restore` and report the error. Do not start the node on a volume that has only part of the data.
+The `&&` chain starts the node only if the stop and the restore succeed. The restore moves the current data into `/data/.old`, and it deletes `/data/.old` only after all restored files are in place. If `/data/.restore` or `/data/.old` exists from an earlier attempt, the restore stops at once and changes nothing.
+
+If the restore fails, keep the node stopped and report the error to the operator. Do not delete `/data/.restore` or `/data/.old`, because one of them can hold the only copy of the current data. The operator decides how to continue.
 
 Check: the node becomes `(healthy)`, and the log has `restored chainstate checkpoint`.

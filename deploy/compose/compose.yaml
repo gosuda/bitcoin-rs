@@ -31,8 +31,9 @@ services:
       - path: .env
         required: true
     environment:
-      # The same value as the project name, so a network exported in the shell
-      # cannot pair one network's volume with another network's node.
+      # The same value as the default project name (`name:` above). Without
+      # -p or COMPOSE_PROJECT_NAME, a network exported in the shell cannot pair
+      # one network's volume with another network's node.
       BITCOIN_RS_NETWORK: ${BITCOIN_RS_NETWORK:?Set BITCOIN_RS_NETWORK in .env}
       BITCOIN_RS_RPC_BIND: 0.0.0.0:${NODE_RPC_PORT:?Set NODE_RPC_PORT in .env}
       BITCOIN_RS_RPC_USER: ${BITCOIN_RS_RPC_USER:?Set BITCOIN_RS_RPC_USER in .env}
