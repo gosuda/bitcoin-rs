@@ -4,6 +4,8 @@ import { triggerDataUrlDownload } from '../lib/export';
 import { renderShareCard } from '../lib/shareCard';
 import { buildShareText, type ExposureSegment } from '../lib/story';
 
+const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
+
 interface ShareSheetProps {
   open: boolean;
   onClose: () => void;
@@ -21,6 +23,9 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
   const shareText = buildShareText(report);
   const postUrl = `https://x.com/intent/post?${new URLSearchParams({ text: shareText, url: pageUrl }).toString()}`;
   const fileName = `bitcoin-exposure-${report.height}.png`;
+  const cardHost = LOOPBACK_HOSTNAMES.includes(window.location.hostname)
+    ? ''
+    : window.location.host;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -39,7 +44,7 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
       return;
     }
     let cancelled = false;
-    void renderShareCard({ report, segments, usdPerBtc, host: window.location.host }).then(
+    void renderShareCard({ report, segments, usdPerBtc, host: cardHost }).then(
       (canvas) => {
         if (!cancelled) {
           setImageUrl(canvas.toDataURL('image/png'));
@@ -49,7 +54,7 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
     return () => {
       cancelled = true;
     };
-  }, [open, report, segments, usdPerBtc]);
+  }, [open, report, segments, usdPerBtc, cardHost]);
 
   const handleCopyLink = async () => {
     await navigator.clipboard.writeText(pageUrl);

@@ -133,20 +133,21 @@ code,
   font-weight: 600;
   letter-spacing: -0.02em;
   text-decoration: none;
+  white-space: nowrap;
 }
-.brand-mark {
-  display: grid;
-  grid-template-columns: repeat(2, 8px);
-  gap: 2px;
+.brand img {
+  display: block;
 }
-.brand-mark i {
-  width: 8px;
-  height: 8px;
-  border-radius: 2.5px;
-  background: var(--ink);
+.brand-product {
+  padding-left: 12px;
+  border-left: 1px solid rgba(14, 15, 18, 0.16);
+  color: var(--ink-soft);
+  font-weight: 400;
 }
-.brand-mark i:first-child {
-  background: var(--red);
+.topbar-github {
+  gap: 7px;
+  padding: 9px 14px;
+  font-size: 13.5px;
 }
 .report-controls {
   display: flex;
@@ -220,6 +221,15 @@ select:disabled {
   font-size: 14px;
   font-weight: 500;
   color: var(--ink-soft);
+}
+.hero-eyebrow h1 {
+  font: inherit;
+}
+.hero-eyebrow a {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration-color: rgba(14, 15, 18, 0.28);
+  text-underline-offset: 3px;
 }
 .hero-eyebrow::before {
   content: '';
@@ -547,6 +557,9 @@ select:disabled {
   margin-top: 24px;
 }
 .verify-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   padding: 8px 14px;
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.1);
@@ -556,6 +569,17 @@ select:disabled {
 }
 .verify-links a:hover {
   background: rgba(255, 255, 255, 0.18);
+}
+.verify-links .verify-star {
+  background: #fff;
+  color: var(--ink);
+}
+.verify-links .verify-star:hover {
+  background: #e9e9ec;
+}
+.verify-logo {
+  display: block;
+  margin-bottom: 18px;
 }
 .verify :focus-visible {
   outline-color: #fff;
@@ -1000,11 +1024,22 @@ select:disabled {
   padding: 48px 24px 36px;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px 20px;
   color: var(--muted);
   font-size: 12.5px;
 }
-.site-footer a {
+.footer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.footer-links {
+  display: flex;
+  gap: 18px;
   margin-left: auto;
 }
 
@@ -1093,6 +1128,14 @@ select:disabled {
   .topbar {
     height: 64px;
     padding: 0 4px;
+  }
+  .brand-product,
+  .topbar-github {
+    display: none;
+  }
+  .report-controls select {
+    min-width: 0;
+    padding-left: 12px;
   }
   .hero {
     padding: 28px 0 36px;
@@ -1184,7 +1227,8 @@ select:disabled {
   .site-footer {
     padding: 32px 16px 28px;
   }
-  .site-footer a {
+  .footer-links {
+    width: 100%;
     margin-left: 0;
   }
 }

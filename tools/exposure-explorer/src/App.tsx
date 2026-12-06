@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type * as echarts from 'echarts';
 import { EvidenceAndCoverage } from './components/EvidenceAndCoverage';
 import { ExposureTreemap } from './components/ExposureTreemap';
+import { GitHubIcon } from './components/GitHubIcon';
 import { Hero } from './components/Hero';
 import { LegacyComparison } from './components/LegacyComparison';
 import { OverviewCards } from './components/OverviewCards';
@@ -17,6 +18,7 @@ import {
   parseInitialViewState,
   type FilterState,
 } from './lib/aggregate';
+import { BITCOIN_RS_LOGO_URL, BITCOIN_RS_REPO_URL, BITCOIN_RS_SITE_URL } from './lib/brand';
 import { CensusContractError, parseCensusJsonText } from './lib/contract';
 import { formatBtcCompact, formatInteger } from './lib/format';
 import { buildExposureSegments } from './lib/story';
@@ -192,13 +194,9 @@ export default function App() {
       <div className="stage">
         <header className="topbar">
           <a className="brand" href="./">
-            <span className="brand-mark" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-              <i />
-            </span>
-            exposure
+            <img src={BITCOIN_RS_LOGO_URL} alt="" width={32} height={32} />
+            bitcoin-rs
+            <span className="brand-product">Exposure Map</span>
           </a>
           <div className="report-controls">
             <select
@@ -214,6 +212,15 @@ export default function App() {
                 </option>
               ))}
             </select>
+            <a
+              className="btn-quiet topbar-github"
+              href={BITCOIN_RS_REPO_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <GitHubIcon />
+              Star
+            </a>
             {report && (
               <button type="button" className="btn-ink" onClick={handleOpenShare}>
                 Share
@@ -320,9 +327,20 @@ export default function App() {
       )}
 
       <footer className="site-footer">
-        <span>bitcoin-rs · BIP 362 draft census</span>
-        <span>On-chain public-key exposure at the anchored block</span>
-        <a href="https://github.com/gosuda/bitcoin-rs/tree/dev/tools/exposure-census">Source</a>
+        <a className="footer-brand" href={BITCOIN_RS_REPO_URL} target="_blank" rel="noreferrer">
+          <img src={BITCOIN_RS_LOGO_URL} alt="" width={22} height={22} />
+          bitcoin-rs
+        </a>
+        <span>Build on Bitcoin. Inside Rust.</span>
+        <span className="footer-links">
+          <a href={BITCOIN_RS_REPO_URL} target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+          <a href={BITCOIN_RS_SITE_URL} target="_blank" rel="noreferrer">
+            Handbook
+          </a>
+          <a href="https://github.com/gosuda/bitcoin-rs/tree/dev/tools/exposure-census">Source</a>
+        </span>
       </footer>
 
       {report && (

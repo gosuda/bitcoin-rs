@@ -1,8 +1,8 @@
-# Bitcoin Exposure Map
+# Bitcoin Exposure Map by bitcoin-rs
 
 A mainnet viewer for anchored reports from [exposure-census](../exposure-census/README.md).
 
-The page opens with the bitcoin that is exposed at rest, as a BTC total, a share of the UTXO set and a USD estimate. A map of 1,000 tiles shows where that exposure comes from: P2PK outputs, reused addresses, Taproot and other exposed scripts. Each tile is 0.1% of the report total. **Share** builds a 1200 × 675 image of the same figures and a prefilled post.
+The page opens with the bitcoin that is exposed at rest, as a BTC total, a share of the UTXO set and a USD estimate. A map of 1,000 tiles shows where that exposure comes from: P2PK outputs, reused addresses, Taproot and other exposed scripts. Each tile is 0.1% of the report total. **Share** builds a 1200 × 675 image of the same figures and a prefilled post. The top bar, the verification card, the footer and the share image carry the bitcoin-rs logo and link to the repository.
 
 Below that, the census section shows exposure shares, a filterable treemap and a sortable script table. Open **About this data** for coverage, methodology, legacy comparisons and exports. The bar chart is optional.
 
@@ -11,6 +11,12 @@ The USD estimate uses the current price from the public mempool.space API. Witho
 The app loads /mainnet/census.json on startup. Without a report, the app shows an empty state. Regtest and testnet reports are rejected.
 
 For the container, mount a directory containing census.json at /srv/mainnet-census. The optional /api/node-status.json endpoint reads /srv/node-status/node-status.json.
+
+## Link previews
+
+The page declares /mainnet/og.png as its preview image. Open **Share**, choose **Download image** and save the file as og.png beside census.json. Replace it whenever the report changes.
+
+Preview crawlers need an absolute image URL. The container rewrites the image path with the scheme and host of each request, so the same image works on any domain. Behind a tunnel such as [portal](https://github.com/gosuda/portal-tunnel), the proxy must pass the public Host header and set X-Forwarded-Proto. Run portal expose with --name to keep a stable URL across restarts.
 
 ## Development
 

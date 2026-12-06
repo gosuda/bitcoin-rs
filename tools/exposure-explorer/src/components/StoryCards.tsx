@@ -1,6 +1,8 @@
 import type { DatasetDescriptor, Totals } from '../types/census';
 import { formatBtcWhole, formatInteger, formatRatioPercent, shortHash } from '../lib/format';
 import type { FilterState } from '../lib/aggregate';
+import { BITCOIN_RS_LOGO_URL, BITCOIN_RS_REPO_URL } from '../lib/brand';
+import { GitHubIcon } from './GitHubIcon';
 import type { ExposureSegment, SegmentId } from '../lib/story';
 
 interface StoryCardsProps {
@@ -86,12 +88,24 @@ export function StoryCards({ dataset, segments, total, onViewRows }: StoryCardsP
 
       <article className="verify">
         <div>
-          <h3>Verify it yourself</h3>
+          <img
+            className="verify-logo"
+            src={BITCOIN_RS_LOGO_URL}
+            alt=""
+            width={56}
+            height={56}
+          />
+          <h3>Counted with bitcoin-rs</h3>
           <p>
-            Every figure comes from one census run, anchored to a block and a UTXO set commitment.
-            Run it against your own node and compare.
+            bitcoin-rs is an independent Bitcoin full node and embeddable Rust workspace. Its
+            census tool produced every figure on this page, anchored to a block and a UTXO set
+            commitment. Run it against your own node and compare.
           </p>
           <div className="verify-links">
+            <a className="verify-star" href={BITCOIN_RS_REPO_URL} target="_blank" rel="noreferrer">
+              <GitHubIcon />
+              Star on GitHub
+            </a>
             <a
               href="https://github.com/gosuda/bitcoin-rs/blob/dev/tools/exposure-census/README.md"
               target="_blank"

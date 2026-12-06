@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { CensusReport } from '../types/census';
+import { BITCOIN_RS_REPO_URL } from '../lib/brand';
 import {
   formatBtcExact,
   formatBtcWhole,
@@ -55,9 +56,12 @@ export function Hero({ report, usdPerBtc, onShare }: HeroProps) {
 
   return (
     <section className="hero" aria-labelledby="hero-title">
-      <h1 id="hero-title" className="hero-eyebrow">
-        Bitcoin Exposure Map
-      </h1>
+      <div className="hero-eyebrow">
+        <h1 id="hero-title">Bitcoin Exposure Map</h1>
+        <a href={BITCOIN_RS_REPO_URL} target="_blank" rel="noreferrer">
+          by bitcoin-rs
+        </a>
+      </div>
       <p className="hero-figure" title={formatBtcExact(atRest.sats)}>
         <span className="visually-hidden">{formatBtcWhole(atRest.sats)} BTC</span>
         <span className="hero-number" aria-hidden="true">

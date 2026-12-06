@@ -152,7 +152,7 @@ export function buildShareText(report: CensusReport): string {
   const atRest = report.by_level.EXPOSED_AT_REST;
   return [
     `${formatBtcWhole(atRest.sats)} BTC sits behind public keys anyone can already read on-chain.`,
-    `That is ${formatRatioPercent(atRest.sats, report.total.sats)} of all bitcoin, counted at block ${formatInteger(BigInt(report.height))}.`,
+    `That is ${formatRatioPercent(atRest.sats, report.total.sats)} of all bitcoin, counted at block ${formatInteger(BigInt(report.height))} with bitcoin-rs.`,
   ].join('\n');
 }
 
