@@ -142,6 +142,8 @@ mod rocksdb_impl;
 mod surrealkv_impl;
 
 pub mod checkpoint;
+#[cfg(any(test, kani))]
+pub(crate) mod coins_model;
 #[cfg(any(test, verification, kani))]
 pub mod schema_model;
 #[cfg(test)]
