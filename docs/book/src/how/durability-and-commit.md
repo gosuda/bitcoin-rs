@@ -32,7 +32,7 @@ validate -> append body frames (deferred locator rows)
          -> publish the applied tip to readers
 ```
 
-1. During validation, `IndexedBlockBodyStore::persist_block_body` appends a framed record to `blocks/blkNNNNN.dat` and writes the locator row with `write_deferred`. The frame is a 48-byte header (`BRSZ`, body length, height, hash, stored length), a chunk table, and the block bytes in 64 KiB chunks. Each chunk is a zstd frame, or raw bytes when compression does not make it smaller.
+1. During validation, `IndexedBlockBodyStore::persist_block_body` appends a framed record to `blocks/blkNNNNN.dat` and writes the locator row with `write_deferred`. The frame is a 48-byte header (`BRSZ`, body length, height, hash, stored length), a chunk table, and the block bytes in 64 KiB chunks. Each chunk is a zstd frame, or raw bytes when the chunk is shorter than 1 KiB or when compression does not make it smaller.
 2. `sync_appended_blocks` flushes the writer, calls `sync_data` on the active file, and syncs the `blocks` directory when it created a new file.
 3. `CommitAuthority::commit_prefix` executes the atomic batch with head, attestation, undo rows, body index, and coin replacements.
 4. On success, `CoinStore::install_committed` updates the byte-bounded `CoinCache`.

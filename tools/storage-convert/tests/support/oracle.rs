@@ -296,6 +296,24 @@ pub(crate) fn append_legacy_block_record(
     })
 }
 
+pub(crate) fn with_current_block_file(
+    dir: &Path,
+    mut files: Vec<(String, Vec<u8>)>,
+) -> TestResult<Vec<(String, Vec<u8>)>> {
+    let record = bitcoin_rs_storage::encode_block_record(
+        LEGACY_BLOCK_HEIGHT,
+        LEGACY_BLOCK_HASH,
+        LEGACY_BLOCK_BODY,
+    )?;
+    for (path, bytes) in &mut files {
+        if path == "blocks/blk00000.dat" {
+            fs::write(dir.join(&*path), &record)?;
+            bytes.clone_from(&record);
+        }
+    }
+    Ok(files)
+}
+
 pub(crate) fn without_block_files(files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
     files
         .into_iter()
@@ -303,7 +321,7 @@ pub(crate) fn without_block_files(files: Vec<(String, Vec<u8>)>) -> Vec<(String,
         .collect()
 }
 
-pub(crate) fn assert_legacy_block_recoded(dest_dir: &Path) -> TestResult<()> {
+pub(crate) fn assert_block_reads_in_current_format(dest_dir: &Path) -> TestResult<()> {
     let body = bitcoin_rs_storage::read_block_record(
         &dest_dir.join("blocks/blk00000.dat"),
         0,
@@ -314,7 +332,8 @@ pub(crate) fn assert_legacy_block_recoded(dest_dir: &Path) -> TestResult<()> {
     )?;
     if body.as_deref() != Some(LEGACY_BLOCK_BODY) {
         return Err(TestError::Assertion(
-            "the recoded block file does not hold the source block body".into(),
+            "the target block file does not hold the source block body in the current format"
+                .into(),
         ));
     }
     Ok(())

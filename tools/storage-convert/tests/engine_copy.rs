@@ -26,8 +26,9 @@ use super::support::harness::{
     NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
 };
 use super::support::oracle::{
-    FamilyRows, assert_independent_files_copied_and_ignored_skipped, assert_legacy_block_recoded,
-    read_rocksdb_all_rows, without_block_files, write_independent_files, write_rocksdb_namespace,
+    FamilyRows, assert_block_reads_in_current_format,
+    assert_independent_files_copied_and_ignored_skipped, read_rocksdb_all_rows,
+    with_current_block_file, without_block_files, write_independent_files, write_rocksdb_namespace,
     write_schema_marker,
 };
 
@@ -1057,7 +1058,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&mdbx_path, &independent_files)?;
-    assert_legacy_block_recoded(&mdbx_path)?;
+    assert_block_reads_in_current_format(&mdbx_path)?;
 
     verify_nested_checkpoint_images(
         &mdbx_path,
@@ -1137,7 +1138,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
-    assert_legacy_block_recoded(&final_path)?;
+    assert_block_reads_in_current_format(&final_path)?;
 
     verify_nested_checkpoint_images(
         &final_path,
@@ -1289,7 +1290,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&surrealkv_path, &independent_files)?;
-    assert_legacy_block_recoded(&surrealkv_path)?;
+    assert_block_reads_in_current_format(&surrealkv_path)?;
 
     verify_nested_checkpoint_images(
         &surrealkv_path,
@@ -1369,7 +1370,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
-    assert_legacy_block_recoded(&final_path)?;
+    assert_block_reads_in_current_format(&final_path)?;
 
     verify_nested_checkpoint_images(
         &final_path,
@@ -1416,7 +1417,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     )];
     write_rocksdb_namespace(&from_path.join("chainstate"), &chainstate_data)?;
     write_rocksdb_namespace(&from_path.join("txindex"), &txindex_data)?;
-    let all_files = write_independent_files(from_path)?;
+    let all_files = with_current_block_file(from_path, write_independent_files(from_path)?)?;
     let independent_files: Vec<_> = all_files
         .into_iter()
         .filter(|(p, _)| !p.starts_with("chainstate-journal"))
@@ -1466,6 +1467,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
+    assert_block_reads_in_current_format(&to_path)?;
     Ok(())
 }
 

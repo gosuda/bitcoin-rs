@@ -5,7 +5,7 @@ use std::path::Path;
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
 use crate::block_recode::{
-    BlockOffsetMap, ExtentPolicy, rebind_block_positions, recode_block_files,
+    BlockOffsetMap, ExtentPolicy, rebind_block_positions, recode_block_files, unbound_extent,
 };
 use crate::cli::CliArgs;
 use crate::error::ConvertError;
@@ -40,7 +40,7 @@ pub(crate) const UTXO_FILE: &str = "utxo-v4.dat";
 const EPOCH3_JOURNAL_DIR: &str = "chainstate-journal";
 use crate::legacy_undo::decode_legacy_undo_record;
 use bitcoin_rs_storage::assumeutxo::{AssumeUtxoDiskStatus, HistoricalCheckpointRef};
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::UtxoCoin;
 use bitcoin_rs_storage::utxo::contract::{
@@ -164,14 +164,17 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
     )?;
     let mut recoded_block_files = Vec::new();
     let block_offsets = if source_epoch == 6 {
-        Some(recode_live_blocks(
-            &roots,
-            to,
-            target_engine,
-            ExtentPolicy::Exact,
-            &mut namespaces_report,
-            &mut recoded_block_files,
-        )?)
+        Some(
+            recode_live_blocks(
+                &roots,
+                to,
+                target_engine,
+                ExtentPolicy::Exact,
+                &mut namespaces_report,
+                &mut recoded_block_files,
+            )?
+            .0,
+        )
     } else {
         None
     };
@@ -667,16 +670,16 @@ fn recode_live_blocks(
     extent_policy: ExtentPolicy,
     reports: &mut [NamespaceReport],
     recoded_block_files: &mut Vec<RecodedBlockFileReport>,
-) -> Result<BlockOffsetMap, ConvertError> {
+) -> Result<(BlockOffsetMap, Option<BodyExtent>), ConvertError> {
     let block_offsets =
         recode_block_files(&roots.from_dir, &roots.to_dir, to_base, recoded_block_files)?;
     match roots.to_dir.open_dir_nofollow("chainstate") {
         Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(block_offsets),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((block_offsets, None)),
         Err(err) => return Err(ConvertError::Io(err)),
     }
     let store = open_destination_store(&to_base.join("chainstate"), target_engine)?;
-    rebind_block_positions(store.as_ref(), &block_offsets, extent_policy)?;
+    let unbound = rebind_block_positions(store.as_ref(), &block_offsets, extent_policy)?;
     let mut digests = Vec::new();
     for cf in [ColumnFamily::UtxoMeta, ColumnFamily::BlockBodies] {
         digests.push((cf, compute_destination_digest(store.as_ref(), cf)?));
@@ -691,7 +694,7 @@ fn recode_live_blocks(
             set_family_report(report, cf, count, digest);
         }
     }
-    Ok(block_offsets)
+    Ok((block_offsets, unbound))
 }
 
 fn convert_nested_checkpoint_images(ctx: &mut NestedImageContext<'_>) -> Result<(), ConvertError> {
@@ -941,7 +944,7 @@ fn convert_generation_image(
         (report, store)
     };
     if let Some(block_offsets) = ctx.block_offsets {
-        rebind_block_positions(store.as_ref(), block_offsets, ExtentPolicy::Exact)?;
+        let _ = rebind_block_positions(store.as_ref(), block_offsets, ExtentPolicy::Image)?;
     }
     if rebind_store_historical_refs(store.as_ref(), ctx)? || ctx.block_offsets.is_some() {
         for cf in [ColumnFamily::UtxoMeta, ColumnFamily::BlockBodies] {
@@ -2309,7 +2312,7 @@ fn run_step_3_to_4(
         },
     )?;
     let mut recoded_block_files = Vec::new();
-    recode_live_blocks(
+    let (_, unbound_head_extent) = recode_live_blocks(
         roots,
         to_path,
         target_engine,
@@ -2487,6 +2490,9 @@ fn run_step_3_to_4(
         sync_dir(pool_to_dir)?;
     }
 
+    if let Some(extent) = unbound_head_extent {
+        return Err(unbound_extent(extent));
+    }
     let equal_head =
         durable_head.height == checkpoint_height && durable_head.tip == checkpoint_hash;
     let engine = open_destination_store(&cs_dst_path, target_engine)?;
@@ -2771,7 +2777,7 @@ fn run_step_4_to_6(
         },
     )?;
     let mut recoded_block_files = Vec::new();
-    let block_offsets = recode_live_blocks(
+    let (block_offsets, _) = recode_live_blocks(
         roots,
         to_path,
         target_engine,
@@ -2881,7 +2887,7 @@ fn run_step_5_to_6(
         },
     )?;
     let mut recoded_block_files = Vec::new();
-    let block_offsets = recode_live_blocks(
+    let (block_offsets, _) = recode_live_blocks(
         roots,
         to_path,
         target_engine,

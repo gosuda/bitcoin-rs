@@ -52,7 +52,7 @@ A clean shutdown adds the checkpoint and the owner-local files:
 
 `.lock` is the data-directory lock. `process-epoch` is a monotonically increasing number written at startup, and `.process-epoch.lock` guards it. A corrupt `process-epoch` refuses startup instead of reusing an epoch.
 
-`chainstate/` is the authoritative chainstate store. With the default `rocksdb` backend it holds native RocksDB files. The exact file set varies with the RocksDB version; `CURRENT` marks the set. Coins live in the `coins` keyspace (`ColumnFamily::Coins`). `blocks/` holds block body files. Each record has a `BRSZ` header and stores the block in zstd-compressed 64 KiB chunks.
+`chainstate/` is the authoritative chainstate store. With the default `rocksdb` backend it holds native RocksDB files. The exact file set varies with the RocksDB version; `CURRENT` marks the set. Coins live in the `coins` keyspace (`ColumnFamily::Coins`). `blocks/` holds block body files. Each record has a `BRSZ` header and stores the block in 64 KiB chunks. A chunk is zstd-compressed, unless it is shorter than 1 KiB or compression does not make it smaller; then it is stored as raw bytes.
 
 `.cookie` is generated with mode `0600` and rotated before each listener starts. `applied-tip-witness.json` records the published applied tip. `chainstate-checkpoints/` holds published checkpoints, and `CURRENT` names the active generation.
 

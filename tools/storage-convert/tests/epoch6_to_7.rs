@@ -212,3 +212,48 @@ fn epoch6_head_extent_inside_a_record_refuses_without_a_marker() -> TestResult<(
     assert!(!to.join("CURRENT_SCHEMA").exists());
     Ok(())
 }
+
+#[test]
+fn epoch6_head_extent_in_an_absent_block_file_refuses_without_a_marker() -> TestResult<()> {
+    let source = tempdir()?;
+    let target = tempdir()?;
+    let from = source.path();
+    let to = target.path().join("converted");
+    write_schema_marker(from, 6)?;
+    fs::create_dir_all(from.join("blocks"))?;
+    fs::write(
+        from.join("blocks/blk00000.dat"),
+        encode_legacy_block_record(1, [1; 32], b"one body"),
+    )?;
+    let store = RocksDbStore::open_with_cache(from.join("chainstate"), 0)?;
+    let mut batch = store.new_batch();
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        DURABLE_HEAD_KEY,
+        &DurableHead {
+            assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
+            commit_id: 1,
+            height: 1,
+            tip: Hash256::from_le_bytes(&[1; 32]),
+            chain_tx_count: 1,
+            body_extent: Some(BodyExtent {
+                file_no: 3,
+                offset: 0,
+            }),
+            undo_extent: None,
+        }
+        .encode(),
+    );
+    store.write_durable(batch)?;
+    drop(store);
+
+    let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("3:0 is not a record boundary"),
+        "the refusal must name the extent"
+    );
+    assert!(!to.join("CURRENT_SCHEMA").exists());
+    Ok(())
+}

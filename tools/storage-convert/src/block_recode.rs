@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::path::Path;
 
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::{
     BlockFilePosition, ColumnFamily, KvStore, encode_block_record, read_block_record,
 };
@@ -36,6 +36,7 @@ pub(crate) struct BlockOffsetMap {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtentPolicy {
     Exact,
+    Image,
     Replayed,
 }
 
@@ -208,15 +209,20 @@ fn hex(bytes: &[u8]) -> String {
 /// Rewrites every block body position and the durable head body extent of `store`.
 ///
 /// A row that names no source record keeps its bytes. It named no body before the
-/// run, and the record header check refuses it after the run. With
-/// `ExtentPolicy::Exact`, a durable head extent that is not a record boundary stops
-/// the run. `ExtentPolicy::Replayed` keeps such an extent for a route that replays
-/// every body up to the head and refuses there.
+/// run, and the record header check refuses it after the run.
+///
+/// The head extent must name a record boundary of a recoded file. With
+/// `ExtentPolicy::Exact`, any other extent stops the run. `ExtentPolicy::Image` is for
+/// a checkpoint image: it also keeps an extent whose block file is absent from the
+/// source, because pruning can remove that file after the image was taken. With
+/// `ExtentPolicy::Replayed`, the function keeps an unbound extent and returns it, so
+/// that the replay can first name a missing body. The caller must refuse the returned
+/// extent before publication.
 pub(crate) fn rebind_block_positions(
     store: &dyn KvStore,
     map: &BlockOffsetMap,
     extent_policy: ExtentPolicy,
-) -> Result<(), ConvertError> {
+) -> Result<Option<BodyExtent>, ConvertError> {
     let mut rebound = Vec::new();
     for row in store.iter_prefix(ColumnFamily::BlockBodies, &[])? {
         let (key, value) = row?;
@@ -224,9 +230,6 @@ pub(crate) fn rebind_block_positions(
             continue;
         }
         let position = decode_position(&value)?;
-        if !map.files.contains(&position.file_no) {
-            continue;
-        }
         let Some(&offset) = map.starts.get(&(position.file_no, position.offset)) else {
             continue;
         };
@@ -237,28 +240,32 @@ pub(crate) fn rebind_block_positions(
         writer.put(ColumnFamily::BlockBodies, key, value)?;
     }
 
+    let mut unbound = None;
     if let Some(bytes) = store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)? {
         let mut head = DurableHead::decode(&bytes)
             .ok_or_else(|| ConvertError::IncompatibleData("corrupt durable head frame".into()))?;
-        if let Some(extent) = &mut head.body_extent
-            && map.files.contains(&extent.file_no)
-        {
+        if let Some(extent) = &mut head.body_extent {
             match map.ends.get(&(extent.file_no, extent.offset)) {
                 Some(&offset) => {
                     extent.offset = offset;
                     writer.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode())?;
                 }
-                None if extent_policy == ExtentPolicy::Replayed => {}
-                None => {
-                    return Err(ConvertError::IncompatibleData(format!(
-                        "durable head body extent {}:{} is not a record boundary",
-                        extent.file_no, extent.offset
-                    )));
-                }
+                None if extent_policy == ExtentPolicy::Replayed => unbound = Some(*extent),
+                None if extent_policy == ExtentPolicy::Image
+                    && !map.files.contains(&extent.file_no) => {}
+                None => return Err(unbound_extent(*extent)),
             }
         }
     }
-    writer.flush()
+    writer.flush()?;
+    Ok(unbound)
+}
+
+pub(crate) fn unbound_extent(extent: BodyExtent) -> ConvertError {
+    ConvertError::IncompatibleData(format!(
+        "durable head body extent {}:{} is not a record boundary of a recoded block file",
+        extent.file_no, extent.offset
+    ))
 }
 
 fn decode_position(bytes: &[u8]) -> Result<BlockFilePosition, ConvertError> {

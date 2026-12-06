@@ -134,9 +134,19 @@ mod tests {
     use std::path::PathBuf;
 
     fn frame(claim: u32, body: &[u8], height: u32, hash: u8) -> Vec<u8> {
+        frame_with_body_len(claim, claim, body, height, hash)
+    }
+
+    fn frame_with_body_len(
+        body_len: u32,
+        claim: u32,
+        body: &[u8],
+        height: u32,
+        hash: u8,
+    ) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&RECORD_MAGIC);
-        bytes.extend_from_slice(&claim.to_le_bytes());
+        bytes.extend_from_slice(&body_len.to_le_bytes());
         bytes.extend_from_slice(&height.to_le_bytes());
         bytes.extend_from_slice(&[hash; 32]);
         bytes.extend_from_slice(&claim.to_le_bytes());
@@ -185,6 +195,22 @@ mod tests {
             len_of(&contents)?,
             "oracle: the split must reproduce the file length"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_compressed_record_is_measured_by_its_stored_length() -> io::Result<()> {
+        let mut contents = frame_with_body_len(100_000, 7, &[0x44; 7], 1, 0x06);
+        contents.extend_from_slice(&frame_with_body_len(3, 9, &[0x55; 9], 2, 0x07));
+        let (_dir, path) = block_file(&contents)?;
+        let split = file_frames(&path)?;
+        assert_eq!(split.records, 2, "oracle: two complete records");
+        assert_eq!(
+            split.payload_bytes, 16,
+            "oracle: payload is the stored bytes, not the body lengths in the headers"
+        );
+        assert_eq!(split.framing_bytes, 2 * RECORD_HEADER_LEN);
+        assert_eq!(split.unframed_bytes, 0);
         Ok(())
     }
 

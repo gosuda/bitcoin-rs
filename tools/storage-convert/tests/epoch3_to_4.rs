@@ -418,6 +418,37 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
     Ok(())
 }
 
+#[test]
+fn equal_head_with_a_damaged_block_record_refuses_without_a_marker() -> TestResult<()> {
+    let source_temp = tempdir()?;
+    let dest_temp = tempdir()?;
+    let from_path = source_temp.path();
+    let to_path = dest_temp.path().join("converted");
+    stage_canonical_epoch3_source(from_path)?;
+    let blocks = from_path.join("blocks/blk00000.dat");
+    let mut bytes = fs::read(&blocks)?;
+    let last_record = bytes
+        .windows(4)
+        .rposition(|window| window == b"BRSB")
+        .ok_or_else(|| TestError::Assertion("source block file has no record".into()))?;
+    bytes[last_record] ^= 0xff;
+    fs::write(&blocks, &bytes)?;
+
+    let stderr = run_conversion_expecting_failure(from_path, &to_path)?;
+
+    if !stderr.contains("is not a record boundary") {
+        return Err(TestError::Assertion(format!(
+            "the refusal must name the unbound head extent, got: {stderr}"
+        )));
+    }
+    if to_path.join("CURRENT_SCHEMA").exists() {
+        return Err(TestError::Assertion(
+            "a refused conversion must not publish the target schema".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn assert_engine_digest_matches_image(generation_dir: &Path) -> TestResult<()> {
     let manifest: CheckpointManifestV1 =
         sonic_rs::from_slice(&fs::read(generation_dir.join(MANIFEST_FILE))?)?;

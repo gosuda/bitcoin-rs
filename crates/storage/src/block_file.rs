@@ -578,33 +578,10 @@ impl FlatFileBlockReader {
         let max_len = body_len - skip;
         let read_len = take.map_or(max_len, |take| take.min(max_len));
 
-        let chunks = chunk_count(position.len);
-        let table_len = u64::from(chunks) * CHUNK_ENTRY_LEN;
-        if table_len > stored_len {
-            return Err(StorageError::CorruptBlockFrame(
-                "chunk table exceeds record",
-            ));
-        }
-        let table_len_usize = usize::try_from(table_len)
-            .map_err(|_| StorageError::InvalidOperation("chunk table does not fit usize"))?;
-        let mut table = vec![0_u8; table_len_usize];
-        if !read_exact_or_none(&mut state.reader, &mut table)? {
-            return Err(StorageError::CorruptBlockFrame("truncated chunk table"));
-        }
-        let mut entries = Vec::with_capacity(table.len() / 4);
-        let mut stored_total = table_len;
-        for entry in table.as_chunks::<4>().0 {
-            let entry = u32::from_le_bytes(*entry);
-            stored_total = stored_total
-                .checked_add(u64::from(entry & !RAW_CHUNK_FLAG))
-                .ok_or(StorageError::CorruptBlockFrame("chunk length overflow"))?;
-            entries.push(entry);
-        }
-        if stored_total != stored_len {
-            return Err(StorageError::CorruptBlockFrame(
-                "chunk table disagrees with record length",
-            ));
-        }
+        let entries = read_chunk_table(&mut state.reader, position.len, stored_len)?;
+        let table_len = u64::try_from(entries.len())
+            .map_err(|_| StorageError::InvalidOperation("chunk table does not fit u64"))?
+            * CHUNK_ENTRY_LEN;
         if read_len == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -778,6 +755,54 @@ const fn chunk_count(body_len: u32) -> u32 {
     body_len.div_ceil(CHUNK_BYTES)
 }
 
+/// Reads the chunk table of a record and returns its entries.
+///
+/// The table is valid when it has one entry for each 64 KiB of the body, a raw entry
+/// stores exactly its plain bytes, a compressed entry stores fewer bytes than its
+/// plain bytes, and the table and the chunks together fill the stored length.
+fn read_chunk_table(
+    reader: &mut impl io::Read,
+    body_len: u32,
+    stored_len: u64,
+) -> Result<Vec<u32>, StorageError> {
+    let chunks = chunk_count(body_len);
+    let table_len = u64::from(chunks) * CHUNK_ENTRY_LEN;
+    if table_len > stored_len || stored_len > table_len + u64::from(body_len) {
+        return Err(StorageError::CorruptBlockFrame(
+            "stored length disagrees with body length",
+        ));
+    }
+    let table_len_usize = usize::try_from(table_len)
+        .map_err(|_| StorageError::InvalidOperation("chunk table does not fit usize"))?;
+    let mut table = vec![0_u8; table_len_usize];
+    if !read_exact_or_none(reader, &mut table)? {
+        return Err(StorageError::CorruptBlockFrame("truncated chunk table"));
+    }
+    let mut entries = Vec::with_capacity(table.len() / 4);
+    let mut stored_total = table_len;
+    let mut plain_left = body_len;
+    for entry in table.as_chunks::<4>().0 {
+        let entry = u32::from_le_bytes(*entry);
+        let stored = entry & !RAW_CHUNK_FLAG;
+        let plain = plain_left.min(CHUNK_BYTES);
+        plain_left -= plain;
+        let raw = entry & RAW_CHUNK_FLAG != 0;
+        if (raw && stored != plain) || (!raw && (stored == 0 || stored >= plain)) {
+            return Err(StorageError::CorruptBlockFrame(
+                "chunk entry disagrees with chunk length",
+            ));
+        }
+        stored_total += u64::from(stored);
+        entries.push(entry);
+    }
+    if stored_total != stored_len {
+        return Err(StorageError::CorruptBlockFrame(
+            "chunk table disagrees with record length",
+        ));
+    }
+    Ok(entries)
+}
+
 fn read_u32(bytes: &[u8]) -> Result<u32, StorageError> {
     Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
         StorageError::InvalidOperation("block file length field is malformed")
@@ -888,11 +913,17 @@ fn framed_stats_between(
         if !read_exact_or_none(file, &mut header)? || header[..4] != BLOCK_FILE_MAGIC {
             break;
         }
+        let body_len = read_u32(&header[4..8])?;
         let stored_len = read_u32(&header[STORED_LEN_OFFSET..])?;
         let next = match offset.checked_add(RECORD_HEADER_LEN_U64 + u64::from(stored_len)) {
             Some(next) if next <= file_len => next,
             _ => break,
         };
+        match read_chunk_table(file, body_len, u64::from(stored_len)) {
+            Ok(_) => {}
+            Err(StorageError::CorruptBlockFrame(_)) => break,
+            Err(error) => return Err(error),
+        }
         offset = next;
         rows = rows.saturating_add(1);
     }
@@ -1485,7 +1516,7 @@ mod tests {
     #[test]
     fn committed_extent_refuses_corruption_without_changing_any_file()
     -> Result<(), crate::StorageError> {
-        for corrupt_length in [false, true] {
+        for damage in ["magic", "stored length", "chunk table"] {
             for newer_orphan in [false, true] {
                 let dir = tempdir()?;
                 let store = FlatFileBlockStore::open(dir.path())?;
@@ -1502,11 +1533,12 @@ mod tests {
                 let offset = usize::try_from(middle.offset).map_err(|_| {
                     crate::StorageError::InvalidOperation("test offset exceeds usize")
                 })?;
-                if corrupt_length {
-                    damaged[offset + super::STORED_LEN_OFFSET..offset + super::RECORD_HEADER_LEN]
-                        .copy_from_slice(&u32::MAX.to_le_bytes());
-                } else {
-                    damaged[offset] ^= 0xff;
+                match damage {
+                    "magic" => damaged[offset] ^= 0xff,
+                    "stored length" => damaged
+                        [offset + super::STORED_LEN_OFFSET..offset + super::RECORD_HEADER_LEN]
+                        .copy_from_slice(&u32::MAX.to_le_bytes()),
+                    _ => damaged[offset + super::RECORD_HEADER_LEN + 3] ^= 0x80,
                 }
                 std::fs::write(&path, &damaged)?;
                 let orphan = dir.path().join("blocks/blk00001.dat");
