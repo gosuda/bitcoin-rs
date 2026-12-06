@@ -24,6 +24,18 @@ interface ScriptTypeBreakdownProps {
 
 type SortKey = 'script' | 'outputs' | 'sats' | 'direct' | 'historical';
 
+function LevelAmount({ totals, metric }: { totals: Totals; metric: MetricMode }) {
+  const amount = metric === 'sats' ? totals.sats : totals.outputs;
+  if (amount === 0n) {
+    return <td className="num mono muted-inline">0</td>;
+  }
+  return (
+    <td className="num mono">
+      {metric === 'sats' ? formatBtcExact(totals.sats) : formatInteger(totals.outputs)}
+    </td>
+  );
+}
+
 export function ScriptTypeBreakdown({
   rows,
   total,
@@ -263,26 +275,10 @@ export function ScriptTypeBreakdown({
                       ({formatRatioPercent(agg.total.sats, total.sats)})
                     </span>
                   </td>
-                  <td className="num mono">
-                    {metric === 'sats'
-                      ? formatBtcExact(agg.directExposedAtRest.sats)
-                      : formatInteger(agg.directExposedAtRest.outputs)}
-                  </td>
-                  <td className="num mono">
-                    {metric === 'sats'
-                      ? formatBtcExact(agg.historicalExposedAtRest.sats)
-                      : formatInteger(agg.historicalExposedAtRest.outputs)}
-                  </td>
-                  <td className="num mono">
-                    {metric === 'sats'
-                      ? formatBtcExact(agg.byLevel.EXPOSED_ON_SPEND.sats)
-                      : formatInteger(agg.byLevel.EXPOSED_ON_SPEND.outputs)}
-                  </td>
-                  <td className="num mono">
-                    {metric === 'sats'
-                      ? formatBtcExact(agg.byLevel.UNDETERMINED.sats)
-                      : formatInteger(agg.byLevel.UNDETERMINED.outputs)}
-                  </td>
+                  <LevelAmount totals={agg.directExposedAtRest} metric={metric} />
+                  <LevelAmount totals={agg.historicalExposedAtRest} metric={metric} />
+                  <LevelAmount totals={agg.byLevel.EXPOSED_ON_SPEND} metric={metric} />
+                  <LevelAmount totals={agg.byLevel.UNDETERMINED} metric={metric} />
                 </tr>
               );
             })}

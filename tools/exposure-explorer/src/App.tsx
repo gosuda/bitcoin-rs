@@ -9,8 +9,8 @@ import { OverviewCards } from './components/OverviewCards';
 import { ProvenanceFooter } from './components/ProvenanceFooter';
 import { ScriptTypeBreakdown } from './components/ScriptTypeBreakdown';
 import { ShareSheet } from './components/ShareSheet';
-import { StoryCards } from './components/StoryCards';
 import { SupplyMap } from './components/SupplyMap';
+import { VerifyCard } from './components/VerifyCard';
 import { parseOptionalLiveMainnet } from './data/datasets';
 import {
   extractShareableSearchParams,
@@ -244,7 +244,7 @@ export default function App() {
         {activeDataset && report ? (
           <>
             <Hero report={report} usdPerBtc={usdPerBtc} onShare={handleOpenShare} />
-            <SupplyMap segments={segments} total={report.total} />
+            <SupplyMap segments={segments} total={report.total} onViewRows={handleViewRows} />
           </>
         ) : (
           <section className="empty-state empty-report">
@@ -259,17 +259,11 @@ export default function App() {
 
       {activeDataset && report && (
         <main className="sheet">
-          <StoryCards
-            dataset={activeDataset}
-            segments={segments}
-            total={report.total}
-            onViewRows={handleViewRows}
-          />
+          <VerifyCard dataset={activeDataset} />
 
           <section id="census" className="census" aria-labelledby="census-title">
             <div className="section-head">
               <h2 id="census-title">The full census</h2>
-              <p>Every row of the report, by script type, exposure level and disclosure source.</p>
               <div className="dataset-summary mono">
                 <span>{report.network}</span>
                 <span>block {formatInteger(BigInt(report.height))}</span>

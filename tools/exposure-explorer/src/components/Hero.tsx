@@ -100,9 +100,6 @@ export function Hero({ report, usdPerBtc, onShare }: HeroProps) {
         <button type="button" className="btn-ink" onClick={onShare}>
           Share this
         </button>
-        <a className="btn-quiet" href="#census">
-          Explore the data
-        </a>
       </div>
     </section>
   );

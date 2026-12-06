@@ -1,5 +1,6 @@
 import { memo, useMemo, useState, type CSSProperties } from 'react';
 import type { Totals } from '../types/census';
+import type { FilterState } from '../lib/aggregate';
 import { formatBtcWhole, formatInteger, formatRatioPercent } from '../lib/format';
 import {
   TILE_COUNT,
@@ -12,6 +13,7 @@ import {
 interface SupplyMapProps {
   segments: readonly ExposureSegment[];
   total: Totals;
+  onViewRows: (filter: FilterState) => void;
 }
 
 interface TileGridProps {
@@ -39,7 +41,21 @@ const TileGrid = memo(function TileGrid({ tiled, active, label }: TileGridProps)
   );
 });
 
-export function SupplyMap({ segments, total }: SupplyMapProps) {
+function ArrowIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M3.5 9h11m0 0-4.5-4.5M14.5 9 10 13.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function SupplyMap({ segments, total, onViewRows }: SupplyMapProps) {
   const [hovered, setHovered] = useState<SegmentId | null>(null);
   const [pinned, setPinned] = useState<SegmentId | null>(null);
   const tiled = useMemo(() => tileSegments(segments), [segments]);
@@ -58,14 +74,17 @@ export function SupplyMap({ segments, total }: SupplyMapProps) {
         <p className="mono">1 tile = 0.1% ≈ {formatBtcWhole(satsPerTile)} BTC</p>
       </div>
       <TileGrid tiled={tiled} active={hovered ?? pinned} label={label} />
-      <ul className="map-legend">
+      <ul className="ledger">
         {tiled.map(({ segment }) => (
-          <li key={segment.id}>
+          <li
+            key={segment.id}
+            onMouseEnter={() => setHovered(segment.id)}
+            onMouseLeave={() => setHovered(null)}
+          >
             <button
               type="button"
+              className="ledger-name"
               aria-pressed={pinned === segment.id}
-              onMouseEnter={() => setHovered(segment.id)}
-              onMouseLeave={() => setHovered(null)}
               onFocus={() => setHovered(segment.id)}
               onBlur={() => setHovered(null)}
               onClick={() => setPinned((current) => (current === segment.id ? null : segment.id))}
@@ -75,11 +94,29 @@ export function SupplyMap({ segments, total }: SupplyMapProps) {
                 style={{ '--seg': segment.color } as CSSProperties}
                 aria-hidden="true"
               />
-              <span>{segment.label}</span>
-              <span className="legend-value mono">
-                <span className="legend-btc">{formatBtcWhole(segment.total.sats)} BTC · </span>
-                {formatRatioPercent(segment.total.sats, total.sats)}
+              {segment.label}
+            </button>
+            <p className="ledger-body">{segment.body}</p>
+            <div className="ledger-amount">
+              <span className="ledger-figure">
+                {formatBtcWhole(segment.total.sats)}
+                <small>BTC</small>
               </span>
+              <span className="ledger-meta mono">
+                {formatRatioPercent(segment.total.sats, total.sats)}
+                <span className="ledger-outputs">
+                  {' '}
+                  · {formatInteger(segment.total.outputs)} outputs
+                </span>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="ledger-link"
+              aria-label={`Show ${segment.label} rows in the census`}
+              onClick={() => onViewRows(segment.filter)}
+            >
+              <ArrowIcon />
             </button>
           </li>
         ))}
@@ -87,4 +124,3 @@ export function SupplyMap({ segments, total }: SupplyMapProps) {
     </section>
   );
 }
-
