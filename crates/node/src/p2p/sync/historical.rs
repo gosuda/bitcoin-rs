@@ -14,32 +14,86 @@ use crate::p2p::download_window::{
 };
 use crate::p2p::{BlockStager, InboundBlock, Message};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoricalDownloadLimits {
+    pub max_pending_blocks: usize,
+    pub max_received_blocks: usize,
+    pub max_pending_bytes: usize,
+    pub max_received_bytes: usize,
+    pub max_peer_inflight: usize,
+    pub connect_batch: usize,
+}
+
+impl Default for HistoricalDownloadLimits {
+    fn default() -> Self {
+        Self {
+            max_pending_blocks: 32,
+            max_received_blocks: 32,
+            max_pending_bytes: 64 * 1024 * 1024,
+            max_received_bytes: 64 * 1024 * 1024,
+            max_peer_inflight: 16,
+            connect_batch: 8,
+        }
+    }
+}
+
 pub(super) struct HistoricalDownload {
     pub(super) window: DownloadWindow,
     pub(super) stager: BlockStager,
     budget: SyncBudget,
+    connect_batch: usize,
     next_expected: Option<Hash256>,
 }
 
 impl HistoricalDownload {
     pub(super) fn new(mut budget: SyncBudget) -> Self {
-        budget.max_pending_blocks = budget.max_pending_blocks.min(32);
-        budget.max_received_blocks = budget.max_received_blocks.min(32);
-        budget.max_pending_bytes = budget.max_pending_bytes.min(64 * 1024 * 1024);
-        budget.max_received_bytes = budget.max_received_bytes.min(64 * 1024 * 1024);
-        budget.max_peer_inflight = budget.max_peer_inflight.min(16);
-        budget.fanout_peer_inflight = budget.fanout_peer_inflight.min(16);
+        let defaults = HistoricalDownloadLimits::default();
+        budget.max_pending_blocks = budget.max_pending_blocks.min(defaults.max_pending_blocks);
+        budget.max_received_blocks = budget.max_received_blocks.min(defaults.max_received_blocks);
+        budget.max_pending_bytes = budget.max_pending_bytes.min(defaults.max_pending_bytes);
+        budget.max_received_bytes = budget.max_received_bytes.min(defaults.max_received_bytes);
+        budget.max_peer_inflight = budget.max_peer_inflight.min(defaults.max_peer_inflight);
+        budget.fanout_peer_inflight = budget.fanout_peer_inflight.min(defaults.max_peer_inflight);
         Self {
             window: DownloadWindow::new(budget),
             stager: BlockStager::new(budget),
             budget,
+            connect_batch: defaults.connect_batch,
+            next_expected: None,
+        }
+    }
+
+    pub(super) fn with_limits(
+        mut budget: SyncBudget,
+        byte_ceiling: usize,
+        limits: HistoricalDownloadLimits,
+    ) -> Self {
+        let connect_batch = limits.connect_batch.max(1);
+        budget.max_pending_blocks = limits.max_pending_blocks.max(1);
+        budget.max_received_blocks = limits.max_received_blocks.max(1);
+        budget.max_pending_bytes = limits.max_pending_bytes.max(1024 * 1024);
+        budget.max_received_bytes = limits.max_received_bytes.max(1024 * 1024);
+        budget.max_peer_inflight = limits.max_peer_inflight.max(1);
+        budget.fanout_peer_inflight = limits.max_peer_inflight.max(1);
+        budget = budget.with_byte_ceiling(byte_ceiling);
+        Self {
+            window: DownloadWindow::new(budget),
+            stager: BlockStager::new(budget),
+            budget,
+            connect_batch,
             next_expected: None,
         }
     }
 
     fn clear(&mut self) {
         if self.next_expected.is_some() {
-            *self = Self::new(self.budget);
+            *self = Self {
+                window: DownloadWindow::new(self.budget),
+                stager: BlockStager::new(self.budget),
+                budget: self.budget,
+                connect_batch: self.connect_batch,
+                next_expected: None,
+            };
         }
     }
 
@@ -68,7 +122,8 @@ impl HistoricalDownload {
 impl BlockSync {
     pub(super) fn advance_historical(&self) {
         let _work = self.historical_work.lock();
-        for connected in 0..=8 {
+        let connect_limit = self.historical.lock().connect_batch.max(1);
+        for connected in 0..=connect_limit {
             let required = match self.chain.advance_historical() {
                 Ok(required) => required,
                 Err(error) => {
@@ -91,7 +146,7 @@ impl BlockSync {
                 historical.next_expected = Some(hash);
                 let HistoricalDownload { window, stager, .. } = &mut *historical;
                 window.retire_before(stager, height, &tree, Instant::now());
-                if connected == 8 {
+                if connected == connect_limit {
                     None
                 } else {
                     stager.drain_expected_prefix(&[hash]).pop()

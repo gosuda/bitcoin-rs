@@ -5,6 +5,7 @@ mod frontier;
 mod headers;
 mod headers_presync;
 mod historical;
+pub use historical::HistoricalDownloadLimits;
 mod peers;
 mod receive;
 mod requests;
@@ -316,6 +317,16 @@ impl BlockSync {
             stale_tip: StaleTipState::default(),
             expected_apply_cache: None,
         };
+    }
+
+    pub fn install_historical_limits(
+        &self,
+        budget: SyncBudget,
+        byte_ceiling: usize,
+        limits: HistoricalDownloadLimits,
+    ) {
+        *self.historical.lock() =
+            historical::HistoricalDownload::with_limits(budget, byte_ceiling, limits);
     }
 
     pub(crate) fn announce_block(&self, source: PeerSource, hash: Hash256) {
@@ -790,6 +801,51 @@ mod tests {
                 matches!(rx.try_recv()?, Message::GetData(_)),
                 "an endpoint-less session must serve historical bodies like any peer"
             );
+            Ok(())
+        }
+
+        #[test]
+        fn historical_pipeline_honors_configured_window_and_connect_batch() -> TestResult {
+            let (harness, chain, blocks) = fixture(40)?;
+            harness.sync.install_historical_limits(
+                default_sync_budget(Network::Regtest),
+                usize::MAX,
+                crate::p2p::HistoricalDownloadLimits {
+                    max_pending_blocks: 40,
+                    max_received_blocks: 40,
+                    max_pending_bytes: 64 * 1024 * 1024,
+                    max_received_bytes: 64 * 1024 * 1024,
+                    max_peer_inflight: 20,
+                    connect_batch: 16,
+                },
+            );
+            let first = test_addr(28230, 0)?;
+            let second = test_addr(28230, 1)?;
+            let receivers = [
+                connect_peer(&harness.peers, synthetic_peer(first, 40)),
+                connect_peer(&harness.peers, synthetic_peer(second, 40)),
+            ];
+            harness.sync.advance_historical();
+            for rx in &receivers {
+                let Message::GetData(items) = rx.try_recv()? else {
+                    panic!("expected batch")
+                };
+                assert_eq!(items.len(), 20);
+                assert!(rx.try_recv().is_err());
+            }
+            assert_eq!(harness.sync.historical.lock().window.pending_len(), 40);
+            for block in &blocks {
+                let source = harness
+                    .sync
+                    .historical
+                    .lock()
+                    .window
+                    .pending_owner(&block.block_hash().0)
+                    .ok_or("missing block owner")?;
+                deliver(&harness.sync, block, source);
+            }
+            harness.sync.advance_historical();
+            assert_eq!(chain.historical_connected.lock().len(), 16);
             Ok(())
         }
 

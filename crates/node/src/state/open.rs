@@ -749,6 +749,7 @@ impl NodeState {
             crate::p2p::default_sync_budget(config.network).with_byte_ceiling(staged_cap)
         };
         sync.install_budget(sync_budget);
+        sync.install_historical_limits(sync_budget, staged_cap, config.p2p.historical_limits());
         let ingress_ledger = Arc::new(crate::budget::BudgetedIngressLedger::new(Arc::clone(
             &budget,
         )));

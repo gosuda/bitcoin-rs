@@ -495,9 +495,32 @@ pub struct P2pConfig {
     pub fast_sync: bool,
     pub v2_transport: bool,
     pub relay_offers: bitcoin_rs_p2p::RelayOffers,
+    pub historical_pending_blocks: usize,
+    pub historical_pending_mb: usize,
+    pub historical_peer_inflight: usize,
+    pub historical_connect_batch: usize,
     /// `-uacomment` values, composed into the subversion exactly as Core's
     /// `InitSubversion` does (`crates/primitives` `sub_version`).
     pub ua_comments: Vec<String>,
+}
+
+impl P2pConfig {
+    #[must_use]
+    pub fn historical_limits(&self) -> crate::p2p::HistoricalDownloadLimits {
+        let blocks = self.historical_pending_blocks.max(1);
+        let bytes = self
+            .historical_pending_mb
+            .max(1)
+            .saturating_mul(1024 * 1024);
+        crate::p2p::HistoricalDownloadLimits {
+            max_pending_blocks: blocks,
+            max_received_blocks: blocks,
+            max_pending_bytes: bytes,
+            max_received_bytes: bytes,
+            max_peer_inflight: self.historical_peer_inflight.max(1),
+            connect_batch: self.historical_connect_batch.max(1),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -890,6 +913,10 @@ fn materialize_p2p(
             stale_tip_relay: settings.stale_tip_relay.unwrap_or(false),
             stale_tip_prefers_blocks: settings.stale_tip_prefers_blocks.unwrap_or(false),
         },
+        historical_pending_blocks: settings.historical_pending_blocks.unwrap_or(256).max(1),
+        historical_pending_mb: settings.historical_pending_mb.unwrap_or(256).max(1),
+        historical_peer_inflight: settings.historical_peer_inflight.unwrap_or(32).max(1),
+        historical_connect_batch: settings.historical_connect_batch.unwrap_or(64).max(1),
         ua_comments: settings.ua_comments.clone().unwrap_or_default(),
     }
 }

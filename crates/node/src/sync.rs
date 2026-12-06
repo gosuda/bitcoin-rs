@@ -9,7 +9,7 @@ use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header, Network};
 use bitcoin_rs_p2p::{InboundHeaders, PeerTable};
 use crossbeam_channel::Receiver;
 
-pub use crate::p2p::sync::{BlockSync, default_sync_budget};
+pub use crate::p2p::sync::{BlockSync, HistoricalDownloadLimits, default_sync_budget};
 
 struct NodeSyncChain {
     assumeutxo: Option<Arc<bitcoin_rs_chain::AssumeUtxoManager>>,

@@ -650,6 +650,26 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS", parse_bool]
                         toml native("p2p_stale_tip_prefers_blocks")
                     }
+                    historical_pending_blocks as historical_pending_blocks: Option<usize> {
+                        cli[#[arg(long = "historical-pending-blocks")]]
+                        env["BITCOIN_RS_HISTORICAL_PENDING_BLOCKS", str::parse]
+                        toml native("historical_pending_blocks")
+                    }
+                    historical_pending_mb as historical_pending_mb: Option<usize> {
+                        cli[#[arg(long = "historical-pending-mb")]]
+                        env["BITCOIN_RS_HISTORICAL_PENDING_MB", str::parse]
+                        toml native("historical_pending_mb")
+                    }
+                    historical_peer_inflight as historical_peer_inflight: Option<usize> {
+                        cli[#[arg(long = "historical-peer-inflight")]]
+                        env["BITCOIN_RS_HISTORICAL_PEER_INFLIGHT", str::parse]
+                        toml native("historical_peer_inflight")
+                    }
+                    historical_connect_batch as historical_connect_batch: Option<usize> {
+                        cli[#[arg(long = "historical-connect-batch")]]
+                        env["BITCOIN_RS_HISTORICAL_CONNECT_BATCH", str::parse]
+                        toml native("historical_connect_batch")
+                    }
                 }
                 group rpc: RpcOverrides {
                     silent_payments as silent_payments: Option<bool> {

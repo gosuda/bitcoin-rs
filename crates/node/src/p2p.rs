@@ -3374,7 +3374,7 @@ pub use block_announce::{
 pub(crate) use block_stager::BlockStager;
 pub use chain_query::{ActiveChainQuery, RecentBlockSlot};
 pub use download_window::default_sync_budget;
-pub use sync::{BlockSync, StaleTipRetainer, SyncChain};
+pub use sync::{BlockSync, HistoricalDownloadLimits, StaleTipRetainer, SyncChain};
 pub use tx_policy::{
     InboundBody, InboundPackage, MAX_DECODED_PACKAGES_PER_PEER, NodeTxPolicy, OpenedPackage,
     PackageCapacity, PackageCharge, PackageOpening, PackagePlan, PackageRefusal, PackageRejection,
