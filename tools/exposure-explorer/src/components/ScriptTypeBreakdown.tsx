@@ -1,0 +1,320 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import * as echarts from 'echarts';
+import { aggregateByScriptType } from '../lib/aggregate';
+import {
+  LEVEL_COLORS,
+  LEVEL_LABELS,
+  LEVEL_SHORT_CODES,
+  SOURCE_LABELS,
+  formatBtcExact,
+  formatInteger,
+  formatRatioPercent,
+  formatScriptType,
+} from '../lib/format';
+import type { CensusRow, MetricMode, ScriptType, Totals } from '../types/census';
+
+interface ScriptTypeBreakdownProps {
+  rows: readonly CensusRow[];
+  total: Totals;
+  metric: MetricMode;
+  activeScriptType: ScriptType | 'ALL';
+  onSelectScriptType: (st: ScriptType) => void;
+}
+
+type SortKey = 'script' | 'outputs' | 'sats' | 'direct' | 'historical';
+
+export function ScriptTypeBreakdown({
+  rows,
+  total,
+  metric,
+  activeScriptType,
+  onSelectScriptType,
+}: ScriptTypeBreakdownProps) {
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [showZeroCategories, setShowZeroCategories] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('sats');
+  const [sortAsc, setSortAsc] = useState(false);
+
+  const aggregates = useMemo(
+    () => aggregateByScriptType(rows, showZeroCategories),
+    [rows, showZeroCategories],
+  );
+
+  const sortedAggregates = useMemo(() => {
+    const copy = [...aggregates];
+    copy.sort((a, b) => {
+      let cmp = 0;
+      switch (sortKey) {
+        case 'script':
+          cmp = a.label.localeCompare(b.label);
+          break;
+        case 'outputs':
+          cmp = a.total.outputs === b.total.outputs ? 0 : a.total.outputs > b.total.outputs ? 1 : -1;
+          break;
+        case 'sats':
+          cmp = a.total.sats === b.total.sats ? 0 : a.total.sats > b.total.sats ? 1 : -1;
+          break;
+        case 'direct': {
+          const av = metric === 'sats' ? a.directExposedAtRest.sats : a.directExposedAtRest.outputs;
+          const bv = metric === 'sats' ? b.directExposedAtRest.sats : b.directExposedAtRest.outputs;
+          cmp = av === bv ? 0 : av > bv ? 1 : -1;
+          break;
+        }
+        case 'historical': {
+          const av =
+            metric === 'sats' ? a.historicalExposedAtRest.sats : a.historicalExposedAtRest.outputs;
+          const bv =
+            metric === 'sats' ? b.historicalExposedAtRest.sats : b.historicalExposedAtRest.outputs;
+          cmp = av === bv ? 0 : av > bv ? 1 : -1;
+          break;
+        }
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+    return copy;
+  }, [aggregates, metric, sortAsc, sortKey]);
+
+  useEffect(() => {
+    if (!barRef.current || aggregates.length === 0) {
+      return;
+    }
+    const chart = echarts.init(barRef.current);
+    const val = (t: Totals) => (metric === 'sats' ? Number(t.sats) / 1e8 : Number(t.outputs));
+
+    chart.setOption({
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: '#0c1320',
+        borderColor: '#2d3f5e',
+        textStyle: { color: '#e6edf7', fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        textStyle: { color: '#bfd0e8', fontSize: 11 },
+      },
+      grid: { left: 90, right: 24, top: 40, bottom: 32 },
+      xAxis: {
+        type: 'value',
+        name: metric === 'sats' ? 'BTC' : 'UTXOs',
+        nameTextStyle: { color: '#9ab0cc' },
+        axisLabel: { color: '#9ab0cc' },
+        splitLine: { lineStyle: { color: '#1f2d44' } },
+      },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: aggregates.map((a) => a.label),
+        axisLabel: { color: '#dbe7f7' },
+      },
+      series: [
+        {
+          name: 'Exposed at Rest (Direct)',
+          type: 'bar',
+          stack: 'exposure',
+          itemStyle: { color: LEVEL_COLORS.EXPOSED_AT_REST },
+          data: aggregates.map((a) => val(a.directExposedAtRest)),
+        },
+        {
+          name: 'Exposed at Rest (Historical)',
+          type: 'bar',
+          stack: 'exposure',
+          itemStyle: { color: '#b8324f' },
+          data: aggregates.map((a) => val(a.historicalExposedAtRest)),
+        },
+        {
+          name: 'Exposed on Spend',
+          type: 'bar',
+          stack: 'exposure',
+          itemStyle: { color: LEVEL_COLORS.EXPOSED_ON_SPEND },
+          data: aggregates.map((a) => val(a.byLevel.EXPOSED_ON_SPEND)),
+        },
+        {
+          name: 'Not Exposed',
+          type: 'bar',
+          stack: 'exposure',
+          itemStyle: { color: LEVEL_COLORS.NOT_EXPOSED },
+          data: aggregates.map((a) => val(a.byLevel.NOT_EXPOSED)),
+        },
+        {
+          name: 'Undetermined',
+          type: 'bar',
+          stack: 'exposure',
+          itemStyle: { color: LEVEL_COLORS.UNDETERMINED },
+          data: aggregates.map((a) => val(a.byLevel.UNDETERMINED)),
+        },
+      ],
+    });
+
+    const onResize = () => chart.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chart.dispose();
+    };
+  }, [aggregates, metric]);
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortAsc((v) => !v);
+    } else {
+      setSortKey(key);
+      setSortAsc(false);
+    }
+  };
+
+  return (
+    <section aria-labelledby="breakdown-heading" className="panel">
+      <div className="panel-header">
+        <div>
+          <h2 id="breakdown-heading">Script Type Breakdown</h2>
+          <p className="muted">
+            Direct output-script key exposure is separated from historical chain/spend disclosure.
+          </p>
+        </div>
+
+        <label className="checkbox-inline">
+          <input
+            type="checkbox"
+            checked={showZeroCategories}
+            onChange={(e) => setShowZeroCategories(e.target.checked)}
+          />
+          <span>Show zero-valued canonical script types</span>
+        </label>
+      </div>
+
+      {aggregates.length > 0 && (
+        <div
+          ref={barRef}
+          className="chart-box-compact"
+          role="img"
+          aria-label="Stacked bar chart of exposure by script type and disclosure source"
+        />
+      )}
+
+      <div className="table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>
+                <button type="button" className="th-sort" onClick={() => toggleSort('script')}>
+                  Script Type
+                </button>
+              </th>
+              <th className="num">
+                <button type="button" className="th-sort" onClick={() => toggleSort('outputs')}>
+                  UTXOs
+                </button>
+              </th>
+              <th className="num">
+                <button type="button" className="th-sort" onClick={() => toggleSort('sats')}>
+                  BTC Value
+                </button>
+              </th>
+              <th className="num">
+                <button type="button" className="th-sort" onClick={() => toggleSort('direct')}>
+                  At Rest (Direct)
+                </button>
+              </th>
+              <th className="num">
+                <button type="button" className="th-sort" onClick={() => toggleSort('historical')}>
+                  At Rest (Historical)
+                </button>
+              </th>
+              <th className="num">On Spend</th>
+              <th className="num">Undetermined</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sortedAggregates.map((agg) => {
+              const isSelected = activeScriptType === agg.scriptType;
+              return (
+                <tr
+                  key={agg.scriptType}
+                  className={isSelected ? 'row-selected' : ''}
+                >
+                  <td>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onSelectScriptType(agg.scriptType)}
+                    >
+                      {agg.label}
+                    </button>
+                  </td>
+                  <td className="num mono">
+                    {formatInteger(agg.total.outputs)}{' '}
+                    <span className="muted-inline">
+                      ({formatRatioPercent(agg.total.outputs, total.outputs)})
+                    </span>
+                  </td>
+                  <td className="num mono">
+                    {formatBtcExact(agg.total.sats)}{' '}
+                    <span className="muted-inline">
+                      ({formatRatioPercent(agg.total.sats, total.sats)})
+                    </span>
+                  </td>
+                  <td className="num mono">
+                    {metric === 'sats'
+                      ? formatBtcExact(agg.directExposedAtRest.sats)
+                      : formatInteger(agg.directExposedAtRest.outputs)}
+                  </td>
+                  <td className="num mono">
+                    {metric === 'sats'
+                      ? formatBtcExact(agg.historicalExposedAtRest.sats)
+                      : formatInteger(agg.historicalExposedAtRest.outputs)}
+                  </td>
+                  <td className="num mono">
+                    {metric === 'sats'
+                      ? formatBtcExact(agg.byLevel.EXPOSED_ON_SPEND.sats)
+                      : formatInteger(agg.byLevel.EXPOSED_ON_SPEND.outputs)}
+                  </td>
+                  <td className="num mono">
+                    {metric === 'sats'
+                      ? formatBtcExact(agg.byLevel.UNDETERMINED.sats)
+                      : formatInteger(agg.byLevel.UNDETERMINED.outputs)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <details className="details-box">
+        <summary>Raw Census Classification Rows ({rows.length})</summary>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Script Type</th>
+                <th>Level</th>
+                <th>Source</th>
+                <th>P2MR Pre-Activation</th>
+                <th className="num">UTXOs</th>
+                <th className="num">Satoshis</th>
+                <th className="num">BTC</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, idx) => (
+                <tr key={`${row.output_type}-${row.level}-${row.source}-${idx}`}>
+                  <td>{formatScriptType(row.output_type)}</td>
+                  <td>
+                    {LEVEL_SHORT_CODES[row.level]} · {LEVEL_LABELS[row.level]}
+                  </td>
+                  <td>{SOURCE_LABELS[row.source]}</td>
+                  <td>{row.p2mr_pre_activation ? 'Yes' : 'No'}</td>
+                  <td className="num mono">{formatInteger(row.outputs)}</td>
+                  <td className="num mono">{formatInteger(row.sats)}</td>
+                  <td className="num mono">{formatBtcExact(row.sats)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  );
+}
