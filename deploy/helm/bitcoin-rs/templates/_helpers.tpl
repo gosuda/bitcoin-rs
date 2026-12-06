@@ -93,13 +93,20 @@ bitcoin-rs/rpc-client: {{ include "bitcoin-rs.fullname" . }}
 {{- end }}
 {{- end }}
 {{- with .Values.extraConfigToml }}
-{{- /* A quoted key can spell a managed key with escapes, so only bare keys pass. */ -}}
-{{- if regexMatch "(?m)^[ \\t]*(\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*')[ \\t]*=" $.Values.extraConfigToml }}
-{{- fail "extraConfigToml: use bare keys only, without quotes" }}
+{{- /* Check the parsed keys. A parse reads quoted and escaped keys as the
+       node does, and it skips the content of multi-line strings. */ -}}
+{{- $extra := fromToml . }}
+{{- if hasKey $extra "Error" }}
+{{- fail (printf "extraConfigToml is not valid TOML: %s" (get $extra "Error")) }}
 {{- end }}
 {{- range $key := include "bitcoin-rs.managedKeys" $ | splitList " " }}
-{{- if regexMatch (printf "(?m)^[ \t]*%s[ \t]*=" $key) $.Values.extraConfigToml }}
+{{- if hasKey $extra $key }}
 {{- fail (printf "extraConfigToml: the chart sets %s itself; RPC credentials come only from rpc.existingSecret" $key) }}
+{{- end }}
+{{- end }}
+{{- range $key, $_ := $extra }}
+{{- if hasKey $.Values.config $key }}
+{{- fail (printf "extraConfigToml: %s is also in config; set it in one place" $key) }}
 {{- end }}
 {{- end }}
 {{ . }}

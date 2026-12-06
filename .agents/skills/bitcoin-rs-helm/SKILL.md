@@ -2,7 +2,7 @@
 name: bitcoin-rs-helm
 description: Deploy and operate a bitcoin-rs Bitcoin full node on Kubernetes with the Helm chart in deploy/helm/bitcoin-rs of the gosuda/bitcoin-rs repository, or oci://ghcr.io/gosuda/charts/bitcoin-rs. Use it to install, check, stop, back up, upgrade, or uninstall a bitcoin-rs node on a Kubernetes cluster with Helm. Also use it to roll back or troubleshoot such a node, or to call its RPC. For Docker Compose, use the bitcoin-rs-compose skill.
 license: Apache-2.0
-compatibility: Needs kubectl, Helm 3.8 or later, openssl, a Kubernetes cluster with a ReadWriteOnce StorageClass, and a checkout of github.com/gosuda/bitcoin-rs or access to ghcr.io. The scripts need bash.
+compatibility: Needs kubectl, Helm 3.17 or later, openssl, a Kubernetes cluster with a ReadWriteOnce StorageClass, and a checkout of github.com/gosuda/bitcoin-rs or access to ghcr.io. The scripts need bash.
 ---
 
 # bitcoin-rs on Kubernetes with Helm
@@ -51,7 +51,7 @@ Use `regtest` for a first run or a test. If the operator names another network, 
 Make sure that these conditions are true:
 
 1. `kubectl config current-context` names the cluster that the operator wants. If you are not sure, ask.
-2. `helm version` shows v3.8 or later.
+2. `helm version` shows v3.17 or later. The chart uses the `fromToml` function, which Helm 3.17 added.
 3. `kubectl get storageclass` shows a class that provides `ReadWriteOnce` volumes. Without a default class, set `persistence.storageClassName`.
 4. `kubectl auth can-i create statefulsets -n <ns>` and `kubectl auth can-i create secrets -n <ns>` print `yes`.
 5. `helm list -n <ns>` shows no release of this chart. If one exists, the node is already deployed. Operate it, and do not install again.

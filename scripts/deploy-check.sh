@@ -45,7 +45,13 @@ expect_render_failure() {
 }
 
 lint_stage() {
-  local values
+  local values toml
+  # TOML cases go in files, because --set-string treats a backslash as an escape.
+  toml="$(mktemp -d)"
+  trap 'rm -rf "$toml"' EXIT
+  # \134 is a backslash: the key is "rpc\u005fpassword", an escaped rpc_password.
+  printf '"rpc\134u005fpassword" = "x"\n' >"$toml/escaped-key.toml"
+  printf 'note = """\n"rpc_password" = "text in a string"\n"""\n' >"$toml/multi-line.toml"
   for values in "$chart"/ci/*.yaml "$chart"/examples/*.yaml; do
     step "helm lint and kubeconform: $values"
     helm lint "$chart" --values "$values"
@@ -72,8 +78,15 @@ lint_stage() {
     --set publicApi.enabled=true --set ingress.enabled=true
   expect_render_failure "RPC credentials in extraConfigToml" --values "$ci_values" \
     --set-string 'extraConfigToml=rpc_password = "x"'
-  expect_render_failure "a quoted key in extraConfigToml" --values "$ci_values" \
-    --set-string 'extraConfigToml="rpc_password" = "x"'
+  expect_render_failure "an escaped quoted key in extraConfigToml" --values "$ci_values" \
+    --set-file extraConfigToml="$toml/escaped-key.toml"
+  expect_render_failure "extraConfigToml that is not TOML" --values "$ci_values" \
+    --set-string 'extraConfigToml=a = = 1'
+  expect_render_failure "a key in both config and extraConfigToml" --values "$ci_values" \
+    --set-string 'extraConfigToml=validation_engine = "native"'
+  step "helm template: a multi-line string in extraConfigToml"
+  helm template check "$chart" --values "$ci_values" --show-only templates/configmap.yaml \
+    --set-file extraConfigToml="$toml/multi-line.toml" >/dev/null
   expect_render_failure "a config key that is not a bare key" --values "$ci_values" \
     --set-json 'config={"\"rpc_password\"":"x"}'
   expect_render_failure "a structured value in a config list" --values "$ci_values" --set 'config.connect[0].a=b'

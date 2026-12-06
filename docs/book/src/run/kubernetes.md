@@ -7,7 +7,7 @@ The Helm chart in [`deploy/helm/bitcoin-rs`](https://github.com/gosuda/bitcoin-r
 ## What you need
 
 - A Kubernetes cluster with a `StorageClass` that provides `ReadWriteOnce` volumes. Volume expansion helps, because the chain grows.
-- Helm.
+- Helm 3.17 or later. The chart uses the `fromToml` function, which Helm 3.17 added.
 - An image that the cluster can pull. The repository publishes `ghcr.io/gosuda/bitcoin-rs`. A push to `main` publishes the tags `edge` and `sha-<commit>`, and a version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y`, and `latest`. Pin a digest or a full version tag in a deployment, not `edge` or `latest`. [Install](install.md#docker) describes the image.
 
 The chart's default image tag is its `appVersion`. Until that version is published, set `image.tag` to a `sha-<commit>` tag or set `image.digest`.
