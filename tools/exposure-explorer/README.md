@@ -16,7 +16,9 @@ For the container, mount a directory containing census.json at /srv/mainnet-cens
 
 The page declares /mainnet/og.png as its preview image. Open **Share**, choose **Download image** and save the file as og.png beside census.json. Replace it whenever the report changes.
 
-Preview crawlers need an absolute image URL. The container rewrites the image path with the scheme and host of each request, so the same image works on any domain. Behind a tunnel such as [portal](https://github.com/gosuda/portal-tunnel), the proxy must pass the public Host header and set X-Forwarded-Proto. Run portal expose with --name to keep a stable URL across restarts.
+Preview crawlers need an absolute image URL. The container rewrites the image path with the scheme and host of each request, so the same image works on any domain. The proxy in front of the container must pass the public Host header and set X-Forwarded-Proto.
+
+With [portal](https://github.com/gosuda/portal-tunnel), expose the container through an HTTP route, for example portal expose --http-route /=http://127.0.0.1:8080 --name exposure-map. The route sets X-Forwarded-Proto, and --name keeps the URL stable across restarts. A plain portal expose 8080 forwards the raw stream without that header, so the image URL falls back to http and previews fail.
 
 ## Development
 
