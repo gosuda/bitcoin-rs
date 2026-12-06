@@ -205,7 +205,6 @@ pub(crate) enum Op {
     Bip30Overwrite { key: usize, record: Record },
 }
 
-/// The undo of a BIP30 overwrite holds no prior coin, as in Bitcoin Core.
 pub(crate) type Undo = Vec<(usize, Option<Record>)>;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -322,7 +321,7 @@ mod tests {
         Undo, Write,
     };
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct WriteThrough {
         states: Vec<Coins>,
         undo: Vec<Undo>,
@@ -553,6 +552,100 @@ mod tests {
         (0..KEYS)
             .filter_map(|key| batch[key].map(|row| (key, row)))
             .collect()
+    }
+
+    #[test]
+    fn a_rejected_block_changes_nothing() {
+        let coin = Record {
+            tag: 3,
+            unspent: 0b01,
+        };
+        let valid = Record {
+            tag: 4,
+            unspent: 0b11,
+        };
+        let empty = Record { tag: 5, unspent: 0 };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: coin
+            }]),
+            Ok(())
+        );
+        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(coin))]);
+        let before = node.clone();
+        let rejected = [
+            (
+                Op::Spend { key: 1, output: 0 },
+                ModelError::MissingCoin { key: 1, output: 0 },
+            ),
+            (
+                Op::Create {
+                    key: 2,
+                    record: valid,
+                },
+                ModelError::DuplicateCoin { key: 2 },
+            ),
+            (
+                Op::Create {
+                    key: 1,
+                    record: empty,
+                },
+                ModelError::EmptyRecord { record: empty },
+            ),
+            (
+                Op::Bip30Overwrite {
+                    key: 1,
+                    record: empty,
+                },
+                ModelError::EmptyRecord { record: empty },
+            ),
+        ];
+        for (op, error) in rejected {
+            let block = [
+                Op::Create {
+                    key: 2,
+                    record: valid,
+                },
+                Op::Spend { key: 0, output: 0 },
+                op,
+            ];
+            assert_eq!(node.connect(&block), Err(error));
+            assert_eq!(node, before);
+        }
+    }
+
+    #[test]
+    fn disconnecting_a_bip30_overwrite_restores_no_coin() {
+        let first = Record {
+            tag: 1,
+            unspent: 0b01,
+        };
+        let duplicate = Record {
+            tag: 2,
+            unspent: 0b01,
+        };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(first))]);
+        assert_eq!(
+            node.connect(&[Op::Bip30Overwrite {
+                key: 0,
+                record: duplicate
+            }]),
+            Ok(())
+        );
+        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(duplicate))]);
+        assert_eq!(node.disconnect().map(rows), Ok(vec![(0, Row::Delete)]));
+        assert_eq!(node.view.read(0), None);
+        assert_eq!(node.view.engine, [None; KEYS]);
     }
 
     #[test]
