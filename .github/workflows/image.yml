@@ -1,0 +1,99 @@
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 120
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=auto
+          tags: |
+            type=edge,branch=main
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Build
+        env:
+          LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          labels=()
+          while IFS= read -r label; do
+            [ -n "$label" ] && labels+=(--label "$label")
+          done <<< "$LABELS"
+          docker build "${labels[@]}" -t bitcoin-rs:candidate .
+      - name: Regtest smoke test
+        run: ./scripts/deploy-check.sh compose bitcoin-rs:candidate
+      - name: Save image
+        run: docker save bitcoin-rs:candidate | gzip -1 > image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - name: Push
+        id: push
+        env:
+          TAGS: ${{ needs.build.outputs.tags }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gunzip -c image.tar.gz | docker load
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag bitcoin-rs:candidate "$tag"
+            docker push "$tag"
+          done <<< "$TAGS"
+          first="$(head -n 1 <<< "$TAGS")"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$first")"
+          digest="${digest#*@}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          {
+            echo "Image: \`ghcr.io/${GITHUB_REPOSITORY}@${digest}\`"
+            echo
+            echo "Tags:"
+            sed -e '/^$/d' -e 's/^/- `/' -e 's/$/`/' <<< "$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
