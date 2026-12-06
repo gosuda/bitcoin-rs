@@ -4610,6 +4610,101 @@ mod tests {
         }
 
         #[test]
+        fn warm_stalled_front_hedges_to_alternate_and_demotes_slow_owner() -> TestResult {
+            let budget = super::super::SyncBudget {
+                stall_timeout_initial: Duration::from_millis(80),
+                stall_timeout_max: Duration::from_secs(60),
+                staller_cooldown: Duration::from_secs(60),
+                ..wedge_budget(Duration::from_mins(1))
+            };
+            let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(16)?;
+            install_budget(&sync, budget);
+            sync.scheduler
+                .lock()
+                .window
+                .seed_front_cadence_for_test(20_000, Instant::now());
+
+            let mut peer_addrs = Vec::new();
+            let mut rxs = Vec::new();
+            for idx in 0..budget.min_peers_for_fanout {
+                let addr = test_addr(9330, idx)?;
+                peer_addrs.push(addr);
+                rxs.push(connect_peer(
+                    &peers,
+                    synthetic_peer(addr, 200 - i32::try_from(idx)?),
+                ));
+            }
+            let slow_owner = peer_addrs[0];
+
+            sync.tick();
+            for (idx, rx) in rxs.iter().enumerate() {
+                let Message::GetData(inventory) = rx.try_recv()? else {
+                    return Err(std::io::Error::other("expected striped getdata").into());
+                };
+                assert_eq!(inventory.len(), 2);
+                for offset in 0..2 {
+                    let block_idx = idx * 2 + offset;
+                    if block_idx == 0 {
+                        continue;
+                    }
+                    let mut inbound =
+                        bitcoin_rs_p2p::InboundBlock::from_local(blocks[block_idx].clone());
+                    inbound.source = Some(current_source(&peers, peer_addrs[idx]));
+                    blocks_tx.send(inbound)?;
+                }
+            }
+
+            sync.tick();
+            std::thread::sleep(Duration::from_millis(120));
+            sync.tick();
+
+            assert!(
+                peers.is_connected(slow_owner),
+                "warm hedge must not prematurely disconnect slow owner"
+            );
+            let mut hedged_peer = None;
+            for (idx, rx) in rxs.iter().enumerate().skip(1) {
+                while let Ok(message) = rx.try_recv() {
+                    if let Message::GetData(inventory) = message
+                        && witness_block_inventory(inventory)? == vec![blocks[0].block_hash()]
+                    {
+                        hedged_peer = Some(peer_addrs[idx]);
+                    }
+                }
+            }
+            let winner =
+                hedged_peer.ok_or_else(|| std::io::Error::other("expected stalled-front hedge"))?;
+
+            let mut winning_block = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            winning_block.source = Some(current_source(&peers, winner));
+            blocks_tx.send(winning_block)?;
+            sync.tick();
+
+            let applied_height = applied_tip
+                .load_full()
+                .ok_or_else(|| std::io::Error::other("expected tip advance after hedge win"))?
+                .height;
+            assert!(applied_height >= 16);
+
+            let slow_source = current_source(&peers, slow_owner);
+            let winner_source = current_source(&peers, winner);
+            let scheduler = sync.scheduler.lock();
+            let checked_at = Instant::now();
+            assert!(
+                scheduler
+                    .window
+                    .peer_in_staller_cooldown(slow_source, checked_at)
+            );
+            assert!(
+                scheduler
+                    .window
+                    .peer_priority_key(winner_source, checked_at)
+                    < scheduler.window.peer_priority_key(slow_source, checked_at)
+            );
+            Ok(())
+        }
+
+        #[test]
         fn fanout_replaces_preferred_peer_when_eligible_pool_recovers() -> TestResult {
             let (sync, peers, _applied_tip, blocks, blocks_tx) = sync_with_mined_chain(48)?;
             install_budget(

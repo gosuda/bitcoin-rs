@@ -232,6 +232,9 @@ struct PrefixProbe {
 
 const STALL_EPISODE_LOG_AGE: Duration = Duration::from_secs(1);
 const MAX_COLD_FRONT_HEDGES: usize = 2;
+const MAX_STALLED_FRONT_HEDGES_PER_EPISODE: u8 = 2;
+const MAX_STALLER_STRIKES_TRACKED: usize = 1024;
+const STALLER_STRIKE_DECAY_COOLDOWNS: u32 = 8;
 const PREFIX_PROBE_BLOCK_LIMIT: usize = 8;
 const PREFIX_PROBE_WIN_BLOCKS: usize = 4;
 const _: () = assert!(PREFIX_PROBE_WIN_BLOCKS > 0);
@@ -267,11 +270,27 @@ pub(crate) struct DownloadWindow {
     last_front_advance: Option<Instant>,
     cold_front: Option<ColdFrontState>,
     cold_hedged_fronts: SmallVec<[Hash256; MAX_COLD_FRONT_HEDGES]>,
+    stalled_front_hedge: Option<StalledFrontHedge>,
     preferred_peer: Option<PeerSource>,
     prefix_probe: Option<PrefixProbe>,
     prefix_probe_attempted_owner: Option<PeerSource>,
     pending_timeout_observation: Option<PendingTimeoutObservation>,
     recent_stallers: HashMap<StallerKey, Instant>,
+    staller_strikes: HashMap<StallerKey, StallerStrikes>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StallerStrikes {
+    count: u32,
+    last_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StalledFrontHedge {
+    owner: PeerSource,
+    episode_since: Instant,
+    attempts: u8,
+    last_attempt_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,11 +332,13 @@ impl DownloadWindow {
             last_front_advance: None,
             cold_front: None,
             cold_hedged_fronts: SmallVec::new(),
+            stalled_front_hedge: None,
             preferred_peer: None,
             prefix_probe: None,
             prefix_probe_attempted_owner: None,
             pending_timeout_observation: None,
             recent_stallers: HashMap::new(),
+            staller_strikes: HashMap::new(),
         }
     }
 
@@ -501,6 +522,9 @@ impl DownloadWindow {
                     owner,
                     reason: BlameReason::Staller,
                 };
+            }
+            if hedge.is_none() {
+                hedge = self.advance_stalled_front_hedge(now);
             }
         }
         if let Some(owner) = self.advance_pending_timeout(now, self.active_downloading_peers()) {
@@ -791,17 +815,62 @@ impl DownloadWindow {
         ) {
             return;
         }
-        if !self.cold_hedged_fronts.contains(&hash) {
-            if self.cold_hedged_fronts.len() >= MAX_COLD_FRONT_HEDGES {
-                return;
+        if self.front_interval_ewma_ms.is_none() {
+            if !self.cold_hedged_fronts.contains(&hash) {
+                if self.cold_hedged_fronts.len() >= MAX_COLD_FRONT_HEDGES {
+                    return;
+                }
+                self.cold_hedged_fronts.push(hash);
             }
-            self.cold_hedged_fronts.push(hash);
         }
         self.cold_front = Some(ColdFrontState::Racing {
             owner,
             alternate,
             hash,
         });
+    }
+
+    fn advance_stalled_front_hedge(&mut self, now: Instant) -> Option<(PeerSource, Hash256)> {
+        if self.front_interval_ewma_ms.is_none()
+            || matches!(self.cold_front, Some(ColdFrontState::Racing { .. }))
+        {
+            return None;
+        }
+        let episode = self.stall?;
+        if now.duration_since(episode.since) < self.budget.stall_timeout_initial {
+            return None;
+        }
+        let can_attempt = match self.stalled_front_hedge {
+            Some(state) if state.episode_since == episode.since => {
+                state.attempts < MAX_STALLED_FRONT_HEDGES_PER_EPISODE
+                    && now.duration_since(state.last_attempt_at)
+                        >= self.budget.stall_timeout_initial
+            }
+            _ => true,
+        };
+        if !can_attempt {
+            return None;
+        }
+        self.cold_front = Some(ColdFrontState::Waiting {
+            owner: episode.owner,
+            hash: episode.front_hash,
+            since: episode.since,
+        });
+        match &mut self.stalled_front_hedge {
+            Some(state) if state.episode_since == episode.since => {
+                state.attempts = state.attempts.saturating_add(1);
+                state.last_attempt_at = now;
+            }
+            slot => {
+                *slot = Some(StalledFrontHedge {
+                    owner: episode.owner,
+                    episode_since: episode.since,
+                    attempts: 1,
+                    last_attempt_at: now,
+                });
+            }
+        }
+        Some((episode.owner, episode.front_hash))
     }
 
     pub(crate) const fn preferred_peer(&self) -> Option<PeerSource> {
@@ -919,7 +988,53 @@ impl DownloadWindow {
         let cooldown = self.budget.staller_cooldown;
         self.recent_stallers
             .retain(|_, fired_at| now.duration_since(*fired_at) < cooldown);
-        self.recent_stallers.insert(StallerKey::from(source), now);
+        let key = StallerKey::from(source);
+        self.recent_stallers.insert(key, now);
+        let decay = self.staller_strike_decay();
+        self.staller_strikes
+            .retain(|_, strikes| now.duration_since(strikes.last_at) < decay);
+        if !self.staller_strikes.contains_key(&key)
+            && self.staller_strikes.len() >= MAX_STALLER_STRIKES_TRACKED
+            && let Some(weakest) = self
+                .staller_strikes
+                .iter()
+                .min_by_key(|(_, strikes)| (strikes.count, strikes.last_at))
+                .map(|(key, _)| *key)
+        {
+            self.staller_strikes.remove(&weakest);
+        }
+        let entry = self.staller_strikes.entry(key).or_insert(StallerStrikes {
+            count: 0,
+            last_at: now,
+        });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_at = now;
+    }
+
+    fn staller_strike_decay(&self) -> Duration {
+        self.budget
+            .staller_cooldown
+            .saturating_mul(STALLER_STRIKE_DECAY_COOLDOWNS)
+    }
+
+    pub(crate) fn peer_priority_key(
+        &self,
+        source: PeerSource,
+        now: Instant,
+    ) -> (u32, usize, core::cmp::Reverse<Option<Instant>>) {
+        let decay = self.staller_strike_decay();
+        let strikes = self
+            .staller_strikes
+            .get(&StallerKey::from(source))
+            .filter(|strikes| now.duration_since(strikes.last_at) < decay)
+            .map_or(0, |strikes| strikes.count);
+        let inflight = self
+            .pending
+            .values()
+            .filter(|pending| pending.owner == source)
+            .count();
+        let last_body_at = self.owner_last_body_at.get(&source).copied();
+        (strikes, inflight, core::cmp::Reverse(last_body_at))
     }
 
     pub(crate) fn peer_in_staller_cooldown(&self, source: PeerSource, now: Instant) -> bool {
@@ -1014,6 +1129,12 @@ impl DownloadWindow {
         };
         if !cold_front_owned {
             self.cold_front = None;
+        }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|state| !owns(&state.owner))
+        {
+            self.stalled_front_hedge = None;
         }
         if self.preferred_peer.is_some_and(|peer| !owns(&peer)) {
             self.preferred_peer = None;
@@ -1493,13 +1614,16 @@ impl DownloadWindow {
                 hash: racing_hash,
             } if racing_hash == hash => {
                 self.cold_front = None;
+                self.stalled_front_hedge = None;
                 if delivery_peer != Some(alternate) {
                     return;
                 }
                 self.prefix_probe = None;
                 self.retain_peer_assignments(|peer| *peer != owner);
                 self.mark_peer_unresponsive(owner, now);
-                self.preferred_peer = Some(alternate);
+                if self.front_interval_ewma_ms.is_none() {
+                    self.preferred_peer = Some(alternate);
+                }
                 tracing::info!(
                     owner = ?owner.endpoint,
                     winner = ?alternate.endpoint,
@@ -5277,5 +5401,206 @@ mod tests {
             &peer(NETWORK, false),
             &policy(0)
         ));
+    }
+
+    #[test]
+    fn stalled_seeded_front_hedges_and_demotes_slow_owner_when_alternate_wins() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(10)),
+            super::BlockedDecision::None
+        );
+
+        let delivered_at = t0 + Duration::from_secs(3);
+        window.mark_received_from(hash(0x01), 80, Some(fast), delivered_at);
+        assert!(window.peer_in_staller_cooldown(slow, delivered_at));
+        assert!(
+            window.peer_priority_key(fast, delivered_at)
+                < window.peer_priority_key(slow, delivered_at)
+        );
+        assert_eq!(
+            window.preferred_peer(),
+            None,
+            "a warm hedge win must not pin request selection to one peer"
+        );
+    }
+
+    #[test]
+    fn staller_strikes_expire_after_decay_window() {
+        let t0 = Instant::now();
+        let budget = stall_budget();
+        let mut window = DownloadWindow::new(budget);
+        let struck = test_source(staller_addr());
+        let clean = test_source(healthy_addr());
+        window.mark_peer_unresponsive(struck, t0);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(struck, t0));
+
+        let decay = budget
+            .staller_cooldown
+            .saturating_mul(super::STALLER_STRIKE_DECAY_COOLDOWNS);
+        let expired = t0 + decay;
+        assert_eq!(
+            window.peer_priority_key(struck, expired).0,
+            0,
+            "an old strike must not demote a peer for the whole process life"
+        );
+        window.mark_peer_unresponsive(clean, expired);
+        assert!(
+            !window
+                .staller_strikes
+                .contains_key(&super::StallerKey::from(struck)),
+            "expired strikes are pruned on the next record"
+        );
+    }
+
+    #[test]
+    fn full_strike_table_records_new_staller_by_evicting_weakest() {
+        let t0 = Instant::now();
+        let mut window = DownloadWindow::new(stall_budget());
+        let repeat = test_source(staller_addr());
+        window.mark_peer_unresponsive(repeat, t0);
+        window.mark_peer_unresponsive(repeat, t0);
+        for idx in 1..super::MAX_STALLER_STRIKES_TRACKED {
+            let port = u16::try_from(idx).unwrap_or(u16::MAX);
+            let filler = test_source(bitcoin_rs_p2p::PeerEndpoint::Ip(
+                std::net::SocketAddr::from(([10, 1, 0, 1], port)),
+            ));
+            window.mark_peer_unresponsive(filler, t0);
+        }
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+
+        let newcomer = test_source(healthy_addr());
+        let clean = test_source(peer_addr(3));
+        window.mark_peer_unresponsive(newcomer, t0);
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+        assert_eq!(window.peer_priority_key(newcomer, t0).0, 1);
+        assert_eq!(window.peer_priority_key(repeat, t0).0, 2);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(newcomer, t0));
+    }
+
+    #[test]
+    fn stalled_front_hedge_offers_stop_at_cap_without_confirmation() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let mut offers = 0_usize;
+        for secs in 0..=16_u64 {
+            if window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)) == hedge
+            {
+                offers += 1;
+            }
+        }
+        assert_eq!(
+            usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE),
+            offers,
+            "offers without an alternate must still count against the cap"
+        );
+    }
+
+    #[test]
+    fn new_stall_episode_on_same_front_rearms_hedge_budget() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let busy = super::BlockedContext {
+            apply_side_busy: true,
+            ..ctx
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let count_offers = |window: &mut DownloadWindow, start: Instant| {
+            (0..=12_u64)
+                .filter(|secs| {
+                    window.observe_blocked(ctx, &stager, &tree, start + Duration::from_secs(*secs))
+                        == hedge
+                })
+                .count()
+        };
+        let cap = usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE);
+        assert_eq!(count_offers(&mut window, t0), cap);
+
+        let reset_at = t0 + Duration::from_secs(13);
+        let _ = window.observe_blocked(busy, &stager, &tree, reset_at);
+        assert_eq!(
+            count_offers(&mut window, reset_at + Duration::from_secs(1)),
+            cap,
+            "a fresh stall episode must not inherit the previous episode's attempts"
+        );
     }
 }
