@@ -51,6 +51,18 @@ pub enum UtxoError {
     Cancelled,
 }
 
+impl UtxoError {
+    #[cold]
+    pub(crate) fn corrupt() -> Self {
+        Self::CorruptRecord
+    }
+
+    #[cold]
+    pub(crate) fn too_large(len: usize) -> Self {
+        Self::RecordTooLarge { len }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static PARSED_RECORD_INSERTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

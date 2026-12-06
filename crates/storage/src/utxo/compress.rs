@@ -36,7 +36,7 @@ pub const fn varint_len(value: u64) -> usize {
 
 #[inline]
 pub fn read_varint(bytes: &[u8], offset: usize) -> Result<(u64, usize), UtxoError> {
-    let first = *bytes.get(offset).ok_or_else(|| UtxoError::CorruptRecord)?;
+    let first = *bytes.get(offset).ok_or_else(UtxoError::corrupt)?;
     if first & 0x80 == 0 {
         return Ok((u64::from(first), offset + 1));
     }
@@ -45,7 +45,7 @@ pub fn read_varint(bytes: &[u8], offset: usize) -> Result<(u64, usize), UtxoErro
     let mut shift = 0_u32;
     let mut cursor = offset;
     for _ in 0..VARINT_MAX_LEN {
-        let byte = *bytes.get(cursor).ok_or_else(|| UtxoError::CorruptRecord)?;
+        let byte = *bytes.get(cursor).ok_or_else(UtxoError::corrupt)?;
         cursor += 1;
         let payload = u64::from(byte & 0x7f);
         if shift >= 64 || (shift == 63 && payload > 1) {
@@ -309,7 +309,7 @@ pub(crate) fn decompress_script_into(
         _ => {
             let raw_len = usize::try_from(
                 code.checked_sub(SCRIPT_SPECIAL_SCRIPTS_COUNT)
-                    .ok_or_else(|| UtxoError::CorruptRecord)?,
+                    .ok_or_else(UtxoError::corrupt)?,
             )
             .map_err(|_| UtxoError::CorruptRecord)?;
             if raw_len > usize::from(u16::MAX) || data.len() != raw_len {
