@@ -47,6 +47,50 @@ pub(crate) enum Command {
         #[arg(long = "budget-mb", value_name = "MIB", default_value_t = 64)]
         budget_mb: u64,
     },
+    /// Export a trusted state snapshot of a stopped datadir at its durable head.
+    SnapshotExport {
+        /// Stopped source datadir. The export holds its lock and does not change it.
+        #[arg(long = "datadir", value_name = "DIR")]
+        datadir: PathBuf,
+
+        /// Network of the source datadir.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// New output directory for manifest.json and chunks/.
+        #[arg(long = "out", value_name = "DIR")]
+        out: PathBuf,
+
+        /// Export only headers, UTXO and undo; no index artifacts.
+        #[arg(long = "utxo-only")]
+        utxo_only: bool,
+    },
+    /// Verify a trusted state snapshot and assemble a new datadir from it.
+    SnapshotImport {
+        /// Network that the snapshot must be for.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// The snapshot manifest.json.
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifest: PathBuf,
+
+        /// Directory that holds the artifact chunks.
+        #[arg(long = "chunks", value_name = "DIR")]
+        chunks: PathBuf,
+
+        /// A bitcoin-rs blocks/ directory with the bodies from genesis to the anchor; repeatable.
+        #[arg(long = "blocks", value_name = "DIR", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// New destination datadir. It must not exist.
+        #[arg(long = "to", value_name = "DIR")]
+        to: PathBuf,
+
+        /// SHA-256 of manifest.json from a channel that the operator trusts.
+        #[arg(long = "trust-manifest-sha256", value_name = "HEX")]
+        trust_manifest_sha256: Option<String>,
+    },
 }
 
 impl CliArgs {

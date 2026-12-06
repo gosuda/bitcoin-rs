@@ -410,6 +410,7 @@ name = "bitcoin-rs-e2e"
 version = "0.15.0"
 dependencies = [
  "bitcoin",
+ "bitcoin-rs-storage",
  "bitcoin-rs-wire",
  "sonic-rs",
  "tempfile",
@@ -637,6 +638,8 @@ dependencies = [
  "clap",
  "fjall",
  "hashbrown 0.17.1",
+ "log",
+ "parking_lot 0.13.0",
  "redb",
  "serde",
  "sha2",

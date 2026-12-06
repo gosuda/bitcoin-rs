@@ -129,17 +129,17 @@ impl Drop for ScratchGuard {
     }
 }
 
-struct RecordRef {
+pub(crate) struct RecordRef {
     parent: [u8; 32],
-    height: u32,
+    pub(crate) height: u32,
     file: usize,
     offset: u64,
     len: u32,
 }
 
-struct BlockArchive {
+pub(crate) struct BlockArchive {
     files: Vec<PathBuf>,
-    records: HashMap<[u8; 32], RecordRef>,
+    pub(crate) records: HashMap<[u8; 32], RecordRef>,
 }
 
 struct Frame {
@@ -279,7 +279,7 @@ pub(crate) fn run_rebuild_index(
     })
 }
 
-fn detect_engine(
+pub(crate) fn detect_engine(
     txindex_dir: &Path,
     chainstate_dir: &Path,
     datadir: &Path,
@@ -296,7 +296,7 @@ fn detect_engine(
     )))
 }
 
-fn read_datadir_epoch(datadir: &Path) -> Result<(), ConvertError> {
+pub(crate) fn read_datadir_epoch(datadir: &Path) -> Result<(), ConvertError> {
     let path = datadir.join("CURRENT_SCHEMA");
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -333,7 +333,7 @@ fn load_durable_head(store: Option<&dyn KvStore>) -> Result<Option<DurableHead>,
     })
 }
 
-fn scan_archive(blocks_dir: &Path) -> Result<BlockArchive, ConvertError> {
+pub(crate) fn scan_archive(blocks_dir: &Path) -> Result<BlockArchive, ConvertError> {
     let mut files = Vec::new();
     if blocks_dir.is_dir() {
         let mut entries = std::fs::read_dir(blocks_dir)?
@@ -672,7 +672,10 @@ fn span_overflow() -> ConvertError {
     ConvertError::IncompatibleData("transaction span exceeds u32".to_owned())
 }
 
-fn read_record_body(archive: &BlockArchive, record: &RecordRef) -> Result<Vec<u8>, ConvertError> {
+pub(crate) fn read_record_body(
+    archive: &BlockArchive,
+    record: &RecordRef,
+) -> Result<Vec<u8>, ConvertError> {
     let path = archive.files.get(record.file).ok_or_else(|| {
         ConvertError::IncompatibleData("archive record names an absent block file".to_owned())
     })?;
