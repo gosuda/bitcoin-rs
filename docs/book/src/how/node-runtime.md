@@ -23,7 +23,7 @@ The operator view of startup, recovery, and shutdown is in [Shutdown and upgrade
 | chainstate maintenance | `lifecycle.rs` | worker thread | joined after the P2P bootstrap drain (`lifecycle.rs`) |
 | event loop | `lifecycle.rs` | `bitcoin-rs-event-loop` | joined first among core services (`lifecycle.rs`) |
 
-The listener spawns the per-connection RPC threads itself, `rpc-connection` with a 2 MiB stack (`crates/wire/src/server.rs`). The global rayon pool is capped at the lower of the available parallelism and 32 threads at boot (`cap_global_thread_pool`, `lifecycle.rs`).
+The listener spawns the per-connection RPC threads itself, `rpc-connection` with a 2 MiB stack (`crates/wire/src/server.rs`). The global rayon pool is capped at the lower of the available parallelism and 8 threads at boot (`cap_global_thread_pool`, `lifecycle.rs`).
 
 ## Event loop ticks
 
