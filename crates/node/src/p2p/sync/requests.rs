@@ -476,7 +476,7 @@ impl BlockSync {
                         hedge_peer = ?source.endpoint,
                         %front_hash,
                         front_height,
-                        "block sync: hedged cold-start stalled front"
+                        "block sync: hedged stalled front"
                     );
                     return Some(source);
                 }

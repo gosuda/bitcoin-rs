@@ -223,7 +223,7 @@ below):
 | `node.sync.idle_frontier_probes` | `tracing::debug!("block sync: sent idle-frontier capability probe")` |
 | `node.sync.chain_sync_probes` | `tracing::debug!("block sync: sent chain-sync eviction probe")` |
 | `node.sync.prefix_probe_peers` | `tracing::info!("block sync: started common-prefix peer probe")` field `alternates` |
-| `node.sync.cold_front_hedges` | `tracing::info!("block sync: hedged cold-start stalled front")` |
+| `node.sync.cold_front_hedges` | `tracing::info!("block sync: hedged stalled front")` |
 | Prometheus global labels `binary_sha256`, `version`, `config_sha256`, `backend`, `durability`, `hardware`, `corpus_id`, `corpus_manifest_sha256` | removed from operator scrapes; `EvidenceIdentity` (`crates/node/src/metrics.rs`) stays in code, not in operator series |
 
 Retired validation-stage timers emit `apply_block: profile` events as each
