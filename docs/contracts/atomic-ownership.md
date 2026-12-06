@@ -119,6 +119,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - A spend that is valid with `P2MR_PQSIG` must also be valid without it. A spend with a changed post-quantum signature must fail only with the flag.
 - Each check with a signature that is not empty must charge the validation weight of its scheme before it examines the key or the signature: 150 for ML-DSA-44, 1100 for SLH-DSA-SHA2-128s, and 100 for Falcon-512.
 - The signature message must be the BIP 342 signature message with the `key_version` of the scheme: 1, 2, or 3.
+- The Falcon-512 check must verify round-3 Falcon with padded 666-byte signatures. It must not verify FIPS 206 signatures.
 - With `P2MR_PQSIG`, any other `OP_SUCCESSx` in a P2MR leaf must make the leaf succeed. Its position before or after one of these opcodes must not change this result.
 - In a leaf that contains one of these opcodes, the element size limit is 8000 bytes. An executed opcode in that leaf must not copy or hash an element that is longer than 520 bytes.
 - A build without the verifiers must reject a leaf that contains one of these opcodes. It must not accept that leaf.

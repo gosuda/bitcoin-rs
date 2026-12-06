@@ -178,6 +178,7 @@ The deviation notes in that registry carry the rationale.
 - It refuses a P2WSH witness script above 3,600 bytes.
 - It refuses more than 100 P2WSH stack items below that script.
 - It refuses P2WSH or tapscript items above 80 bytes.
+- For a P2MR leaf, the large-item rule below replaces this limit.
 - The reason is `bad-witness-nonstandard`.
 - A tapscript initial stack of 1,000 empty items stays standard.
 - Consensus caps that stack at 1,000, and Core caps only the size of each item.
@@ -191,7 +192,9 @@ The deviation notes in that registry carry the rationale.
 - A P2SH-wrapped witness version 2 prevout is not a P2MR prevout, and this clause adds no rule for it.
 - For a P2MR spend, witness standardness refuses an annex.
 - It refuses a control block with no path node, which is a depth-zero tree.
-- It also refuses a witness with fewer than two items, which BIP360 consensus refuses too.
+- It also refuses a non-empty witness with fewer than two items, which BIP360 consensus refuses too.
+- An empty witness skips witness standardness, as in Core `IsWitnessStandard`.
+- The standard script pass refuses an empty P2MR witness, which BIP360 consensus refuses too.
 - At depth one or more, the standard script pass refuses a P2MR leaf version other than `0xc0`.
 - `DISCOURAGE_UPGRADABLE_TAPROOT_VERSION` in `STANDARD` causes this refusal.
 - Admission reports it as `SubmitError::Consensus`, as for each failure of the standard script pass.

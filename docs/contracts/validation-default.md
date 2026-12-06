@@ -93,11 +93,8 @@
 - Under the `bip360-p2mr-pqsig` rule profile, admission thus verifies each post-quantum signature again when the second pass runs.
 - A standard transaction has a weight of at most 400,000.
 - Such a transaction holds at most about 107 ML-DSA-44, 51 SLH-DSA-SHA2-128s, or 255 Falcon-512 checks.
-- [The feasibility study](../pqc-feasibility.md#measured-script-validation-of-full-blocks-on-one-host) gives the script validation time of full blocks of these checks on one thread of one host.
-- One tenth of that time is about 33 ms, 48 ms, or 22 ms for one pass.
-- Thus the two passes take about 66 ms, 96 ms, or 44 ms for one transaction.
-- On the same host and thread, the 4,030 Schnorr checks of the same weight take about 177 ms in one pass.
-- These values are estimates from one block measurement on one host. They are not a measurement of admission.
+- [The feasibility study](../pqc-feasibility.md#measured-script-validation-of-full-blocks-on-one-host) records the script validation time of full blocks of these checks on one host.
+- That record is not a measurement of admission, and this contract makes no performance claim from it.
 - `PreparedTransaction::verify_input` accepts an optional `&SignatureCache` argument.
 - The prepared transaction does not store the cache reference.
 - The prepared transaction remains `Sync` and shareable across parallel block input checks.

@@ -1084,7 +1084,7 @@ mod tests {
 
     // POL-07
     #[test]
-    fn a_p2mr_spend_of_an_unknown_leaf_version_is_refused_by_the_standard_script_pass() {
+    fn the_standard_script_pass_refuses_an_unknown_p2mr_leaf_version_and_an_empty_p2mr_witness() {
         use bitcoin::hashes::Hash as _;
         use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
         use bitcoin_rs_consensus::script::VerifyFlags;
@@ -1137,6 +1137,8 @@ mod tests {
         known_control.extend_from_slice(
             &TapLeafHash::from_script(bitcoin::Script::from_bytes(&leaf), version).to_byte_array(),
         );
+        let mut empty = standard_spend(coin.0, 3);
+        empty.inputs[0].script_sig = Script::new();
         let mut known = standard_spend(coin.0, 2);
         known.inputs[0].script_sig = Script::new();
         known.inputs[0].witness = Witness::from(vec![vec![0x52], known_control]);
@@ -1156,6 +1158,10 @@ mod tests {
         );
         assert_eq!(
             gateway.submit_transaction(Arc::new(tx), AdmissionOrigin::Rpc, None, 1, &coin),
+            Err(SubmitError::Consensus)
+        );
+        assert_eq!(
+            gateway.submit_transaction(Arc::new(empty), AdmissionOrigin::Rpc, None, 1, &coin),
             Err(SubmitError::Consensus)
         );
         assert!(matches!(
