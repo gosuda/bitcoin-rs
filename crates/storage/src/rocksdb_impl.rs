@@ -775,7 +775,10 @@ mod tests {
         rows: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), StorageError> {
         let cf = store.cf_handle(ColumnFamily::UndoData)?;
-        let logical_bytes = u64::from(ROWS) * (u64::from(VALUE_LEN) + 4);
+        let logical_bytes: u64 = rows
+            .iter()
+            .map(|(key, value)| u64::try_from(key.len() + value.len()).unwrap_or(u64::MAX))
+            .sum();
         let stored_bytes = store
             .db
             .property_int_value_cf(cf, "rocksdb.total-sst-files-size")
