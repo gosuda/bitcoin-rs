@@ -218,7 +218,7 @@ pub enum OfflineImportError {
     #[error("connect at block {hash} failed: {connect_error}")]
     ConnectFailed {
         hash: bitcoin_rs_consensus::primitives::BlockHash,
-        connect_error: Box<crate::ConnectMutationError>,
+        connect_error: Box<crate::p2p::sync::chain::SyncChainError>,
     },
     #[error("cannot check archive trailing bytes: {io_error}")]
     TrailingBytesCheck { io_error: std::io::Error },
@@ -485,6 +485,7 @@ fn import_corpus_archive(
     task: CorpusImportTask<'_>,
     node: &crate::state::NodeState,
 ) -> Result<(), OfflineImportError> {
+    let sync = node.sync();
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
@@ -507,11 +508,11 @@ fn import_corpus_archive(
                 })?;
         payloads.push(payload);
         if payloads.len() >= 128 {
-            connect_batch(node, &mut payloads)?;
+            connect_batch(sync.chain.as_ref(), &mut payloads)?;
         }
     }
     if !payloads.is_empty() {
-        connect_batch(node, &mut payloads)?;
+        connect_batch(sync.chain.as_ref(), &mut payloads)?;
     }
     let trailing = {
         let mut one = [0u8; 1];
@@ -602,20 +603,28 @@ fn read_record(
 }
 
 fn connect_batch(
-    node: &crate::state::NodeState,
+    chain: &dyn crate::p2p::sync::chain::SyncChain,
     batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
 ) -> Result<(), OfflineImportError> {
-    let chainstate = node.chainstate();
-    let followers = node.chain_followers();
-    for payload in batch.drain(..) {
-        let hash = payload.block_hash();
-        if let Err(error) = followers.apply_connect(&chainstate, &payload) {
+    let mut start = 0_usize;
+    while start < batch.len() {
+        let end = start.saturating_add(
+            chain.window_len(&mut batch[start..].iter().map(|payload| payload.bytes().len())),
+        );
+        let window: Vec<&bitcoin_rs_consensus::primitives::BlockImage> =
+            batch[start..end].iter().collect();
+        if let Err(error) = chain.commit_window(&window) {
+            let blocker = &batch[start
+                .saturating_add(error.applied)
+                .min(end.saturating_sub(1))];
             return Err(OfflineImportError::ConnectFailed {
-                hash,
-                connect_error: Box::new(error),
+                hash: blocker.block_hash(),
+                connect_error: Box::new(error.source),
             });
         }
+        start = end;
     }
+    batch.clear();
     Ok(())
 }
 
@@ -1333,22 +1342,44 @@ mod tests {
         assert!(refuse_stale_persisted_indexes(stray.path()).is_err());
     }
 
-    struct TwoBlockArchive {
+    struct BlockArchive {
         blocks: Vec<bitcoin_rs_consensus::primitives::Block>,
         corpus: Vec<u8>,
         manifest: Vec<u8>,
         stop_hash: String,
     }
 
-    fn two_block_archive() -> TwoBlockArchive {
-        use sha2::Digest as _;
+    fn two_block_archive() -> BlockArchive {
+        block_archive(regtest_chain(2, None))
+    }
+
+    fn regtest_chain(
+        len: u32,
+        invalid_at: Option<u32>,
+    ) -> Vec<bitcoin_rs_consensus::primitives::Block> {
+        use bitcoin_rs_chain::chain::regtest_fixture;
         let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
-        let child = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
-            genesis.block_hash(),
-            1,
-        )
-        .expect("mine child");
-        let blocks = vec![genesis, child];
+        let mut parent = genesis.block_hash();
+        let mut blocks = vec![genesis];
+        for height in 1..len {
+            let block = if invalid_at == Some(height) {
+                let mut coinbase = regtest_fixture::coinbase(height);
+                coinbase.outputs[0].value = bitcoin_rs_consensus::primitives::Amount::from_sat(
+                    coinbase.outputs[0].value.to_sat() + 1,
+                );
+                regtest_fixture::mined_block_with_prev_hash(parent, height, vec![coinbase])
+            } else {
+                regtest_fixture::mined_regtest_child_at(parent, height)
+            }
+            .expect("mine block");
+            parent = block.block_hash();
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    fn block_archive(blocks: Vec<bitcoin_rs_consensus::primitives::Block>) -> BlockArchive {
+        use sha2::Digest as _;
         let magic = bitcoin_rs_consensus::primitives::Network::Regtest.magic();
         let mut corpus = Vec::new();
         let mut entries = Vec::new();
@@ -1376,13 +1407,18 @@ mod tests {
         let mut hasher = sha2::Sha256::new();
         hasher.update(&corpus);
         let manifest = format!(
-            r#"{{"schema":"core-framed-archive-manifest-v1","network":"regtest","network_magic":"fabfb5da","start_height":0,"stop_height":1,"archive_sha256":"{digest}","archive_bytes":{bytes},"blocks":[{blocks}]}}"#,
+            r#"{{"schema":"core-framed-archive-manifest-v1","network":"regtest","network_magic":"fabfb5da","start_height":0,"stop_height":{stop},"archive_sha256":"{digest}","archive_bytes":{bytes},"blocks":[{blocks}]}}"#,
+            stop = blocks.len() - 1,
             digest = bitcoin_rs_consensus::primitives::hex::hex_encode(&hasher.finalize()),
             bytes = corpus.len(),
             blocks = entries.join(",")
         );
-        let stop_hash = blocks[1].block_hash().to_string();
-        TwoBlockArchive {
+        let stop_hash = blocks
+            .last()
+            .expect("archive has blocks")
+            .block_hash()
+            .to_string();
+        BlockArchive {
             blocks,
             corpus,
             manifest: manifest.into_bytes(),
@@ -1401,7 +1437,7 @@ mod tests {
 
     fn write_archive_fixture(
         dir: &std::path::Path,
-        archive: &TwoBlockArchive,
+        archive: &BlockArchive,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
         let corpus = dir.join("corpus.bin");
         let manifest = dir.join("manifest.json");
@@ -1632,6 +1668,130 @@ mod tests {
         assert!(
             !resume_state.exists(),
             "refusal must not write a replacement certified state"
+        );
+    }
+    fn reopened_tip(
+        data_dir: &std::path::Path,
+    ) -> (u32, bitcoin_rs_consensus::primitives::Hash256) {
+        let node = crate::state::NodeState::open(offline_import_config(data_dir), None)
+            .expect("reopen node");
+        let tip = node
+            .chainstate()
+            .applied_tip_snapshot()
+            .expect("reopened node has an applied tip");
+        (tip.height, tip.hash)
+    }
+
+    // WIN-08
+    #[test]
+    fn offline_import_stops_at_an_invalid_block_inside_a_buffer_and_keeps_its_prefix() {
+        let blocks = regtest_chain(7, Some(4));
+        let archive = block_archive(blocks.clone());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let state = dir.path().join("state.json");
+        let error =
+            run_offline_import(offline_import_config(&data_dir), &corpus, &manifest, &state)
+                .expect_err("an overpaying coinbase must stop the import");
+        let OfflineImportError::ConnectFailed {
+            hash,
+            connect_error,
+        } = error
+        else {
+            panic!("the invalid block must fail its connect, got {error:?}");
+        };
+        assert_eq!(
+            hash,
+            blocks[4].block_hash(),
+            "the import names the invalid block"
+        );
+        assert!(
+            matches!(
+                *connect_error,
+                crate::p2p::sync::chain::SyncChainError::Apply(
+                    bitcoin_rs_chain::ApplyError::Consensus(
+                        bitcoin_rs_consensus::ConsensusError::CoinbaseAmount {
+                            paid: 5_000_000_001,
+                            allowed: 5_000_000_000,
+                        }
+                    )
+                )
+            ),
+            "the import reports the consensus cause, got {connect_error:?}"
+        );
+        assert!(!state.exists(), "a failed import certifies nothing");
+        assert_eq!(
+            reopened_tip(&data_dir),
+            (3, blocks[3].block_hash().0),
+            "the blocks before the invalid block stay durable"
+        );
+        let resume = run_offline_import(
+            offline_import_config(&data_dir),
+            &corpus,
+            &manifest,
+            &dir.path().join("state-resume.json"),
+        )
+        .expect_err("a partial import without provenance refuses to resume");
+        assert!(
+            matches!(
+                resume,
+                OfflineImportError::ProvenanceUnreadable { tip_height: 3, .. }
+            ),
+            "the refusal names the durable tip, got {resume:?}"
+        );
+    }
+
+    #[test]
+    fn offline_import_commits_a_buffer_as_one_live_window() {
+        let archive = block_archive(regtest_chain(7, None));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        run_offline_import(
+            offline_import_config(&data_dir),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect("valid archive imports");
+        let imported = crate::state::NodeState::open(offline_import_config(&data_dir), None)
+            .expect("reopen imported node");
+
+        let oracle_dir = tempfile::tempdir().expect("tempdir");
+        let oracle = crate::state::NodeState::open(
+            offline_import_config(&oracle_dir.path().join("node")),
+            None,
+        )
+        .expect("open oracle node");
+        let images: Vec<_> = archive
+            .blocks
+            .iter()
+            .cloned()
+            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+            .collect();
+        let window: Vec<_> = images.iter().collect();
+        oracle
+            .chainstate()
+            .begin_transition()
+            .expect("oracle transition")
+            .connect_window(&window)
+            .expect("oracle window connects");
+
+        assert_eq!(
+            imported.chainstate().durable_commit_id(),
+            oracle.chainstate().durable_commit_id(),
+            "one buffer commits as many durable batches as one live window"
+        );
+        assert_eq!(
+            imported
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash)),
+            oracle
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash)),
         );
     }
 }
