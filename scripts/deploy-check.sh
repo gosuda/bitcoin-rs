@@ -45,13 +45,14 @@ expect_render_failure() {
 }
 
 lint_stage() {
-  local values toml
+  local values
   # TOML cases go in files, because --set-string treats a backslash as an escape.
-  toml="$(mktemp -d)"
-  trap 'rm -rf "$toml"' EXIT
+  # dir is global, as in the other stages, so the EXIT trap can still read it.
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' EXIT
   # \134 is a backslash: the key is "rpc\u005fpassword", an escaped rpc_password.
-  printf '"rpc\134u005fpassword" = "x"\n' >"$toml/escaped-key.toml"
-  printf 'note = """\n"rpc_password" = "text in a string"\n"""\n' >"$toml/multi-line.toml"
+  printf '"rpc\134u005fpassword" = "x"\n' >"$dir/escaped-key.toml"
+  printf 'note = """\n"rpc_password" = "text in a string"\n"""\n' >"$dir/multi-line.toml"
   for values in "$chart"/ci/*.yaml "$chart"/examples/*.yaml; do
     step "helm lint and kubeconform: $values"
     helm lint "$chart" --values "$values"
@@ -79,14 +80,14 @@ lint_stage() {
   expect_render_failure "RPC credentials in extraConfigToml" --values "$ci_values" \
     --set-string 'extraConfigToml=rpc_password = "x"'
   expect_render_failure "an escaped quoted key in extraConfigToml" --values "$ci_values" \
-    --set-file extraConfigToml="$toml/escaped-key.toml"
+    --set-file extraConfigToml="$dir/escaped-key.toml"
   expect_render_failure "extraConfigToml that is not TOML" --values "$ci_values" \
     --set-string 'extraConfigToml=a = = 1'
   expect_render_failure "a key in both config and extraConfigToml" --values "$ci_values" \
     --set-string 'extraConfigToml=validation_engine = "native"'
   step "helm template: a multi-line string in extraConfigToml"
   helm template check "$chart" --values "$ci_values" --show-only templates/configmap.yaml \
-    --set-file extraConfigToml="$toml/multi-line.toml" >/dev/null
+    --set-file extraConfigToml="$dir/multi-line.toml" >/dev/null
   expect_render_failure "a config key that is not a bare key" --values "$ci_values" \
     --set-json 'config={"\"rpc_password\"":"x"}'
   expect_render_failure "a structured value in a config list" --values "$ci_values" --set 'config.connect[0].a=b'
