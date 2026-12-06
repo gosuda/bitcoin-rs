@@ -948,7 +948,7 @@ fn final_payout_script(config: &NodeConfig) -> Vec<u8> {
     }
     config.mining.payout_script.clone()
 }
-const GLOBAL_RAYON_THREADS: usize = 4;
+const GLOBAL_RAYON_THREADS: usize = 32;
 
 pub(crate) fn worker_shares() -> u32 {
     let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
