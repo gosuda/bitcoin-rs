@@ -598,6 +598,27 @@ def _read_proc_metrics(pid: int) -> dict[str, int | None]:
     }
 
 
+def indexes_ready(capabilities: Any, index_info: Any, stop_height: int) -> bool:
+    """True once every enabled index is ready at ``stop_height``.
+
+    ``getindexinfo`` lists only txindex and the block filter index, so a
+    scriptindex-only node returns ``{}``. The aggregate derived-index state
+    from ``getcapabilities`` covers every enabled projection, including the
+    script index; ``getindexinfo`` rows, when present, must also be synced at
+    the stop height.
+    """
+    rows = capabilities.get("capabilities", []) if isinstance(capabilities, dict) else []
+    enabled = [row for row in rows if isinstance(row, dict) and row.get("enabled")]
+    if not enabled or any(row.get("state") != "Ready" for row in enabled):
+        return False
+    if not isinstance(index_info, dict):
+        return False
+    return all(
+        bool(entry.get("synced")) and int(entry.get("best_block_height", -1)) >= stop_height
+        for entry in index_info.values()
+    )
+
+
 def _log_tail(path: Path, limit: int = 8192) -> str:
     try:
         data = path.read_bytes()
@@ -678,6 +699,7 @@ def _run_binary_p2p_arm(
         proc_stats: dict[str, int | None] = {}
         indexes_enabled = txindex or scriptindex != "off" or blockfilterindex
 
+        last_error: Exception | None = None
         try:
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
@@ -694,20 +716,19 @@ def _run_binary_p2p_arm(
                             index_ready_wall_ns = tip_wall_ns
                             break
                     if tip_wall_ns is not None and indexes_enabled:
+                        caps = _rpc_call("127.0.0.1", rpc_port, rpc_user, rpc_pass, "getcapabilities")
                         idx_info = _rpc_call("127.0.0.1", rpc_port, rpc_user, rpc_pass, "getindexinfo")
-                        all_synced = bool(idx_info) and all(
-                            bool(entry.get("synced"))
-                            and int(entry.get("best_block_height", -1)) >= corpus.stop_height
-                            for entry in idx_info.values()
-                        )
-                        if all_synced:
+                        if indexes_ready(caps, idx_info, corpus.stop_height):
                             index_ready_wall_ns = time.monotonic_ns() - started_ns
                             break
-                except Exception:
-                    pass
+                except Exception as err:  # node still starting; report the last one on timeout
+                    last_error = err
                 time.sleep(0.05)
             else:
-                raise TimeoutError(f"timed out after {timeout_s}s waiting for height {corpus.stop_height}")
+                raise TimeoutError(
+                    f"timed out after {timeout_s}s waiting for height {corpus.stop_height}"
+                    f" (tip_reached={tip_wall_ns is not None}, last RPC error: {last_error!r})"
+                )
 
             try:
                 prom_metrics = _scrape_metrics("127.0.0.1", metrics_port)

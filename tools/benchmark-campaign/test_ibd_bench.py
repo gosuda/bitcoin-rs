@@ -30,6 +30,7 @@ from ibd_bench import (  # noqa: E402
     load_core_framed_corpus,
     main as ibd_main,
     _run_binary_p2p_arm,
+    indexes_ready,
     parse_prometheus_text,
 )
 
@@ -168,6 +169,26 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertFalse(result["matched"])
         self.assertTrue(result["mismatches"])
         self.assertIn("DIAGNOSTIC-UNMATCHED", md)
+
+    def test_index_readiness_covers_a_scriptindex_only_node(self) -> None:
+        ready = {"capabilities": [{"id": "txindex", "enabled": True, "state": "Ready"}]}
+        catching_up = {
+            "capabilities": [
+                {
+                    "id": "txindex",
+                    "enabled": True,
+                    "state": {"CatchingUp": {"processed_height": 5, "target_height": 10}},
+                }
+            ]
+        }
+        # scriptindex only: getindexinfo has no rows, readiness comes from getcapabilities.
+        self.assertTrue(indexes_ready(ready, {}, 10))
+        self.assertFalse(indexes_ready(catching_up, {}, 10))
+        # txindex row behind the stop height is not ready even if the aggregate is.
+        behind = {"txindex": {"synced": True, "best_block_height": 9}}
+        self.assertFalse(indexes_ready(ready, behind, 10))
+        disabled = {"capabilities": [{"id": "txindex", "enabled": False, "state": "Disabled"}]}
+        self.assertFalse(indexes_ready(disabled, {}, 10))
 
     def test_non_genesis_corpus_is_refused(self) -> None:
         magic = bytes.fromhex("fabfb5da")
