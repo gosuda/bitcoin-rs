@@ -657,8 +657,6 @@ impl<S: KvStore> IndexWriter<S> {
         pending: &mut VecDeque<PreparedBlock>,
         cursor: ConsumerCursorUpdate<'_>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
-        // ScriptLive rolls back from undo anchors, so it never joins the
-        // mutable tail that the tail-bound capabilities seal (#1919).
         if capabilities.without(IndexCapability::ScriptLive).is_empty() {
             let run: Vec<PreparedBlock> = pending.drain(..).collect();
             if run.is_empty() {

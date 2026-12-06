@@ -20,8 +20,6 @@ const LOG_CODE_HASH: u8 = 7;
 const HASH_OP_LEN: u64 = 33;
 const STATS_OP_LEN: u64 = 14;
 
-/// The tail's block-count bounds (PRJ-05): the most blocks the mutable tail
-/// holds, and the newest blocks a seal leaves in it for shallow reorgs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BlockBounds {
     max_blocks: u32,
@@ -45,9 +43,6 @@ fn block_bounds() -> BlockBounds {
     }
 }
 
-/// Scales this thread's tail block bounds down until the guard drops, so an
-/// owner-local property run reaches admission cuts, seals, and retention cuts
-/// within a few small blocks. The byte bounds keep their format values.
 #[cfg(test)]
 pub(crate) struct ScaledBlockBounds(());
 
@@ -285,11 +280,9 @@ pub(crate) fn log_height(key: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(rest.try_into().ok()?))
 }
 
-/// Keys of orphan `Hash`-only undo logs above `max_tail_height`, or of every
-/// `Hash`-only log when no tail-bound capability has a watermark. Every
-/// tail-bound block logs its own rows. Only a `ScriptLive`-only forward commit
-/// from an earlier version wrote a `Hash`-only log, because `ScriptLive` no
-/// longer joins the mutable tail.
+/// Keys of the `Hash`-only undo logs above `max_tail_height`, or of every
+/// `Hash`-only log when no tail-bound capability has a watermark. A tail-bound
+/// block logs its own rows, so no mutable tail owns these logs.
 pub(crate) fn orphan_script_live_log_keys(
     snapshot: &dyn KvSnapshot,
     max_tail_height: Option<u32>,

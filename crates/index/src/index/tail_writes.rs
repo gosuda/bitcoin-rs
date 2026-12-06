@@ -1447,11 +1447,6 @@ mod rollback_retire_tests {
         Ok(())
     }
 
-    /// AssumeUTXO split-horizon writer runs (#1919, #1920). `ScriptLive` leads
-    /// from an optional snapshot base while the historical group backfills from
-    /// genesis. Joint commits, rollbacks, restarts, and failed commits
-    /// interleave with them. Scaled tail block bounds make admission cuts,
-    /// seals, and retention cuts occur within a short run.
     mod split_horizon {
         use super::{
             ConsumerCursorUpdate, FIXTURE_SPENT_SCRIPT, FRONTIER_LIMIT, FrontierCoins,
@@ -1510,7 +1505,6 @@ mod rollback_retire_tests {
             }
         }
 
-        /// The historical group's and `ScriptLive`'s watermark heights.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct Heights {
             historical: Option<u32>,
@@ -1595,8 +1589,6 @@ mod rollback_retire_tests {
                 })
             }
 
-            /// Checks the observable state against the chain fixture and
-            /// returns the watermark heights it was checked at.
             fn check(&self) -> Result<Heights, TestError> {
                 let at = self.heights()?;
                 assert!(
@@ -1653,10 +1645,6 @@ mod rollback_retire_tests {
                 Ok(at)
             }
 
-            /// The commit a step makes from `at`, or `None` when its group
-            /// has nothing to do there. Groups follow the worker's rule: equal
-            /// next heights commit together, and history trails the live
-            /// frontier, which never rewinds below the snapshot base.
             fn plan(&self, step: Step, at: Heights) -> Option<Planned> {
                 let last = CHAIN_BLOCKS - 1;
                 let next = |height: Option<u32>| height.map_or(0, |height| height + 1);
@@ -1740,8 +1728,6 @@ mod rollback_retire_tests {
                 Ok(())
             }
 
-            /// Reopens the writer on a checkpoint of the durable rows, as a
-            /// process restart does, and restores the tail bounds.
             fn restart(&mut self) -> Result<(), TestError> {
                 let image = tempfile::tempdir()?;
                 self.store.checkpoint(image.path())?;
@@ -1815,7 +1801,6 @@ mod rollback_retire_tests {
                 Ok(())
             }
 
-            /// Catches every group up to the tip, then restarts once more.
             fn converge(&mut self) -> Result<(), TestError> {
                 let tip = Some(CHAIN_BLOCKS - 1);
                 for _ in 0..2 * CHAIN_BLOCKS {
