@@ -4,7 +4,7 @@
 //! shallow reorg replays the log backwards in the batch that rewinds the
 //! watermark. A seal cuts the stable prefix off the tail using the same logs.
 
-use super::format::{self, PostingItem, REORG_WINDOW_BLOCKS, ScriptStats, TAIL_RETAIN_MAX_BYTES};
+use super::format::{self, PostingItem, ScriptStats, TAIL_RETAIN_MAX_BYTES};
 use super::{Coverage, SealedGen, sealed_generations};
 use crate::{IndexCapabilities, IndexCapability, IndexError};
 use bitcoin_rs_storage::committed_facts::{CommittedBlock, CreatedOutput, SpentPrevout};
@@ -19,6 +19,61 @@ const LOG_CODE_STATS: u8 = 6;
 const LOG_CODE_HASH: u8 = 7;
 const HASH_OP_LEN: u64 = 33;
 const STATS_OP_LEN: u64 = 14;
+
+/// The tail's block-count bounds (PRJ-05): the most blocks the mutable tail
+/// holds, and the newest blocks a seal leaves in it for shallow reorgs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockBounds {
+    max_blocks: u32,
+    reorg_window: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCALED_BLOCK_BOUNDS: core::cell::Cell<Option<BlockBounds>> =
+        const { core::cell::Cell::new(None) };
+}
+
+fn block_bounds() -> BlockBounds {
+    #[cfg(test)]
+    if let Some(scaled) = SCALED_BLOCK_BOUNDS.with(core::cell::Cell::get) {
+        return scaled;
+    }
+    BlockBounds {
+        max_blocks: format::TAIL_MAX_BLOCKS,
+        reorg_window: format::REORG_WINDOW_BLOCKS,
+    }
+}
+
+/// Scales this thread's tail block bounds down until the guard drops, so an
+/// owner-local property run reaches admission cuts, seals, and retention cuts
+/// within a few small blocks. The byte bounds keep their format values.
+#[cfg(test)]
+pub(crate) struct ScaledBlockBounds(());
+
+#[cfg(test)]
+impl ScaledBlockBounds {
+    pub(crate) fn install(max_blocks: u32, reorg_window: u32) -> Self {
+        assert!(
+            0 < reorg_window && reorg_window < max_blocks,
+            "a scaled tail keeps a nonempty reorg window below its block bound"
+        );
+        SCALED_BLOCK_BOUNDS.with(|cell| {
+            cell.set(Some(BlockBounds {
+                max_blocks,
+                reorg_window,
+            }));
+        });
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScaledBlockBounds {
+    fn drop(&mut self) {
+        SCALED_BLOCK_BOUNDS.with(|cell| cell.set(None));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -116,7 +171,7 @@ impl TailWriterState {
     #[must_use]
     pub fn retention_cut(&self) -> Option<u32> {
         let mut bytes = 0_u64;
-        let max_blocks = usize::try_from(REORG_WINDOW_BLOCKS).unwrap_or(usize::MAX);
+        let max_blocks = usize::try_from(block_bounds().reorg_window).unwrap_or(usize::MAX);
         for (kept, block) in self.window.iter().rev().enumerate() {
             let next_bytes = bytes.saturating_add(block.bytes);
             if kept >= max_blocks || next_bytes > TAIL_RETAIN_MAX_BYTES {
@@ -131,7 +186,7 @@ impl TailWriterState {
     /// both bounds (PRJ-05).
     #[must_use]
     pub fn admits(&self, blocks: usize, bytes: u64) -> bool {
-        let max_blocks = usize::try_from(format::TAIL_MAX_BLOCKS).unwrap_or(usize::MAX);
+        let max_blocks = usize::try_from(block_bounds().max_blocks).unwrap_or(usize::MAX);
         let max_bytes = u64::try_from(format::TAIL_MAX_BYTES).unwrap_or(u64::MAX);
         self.tail_blocks().saturating_add(blocks) <= max_blocks
             && self.tail_bytes().saturating_add(bytes) <= max_bytes
@@ -142,7 +197,7 @@ impl TailWriterState {
     /// for the block within both bounds. `None` only for an empty window.
     #[must_use]
     pub fn cut_before_append(&self, incoming: u64) -> Option<u32> {
-        let max_kept = usize::try_from(format::TAIL_MAX_BLOCKS).unwrap_or(usize::MAX) - 1;
+        let max_kept = usize::try_from(block_bounds().max_blocks).unwrap_or(usize::MAX) - 1;
         let max_bytes = u64::try_from(format::TAIL_MAX_BYTES).unwrap_or(u64::MAX);
         let mut kept_bytes = 0_u64;
         let mut fitted = None;
