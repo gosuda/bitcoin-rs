@@ -2595,9 +2595,6 @@ impl SpendChecks<'_, '_> {
         Ok((changes, undo))
     }
 
-    /// A failure of an earlier `SpendRule` wins over a failure of a later rule in any
-    /// transaction, and within one rule the first failing transaction wins. When scripts
-    /// were skipped, the input and value checks of every transaction come before all rules.
     fn walk(&self) -> core::result::Result<(), ApplyError> {
         let height = self.context.height;
         let overlay = self.tx_plan.needs_local_utxo_overlay;
@@ -3241,7 +3238,7 @@ impl BlockValidation<'_, '_, '_> {
         }
         .check(&mut view, tx_plan.has_witness, timings)?;
 
-        let (scripts_ran, _view_hold) = ScriptVerification {
+        let (scripts_ran, view_hold) = ScriptVerification {
             handles: self.handles,
             view: &mut view,
             tx_plan: &tx_plan,
@@ -3258,13 +3255,15 @@ impl BlockValidation<'_, '_, '_> {
             (_, ScriptsRan::Skipped) => Some(ScriptAttestation::AssumeValid),
             (_, ScriptsRan::Executed) => Some(ScriptAttestation::Full),
         };
+        let txids = view.into_txids();
+        drop(view_hold);
 
         let (changes, undo) = SpendChecks {
             handles: self.handles,
             image: self.image,
             block_hash: self.block_hash,
             tx_plan: &tx_plan,
-            txids: view.txids(),
+            txids: &txids,
             resolved: &resolved,
             context: self.context,
             median_time_past: self.median_time_past,
@@ -3275,7 +3274,7 @@ impl BlockValidation<'_, '_, '_> {
         .check()?;
 
         Ok(ValidatedBlock {
-            txids: view.into_txids(),
+            txids,
             resolved,
             attestation,
             changes,
