@@ -13,7 +13,7 @@ An epoch commits when its retained block, undo, and dirty coin bytes reach the e
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
-dirty coin records vs committed rows  --global pool-->  coin statistics change
+dirty coin records vs committed rows (read by the committing thread)  --global pool hash-->  coin statistics change
 undo rows + body locator rows + attestation + dirty coin records + coin statistics row + head
   --commit_prefix--> durable batch, then clean coin-cache records and the statistics change into the listener, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block

@@ -396,7 +396,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch. The map runs before the batch is written.
+- The coin statistics change of a commit batch runs before the batch is written. The calling thread reads the committed coin rows. Then the global pool decodes and hashes the rows as one parallel map. The pool workers do not read storage.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.

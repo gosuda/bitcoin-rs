@@ -1962,7 +1962,7 @@ mod tests {
             workspace.stage_prefix(&coins, 1).expect("stage window");
         }
 
-        let rows = coins.dirty_delta().records;
+        let rows = coins.dirty_rows().records;
         let row = |txid: Txid| {
             rows.iter()
                 .find(|(key, _)| *key == CoinKey(txid.0.to_le_bytes()))
