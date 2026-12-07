@@ -509,7 +509,7 @@ fn import_corpus_archive(
         let record = match read {
             Ok(record) => record,
             Err(error) => {
-                hash_and_parse(&records, &mut hasher)?;
+                parse_records(&records)?;
                 return Err(error);
             }
         };
@@ -521,16 +521,14 @@ fn import_corpus_archive(
         buffered = buffered.saturating_add(record.payload.len());
         records.push(record);
         if buffered >= epoch_bytes {
-            let mut payloads = hash_and_parse(&records, &mut hasher)?;
+            hash_and_connect(sync.chain.as_ref(), &records, &mut hasher)?;
             records.clear();
-            connect_batch(sync.chain.as_ref(), &mut payloads)?;
             buffered = 0;
         }
     }
     if !records.is_empty() {
-        let mut payloads = hash_and_parse(&records, &mut hasher)?;
+        hash_and_connect(sync.chain.as_ref(), &records, &mut hasher)?;
         records.clear();
-        connect_batch(sync.chain.as_ref(), &mut payloads)?;
     }
     let trailing = {
         let mut one = [0u8; 1];
@@ -559,27 +557,16 @@ struct FramedRecord {
     payload: Bytes,
 }
 
-fn hash_and_parse(
+fn parse_records(
     records: &[FramedRecord],
-    hasher: &mut sha2::Sha256,
 ) -> Result<Vec<bitcoin_rs_consensus::primitives::BlockImage>, OfflineImportError> {
     use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
-    let ((), parsed) = rayon::join(
-        || {
-            for record in records {
-                hasher.update(record.header);
-                hasher.update(&record.payload);
-            }
-        },
-        || {
-            records
-                .par_iter()
-                .map(|record| {
-                    bitcoin_rs_consensus::primitives::BlockImage::from_raw(record.payload.clone())
-                })
-                .collect::<Vec<_>>()
-        },
-    );
+    let parsed: Vec<_> = records
+        .par_iter()
+        .map(|record| {
+            bitcoin_rs_consensus::primitives::BlockImage::from_raw(record.payload.clone())
+        })
+        .collect();
     records
         .iter()
         .zip(parsed)
@@ -590,6 +577,23 @@ fn hash_and_parse(
             })
         })
         .collect()
+}
+
+fn hash_and_connect(
+    chain: &dyn crate::p2p::sync::chain::SyncChain,
+    records: &[FramedRecord],
+    hasher: &mut sha2::Sha256,
+) -> Result<(), OfflineImportError> {
+    rayon::in_place_scope(|scope| {
+        scope.spawn(|_| {
+            for record in records {
+                hasher.update(record.header);
+                hasher.update(&record.payload);
+            }
+        });
+        let mut payloads = parse_records(records)?;
+        connect_batch(chain, &mut payloads)
+    })
 }
 
 struct CorpusStream {
