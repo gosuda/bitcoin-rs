@@ -73,7 +73,7 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 ### `CORE-04`: Curated live block and transaction acceptance
 
 - **Owner**: `e2e/tests/acceptance.rs`, using `e2e::differential` and `ProcessNode`; no production validation hooks or second process harness.
-- Both isolated regtest nodes receive the same 500 Core-mined funding blocks, crossing both nodes' CSV/BIP34 activation thresholds before comparison.
+- Both isolated regtest nodes receive the same 500 Core-mined funding blocks before comparison.
 - Setup evidence records Core deployment and candidate template observations.
 - Every candidate starts at a checked common height and tip with empty mempools and no peer connections.
 - Blocks MUST extend that tip.
@@ -84,6 +84,7 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 - Block cases cover a Core coinbase-only block, bad merkle root, and multiple coinbase transactions.
 - Block cases also cover short coinbase scriptSig, excessive coinbase value, and incorrect BIP34 height.
 - Block cases also cover timestamp equal to MTP, and a max-version (0xFFFFFFFF) BIP68 spend with an unmet relative lock.
+- Block cases also cover a spend that fails `OP_CHECKLOCKTIMEVERIFY`.
 - A final Core-produced block spends the mature funding coin after all rejections.
 - Transaction previews cover a valid mature spend, immature coinbase, and duplicate inputs.
 - Transaction previews also cover overspend, output above the money range, and missing input.

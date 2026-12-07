@@ -62,14 +62,15 @@ API paths, for independent cross-checking.
 
 ## Flags
 
-`flags` strings parse via `VerifyFlags::from_core_names`. They match the
-derivation in production's `bitcoin_rs_consensus::verify_flags`
-(`crates/consensus/src/verify_block.rs`). `P2SH` is set at every height
-(`Network::is_bip16_p2sh_exception`: mainnet block 170060, testnet3 block 394).
-The code omits it for that hash. BIP16 is otherwise treated as always-on
-for supported validation paths. That rule gives `P2SH`, never `NONE`, on the
-height-170/2812 legacy fixtures. Both choices give the same verdict there,
-because no P2SH-pattern output is spent. The remaining bits follow mainnet
+`flags` strings parse via `VerifyFlags::from_core_names`. They are the
+flags of each rule's mainnet activation height. Production's
+`bitcoin_rs_consensus::verify_flags` (`crates/consensus/src/verify_block.rs`)
+also sets `WITNESS` and `TAPROOT` at every height, as Core 31.1 does, and
+removes flags only for the hashes in Core's `script_flag_exceptions`
+(mainnet blocks 170060 and 692261, testnet3 block 394). No fixture spends a
+witness program below its activation height, so those flags do not change a
+fixture verdict. `P2SH` is set at every height, never `NONE`, on the
+height-170/2812 legacy fixtures. The remaining bits follow mainnet
 activation heights: BIP66 DERSIG ≥ 363,725, BIP65 CLTV ≥ 388,381, CSV ≥
 419,328, segwit WITNESS+NULLDUMMY ≥ 481,824, and TAPROOT ≥ 709,632. They stay
 within `VerifyFlags::MANDATORY`, the set `kernel_bits()` forwards to

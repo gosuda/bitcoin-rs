@@ -6456,8 +6456,8 @@ mod tests {
             let b1_payload = BlockImage::from_local(b1.clone());
             chain.apply_window(&[&b1_payload])?;
 
-            let b2 = mined_block_with_prev_hash(b1.block_hash(), 2, vec![b1.txs[0].clone()])?;
-            assert_eq!(b1.txs[0].txid(), b2.txs[0].txid());
+            let b2 = mined_child(b1.block_hash(), 2)?;
+            insert_engine_coin(&chain, b2.txs[0].txid())?;
             apply_headers(&chain, &[&b2])?;
             let b2_payload = BlockImage::from_local(b2);
 
@@ -7233,7 +7233,7 @@ mod tests {
         fn empty_child(prev_blockhash: BlockHash, height: u32) -> TestResult<Block> {
             let mut block = Block {
                 header: Header {
-                    version: 1,
+                    version: 4,
                     prev_blockhash,
                     merkle_root: Hash256::default(),
                     time: 1_296_688_602_u32.saturating_add(height),
@@ -7267,7 +7267,7 @@ mod tests {
             let merkle_root = crate::chain::regtest_fixture::merkle_root(&txs)
                 .ok_or(TestError::Missing("test body has no root"))?;
             let mut header = Header {
-                version: 1,
+                version: 4,
                 prev_blockhash,
                 merkle_root,
                 time: 1_296_688_603,
