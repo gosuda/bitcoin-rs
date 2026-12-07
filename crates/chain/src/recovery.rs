@@ -218,24 +218,41 @@ pub fn install_engine_checkpoint(
     source_error.map_or(Ok(()), Err)
 }
 
-/// Yields the image rows whose keys the target lacks; both iterators ascend by key.
 fn absent_rows<'a>(
     image: bitcoin_rs_storage::KvIter<'a>,
     mut target: bitcoin_rs_storage::KvIter<'a>,
 ) -> impl Iterator<Item = Result<bitcoin_rs_storage::KvPair, bitcoin_rs_storage::StorageError>> + 'a
 {
+    const UNORDERED: bitcoin_rs_storage::StorageError =
+        bitcoin_rs_storage::StorageError::InvalidOperation(
+            "engine image install keys are not strictly ascending",
+        );
     let mut held: Option<Vec<u8>> = None;
     let mut exhausted = false;
+    let mut last_image: Option<Vec<u8>> = None;
     image.filter_map(move |row| {
         let (key, value) = match row {
             Ok(row) => row,
             Err(error) => return Some(Err(error)),
         };
+        match &mut last_image {
+            Some(last) if *last >= key => return Some(Err(UNORDERED)),
+            Some(last) => last.clone_from(&key),
+            None => last_image = Some(key.clone()),
+        }
         while !exhausted && held.as_ref().is_none_or(|held| *held < key) {
             match target.next().transpose() {
                 Ok(next) => {
+                    let next = next.map(|(next, _)| next);
+                    if held
+                        .as_ref()
+                        .zip(next.as_ref())
+                        .is_some_and(|(held, next)| held >= next)
+                    {
+                        return Some(Err(UNORDERED));
+                    }
                     exhausted = next.is_none();
-                    held = next.map(|(held, _)| held);
+                    held = next;
                 }
                 Err(error) => return Some(Err(error)),
             }
@@ -714,7 +731,7 @@ mod tests {
         PrefixScanLimit, RocksDbStore, StorageError, WriteCondition,
     };
 
-    use crate::test_fixtures::{TestResult, handles_with_store};
+    use crate::test_fixtures::{TestError, TestResult, handles_with_store};
 
     #[derive(Default)]
     struct PointReadCount {
@@ -941,8 +958,32 @@ mod tests {
         let short_key = Rows::from([(vec![0x11; 31], vec![3])]);
         put_rows(&*target, Coins, &short_key)?;
         put_rows(&image, Coins, &short_key)?;
-        assert!(install(&target, image).is_err());
+        assert!(matches!(
+            install(&target, image),
+            Err(TestError::Storage(StorageError::InvalidOperation(_)))
+        ));
         Ok(())
+    }
+
+    fn keys(keys: &[&[u8]]) -> KvIter<'static> {
+        Box::new(
+            keys.iter()
+                .map(|key| Ok((key.to_vec(), Vec::new())))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }
+
+    #[test]
+    fn the_install_join_refuses_keys_that_do_not_ascend() {
+        let unordered = |image: &[&[u8]], target: &[&[u8]]| {
+            super::absent_rows(keys(image), keys(target))
+                .any(|row| matches!(row, Err(StorageError::InvalidOperation(_))))
+        };
+        assert!(unordered(&[b"a", b"b", b"c"], &[b"b", b"a"]));
+        assert!(unordered(&[b"a", b"c", b"b"], &[]));
+        assert!(unordered(&[b"a", b"a"], &[]));
+        assert!(!unordered(&[b"a", b"b", b"c"], &[b"a", b"c"]));
     }
 
     #[test]
