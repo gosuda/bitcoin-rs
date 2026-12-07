@@ -781,7 +781,6 @@ impl NodeState {
             shutdown,
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
-            #[cfg(any(test, feature = "test-seam"))]
             budget,
         })
     }

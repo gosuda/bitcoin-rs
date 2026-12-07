@@ -98,7 +98,6 @@ pub struct NodeState {
     shutdown: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     _p2p_shutdown_guard: bitcoin_rs_consensus::latch::HookGuard,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
-    #[cfg(any(test, feature = "test-seam"))]
     budget: Arc<crate::budget::NodeBudget>,
 }
 
