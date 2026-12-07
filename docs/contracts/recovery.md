@@ -94,7 +94,7 @@ The apply owner collects fully verified windows into one epoch:
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A block fails (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. A live sync pass gives every block that it takes from the block stager to one `SyncChain::commit_window` call, and that call commits them as one epoch. An offline import gives each import buffer to one `SyncChain::commit_window` call. The epoch limits can close an epoch inside that call, so one buffer can commit as more than one epoch.
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).

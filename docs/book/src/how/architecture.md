@@ -16,10 +16,10 @@ BlockStager::insert (crates/node/src/p2p/block_stager.rs)
   |  dedupe by hash, byte budgets, expected-prefix order
   v
 apply_buffered_blocks (crates/node/src/p2p/sync/commit.rs)
-  |  p2p::sync::chain::commit_window trait seam
+  |  p2p::sync::chain::connect_window and close_epoch trait seam
   v
-node commit_window (crates/node/src/sync.rs)
-  |  chain transition + mempool generation fence
+node connect_window (crates/node/src/sync.rs)
+  |  held epoch: chain transition + mempool generation fence
   v
 chainstate connect_window (crates/chain/src/window.rs)
   |  per block: validate, persist undo/body, build coin delta
@@ -50,7 +50,7 @@ The peer thread never applies a block. It builds an `InboundBlock`, sends it on 
 
 ## Apply and durable commit
 
-`node::sync::commit_window` opens one chain transition, fences the mempool generation, calls `connect_window`, then runs followers per outcome. There is no second path that mutates the applied tip.
+`node::sync::connect_window` holds one epoch with its chain transition and mempool generation fence across apply passes, calls `connect_window` for each script window, and runs followers per committed outcome. `close_epoch` commits the epoch and releases both. There is no second path that mutates the applied tip.
 
 Inside chainstate, each block is applied with `PublishMode::Epoch`:
 
