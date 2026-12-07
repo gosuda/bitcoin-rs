@@ -3674,6 +3674,7 @@ mod overhaul_atomic_durability {
             PersistFault::LostSync => "LostSync",
             PersistFault::FailFlush => "FailFlush",
             PersistFault::LostFlush => "LostFlush",
+            PersistFault::KillBeforeSync => "KillBeforeSync",
         }
     }
 
@@ -3874,7 +3875,8 @@ mod overhaul_atomic_durability {
                 | PersistFault::LostApply
                 | PersistFault::PartialApply
                 | PersistFault::FailSync
-                | PersistFault::LostSync => assert!(
+                | PersistFault::LostSync
+                | PersistFault::KillBeforeSync => assert!(
                     !reported_success,
                     "{label}: durable route reported success despite an observed fault"
                 ),
@@ -3889,7 +3891,7 @@ mod overhaul_atomic_durability {
                     !reported_success,
                     "{label}: deferred+flush route reported success despite an observed fault"
                 ),
-                PersistFault::FailSync | PersistFault::LostSync => {}
+                PersistFault::FailSync | PersistFault::LostSync | PersistFault::KillBeforeSync => {}
             },
         }
     }

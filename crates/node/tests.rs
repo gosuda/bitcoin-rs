@@ -6127,7 +6127,8 @@ mod overhaul_durable_head {
                 | PersistFault::LostApply
                 | PersistFault::PartialApply
                 | PersistFault::FailSync
-                | PersistFault::LostSync => match outcome {
+                | PersistFault::LostSync
+                | PersistFault::KillBeforeSync => match outcome {
                     Err(bitcoin_rs_storage::CommitError::Storage(
                         bitcoin_rs_storage::StorageError::Io(_),
                     )) => {}
@@ -6151,9 +6152,6 @@ mod overhaul_durable_head {
                     assert_eq!(receipt.commit_id(), parent.commit_id);
                     assert_eq!(receipt.tip(), parent.tip);
                     assert_eq!(receipt.height(), parent.height);
-                }
-                PersistFault::KillBeforeSync => {
-                    panic!("the in-process fault matrix does not arm the kill seam")
                 }
             }
             assert_whole_state(
