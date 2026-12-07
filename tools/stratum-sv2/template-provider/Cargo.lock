@@ -326,7 +326,6 @@ name = "bitcoin-rs-mempool"
 version = "0.15.0"
 dependencies = [
  "bitcoin-rs-consensus",
- "bitcoin-rs-storage",
  "bytemuck",
  "hashbrown 0.17.1",
  "log",
@@ -383,8 +382,9 @@ dependencies = [
  "base64 0.23.1",
  "bitcoin",
  "bitcoin-rs-consensus",
- "bitcoin-rs-storage",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "crossbeam-channel",
