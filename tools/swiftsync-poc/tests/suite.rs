@@ -893,6 +893,50 @@ fn rewrite_chunk(path: &std::path::Path, mut edit: impl FnMut(u32, &mut BlockUnd
     std::fs::write(path, writer.encode()).expect("chunk writes");
 }
 
+#[test]
+fn chunk_script_lengths_round_trip_at_the_one_byte_boundary_and_refuse_a_long_form_below_it() {
+    let coin = |len: usize| HintCoin {
+        height: 7,
+        coinbase: false,
+        txout: consensus::TxOut {
+            value: consensus::Amount::from_sat(1),
+            script_pubkey: consensus::Script::from_bytes(vec![0x51; len]),
+        },
+    };
+    let undo = BlockUndo {
+        spent: [0, 1, 254, 255, 256, 10_000]
+            .into_iter()
+            .map(coin)
+            .collect(),
+        overwritten: Vec::new(),
+    };
+    let mut writer = ChunkWriter::new(Mode::Full, 0);
+    writer.push(0, &undo);
+    let path = std::path::Path::new("round-trip.bin");
+    let chunk = Chunk::parse(writer.encode(), path).expect("chunk parses");
+    assert_eq!(chunk.block_undo(0).expect("undo"), undo);
+
+    let mut record = Vec::new();
+    record.extend_from_slice(&1_u32.to_le_bytes());
+    record.extend_from_slice(&coin(1).code().to_le_bytes());
+    record.extend_from_slice(&1_u64.to_le_bytes());
+    record.push(0xff);
+    record.extend_from_slice(&1_u32.to_le_bytes());
+    record.push(0x51);
+    record.extend_from_slice(&0_u32.to_le_bytes());
+    let mut empty = ChunkWriter::new(Mode::Full, 0);
+    empty.push(0, &BlockUndo::default());
+    let mut bytes = empty.encode();
+    bytes.truncate(bytes.len() - 12);
+    bytes.extend_from_slice(&u32::try_from(record.len()).expect("len").to_le_bytes());
+    bytes.extend_from_slice(&record);
+    let chunk = Chunk::parse(bytes, path).expect("frame parses");
+    assert!(
+        matches!(chunk.block_undo(0), Err(Error::FileFormat { .. })),
+        "a long-form length below 255 is not the canonical encoding"
+    );
+}
+
 fn flip_hint(path: &std::path::Path, index: u64) {
     let bytes = std::fs::read(path).expect("chunk reads");
     let chunk = Chunk::parse(bytes, path).expect("chunk parses");

@@ -413,8 +413,9 @@ MuHash `383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`, the
 Core 31.1 `gettxoutsetinfo muhash` values at height 150,000. The 16 chunk files
 are 116,476,275 bytes in `full` mode and 40,186,402 bytes in `assumevalid`
 mode. C150 is below every soft fork after BIP16, so the C150 run exercises none
-of the new rules; the regtest fixtures do. It holds almost no P2SH coins, so its
-`assumevalid` size does not show what the carried scripts cost on mainnet.
+of the new rules; the regtest fixtures do. No C150 spent coin is P2SH or a witness
+program, so its `assumevalid` chunks carry no script and do not show what the
+carried scripts cost on mainnet.
 
 ### Regtest fixture and the Core oracle
 
@@ -584,6 +585,7 @@ above BIP34):
 | `a_pinned_manifest_with_wrong_hints_or_undo_fails_the_aggregate_in_both_modes` | A wrong release (both hint flips, undo value, height, coinbase flag) fails the aggregate |
 | `each_chunk_keeps_its_own_residual_and_only_their_sum_is_zero` | The residual of each chunk is its own |
 | `an_assumevalid_undo_script_dropped_or_changed_fails_the_aggregate` | A carried script is bound |
+| `chunk_script_lengths_round_trip_at_the_one_byte_boundary_and_refuse_a_long_form_below_it` | Script lengths 0 to 10,000 round-trip; a non-canonical length is refused |
 | `the_short_chain_is_the_one_core_judged_and_certifies_its_muhash` | The repeated-coinbase chain equals Core's, in both modes |
 | `a_repeated_non_coinbase_transaction_core_rejects_is_rejected_in_both_modes` | `bad-txns-BIP30` for a repeated non-coinbase transaction, with honest or crafted artifacts |
 | `p2sh_sigops_over_the_block_limit_core_rejects_are_rejected_in_both_modes` | `bad-blk-sigops` from P2SH sigops summed over the block |
@@ -591,11 +593,14 @@ above BIP34):
 Ten mutants were run against these tests: BIP34 off, version floor off, BIP68
 off, BIP113 cutoff fixed to block time, segwit context off, lock-time binding
 off, script flags at height 0, WITNESS flag off, chunk digest check off, and all
-residuals in one bucket. Each one failed at least one test. Seven more cover
-the review fixes: repeated-transaction check off, sigops in full mode only, no
+residuals in one bucket. Each one failed at least one test. Those ten ran at
+`c3432744c`; the lock-time field they bound no longer exists, and they were not
+rerun on the review fixes. Nine mutants cover the review fixes, run on the
+fixed tree: repeated-transaction check off, sigops in full mode only, no
 carried scripts in assumevalid, script left out of the element, taproot
-exception off, and the BIP68 time read at the coin height instead of its
-parent each fail at least one test. The seventh, `check_block` calling
+exception off, `script_flags` returning `verify_flags`, the BIP68 time read at
+the coin height instead of its parent, and the canonical script-length check
+off each fail at least one test. The ninth, `check_block` calling
 `verify_flags` instead of `script_flags`, survives: the two differ only on a
 mainnet block below the segwit height that spends a witness program, and no
 such chain can be built here.
