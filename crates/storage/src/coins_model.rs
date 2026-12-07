@@ -956,7 +956,21 @@ mod tests {
         }
 
         proptest::proptest! {
-            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2048))]
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: Some(std::boxed::Box::new(
+                    proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../testdata/storage/regressions/coins_model_production.txt"
+                    )),
+                )),
+                ..(proptest::prelude::ProptestConfig {
+                    cases: std::env::var("PROPTEST_CASES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(2048),
+                    ..proptest::prelude::ProptestConfig::default()
+                })
+            })]
 
             // WIN-04, WIN-05, RCV-03
             #[test]
