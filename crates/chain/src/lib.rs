@@ -761,7 +761,7 @@ pub struct Chainstate {
     pub(crate) capture_block_bytes: bool,
     pub(crate) facts: Arc<FactsGate>,
     pub(crate) retention: bitcoin_rs_storage::MandatoryRetention,
-    pub(crate) epoch_limits: crate::window_limits::EpochLimitsSource,
+    pub(crate) epoch_limits: EpochLimits,
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
@@ -794,7 +794,6 @@ pub struct ChainstateParts {
     pub capture_rawtx: bool,
     pub capture_block_bytes: bool,
     pub retention: bitcoin_rs_storage::MandatoryRetention,
-    pub epoch_limits: crate::window_limits::EpochLimitsSource,
     pub history: bitcoin_rs_storage::pruning::HistoryAccess,
 }
 
@@ -842,7 +841,7 @@ impl<'a> ChainTransition<'a> {
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
         let mut epoch = Epoch {
             chainstate: self.chainstate,
-            state: window::EpochState::default(),
+            state: window::EpochState::new(self.chainstate),
         };
         let mut committed = epoch.connect_window(payloads)?;
         committed.extend(epoch.close()?);
@@ -854,7 +853,7 @@ impl<'a> ChainTransition<'a> {
     pub fn open_epoch(&mut self) -> Epoch<'_> {
         Epoch {
             chainstate: self.chainstate,
-            state: window::EpochState::default(),
+            state: window::EpochState::new(self.chainstate),
         }
     }
 
@@ -876,19 +875,42 @@ pub struct Epoch<'a> {
 }
 
 impl Epoch<'_> {
-    /// Verifies one window and adds its valid prefix to the epoch. Returns
-    /// the outcomes that a commit made durable during this call: the epoch
-    /// commits when it reaches its limits, and before a failing block is
-    /// marked (WIN-08).
+    /// Returns the outcomes that a commit made durable during this call.
     pub fn connect_window(
         &mut self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let held = !self.state.is_empty();
         let result = apply_window_admitted(self.chainstate, &mut self.state, payloads);
-        self.settle(result)
+        match self.settle(result) {
+            Err(error)
+                if held
+                    && error.disposition == WindowApplyDisposition::Operational
+                    && matches!(*error.source, ApplyError::StagedBudgetExhausted) =>
+            {
+                let mut committed = error.committed;
+                let retried = apply_window_admitted(
+                    self.chainstate,
+                    &mut self.state,
+                    &payloads[error.applied..],
+                );
+                match self.settle(retried) {
+                    Ok(outcomes) => {
+                        committed.extend(outcomes);
+                        Ok(committed)
+                    }
+                    Err(mut retry_error) => {
+                        committed.append(&mut retry_error.committed);
+                        retry_error.committed = committed;
+                        retry_error.applied += error.applied;
+                        Err(retry_error)
+                    }
+                }
+            }
+            result => result,
+        }
     }
 
-    /// Commits the epoch and publishes its blocks in order.
     pub fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
         let result = self.state.commit(self.chainstate).map_err(|source| {
             self.state.abandon(self.chainstate);
@@ -1000,16 +1022,11 @@ impl Chainstate {
             capture_block_bytes: parts.capture_block_bytes,
             facts: Arc::new(FactsGate::default()),
             retention: parts.retention,
-            epoch_limits: parts.epoch_limits,
+            epoch_limits: EpochLimits::ceilings(),
             prevout_charge: None,
             history: parts.history,
             ibd,
         }
-    }
-
-    #[must_use]
-    pub fn epoch_limits(&self) -> EpochLimits {
-        (self.epoch_limits)()
     }
 
     pub fn set_prevout_charge(&mut self, charge: bitcoin_rs_storage::budget::ChargeHandle) {
@@ -1386,7 +1403,7 @@ impl Chainstate {
             capture_block_bytes: false,
             facts: Arc::new(FactsGate::default()),
             retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-            epoch_limits: crate::window_limits::default_epoch_limits_source(),
+            epoch_limits: EpochLimits::ceilings(),
             prevout_charge: None,
             history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                 retention,
@@ -1555,9 +1572,7 @@ struct DisconnectPlan {
     tx_count_delta: u64,
 }
 
-pub use crate::window_limits::{
-    EpochLimits, EpochLimitsSource, WindowLimits, default_epoch_limits_source, window_len_within,
-};
+pub use crate::window_limits::{EpochLimits, WindowLimits, window_len_within};
 
 #[derive(Debug)]
 pub struct WindowApplyError {
@@ -2132,7 +2147,6 @@ mod test_fixtures {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            epoch_limits: crate::window_limits::default_epoch_limits_source(),
         })
     }
 
@@ -2448,7 +2462,7 @@ mod test_fixtures {
     ) -> TestResult<Chainstate> {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         chain.set_capture_flags(false, true);
-        chain.epoch_limits = Arc::new(move || limits);
+        chain.epoch_limits = limits;
         seed_genesis(&chain)?;
         commit_genesis_head(&chain)?;
         for block in &corpus.prefix {
@@ -6365,6 +6379,14 @@ mod tests {
         #[derive(Default)]
         struct RecordingCharge {
             balance: parking_lot::Mutex<(u64, u64)>,
+            history: parking_lot::Mutex<Vec<u64>>,
+        }
+
+        fn peak_before_epoch_charge(history: &[u64]) -> u64 {
+            history
+                .split_last()
+                .and_then(|(_, window)| window.iter().copied().max())
+                .unwrap_or(0)
         }
 
         impl bitcoin_rs_storage::budget::BudgetCharge for RecordingCharge {
@@ -6384,6 +6406,7 @@ mod tests {
                 let mut balance = self.balance.lock();
                 balance.0 += bytes;
                 balance.1 = balance.1.max(balance.0);
+                self.history.lock().push(balance.0);
                 Ok(())
             }
 
@@ -7012,7 +7035,8 @@ mod tests {
             let unlimited = Arc::new(RecordingCharge::default());
             let unlimited_chain = staged_chain(unlimited.clone())?;
             unlimited_chain.apply_window(&payload_refs)?;
-            let (settled, total_peak) = *unlimited.balance.lock();
+            let settled = unlimited.balance.lock().0;
+            let total_peak = peak_before_epoch_charge(&unlimited.history.lock());
             assert_eq!(
                 settled, 0,
                 "the committed window releases its prevout charge"
@@ -7077,7 +7101,248 @@ mod tests {
             );
             Ok(())
         }
+
+        struct LimitCharge {
+            limit: parking_lot::Mutex<u64>,
+            current: parking_lot::Mutex<u64>,
+            peak: parking_lot::Mutex<u64>,
+            history: parking_lot::Mutex<Vec<u64>>,
+        }
+
+        impl LimitCharge {
+            fn new(limit: u64) -> Self {
+                Self {
+                    limit: parking_lot::Mutex::new(limit),
+                    current: parking_lot::Mutex::new(0),
+                    peak: parking_lot::Mutex::new(0),
+                    history: parking_lot::Mutex::new(Vec::new()),
+                }
+            }
+
+            fn current(&self) -> u64 {
+                *self.current.lock()
+            }
+
+            fn peak(&self) -> u64 {
+                *self.peak.lock()
+            }
+        }
+
+        impl bitcoin_rs_storage::budget::BudgetCharge for LimitCharge {
+            fn reserve_bytes(
+                &self,
+                _owner: bitcoin_rs_storage::budget::BudgetOwner,
+                bytes: u64,
+            ) -> Result<(), bitcoin_rs_storage::budget::BudgetError> {
+                let mut current = self.current.lock();
+                if current.saturating_add(bytes) > *self.limit.lock() {
+                    return Err(bitcoin_rs_storage::budget::BudgetError::BudgetExhausted);
+                }
+                *current += bytes;
+                let mut peak = self.peak.lock();
+                *peak = (*peak).max(*current);
+                self.history.lock().push(*current);
+                Ok(())
+            }
+
+            fn allocate_bytes(
+                &self,
+                _owner: bitcoin_rs_storage::budget::BudgetOwner,
+                _bytes: u64,
+            ) -> Result<(), bitcoin_rs_storage::budget::BudgetError> {
+                Ok(())
+            }
+
+            fn release_bytes(&self, _owner: bitcoin_rs_storage::budget::BudgetOwner, bytes: u64) {
+                let mut current = self.current.lock();
+                *current = current.saturating_sub(bytes);
+            }
+
+            fn available_bytes(&self, _owner: bitcoin_rs_storage::budget::BudgetOwner) -> u64 {
+                self.limit.lock().saturating_sub(*self.current.lock())
+            }
+        }
+
+        fn charged_chain(
+            blocks: &[&Block],
+            charge: Arc<LimitCharge>,
+            engine_coin: Option<bitcoin_rs_consensus::primitives::Txid>,
+        ) -> TestResult<Chainstate> {
+            let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            if let Some(txid) = engine_coin {
+                insert_engine_coin(&chain, txid)?;
+            }
+            apply_headers(&chain, blocks)?;
+            chain.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
+                charge,
+                bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
+            ));
+            Ok(chain)
+        }
+
+        // BUD-06, BUD-07, RCV-02
+        #[test]
+        fn the_epoch_charges_its_dirty_records_and_closes_when_the_charge_is_refused() -> TestResult
+        {
+            let mut blocks = Vec::new();
+            let mut parent = Network::Regtest.genesis_block().block_hash();
+            for height in 1..=6 {
+                let block = mined_child(parent, height)?;
+                parent = block.block_hash();
+                blocks.push(block);
+            }
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let payloads = dump_payloads(&blocks);
+
+            let unbounded = Arc::new(LimitCharge::new(u64::MAX));
+            let chain = charged_chain(&refs, unbounded.clone(), None)?;
+            let per_block = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                let dirty = u64::try_from(chain.coins.dirty_bytes())?;
+                assert!(dirty > 0, "the coinbase output must stage a dirty record");
+                assert!(
+                    unbounded.current() >= dirty,
+                    "the open epoch must hold a staged-image charge for its dirty records: charged {}, dirty {dirty}",
+                    unbounded.current()
+                );
+                let per_block = unbounded.current();
+                assert_eq!(epoch.close()?.len(), 1);
+                per_block
+            };
+            assert_eq!(unbounded.current(), 0, "a commit releases the epoch charge");
+
+            let limit = per_block * 5 / 2;
+            let bounded = Arc::new(LimitCharge::new(limit));
+            let chain = charged_chain(&refs, bounded.clone(), None)?;
+            let mut committed = 0_usize;
+            {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                for payload in &payloads {
+                    committed += epoch.connect_window(&[payload])?.len();
+                }
+                assert!(
+                    committed > 0,
+                    "six blocks of about {per_block} charged bytes each exceed the {limit} byte cap, so a refused charge must close an epoch before the owner ends it"
+                );
+                committed += epoch.close()?.len();
+            }
+            assert_eq!(committed, payloads.len());
+            assert!(bounded.peak() <= limit);
+            assert_eq!(bounded.current(), 0);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, 6);
+            assert_eq!(head.tip, Hash256::from(blocks[5].block_hash()));
+            Ok(())
+        }
+
+        // BUD-07, WIN-08
+        #[test]
+        fn a_refused_window_charge_commits_the_epoch_and_retries_the_window() -> TestResult {
+            let genesis = Network::Regtest.genesis_block();
+            let owner_txid = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(genesis.txs[0].txid(), 0),
+                    script_sig: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            }
+            .txid();
+            let spend_tx = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(owner_txid, 0),
+                    script_sig: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(40_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let b1 = mined_child(genesis.block_hash(), 1)?;
+            let mut b2 = mined_child(b1.block_hash(), 2)?;
+            b2.txs.push(spend_tx);
+            remine(&mut b2)?;
+            let blocks = [b1, b2];
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let payloads = dump_payloads(&blocks);
+
+            let unbounded = Arc::new(LimitCharge::new(u64::MAX));
+            let chain = charged_chain(&refs, unbounded.clone(), Some(owner_txid))?;
+            let epoch_charge = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                let held = unbounded.current();
+                assert_eq!(epoch.close()?.len(), 1);
+                held
+            };
+            assert!(
+                epoch_charge > 0,
+                "the open epoch must charge its first block"
+            );
+            let window_charge = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                unbounded.history.lock().clear();
+                assert!(epoch.connect_window(&[&payloads[1]])?.is_empty());
+                let history = unbounded.history.lock().clone();
+                assert_eq!(history.last().copied(), Some(unbounded.current()));
+                assert_eq!(epoch.close()?.len(), 1);
+                peak_before_epoch_charge(&history)
+            };
+            assert!(window_charge > 0, "the spend must charge its prevouts");
+
+            let limit = epoch_charge.max(window_charge);
+            let bounded = Arc::new(LimitCharge::new(limit));
+            let chain = charged_chain(&refs, bounded.clone(), Some(owner_txid))?;
+            {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                assert_eq!(bounded.current(), epoch_charge);
+                let mut committed = epoch.connect_window(&[&payloads[1]])?;
+                assert_eq!(
+                    committed.first().map(|outcome| outcome.height),
+                    Some(1),
+                    "the epoch charge and the window charge exceed the {limit} byte cap together, so block 1 commits before block 2 retries"
+                );
+                committed.extend(epoch.close()?);
+                assert_eq!(
+                    committed
+                        .iter()
+                        .map(|outcome| outcome.height)
+                        .collect::<Vec<_>>(),
+                    vec![1, 2]
+                );
+            }
+            assert_eq!(bounded.current(), 0);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, 2);
+            Ok(())
+        }
     }
+
     mod window_disposition_tests {
         use crate::chain::ChainError;
         use bitcoin_rs_consensus::primitives::Hash256;
@@ -8365,7 +8630,7 @@ mod tests {
                 ),
             ] {
                 let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-                chain.epoch_limits = Arc::new(move || limits);
+                chain.epoch_limits = limits;
                 seed_genesis(&chain)?;
                 chain
                     .commit_authority

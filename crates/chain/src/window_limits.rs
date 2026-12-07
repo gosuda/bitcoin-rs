@@ -1,10 +1,3 @@
-//! Budget-driven window fill and epoch limits.
-//!
-//! The node injects an [`EpochLimitsSource`] built from the one resource
-//! budget; the constants here remain the hard ceilings (`BUD-06`), never
-//! the fill rule.
-
-use std::sync::Arc;
 use std::time::Duration;
 
 pub const EPOCH_MAX_BYTES: usize = 1 << 30;
@@ -46,8 +39,6 @@ impl EpochLimits {
     }
 }
 
-pub type EpochLimitsSource = Arc<dyn Fn() -> EpochLimits + Send + Sync>;
-
 #[must_use]
 pub fn window_len_within(sizes: impl IntoIterator<Item = usize>, limits: WindowLimits) -> usize {
     let mut count = 0_usize;
@@ -64,11 +55,6 @@ pub fn window_len_within(sizes: impl IntoIterator<Item = usize>, limits: WindowL
         count = count.saturating_add(1);
     }
     count
-}
-
-#[must_use]
-pub fn default_epoch_limits_source() -> EpochLimitsSource {
-    Arc::new(EpochLimits::ceilings)
 }
 
 #[cfg(test)]

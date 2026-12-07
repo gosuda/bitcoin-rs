@@ -33,11 +33,21 @@ pub(super) struct PendingBlockCommit {
 pub(super) struct EpochState {
     pending: Vec<PendingBlockCommit>,
     retained_bytes: usize,
+    undo_bytes: usize,
     opened: Option<quanta::Instant>,
     newest: Option<BlockImage>,
+    charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
+    charged: u64,
+    refused: bool,
 }
 
 impl EpochState {
+    pub(super) fn new(handles: &Chainstate) -> Self {
+        let mut state = Self::default();
+        state.charge = handles.prevout_charge.clone();
+        state
+    }
+
     pub(super) fn tip(&self) -> Option<&TipSnapshot> {
         self.pending.last().map(|pending| &pending.outcome.tip)
     }
@@ -69,19 +79,45 @@ impl EpochState {
 
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
-        self.retained_bytes +=
-            pending.outcome.block_bytes.len() + pending.undo_record.as_bytes().len();
+        let undo_bytes = pending.undo_record.as_bytes().len();
+        self.retained_bytes += pending.outcome.block_bytes.len() + undo_bytes;
+        self.undo_bytes += undo_bytes;
         self.pending.push(pending);
     }
 
-    fn is_full(&self, handles: &Chainstate) -> bool {
-        let limits = (handles.epoch_limits)();
-        self.retained_bytes
-            .saturating_add(handles.coins.dirty_bytes())
-            >= limits.max_bytes
+    fn must_close(&mut self, handles: &Chainstate) -> bool {
+        let dirty_bytes = handles.coins.dirty_bytes();
+        self.charge_retained(dirty_bytes);
+        let limits = handles.epoch_limits;
+        self.refused
+            || self.retained_bytes.saturating_add(dirty_bytes) >= limits.max_bytes
             || self
                 .opened
                 .is_some_and(|opened| opened.elapsed() >= limits.max_age)
+    }
+
+    fn charge_retained(&mut self, dirty_bytes: usize) {
+        let Some(charge) = self.charge.as_ref() else {
+            return;
+        };
+        let wanted = u64::try_from(self.undo_bytes.saturating_add(dirty_bytes)).unwrap_or(u64::MAX);
+        if wanted > self.charged {
+            if charge.charge(wanted - self.charged).is_err() {
+                self.refused = true;
+                return;
+            }
+        } else {
+            charge.release(self.charged - wanted);
+        }
+        self.charged = wanted;
+    }
+
+    fn release_charge(&mut self) {
+        if let Some(charge) = self.charge.as_ref() {
+            charge.release(self.charged);
+        }
+        self.charged = 0;
+        self.refused = false;
     }
 
     /// Commits the epoch: block files and directory entries sync first, then
@@ -217,8 +253,16 @@ impl EpochState {
 
     fn reset(&mut self) {
         self.retained_bytes = 0;
+        self.undo_bytes = 0;
         self.opened = None;
         self.newest = None;
+        self.release_charge();
+    }
+}
+
+impl Drop for EpochState {
+    fn drop(&mut self) {
+        self.release_charge();
     }
 }
 
@@ -404,22 +448,22 @@ pub(super) fn apply_window_admitted(
         }
         staged += 1;
     }
-    let closed =
-        merge_window(handles, epoch, workspace.as_mut(), payloads, staged).and_then(|()| {
-            if epoch.is_full(handles) {
-                epoch.commit(handles)
-            } else {
-                Ok(Vec::new())
-            }
-        });
+    let merged = merge_window(handles, epoch, workspace.as_mut(), payloads, staged);
+    drop(window_prevouts);
+    drop(workspace);
+    let closed = merged.and_then(|()| {
+        if epoch.must_close(handles) {
+            epoch.commit(handles)
+        } else {
+            Ok(Vec::new())
+        }
+    });
     closed.map_err(|source| {
         epoch.abandon(handles);
         fatal_window_error(staged, source)
     })
 }
 
-/// Merges the coin changes of the first `staged` blocks of the window into
-/// the dirty records of the epoch (WIN-03).
 fn merge_window(
     handles: &Chainstate,
     epoch: &mut EpochState,

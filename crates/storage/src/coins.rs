@@ -375,7 +375,6 @@ impl CoinStore {
         self.get_committed(key)
     }
 
-    /// Reads the committed state at the durable head.
     pub fn get_committed(&self, key: &CoinKey) -> Result<Option<Bytes>, StorageError> {
         if let Some(cached) = self.cache.lookup(key) {
             return Ok(Some(cached));

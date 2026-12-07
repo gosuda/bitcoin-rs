@@ -91,9 +91,10 @@ The apply owner collects fully verified windows into one epoch:
 2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
+   - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A block fails (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. A live sync pass gives every block that it takes from the block stager to one `SyncChain::commit_window` call, and that call commits them as one epoch. An offline import commits each import buffer as one epoch.
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. A live sync pass gives every block that it takes from the block stager to one `SyncChain::commit_window` call, and that call commits them as one epoch. An offline import gives each import buffer to one `SyncChain::commit_window` call. The epoch limits can close an epoch inside that call, so one buffer can commit as more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).
@@ -152,7 +153,7 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch limits are stated ceilings or budget limits (`BUD-06`); a failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
 - Proof: `crates/node/src/mining/coordinator.rs` (receipt install, mismatch fallback, waiter release).

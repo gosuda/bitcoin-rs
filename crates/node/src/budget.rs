@@ -9,7 +9,7 @@
 //! `bitcoin_rs_storage::budget` so projection,
 //! storage, and offline tools charge the same ledger.
 
-use bitcoin_rs_chain::{EpochLimits, WindowLimits};
+use bitcoin_rs_chain::WindowLimits;
 use bitcoin_rs_storage::ChainstateCacheBudget;
 use bitcoin_rs_storage::budget::{
     BudgetCharge, BudgetError, BudgetOwner, BudgetReclaimer, CpuShares,
@@ -444,19 +444,6 @@ impl NodeBudget {
     }
 
     #[must_use]
-    pub fn epoch_limits(&self) -> EpochLimits {
-        self.sample_engine_cache();
-        let ceilings = EpochLimits::ceilings();
-        EpochLimits {
-            max_bytes: limits_bytes(
-                self.available(BudgetOwner::StagedImages),
-                ceilings.max_bytes,
-            ),
-            max_age: ceilings.max_age,
-        }
-    }
-
-    #[must_use]
     pub fn script_batch_limits(&self) -> WindowLimits {
         self.sample_engine_cache();
         let defaults = WindowLimits::script_batch_defaults();
@@ -686,7 +673,6 @@ fn limits_bytes(headroom: u64, ceiling: usize) -> usize {
 mod tests {
     use super::{BudgetCaps, NodeBudget, STAGED_IMAGE_BUDGET_BYTES};
     use crate::budget_model::{self, Action, AllocationOwner};
-    use bitcoin_rs_chain::EpochLimits;
     use bitcoin_rs_storage::budget::{BudgetError, BudgetOwner, BudgetRefusal, ChargeHandle};
     use bitcoin_rs_storage::{
         CoinKey, CoinStore, MemoryKvStore, WindowDelta, split_chainstate_cache_budget,
@@ -1083,30 +1069,6 @@ mod tests {
     }
 
     #[test]
-    fn epoch_limits_shrink_with_staged_headroom() {
-        let budget = NodeBudget::from_chainstate_cache_budget(split_chainstate_cache_budget(16), 4);
-        assert_eq!(
-            budget.epoch_limits().max_bytes,
-            usize::try_from(budget.caps().image_cap())
-                .unwrap_or(usize::MAX)
-                .min(EpochLimits::ceilings().max_bytes)
-        );
-        assert!(
-            budget
-                .reserve(BudgetOwner::StagedImages, budget.caps().image_cap() - 1)
-                .is_ok(),
-            "reservation inside the staged cap must be granted"
-        );
-        assert_eq!(
-            budget.epoch_limits(),
-            EpochLimits {
-                max_bytes: 1,
-                max_age: EpochLimits::ceilings().max_age,
-            }
-        );
-    }
-
-    #[test]
     fn background_cpu_permits_stop_at_the_foreground_share() {
         let budget = NodeBudget::from_chainstate_cache_budget(split_chainstate_cache_budget(16), 4);
         let cpu = budget.cpu();
@@ -1207,14 +1169,7 @@ mod tests {
         let budget = Arc::new(NodeBudget::new(caps, 4));
         let ingress = super::BudgetedIngressLedger::new(Arc::clone(&budget));
         let execution = ChargeHandle::new(budget.clone(), BudgetOwner::StagedImages);
-        let initial_limits = budget.epoch_limits();
         let held = ingress.capacity();
-        assert_eq!(
-            initial_limits.max_bytes,
-            usize::try_from(caps.image_cap())
-                .unwrap_or(usize::MAX)
-                .min(EpochLimits::ceilings().max_bytes)
-        );
         assert!(ingress.try_take(held));
         assert!(!ingress.try_take(1));
 
@@ -1242,15 +1197,8 @@ mod tests {
 
         execution.release(caps.image_foreground_reserve());
         assert!(!ingress.try_take(1));
-        assert_eq!(
-            budget.epoch_limits().max_bytes,
-            usize::try_from(caps.image_foreground_reserve())
-                .unwrap_or(usize::MAX)
-                .min(initial_limits.max_bytes)
-        );
         ingress.give_back(held);
         assert_eq!(budget.total_committed(), 0);
-        assert_eq!(budget.epoch_limits(), initial_limits);
         assert!(
             ingress.try_take(held),
             "released ingress credits must be reusable"
