@@ -1509,7 +1509,7 @@ fn a_witness_program_spent_without_a_witness_below_segwit_height_is_rejected() {
     );
     assert!(
         matches!(result, Err(ConsensusError::Script { .. })),
-        "interpreter.cpp:1927: WITNESS is on below segwit height, so an empty witness fails: {result:?}"
+        "interpreter.cpp:1940: WITNESS is on below segwit height, so a P2WPKH spend without its two witness items fails: {result:?}"
     );
 }
 
