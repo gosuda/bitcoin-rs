@@ -178,7 +178,7 @@ pub fn scan_coin_stats_cancellable(
 
 fn new_accumulator(height: u32, want_muhash: bool) -> CoinStatsAccumulator {
     if want_muhash {
-        CoinStatsAccumulator::with_muhash(height)
+        CoinStatsAccumulator::with_parallel_muhash(height)
     } else {
         CoinStatsAccumulator::without_muhash(height)
     }
