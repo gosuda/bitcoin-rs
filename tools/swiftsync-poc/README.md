@@ -281,75 +281,155 @@ It reads a Core-framed block archive (`magic | length | block` frames, heights
 in order from genesis).
 
 ```text
-cargo run --locked --release -- hints-from-archive --archive <C150.archive.bin> --out <dir>
+cargo run --locked --release -- hints-from-archive --archive <C150.archive.bin> \
+  --out <dir> --mode full|assumevalid
 cargo run --locked --release -- validate-archive --archive <C150.archive.bin> \
-  --hints <dir>/hints.bin --undo <dir>/undo.bin [--scripts on|off] [--order forward|stride]
+  --artifacts <dir> [--order forward|stride]
 ```
 
-`hints-from-archive` is the hint producer. It replays the archive once, in
-order, through an in-memory coin map. It does not validate. It writes two files:
+### Artifacts
 
-- `hints.bin`: the tip hash, the output count of each block, and one bit for
-  each output in chain order. The bit is set when the output is in the coin set
-  at the tip. Unspendable outputs (`OP_RETURN`, script over 10,000 bytes) and
-  the genesis output always have a clear bit, because Core never adds them.
-- `undo.bin`: for each block, the spent coin of each non-coinbase input in
-  input order (height, coinbase flag, value, script), and the coins that a BIP30
-  exception block overwrites.
+`hints-from-archive` is the producer. It replays the archive once, in order,
+through an in-memory coin map. It does not validate. It cuts the range into
+chunks of 10,000 blocks and writes one file for each chunk and one manifest:
 
-`validate-archive` is the consumer. It visits blocks in parallel and, with the
-default `--order stride`, out of height order. Each block is checked alone:
+- `chunk-NNNNN.bin`: the output count of each block, one hint bit for each
+  output of the chunk (set when the output is in the coin set at the tip), and
+  one undo record for each block. An undo record holds the spent coin of each
+  non-coinbase input, the coins that a BIP30 exception block overwrites, and
+  the lock times (see BIP68 below). In `full` mode a spent coin is
+  `height and coinbase flag | value | script`. In `assumevalid` mode it is
+  `height and coinbase flag | value`.
+- `manifest.bin`: network, mode, chunk size, block count, tip hash, and the
+  SHA-256 of each chunk file.
 
-- Header: link to the previous header, proof of work, exact retarget bits,
-  time above the median of the previous 11 headers.
-- Block rules: merkle root and mutation, size, coinbase placement, transaction
-  structure, legacy sigops, weight.
-- Each transaction, with the undo coins as prevouts: finality, input value at
-  least output value, scripts with the native engine (`--scripts off` skips
-  only this step), and the block sigop cost including P2SH.
-- Coinbase maturity and creation order. A spent coin must come from a lower
-  height, or from an earlier transaction in the same block.
+The validator accepts a manifest only when its SHA-256 is pinned in the binary
+(`PINNED_MANIFESTS` in `src/main.rs`: the C150 `full` and `assumevalid`
+manifests). It accepts a chunk only when its SHA-256 is the one that the
+manifest names. A missing or different chunk is reported by index, for example
+`chunks [7, 12] are missing or differ from the pinned manifest; refetch them`.
+The other chunks stay valid, so a refetch of the named chunks completes the run.
+
+### Rules
+
+`validate-archive` visits blocks in parallel and, with the default
+`--order stride`, out of height order. Each block is checked alone. The
+references are to Bitcoin Core 31.1.
+
+- Header (`ContextualCheckBlockHeader`): link, proof of work, exact retarget
+  bits (none on regtest), time above the median time past (MTP) of the parent,
+  and `bad-version`: version 2, 3 and 4 at or above the BIP34, BIP66 and BIP65
+  heights.
+- Block (`CheckBlock`, `ContextualCheckBlock`): merkle root and mutation,
+  size, coinbase placement, transaction structure, legacy sigops, BIP34 coinbase
+  height, witness commitment with the segwit flag of the height, weight. These
+  are `verify_block_rules_precomputed` and `check_bip34`, the functions that
+  the node uses.
+- Transactions, with the undo coins as prevouts: finality against the BIP113
+  cutoff (`locktime_cutoff`: the parent MTP when CSV is active, else the block
+  time), input value at least output value, and, in `full` mode, scripts with
+  the native engine and the flags of `verify_flags` (P2SH except the BIP16
+  exception block, DERSIG, CHECKLOCKTIMEVERIFY, CHECKSEQUENCEVERIFY, WITNESS,
+  NULLDUMMY, TAPROOT by height), and the block sigop cost including P2SH and
+  witness sigops.
+- Coinbase maturity and creation order, from the undo height and coinbase flag.
+- BIP68 (`ConnectBlock` with `SequenceLocks`): at a CSV height, each input of a
+  version 2 or later transaction with the disable flag clear must meet its
+  relative lock. A height lock reads the coin height from the undo. A time lock
+  reads the MTP of the block before the coin's block
+  (`GetAncestor(nCoinHeight - 1)->GetMedianTimePast()`, `tx_verify.cpp`). The
+  undo carries that value for each time-locked input, and the validator
+  refuses it unless it equals the MTP that it computes from the header chain.
+  The carried value is therefore redundant when all headers are present; it
+  matters only for a consumer that does not hold the ancestor headers.
 - The coinbase pays at most subsidy plus fees.
 - Aggregate. A spendable output with a clear bit adds a salted SHA-256 of
-  `outpoint | height and coinbase flag | value | script`. Each input subtracts
-  the same hash of its undo coin. Arithmetic is modulo 2^256. The salt is 32
-  random bytes for each run. An output with a set bit goes into the final set
-  instead. It is added to a MuHash accumulator, so the result can be compared
-  with `gettxoutsetinfo`.
+  `outpoint | height and coinbase flag | value` (and `| script` in `full` mode)
+  to the residual of its chunk. Each input subtracts the same hash of its undo
+  coin from the residual of its own chunk. Arithmetic is modulo 2^256. The salt
+  is 32 random bytes for each run. An output with a set bit goes into the final
+  set instead (MuHash, comparable with `gettxoutsetinfo`).
 
-After all blocks, the aggregate must be zero. That holds when the hinted-spent
-outputs and the undo coins are the same multiset. BIP30 is then checked exactly:
-for every repeated coinbase txid, each spendable output of the earlier copy was
-spent at a lower height than the later copy. The only exception is a BIP30
-exception block, where the output was overwritten instead.
+After all blocks, the chunk residuals must sum to zero. That holds when the
+hinted-spent outputs and the undo coins are the same multiset. BIP30 is then
+checked exactly, as before.
 
-What the hints and undo cannot do: make an invalid chain pass. A wrong bit, a
-wrong undo value, script or height, a missing or extra spend, and a forged
-overwrite each leave a non-zero aggregate or fail a per-block check. What they
-can do: make a valid chain fail. The failure appears only after the whole range,
-and it does not say which block or which file is wrong.
+Supported networks: mainnet and regtest. Testnets and signet have difficulty or
+block-solution rules that the validator does not check.
 
-The validator covers heights below BIP34 activation only. It returns
-`Unsupported` above that height, because it does not check BIP34, BIP65, BIP66,
-CSV or segwit.
+### What assumevalid mode gives up
+
+`assumevalid` mode is for a range whose tip the release pins as the
+assumevalid block: pinning the manifest pins its tip. It keeps every rule above
+except two:
+
+1. Scripts are not run. This is what Core skips below its assumevalid block.
+2. The block sigop cost that reads prevout scripts (P2SH and witness sigops) is
+   not checked, because the undo carries no scripts. Core still checks it below
+   its assumevalid block (`bad-blk-sigops`). The legacy sigop limit stays.
+
+The final coin set is still exact: unspent coins come from the blocks, not from
+the undo. Values, heights and coinbase flags stay bound by the aggregate, so
+amounts, fees, maturity, BIP68 and BIP30 keep their full checks.
+
+### Trust
+
+Hints and undo cannot make an invalid chain pass. A wrong bit, a wrong undo
+value, script, height or lock time, a missing or extra spend, and a forged
+overwrite each leave a non-zero residual sum or fail a per-block check. A
+corrupt or missing chunk is named by its digest before validation starts. If
+every chunk matches the pinned manifest and the residual sum is not zero, the
+manifest itself is wrong. A refetch cannot fix that, and the error says so.
 
 ### C150 result
 
 C150 is mainnet heights 0 to 150,000 (657 MiB). Measured on the same host as
-above, `taskset -c 20-35` (16 CPUs), with the archive in the page cache:
+above, `taskset -c 20-35` (16 CPUs), with the archive in the page cache. Host
+load (1-minute) was 38 to 51 during these runs, so the walls are single samples
+on a loaded host.
 
 | Step | Wall s | CPU s | Peak RSS |
 | :--- | ---: | ---: | ---: |
-| `hints-from-archive` (one thread) | 29.9 | 29.9 | 1.1 GiB |
-| `validate-archive`, scripts on (4 runs) | 17.1 to 21.1 | 250 to 298 | 0.9 GiB |
-| `validate-archive`, scripts off (2 runs) | 3.4 | 35 | 0.9 GiB |
+| `hints-from-archive --mode full` (one thread) | 31.8 | 32.5 | 1.1 GiB |
+| `hints-from-archive --mode assumevalid` (one thread) | 32.3 | 32.4 | 1.0 GiB |
+| `validate-archive`, `full` (4 runs) | 17.1 to 18.5 | 263 to 290 | 0.9 GiB |
+| `validate-archive`, `assumevalid` (4 runs) | 2.2 to 2.3 | 31 to 34 | 0.8 GiB |
 
-The wall figures include about 0.9 s to read the three files. The final set has
-1,127,181 coins, 749,989,998,999,999 satoshis and MuHash
-`383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`. These are
-the values that Core 31.1 `gettxoutsetinfo muhash` reports at height 150,000.
-`hints.bin` is 1,099,471 bytes (499,423 of them are the bit map), and `undo.bin`
-is 124,581,197 bytes. The validator writes nothing durable.
+The walls exclude the load step (0.8 to 1.5 s, which includes the chunk
+digests). Both modes give 1,127,181 coins, 749,989,998,999,999 satoshis and
+MuHash `383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`, the
+Core 31.1 `gettxoutsetinfo muhash` values at height 150,000. The 16 chunk files
+are 125,680,882 bytes in `full` mode and 37,918,205 bytes in `assumevalid`
+mode. C150 is below every soft fork after BIP16, so the C150 run exercises none
+of the new rules; the regtest fixture does.
+
+### Regtest fixture and the Core oracle
+
+No mainnet range above height 150,000 is available on this host, so the rules
+above BIP34 are tested on a regtest chain of 1,381 blocks that crosses every
+`Network::Regtest` activation height (CSV 432, BIP34 500, BIP66 1,251,
+BIP65 1,351, segwit 0). `tests/suite.rs` builds it with `rust-bitcoin`,
+together with 15 single-rule variants. Bitcoin Core 31.1 judged all of them:
+`testdata/regtest/core_verdicts.py` submits the chain and each variant to
+`bitcoind -regtest` with the matching `-testactivationheight` values, and
+`testdata/regtest/core-verdicts.txt` records the tip, the
+`gettxoutsetinfo muhash` values, `getblockheader` median times, and the
+`submitblock` reason for each variant with its SHA-256. The suite checks that
+the generator still builds those exact blocks, that the chain certifies Core's
+MuHash in both modes, and that each variant is rejected at its height by the
+rule that Core names. To refresh the record:
+
+```text
+SWIFTSYNC_FIXTURE_OUT=<dir> cargo test --release --locked --test suite -- \
+  --ignored export_regtest_fixture_for_the_core_oracle
+python3 -I testdata/regtest/core_verdicts.py <bitcoind> <bitcoin-cli> <dir> \
+  testdata/regtest/core-verdicts.txt
+```
+
+Core 31.1's own regtest defaults put BIP34, BIP65, BIP66 and CSV at height 1.
+`Network::Regtest` uses the older heights above, so a default Core regtest node
+and a bitcoin-rs regtest node do not agree on those rules below those heights.
+
 
 ## What a production adoption needs
 
