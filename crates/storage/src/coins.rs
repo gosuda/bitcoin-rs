@@ -291,8 +291,6 @@ impl CoinStore {
         self.rows_stats_change(&rows)
     }
 
-    /// Coin statistics change from the committed rows to the dirty records
-    /// of the open epoch.
     pub(crate) fn dirty_stats_change(&self) -> Result<StatsDelta, StorageError> {
         let rows: Vec<(CoinKey, Option<Bytes>, bool)> = self
             .dirty

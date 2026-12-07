@@ -1926,6 +1926,104 @@ mod bip30_presence_tests {
         Ok(())
     }
 
+    // WIN-04, RCV-19
+    #[test]
+    fn a_fresh_spend_creation_commits_a_row_equal_to_a_full_scan() -> TestResult {
+        let network = Network::Testnet3;
+        let (chain, store) = counted_chain(network);
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
+        let funding = coinbase(1);
+        put_engine_coin(&chain, &funding)?;
+        let first = network.bip34_activation_height() + 2;
+        let scan = |height| {
+            chain
+                .utxo_reader()
+                .with_stable_view(|view| scan_coin_stats(view, height, true))
+        };
+        chain.coin_stats.reset(scan(first + 1)??);
+
+        let mut created = coinbase(2);
+        created.inputs[0].previous_output = OutPoint::new(funding.txid(), 0);
+        created.outputs.push(created.outputs[0].clone());
+        let mut spender = coinbase(3);
+        spender.inputs[0].previous_output = OutPoint::new(created.txid(), 0);
+        let mut prev = BlockHash::default();
+        for (height, tx) in [(first, created.clone()), (first + 1, spender)] {
+            let spent = vec![tx.inputs[0].previous_output];
+            let txs = vec![coinbase(height), tx];
+            let txids: Vec<Txid> = txs.iter().map(Tx::txid).collect();
+            let block = mined_block_with_prev_hash(prev, height, txs)?;
+            prev = block.block_hash();
+            let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+            workspace
+                .resolve_external_batch(&chain.coins, &spent)
+                .map_err(|_| TestError::Missing("prevout read"))?;
+            workspace
+                .advance(
+                    &BlockImage::from_local(block),
+                    &txids,
+                    height,
+                    &hashbrown::HashSet::new(),
+                )
+                .map_err(|_| TestError::Missing("window advance"))?;
+            workspace.stage_prefix(&chain.coins, 1)?;
+        }
+        assert_eq!(
+            store.coin_reads(),
+            1,
+            "only the funding prevout reaches the engine: no presence read above the known BIP34 activation"
+        );
+
+        let listener = chain.coin_stats.snapshot();
+        let head = bitcoin_rs_storage::DurableHead {
+            commit_id: 1,
+            height: listener.height,
+            tip: Hash256::from(prev),
+            chain_tx_count: listener.tx_count,
+            body_extent: None,
+            undo_extent: None,
+        };
+        chain
+            .commit_authority
+            .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
+                expected_head: None,
+                next_head: head,
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            })
+            .map_err(|_| TestError::Missing("epoch commit"))?;
+
+        let row = chain
+            .commit_authority
+            .store()
+            .get(
+                ColumnFamily::Coins,
+                CoinKey(created.txid().0.to_le_bytes()).as_bytes(),
+            )?
+            .ok_or(TestError::Missing("row of the partly spent transaction"))?;
+        let record = UtxoRecord::from_encoded(row.into_boxed_slice())?;
+        assert_eq!(
+            record.outputs().map(|out| out.vout).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let scanned = scan(listener.height)??;
+        for stats in [
+            chain.coin_stats.snapshot(),
+            chain
+                .coins
+                .committed_stats(&head)?
+                .ok_or(TestError::Missing("coin statistics row of the head"))?,
+        ] {
+            assert_eq!(
+                (stats.utxo_count, stats.total_amount, stats.bogo_size),
+                (scanned.utxo_count, scanned.total_amount, scanned.bogo_size)
+            );
+            assert_eq!(stats.muhash.finalize_hash(), scanned.muhash.finalize_hash());
+        }
+        Ok(())
+    }
+
     fn mainnet_block(bytes: &[u8]) -> TestResult<Block> {
         bitcoin_rs_consensus::primitives::deserialize(bytes)
             .map_err(|_| TestError::Missing("mainnet block fixture"))
@@ -2424,7 +2522,7 @@ mod coin_stats_tests {
         Ok(())
     }
 
-    // WIN-03, RCV-19, SYNC-05
+    // RCV-19, SYNC-05
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: std::env::var("PROPTEST_CASES")

@@ -1002,7 +1002,7 @@ mod tests {
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
         }
 
-        // WIN-03
+        // BUD-04
         #[test]
         fn permuted_block_deltas_fold_to_the_sequential_statistics(
             (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)
