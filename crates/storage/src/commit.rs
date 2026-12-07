@@ -11,6 +11,7 @@ use crate::durable_head::{
 };
 use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
+use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
 
 /// Receipt certifying that an accepted prefix has committed durably.
@@ -78,6 +79,9 @@ pub struct AcceptedPrefix {
     pub undo_rows: Vec<(u32, Hash256, Bytes)>,
     pub body_rows: Vec<(u32, Hash256, BlockFilePosition)>,
     pub attestation: Option<ScriptAttestation>,
+    /// A batch that keeps the durable head keeps the coin statistics and
+    /// their row, and ignores this change.
+    pub stats: StatsDelta,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -168,9 +172,9 @@ impl CommitAuthority {
         }
     }
 
-    /// One atomic engine batch: head, attestation, undo rows, body index and
-    /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
-    /// CMT-01, CMT-02 step 4).
+    /// One atomic engine batch: head, attestation, undo rows, body index,
+    /// the dirty coin records of the epoch and the coin statistics row of a
+    /// new head (TLA `CommitBatch`, RCV-02, RCV-19, CMT-01, CMT-02 step 4).
     ///
     /// The dirty records become clean strictly after durable success (TLA
     /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
@@ -207,7 +211,11 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         self.stage_commit_rows(&mut batch, prefix)?;
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        let new_head = prefix.expected_head != Some(prefix.next_head);
+        if new_head {
+            self.coins
+                .append_stats(&mut batch, &coin_delta, &prefix.stats, &prefix.next_head)?;
+        }
         let fence = self.head_fence(prefix.expected_head.as_ref())?;
         batch.put(
             ColumnFamily::UtxoMeta,
@@ -220,7 +228,8 @@ impl CommitAuthority {
             Ok(true) => {
                 #[cfg(any(test, feature = "test-seam"))]
                 self.notify_commit(prefix);
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins
+                    .install_committed(&coin_delta, new_head.then_some(&prefix.stats));
                 self.coins.discard_dirty();
                 Ok(DurableReceipt::from_head(&prefix.next_head))
             }
@@ -338,6 +347,7 @@ impl CommitAuthority {
         expected_head: &DurableHead,
         next_head: &DurableHead,
         coin_delta: WindowDelta,
+        stats: &StatsDelta,
     ) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
@@ -370,11 +380,12 @@ impl CommitAuthority {
             &next_head.encode(),
         );
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        self.coins
+            .append_stats(&mut batch, &coin_delta, stats, next_head)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins.install_committed(&coin_delta, Some(stats));
                 Ok(DurableReceipt::from_head(next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -388,8 +399,12 @@ impl CommitAuthority {
     /// Write a coin-only delta under the current head precondition.
     ///
     /// Used during boot rewind when the checkpoint image has coins ahead of
-    /// the durable head. The head row is unchanged.
-    pub fn rewind_coins(&self, coin_delta: &WindowDelta) -> Result<(), CommitError> {
+    /// the durable head. The head row and the coin statistics row are unchanged.
+    pub fn rewind_coins(
+        &self,
+        coin_delta: &WindowDelta,
+        stats: &StatsDelta,
+    ) -> Result<(), CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
         }
@@ -407,11 +422,12 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes);
         self.coins.append_window(&mut batch, coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(coin_delta)?;
+        #[cfg(debug_assertions)]
+        self.coins.assert_stats_delta(coin_delta, stats)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(coin_delta, stats_feed);
+                self.coins.install_committed(coin_delta, Some(stats));
                 Ok(())
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -477,6 +493,7 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
+                stats: StatsDelta::default(),
             })
             .unwrap_or_else(|error| panic!("first commit: {error}"));
         assert_eq!(receipt.commit_id(), 1);

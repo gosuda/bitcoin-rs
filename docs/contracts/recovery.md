@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One epoch or one disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, and the script attestation row. Coins and the head commit together.
+- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`), and the script attestation row. Coins, coin statistics and the head commit together.
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -88,7 +88,7 @@ struct DurableHead {
 The apply owner collects fully verified windows into one epoch:
 
 1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation until it commits.
-2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
+2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Add the coin statistics changes of the blocks of the valid prefix to the statistics change of the epoch. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
@@ -103,9 +103,10 @@ The apply owner collects fully verified windows into one epoch:
    - Body locator records.
    - Block-file maximum-height rows.
    - The dirty coin records of the epoch, as puts and deletes in the engine `coins` keyspace (`ColumnFamily::Coins = 11`).
+   - The coin statistics row (`RCV-19`), when the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
-5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). A failed or ambiguous batch drops all dirty coin records.
+5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote a new durable head, add the coin statistics change of the epoch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records and the statistics change of the epoch.
 6. Publish the committed chain head and coin view (applied epoch), one block at a time in commit order.
 7. Feed the committed chain update into the mempool canonical lifecycle, update the fee estimator, and reconcile projections using committed facts.
 8. Dispatch notifications and relay in the declared observable order outside all domain locks.
@@ -380,6 +381,18 @@ The crash and error points produce exactly these results:
 - Core v31.1 reconstructs interrupted branch state the same way.
 - `Chainstate::ReplayBlocks` reads the two persisted heads, rolls restored coins back to the fork point, replays the active chain forward, and flushes the result (`bitcoin-core/src/validation.cpp`).
 - An interrupted disconnect is replayed, never deleted.
+
+### `RCV-19`: Coin statistics row
+
+- The coin statistics row is derived data. It is not a chain authority.
+- When the node tracks coin statistics, a batch that writes a new durable head MUST write one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
+- The row holds a format version, the `commit_id` of its head, and the coin statistics at that head.
+- The statistics in the row MUST be equal to a full scan of the committed coins at that head.
+- A replay batch writes coin rows that the engine already holds and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row.
+- Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.
+- Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
+- When recovery does not accept the row, or the row is missing or unreadable, recovery MUST do a full scan of the coins at the head.
+- An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
 
 ### Checkpoint header artifact and side branches
 

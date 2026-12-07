@@ -1,5 +1,3 @@
-use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -7,11 +5,12 @@ use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 
 use crate::batch::BufferedWriteBatch;
+use crate::durable_head::DurableHead;
 use crate::utxo::UtxoError;
 use crate::utxo::record::UtxoRecord;
 use crate::utxo::snapshot::{SerializedUtxoHasher, SnapshotCoin, SnapshotCoinObserver};
-use crate::utxo::stats::CoinStatsListener;
-use crate::utxo::stats::{CoinStats, CoinStatsAccumulator};
+use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
+use crate::utxo::stats::{CoinStats, CoinStatsAccumulator, CoinStatsListener, StatsDelta};
 use crate::{ColumnFamily, KvStore, StorageError};
 
 pub struct CoinCommitment {
@@ -163,144 +162,6 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
-#[derive(Debug, Default)]
-pub struct CoinStatsFeed {
-    ops: Vec<CoinStatsFeedOp>,
-}
-
-#[derive(Clone, Debug)]
-enum CoinStatsFeedOp {
-    Insert {
-        op: OutPoint,
-        txout: TxOut,
-        height: u32,
-        coinbase: bool,
-    },
-    Remove {
-        op: OutPoint,
-        txout: TxOut,
-        height: u32,
-        coinbase: bool,
-    },
-}
-
-impl CoinStatsFeed {
-    fn apply(self, listener: &CoinStatsListener) {
-        listener.apply_utxos(self.ops.iter().map(|op| match op {
-            CoinStatsFeedOp::Insert {
-                op,
-                txout,
-                height,
-                coinbase,
-            } => (true, op, txout, *height, *coinbase),
-            CoinStatsFeedOp::Remove {
-                op,
-                txout,
-                height,
-                coinbase,
-            } => (false, op, txout, *height, *coinbase),
-        }));
-    }
-}
-
-fn decode_stats_record(bytes: &Bytes) -> Result<UtxoRecord, StorageError> {
-    UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-        StorageError::IncompatibleData(format!(
-            "coin row for stats feed is not a valid UTXO record: {error:?}"
-        ))
-    })
-}
-
-fn stats_txout(out: crate::utxo::record::OneUtxoOut<'_>) -> TxOut {
-    TxOut {
-        value: Amount::from_sat(out.value),
-        script_pubkey: Script::from_bytes(out.script_pubkey.to_vec()),
-    }
-}
-
-fn push_insert_output(
-    record: &UtxoRecord,
-    out: crate::utxo::record::OneUtxoOut<'_>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    ops.push(CoinStatsFeedOp::Insert {
-        op: OutPoint::new(record.txid().into(), out.vout),
-        txout: stats_txout(out),
-        height: out.height,
-        coinbase: out.coinbase,
-    });
-}
-
-fn push_remove_output(
-    record: &UtxoRecord,
-    out: crate::utxo::record::OneUtxoOut<'_>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    ops.push(CoinStatsFeedOp::Remove {
-        op: OutPoint::new(record.txid().into(), out.vout),
-        txout: stats_txout(out),
-        height: out.height,
-        coinbase: out.coinbase,
-    });
-}
-
-fn push_changed_record_ops(
-    old: Option<&UtxoRecord>,
-    new: Option<&UtxoRecord>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    let (Some(old), Some(new)) = (old, new) else {
-        if let Some(record) = old {
-            for out in record.outputs() {
-                push_remove_output(record, out, ops);
-            }
-        }
-        if let Some(record) = new {
-            for out in record.outputs() {
-                push_insert_output(record, out, ops);
-            }
-        }
-        return;
-    };
-    push_record_difference(old, new, ops);
-}
-
-fn push_record_difference(old: &UtxoRecord, new: &UtxoRecord, ops: &mut Vec<CoinStatsFeedOp>) {
-    if old.txid() != new.txid() {
-        push_changed_record_ops(Some(old), None, ops);
-        push_changed_record_ops(None, Some(new), ops);
-        return;
-    }
-    let mut old_outputs = old.outputs().peekable();
-    let mut new_outputs = new.outputs().peekable();
-    while let (Some(before), Some(after)) = (old_outputs.peek(), new_outputs.peek()) {
-        match before.vout.cmp(&after.vout) {
-            std::cmp::Ordering::Less => {
-                push_remove_output(old, *before, ops);
-                old_outputs.next();
-            }
-            std::cmp::Ordering::Greater => {
-                push_insert_output(new, *after, ops);
-                new_outputs.next();
-            }
-            std::cmp::Ordering::Equal => {
-                if before != after {
-                    push_remove_output(old, *before, ops);
-                    push_insert_output(new, *after, ops);
-                }
-                old_outputs.next();
-                new_outputs.next();
-            }
-        }
-    }
-    for out in old_outputs {
-        push_remove_output(old, out, ops);
-    }
-    for out in new_outputs {
-        push_insert_output(new, out, ops);
-    }
-}
-
 /// The coin view of the apply owner: the engine at the durable head, a
 /// clean resident cache of engine rows, and the dirty records of the open
 /// epoch.
@@ -337,25 +198,104 @@ impl CoinStore {
         *self.coin_stats.write() = Some(listener);
     }
 
-    pub fn plan_stats_feed(&self, delta: &WindowDelta) -> Result<CoinStatsFeed, StorageError> {
-        if self.coin_stats.read().is_none() {
-            return Ok(CoinStatsFeed::default());
+    pub fn append_stats(
+        &self,
+        batch: &mut BufferedWriteBatch,
+        coin_delta: &WindowDelta,
+        stats: &StatsDelta,
+        head: &DurableHead,
+    ) -> Result<(), StorageError> {
+        let Some(listener) = self.coin_stats.read().clone() else {
+            return Ok(());
+        };
+        #[cfg(debug_assertions)]
+        self.assert_stats_delta(coin_delta, stats)?;
+        #[cfg(not(debug_assertions))]
+        let _ = coin_delta;
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            COIN_STATS_KEY,
+            &listener.snapshot().with_delta(stats).row(head.commit_id),
+        );
+        Ok(())
+    }
+
+    pub fn committed_stats(&self, head: &DurableHead) -> Result<Option<CoinStats>, StorageError> {
+        Ok(self
+            .store
+            .get(ColumnFamily::UtxoMeta, COIN_STATS_KEY)?
+            .and_then(|row| CoinStats::from_row(&row, head)))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_stats_delta(
+        &self,
+        coin_delta: &WindowDelta,
+        stats: &StatsDelta,
+    ) -> Result<(), StorageError> {
+        use crate::utxo::record::OneUtxoOut;
+        use bitcoin_rs_consensus::primitives::Hash256;
+        use std::collections::{BTreeMap, HashSet};
+
+        fn outputs(record: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+            record
+                .map(|bytes| {
+                    UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
+                        StorageError::IncompatibleData(format!(
+                            "coin row is not a valid UTXO record: {error:?}"
+                        ))
+                    })
+                })
+                .transpose()
         }
-        let mut ops = Vec::with_capacity(delta.records.len().saturating_mul(2));
-        let mut seen = HashSet::with_capacity(delta.records.len());
-        for (key, record) in delta.records.iter().rev() {
+
+        fn by_vout(record: Option<&UtxoRecord>) -> BTreeMap<u32, OneUtxoOut<'_>> {
+            record
+                .into_iter()
+                .flat_map(|record| record.outputs().map(|out| (out.vout, out)))
+                .collect()
+        }
+
+        fn coin<'a>(txid: Hash256, out: &OneUtxoOut<'a>) -> SnapshotCoin<'a> {
+            SnapshotCoin {
+                txid,
+                vout: out.vout,
+                value: out.value,
+                script_pubkey: out.script_pubkey,
+                height: out.height,
+                coinbase: out.coinbase,
+            }
+        }
+
+        if self.coin_stats.read().is_none() {
+            return Ok(());
+        }
+        let mut expected = StatsDelta::default();
+        let mut seen = HashSet::with_capacity(coin_delta.records.len());
+        for (key, record) in coin_delta.records.iter().rev() {
             if !seen.insert(*key) {
                 continue;
             }
-            let old = self
-                .get_committed(key)?
-                .as_ref()
-                .map(decode_stats_record)
-                .transpose()?;
-            let new = record.as_ref().map(decode_stats_record).transpose()?;
-            push_changed_record_ops(old.as_ref(), new.as_ref(), &mut ops);
+            let before = outputs(self.get_committed(key)?.as_ref())?;
+            let after = outputs(record.as_ref())?;
+            let txid = Hash256::from_le_bytes(key.as_bytes());
+            let (before, after) = (by_vout(before.as_ref()), by_vout(after.as_ref()));
+            for (vout, out) in &before {
+                if after.get(vout) != Some(out) {
+                    expected.remove(coin(txid, out));
+                }
+            }
+            for (vout, out) in &after {
+                if before.get(vout) != Some(out) {
+                    expected.insert(coin(txid, out));
+                }
+            }
         }
-        Ok(CoinStatsFeed { ops })
+        assert!(
+            stats.same_change(&expected),
+            "the coin statistics change differs from the coin rows it commits"
+        );
+        Ok(())
     }
 
     /// Point-in-time image of the `coins` keyspace for streaming scans.
@@ -448,13 +388,12 @@ impl CoinStore {
         Ok(())
     }
 
-    /// Installs the delta into the resident cache and replays its coin
-    /// mutations into the tracked listener. The caller passes a delta whose
-    /// batch already returned success plus the feed planned before that
-    /// write; a failed or ambiguous batch must not reach this method.
-    pub fn install_committed(&self, delta: &WindowDelta, feed: CoinStatsFeed) {
-        if let Some(listener) = self.coin_stats.read().as_ref() {
-            feed.apply(listener);
+    /// Installs the delta into the resident cache and adds the statistics
+    /// change to the tracked listener. The caller passes a delta whose batch already
+    /// returned success; a failed or ambiguous batch must not reach this method.
+    pub fn install_committed(&self, delta: &WindowDelta, stats: Option<&StatsDelta>) {
+        if let (Some(stats), Some(listener)) = (stats, self.coin_stats.read().as_ref()) {
+            listener.apply_delta(stats);
         }
         for (key, record) in &delta.records {
             self.cache.install(key, record.clone());

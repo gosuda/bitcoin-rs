@@ -241,9 +241,10 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// durable head over an engine that already holds the committed coin rows of
 /// the head. A replayed commit cannot advance seeded stats correctly: its
 /// stored pre-image is already the post-image. When the restored base differs
-/// from the durable head, the listener is reseeded from a full scan of the
-/// committed coin set at the head before boot recovery publishes a checkpoint
-/// or the next commit advances it by the committed pre and post images.
+/// from the durable head, the listener is reseeded from the coin statistics row
+/// of the head, or from a full scan of the committed coin set at the head when
+/// recovery does not accept the row (RCV-19), before boot recovery publishes a
+/// checkpoint or the next commit advances it.
 pub fn settle_restored_coin_stats(
     chainstate: &crate::Chainstate,
     restored_tip: Option<&TipSnapshot>,
@@ -259,7 +260,10 @@ pub fn settle_restored_coin_stats(
     let Some(applied) = applied.as_ref().filter(|tip| tip.hash == head.tip) else {
         return Ok(());
     };
-    let stats = engine_coin_stats(chainstate.coins.store().as_ref(), applied)?;
+    let stats = match chainstate.coins.committed_stats(&head)? {
+        Some(stats) => stats,
+        None => engine_coin_stats(chainstate.coins.store().as_ref(), applied)?,
+    };
     chainstate.coin_stats.reset(stats);
     Ok(())
 }

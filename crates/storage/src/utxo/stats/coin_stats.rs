@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use zerocopy::IntoBytes;
 
+use crate::durable_head::DurableHead;
 use crate::utxo::stats::MuHash3072;
 
 const OUTPOINT_BYTES: usize = 36;
@@ -153,6 +154,134 @@ impl Default for CoinStats {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(crate) const COIN_STATS_KEY: &[u8] = b"node:coin-stats";
+const COIN_STATS_ROW_VERSION: u8 = 1;
+const COIN_STATS_ROW_HEADER_LEN: usize = 9;
+
+impl CoinStats {
+    #[must_use]
+    pub fn with_delta(&self, delta: &StatsDelta) -> Self {
+        let mut next = self.clone();
+        next.apply_delta(delta);
+        next
+    }
+
+    fn apply_delta(&mut self, delta: &StatsDelta) {
+        self.muhash.combine(&delta.muhash);
+        self.total_amount = self
+            .total_amount
+            .saturating_add(delta.inserted.amount)
+            .saturating_sub(delta.removed.amount);
+        self.bogo_size = self
+            .bogo_size
+            .saturating_add(delta.inserted.bogo_size)
+            .saturating_sub(delta.removed.bogo_size);
+        self.utxo_count = self
+            .utxo_count
+            .saturating_add(delta.inserted.count)
+            .saturating_sub(delta.removed.count);
+    }
+
+    pub(crate) fn row(&self, commit_id: u64) -> Vec<u8> {
+        let mut row = Vec::with_capacity(COIN_STATS_ROW_HEADER_LEN + COIN_STATS_ENCODED_LEN);
+        row.push(COIN_STATS_ROW_VERSION);
+        row.extend_from_slice(&commit_id.to_le_bytes());
+        row.extend_from_slice(&self.to_bytes());
+        row
+    }
+
+    pub(crate) fn from_row(row: &[u8], head: &DurableHead) -> Option<Self> {
+        let (header, payload) = row.split_at_checked(COIN_STATS_ROW_HEADER_LEN)?;
+        let (version, row_commit_id) = header.split_first()?;
+        if *version != COIN_STATS_ROW_VERSION
+            || u64::from_le_bytes(row_commit_id.try_into().ok()?) != head.commit_id
+        {
+            return None;
+        }
+        Self::from_bytes(payload)
+            .ok()
+            .filter(|stats| stats.height == head.height && stats.tx_count == head.chain_tx_count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CoinTally {
+    amount: u64,
+    bogo_size: u64,
+    count: u64,
+}
+
+impl CoinTally {
+    fn add(&mut self, coin: &SnapshotCoin<'_>) {
+        let script_len = u64::try_from(coin.script_pubkey.len()).unwrap_or(u64::MAX);
+        self.amount = self.amount.saturating_add(coin.value);
+        self.bogo_size = self
+            .bogo_size
+            .saturating_add(FIXED_BOGO_SIZE.saturating_add(script_len));
+        self.count = self.count.saturating_add(1);
+    }
+
+    const fn combine(&mut self, other: Self) {
+        self.amount = self.amount.saturating_add(other.amount);
+        self.bogo_size = self.bogo_size.saturating_add(other.bogo_size);
+        self.count = self.count.saturating_add(other.count);
+    }
+}
+
+/// Coin statistics change of one or more blocks.
+///
+/// Insertions and removals commute, so deltas combine in any order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatsDelta {
+    muhash: MuHash3072,
+    inserted: CoinTally,
+    removed: CoinTally,
+}
+
+impl StatsDelta {
+    pub fn insert(&mut self, coin: SnapshotCoin<'_>) {
+        self.muhash.insert(&snapshot_coin_preimage(&coin));
+        self.inserted.add(&coin);
+    }
+
+    pub fn remove(&mut self, coin: SnapshotCoin<'_>) {
+        self.muhash.remove(&snapshot_coin_preimage(&coin));
+        self.removed.add(&coin);
+    }
+
+    pub fn combine(&mut self, other: &Self) {
+        self.muhash.combine(&other.muhash);
+        self.inserted.combine(other.inserted);
+        self.removed.combine(other.removed);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn same_change(&self, other: &Self) -> bool {
+        let net = |delta: &Self| {
+            [
+                (delta.inserted.amount, delta.removed.amount),
+                (delta.inserted.bogo_size, delta.removed.bogo_size),
+                (delta.inserted.count, delta.removed.count),
+            ]
+            .map(|(inserted, removed)| i128::from(inserted) - i128::from(removed))
+        };
+        self.muhash.finalize() == other.muhash.finalize() && net(self) == net(other)
+    }
+}
+
+fn snapshot_coin_preimage(coin: &SnapshotCoin<'_>) -> Vec<u8> {
+    let mut preimage = Vec::with_capacity(coin_hash_encoded_len(coin.script_pubkey.len()));
+    coin_hash_bytes_raw_append(
+        &mut preimage,
+        &OutPoint::new(coin.txid.into(), coin.vout),
+        coin.value,
+        coin.script_pubkey,
+        coin.height,
+        coin.coinbase,
+    );
+    preimage
 }
 
 pub fn scan_coin_stats(
@@ -402,6 +531,10 @@ impl CoinStatsListener {
         guard.stats = stats;
     }
 
+    pub fn apply_delta(&self, delta: &StatsDelta) {
+        self.state.lock().stats.apply_delta(delta);
+    }
+
     pub fn insert_utxo(&self, op: &OutPoint, txout: &TxOut, height: u32, coinbase: bool) {
         self.state
             .lock()
@@ -414,25 +547,6 @@ impl CoinStatsListener {
             .lock()
             .stats
             .remove_utxo(op, txout, height, coinbase);
-    }
-
-    pub(crate) fn apply_utxos<'a>(
-        &self,
-        updates: impl IntoIterator<Item = (bool, &'a OutPoint, &'a TxOut, u32, bool)>,
-    ) {
-        let mut guard = self.state.lock();
-        let stats = &mut guard.stats;
-        let mut encoded = Vec::new();
-        for (insert, op, txout, height, coinbase) in updates {
-            coin_hash_bytes_into(&mut encoded, op, txout, height, coinbase);
-            if insert {
-                stats.muhash.insert(&encoded);
-                stats.account_insert(txout);
-            } else {
-                stats.muhash.remove(&encoded);
-                stats.account_remove(txout);
-            }
-        }
     }
 
     pub fn finish_block(&self, height: u32, tx_delta: u64) {
@@ -576,7 +690,7 @@ mod tests {
     use bitcoin::{Amount, ScriptBuf};
     use proptest::prelude::*;
 
-    use super::{CoinStats, CoinStatsRewindError, TxOut, encode_txout_into};
+    use super::{CoinStats, CoinStatsRewindError, StatsDelta, TxOut, encode_txout_into};
 
     #[test]
     fn manual_txout_encoding_matches_consensus_boundaries() {
@@ -797,6 +911,62 @@ mod tests {
         }
     }
 
+    fn snapshot(coin: &TestCoin) -> SnapshotCoin<'_> {
+        SnapshotCoin {
+            txid: coin.txid,
+            vout: coin.vout,
+            value: coin.value,
+            script_pubkey: &coin.script_pubkey,
+            height: coin.height,
+            coinbase: coin.coinbase,
+        }
+    }
+
+    fn outpoint_and_txout(coin: &TestCoin) -> (bitcoin_rs_consensus::primitives::OutPoint, TxOut) {
+        (
+            bitcoin_rs_consensus::primitives::OutPoint::new(coin.txid.into(), coin.vout),
+            TxOut {
+                value: bitcoin_rs_consensus::primitives::Amount::from_sat(coin.value),
+                script_pubkey: coin.script_pubkey.clone().into(),
+            },
+        )
+    }
+
+    // RCV-19
+    #[test]
+    fn coin_stats_row_is_accepted_only_for_its_own_head() {
+        let mut stats = CoinStats::new();
+        for coin in &generated_coins(3, &[0, 25]) {
+            let (outpoint, txout) = outpoint_and_txout(coin);
+            stats.insert_utxo(&outpoint, &txout, coin.height, coin.coinbase);
+        }
+        stats.finish_block(12, 4);
+        let head = crate::DurableHead {
+            commit_id: 41,
+            height: 12,
+            tip: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3; 32]),
+            chain_tx_count: 4,
+            body_extent: None,
+            undo_extent: None,
+        };
+        let row = stats.row(head.commit_id);
+        assert_eq!(CoinStats::from_row(&row, &head), Some(stats));
+        for other in [
+            crate::DurableHead {
+                commit_id: 42,
+                ..head
+            },
+            crate::DurableHead { height: 11, ..head },
+            crate::DurableHead {
+                chain_tx_count: 5,
+                ..head
+            },
+        ] {
+            assert_eq!(CoinStats::from_row(&row, &other), None);
+        }
+        assert_eq!(CoinStats::from_row(&row[..row.len() - 1], &head), None);
+    }
+
     fn proptest_config(default_cases: u32) -> ProptestConfig {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
@@ -845,6 +1015,38 @@ mod tests {
             prop_assert_eq!(forward_stats.total_amount, reversed_stats.total_amount);
             prop_assert_eq!(forward_stats.bogo_size, reversed_stats.bogo_size);
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
+        }
+
+        // WIN-03
+        #[test]
+        fn permuted_block_deltas_fold_to_the_sequential_statistics(
+            (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)
+                .prop_flat_map(|lives| (Just(lives), Just((0..6).collect::<Vec<usize>>()).prop_shuffle())),
+        ) {
+            let coins = generated_coins(lives.len(), &[0, 1, 34, 253]);
+            let mut sequential = CoinStats::new();
+            let mut blocks = vec![StatsDelta::default(); 6];
+            for (block, delta) in blocks.iter_mut().enumerate() {
+                for (coin, &(created, lifetime)) in coins.iter().zip(&lives) {
+                    let (outpoint, txout) = outpoint_and_txout(coin);
+                    if created == block {
+                        sequential.insert_utxo(&outpoint, &txout, coin.height, coin.coinbase);
+                        delta.insert(snapshot(coin));
+                    }
+                    if created + lifetime == block {
+                        sequential.remove_utxo(&outpoint, &txout, coin.height, coin.coinbase);
+                        delta.remove(snapshot(coin));
+                    }
+                }
+            }
+            let mut folded = StatsDelta::default();
+            for block in order {
+                folded.combine(&blocks[block]);
+            }
+            prop_assert_eq!(
+                CoinStats::new().with_delta(&folded).to_bytes(),
+                sequential.to_bytes()
+            );
         }
 
         #[test]

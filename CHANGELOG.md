@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- BREAKING CHANGE: Each commit takes its coin statistics change from the window workspace and the undo data, and no longer reads the prior coin rows. The storage API changes: `CoinStatsFeed` and `CoinStore::plan_stats_feed` are removed; `AcceptedPrefix` gains a required `stats: StatsDelta` field; `CommitAuthority::commit_disconnect` and `CommitAuthority::rewind_coins` take a `&StatsDelta`; `CoinStore::install_committed` takes an `Option<&StatsDelta>` instead of a feed. A batch that writes a new durable head also writes the `node:coin-stats` row, and startup seeds the coin statistics from that row when it names the durable head. Otherwise startup scans the coins as before. Coin rows and `CURRENT_SCHEMA` do not change.
+
 - The public Rust method `bitcoin_rs_mempool::TransitionFacts::from_committed` was removed. Callers with commit facts must construct `TransitionFacts` from ordered transaction IDs and spent outpoints.
 
 - BREAKING CHANGE: Removed AssumeUTXO activation and background validation, including `loadtxoutset`, `Node::import_manifest`, `--assumeutxo-manifest` and the `assumeutxo_manifest` TOML key. The `BITCOIN_RS_ASSUMEUTXO_MANIFEST` variable is ignored. The node uses one canonical chainstate and retains datadir schema 6. Ordinary schema-6 datadirs need no conversion. Previously finalized nodes require a verified canonical checkpoint at their durable tip and sufficient script attestation. UTXO export remains available. The removed runtime-only Rust interfaces include the index manifest startup directives, the AssumedHistory provenance variant, and the mempool snapshot-activation hook; explicit portable index bundle export, restore and artifact tools remain.

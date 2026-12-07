@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use bitcoin_rs_consensus::primitives::{
     Amount, BlockImage, Hash256, OutPoint, TransactionView, TxOut, Txid,
 };
-use bitcoin_rs_storage::utxo::contract::OutputSource;
+use bitcoin_rs_storage::utxo::SnapshotCoin;
+use bitcoin_rs_storage::utxo::contract::{OutputSource, UtxoAdd};
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+use bitcoin_rs_storage::utxo::stats::StatsDelta;
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoError};
 use bitcoin_rs_storage::{CoinKey, CoinStore, PriorCoin, StorageError, WindowDelta};
 use bytes::Bytes;
@@ -65,6 +67,40 @@ pub(crate) struct BlockTransition {
     pub created: Vec<CreatedOwned>,
     pub spent_outpoints: Vec<OutPoint>,
     pub bip30_overwrites: Vec<UndoCoin>,
+}
+
+impl BlockTransition {
+    pub(crate) fn stats_delta(&self, spent: &[UtxoAdd]) -> StatsDelta {
+        let mut delta = StatsDelta::default();
+        for created in &self.created {
+            delta.insert(SnapshotCoin {
+                txid: created.txid.0,
+                vout: created.vout,
+                value: created.value,
+                script_pubkey: &created.script_pubkey,
+                height: created.height,
+                coinbase: created.coinbase,
+            });
+        }
+        let removed = spent
+            .iter()
+            .map(|coin| (coin.outpoint, &coin.txout, coin.height, coin.coinbase));
+        let overwritten = self
+            .bip30_overwrites
+            .iter()
+            .map(|coin| (coin.outpoint, &coin.txout, coin.height, coin.coinbase));
+        for (outpoint, txout, height, coinbase) in removed.chain(overwritten) {
+            delta.remove(SnapshotCoin {
+                txid: outpoint.txid.0,
+                vout: outpoint.vout,
+                value: txout.value.to_sat(),
+                script_pubkey: txout.script_pubkey.as_slice(),
+                height,
+                coinbase,
+            });
+        }
+        delta
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +172,12 @@ impl WindowWorkspace {
         }
     }
 
+    #[must_use]
+    pub(crate) fn unflushed(&self, count: usize) -> &[BlockTransition] {
+        let start = self.flushed_transitions;
+        &self.transitions[start..(start + count).min(self.transitions.len())]
+    }
+
     pub(crate) fn build_flush_delta(
         &mut self,
         pending_count: usize,
@@ -192,13 +234,36 @@ impl WindowWorkspace {
         outpoints: &[OutPoint],
     ) -> Result<(), WindowReadError> {
         let needed_txids = unresolved_txids(self, outpoints);
-        if !needed_txids.is_empty() {
-            let coin_keys: Vec<CoinKey> = needed_txids
+        self.load_engine_records(coin_store, &needed_txids)
+    }
+
+    pub(crate) fn resolve_overwritten_records(
+        &mut self,
+        coin_store: &CoinStore,
+        txids: &[Txid],
+    ) -> Result<(), WindowReadError> {
+        let needed: Vec<Txid> = txids
+            .iter()
+            .copied()
+            .filter(|txid| {
+                !self.live.contains_key(txid) && !self.initial_records.contains_key(txid)
+            })
+            .collect();
+        self.load_engine_records(coin_store, &needed)
+    }
+
+    fn load_engine_records(
+        &mut self,
+        coin_store: &CoinStore,
+        txids: &[Txid],
+    ) -> Result<(), WindowReadError> {
+        if !txids.is_empty() {
+            let coin_keys: Vec<CoinKey> = txids
                 .iter()
                 .map(|txid| CoinKey(txid.0.to_le_bytes()))
                 .collect();
             let records = coin_store.multi_get(&coin_keys)?;
-            install_resolved_records(self, &needed_txids, records)?;
+            install_resolved_records(self, txids, records)?;
         }
         Ok(())
     }
@@ -1848,6 +1913,92 @@ mod tests {
         let delta = window_delta(&prefix, &initial_records)?;
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), 16 + 1);
+        Ok(())
+    }
+
+    // WIN-07, RCV-19
+    #[test]
+    fn exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set()
+    -> Result<(), Bip30OverwriteError> {
+        use super::CoinStore;
+        use bitcoin_rs_consensus::bip30::BIP30_DUPLICATE_TXID_EXCEPTIONS;
+        use bitcoin_rs_consensus::primitives::{Block, Tx, deserialize};
+        use bitcoin_rs_storage::KvStore as _;
+        use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+        use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use bitcoin_rs_storage::utxo::stats::{CoinStats, scan_coin_stats};
+        use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
+        use hashbrown::HashSet;
+        use std::sync::Arc;
+
+        let (exception_height, _) = BIP30_DUPLICATE_TXID_EXCEPTIONS[0];
+        let block: Block = deserialize(include_bytes!(
+            "../../../testdata/consensus/blocks/91842.bin"
+        ))?;
+        let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
+        let duplicated = txids[0];
+        let bystander = Txid(Hash256::from_le_bytes(&[0x77; 32]));
+        let store = Arc::new(MemoryKvStore::new());
+        for (txid, outputs) in [
+            (
+                duplicated,
+                vec![OwnedUtxoOut::new(
+                    0,
+                    5_000_000_000,
+                    vec![0x51],
+                    true,
+                    91_812,
+                )],
+            ),
+            (
+                bystander,
+                vec![
+                    OwnedUtxoOut::new(0, 1_250, vec![0x52], false, 90_000),
+                    OwnedUtxoOut::new(3, 75, vec![0x53, 0x54], false, 90_000),
+                ],
+            ),
+        ] {
+            let record = UtxoRecord::from_owned_outputs(txid.0, &outputs)?;
+            store.put(
+                bitcoin_rs_storage::ColumnFamily::Coins,
+                CoinKey(txid.0.to_le_bytes()).as_bytes(),
+                record.bytes(),
+            )?;
+        }
+        let coins = Arc::new(CoinStore::open(store.clone(), 1 << 20));
+        let scan = |height| -> Result<CoinStats, Bip30OverwriteError> {
+            Ok(
+                UtxoReader::with_coin_store(Arc::new(UtxoSet::new()), Arc::clone(&coins))
+                    .with_stable_view(|view| scan_coin_stats(view, height, true))??,
+            )
+        };
+        let before = scan(exception_height - 1)?;
+
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.resolve_overwritten_records(&coins, &txids)?;
+        workspace.advance(
+            &BlockImage::from_local(block),
+            &txids,
+            exception_height,
+            &HashSet::new(),
+        )?;
+        let rolled = before.with_delta(&workspace.unflushed(1)[0].stats_delta(&[]));
+        let delta = workspace.build_flush_delta(1)?;
+        let mut batch = store.new_batch();
+        coins.append_window(&mut batch, &delta)?;
+        store.write_durable(batch)?;
+        coins.install_committed(&delta, None);
+        let after = scan(exception_height)?;
+
+        assert_eq!(
+            rolled.muhash.finalize_hash(),
+            after.muhash.finalize_hash(),
+            "the overwritten coin leaves the statistics with the set"
+        );
+        assert_eq!(
+            (rolled.total_amount, rolled.utxo_count, rolled.bogo_size),
+            (after.total_amount, after.utxo_count, after.bogo_size)
+        );
         Ok(())
     }
 }

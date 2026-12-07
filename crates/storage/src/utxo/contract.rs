@@ -391,8 +391,20 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     changes: &BlockChanges<T>,
 ) -> Result<(), UtxoError> {
     use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+    use crate::utxo::snapshot::SnapshotCoin;
+    use crate::utxo::stats::StatsDelta;
     use crate::{Bytes, CoinKey, WindowDelta};
     use std::collections::{HashMap, HashSet};
+    fn coin(txid: Hash256, out: &OwnedUtxoOut) -> SnapshotCoin<'_> {
+        SnapshotCoin {
+            txid,
+            vout: out.vout,
+            value: out.value,
+            script_pubkey: &out.script_pubkey,
+            height: out.height,
+            coinbase: out.coinbase,
+        }
+    }
     let mut touched = HashSet::new();
     let mut adds_by_txid: HashMap<Hash256, Vec<&UtxoAdd<T>>> = HashMap::new();
     let mut removes_by_txid: HashMap<Hash256, Vec<u32>> = HashMap::new();
@@ -409,6 +421,7 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     }
 
     let mut delta = WindowDelta::default();
+    let mut stats = StatsDelta::default();
     for txid in touched {
         let key = CoinKey(txid.to_le_bytes());
         let existing = coin_store.get(&key)?;
@@ -428,26 +441,43 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
             Vec::new()
         };
 
-        if let Some(removes) = removes_by_txid.get(&txid) {
-            let remove_set: HashSet<u32> = removes.iter().copied().collect();
-            outputs.retain(|out| !remove_set.contains(&out.vout));
-        }
+        let removed: HashSet<u32> = removes_by_txid
+            .get(&txid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(
+                adds_by_txid
+                    .get(&txid)
+                    .into_iter()
+                    .flatten()
+                    .map(|add| add.outpoint.vout),
+            )
+            .collect();
+        outputs.retain(|out| {
+            let keep = !removed.contains(&out.vout);
+            if !keep {
+                stats.remove(coin(txid, out));
+            }
+            keep
+        });
 
         if let Some(adds) = adds_by_txid.get(&txid) {
             let mut add_vouts: HashSet<u32> = adds.iter().map(|add| add.outpoint.vout).collect();
-            outputs.retain(|out| !add_vouts.contains(&out.vout));
             for add in adds.iter().rev() {
                 let vout = add.outpoint.vout;
                 if !add_vouts.remove(&vout) {
                     continue;
                 }
-                outputs.push(OwnedUtxoOut {
+                let out = OwnedUtxoOut {
                     vout,
                     value: add.txout.borrow().value.to_sat(),
                     script_pubkey: add.txout.borrow().script_pubkey.to_vec(),
                     coinbase: add.coinbase,
                     height: add.height,
-                });
+                };
+                stats.insert(coin(txid, &out));
+                outputs.push(out);
             }
         }
 
@@ -463,9 +493,8 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     delta.records.sort_by_key(|(k, _)| *k);
     let mut batch = coin_store.store().new_batch();
     coin_store.append_window(&mut batch, &delta)?;
-    let stats_feed = coin_store.plan_stats_feed(&delta)?;
     coin_store.store().write_durable(batch)?;
-    coin_store.install_committed(&delta, stats_feed);
+    coin_store.install_committed(&delta, Some(&stats));
     Ok(())
 }
 

@@ -34,8 +34,8 @@ A connect commits in this order:
 2. The undo row is persisted and the body appended.
 3. The applied header tip advances and the window workspace builds the block's coin effects (`WindowWorkspace`, `WindowDelta`).
 4. Block files are synced.
-5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
-6. The batch receipt returns. Only then does `CoinStore::install_committed` update the byte-bounded `CoinCache`, and chainstate publishes the tip.
+5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, the coin statistics row, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
+6. The batch receipt returns. Only then does `CoinStore::install_committed` update the byte-bounded `CoinCache` and the coin statistics listener, and chainstate publishes the tip.
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
