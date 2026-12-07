@@ -3,6 +3,9 @@
 //! The model is sans-IO. Callers feed peer frames, peer answers, apply
 //! outcomes and time, and read back the requests and disconnects it decides.
 
+#[cfg(kani)]
+mod proofs;
+
 use core::cmp::Ordering;
 use core::ops::Range;
 
@@ -255,6 +258,17 @@ pub(crate) struct Download {
     halted: bool,
     last_stop: Stop,
     counters: Counters,
+}
+
+fn admits(head: bool, len: u64, reserved: u64, free: u64) -> bool {
+    head || len.saturating_sub(reserved) <= free
+}
+
+fn reservation(flavor: Flavor, size_memo: Option<u64>, estimate: u64) -> u64 {
+    match flavor {
+        Flavor::Witness => size_memo.unwrap_or(estimate),
+        Flavor::Compact => size_memo.unwrap_or(0),
+    }
 }
 
 fn rate_cmp(a: (u64, u64), b: (u64, u64)) -> Ordering {
@@ -548,7 +562,7 @@ impl Download {
             return FrameOutcome::Rejected;
         }
         let head = height == self.front;
-        if head || len.saturating_sub(reserved) <= self.planner_free() {
+        if admits(head, len, reserved, self.planner_free()) {
             self.set_slot(height, Slot::Received { len, from: peer });
             for other in 0..self.peers.len() {
                 self.ghost(PeerId(other), height);
@@ -968,10 +982,7 @@ impl Download {
 
     fn need(&self, height: u32, flavor: Flavor) -> u64 {
         let memo = self.state(height).and_then(|state| state.size_memo);
-        match flavor {
-            Flavor::Witness => memo.unwrap_or(self.params.estimate),
-            Flavor::Compact => memo.unwrap_or(0),
-        }
+        reservation(flavor, memo, self.params.estimate)
     }
 
     fn send(
