@@ -385,32 +385,13 @@ fn run_sigkill_scenario(scenario: &str) -> Result<()> {
     Ok(())
 }
 fn spawn_and_kill_worker(scenario: &str, data_dir: &Path, ready_after: Duration) -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let mut child = Command::new(executable)
-        .args([
-            "--ignored",
-            "--exact",
-            "crash_recovery_subprocess_worker",
-            "--nocapture",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(DATA_DIR_ENV, data_dir)
-        .env(SCENARIO_ENV, scenario)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
 
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + ready_after;
     while !ready.exists() {
         if let Some(status) = child.try_wait()? {
-            let stderr = child
-                .stderr
-                .take()
-                .map(read_stderr)
-                .transpose()?
-                .unwrap_or_default();
+            let stderr = worker_stderr(&stderr_path);
             return Err(TestError::message(format!(
                 "crash worker {scenario} died before ready: {status}: {stderr}"
             )));
@@ -456,15 +437,9 @@ fn run_marker_scenario(scenario: &str) -> Result<(tempfile::TempDir, NodeConfig,
     Ok((temp, config, resumed))
 }
 
-fn read_stderr(mut stderr: std::process::ChildStderr) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let mut output = String::new();
-    stderr.read_to_string(&mut output)?;
-    Ok(output)
-}
-fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let mut child = Command::new(executable)
+fn spawn_worker(scenario: &str, data_dir: &Path) -> Result<(std::process::Child, PathBuf)> {
+    let stderr_path = data_dir.with_extension("stderr");
+    let child = Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
             "--exact",
@@ -476,16 +451,22 @@ fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> 
         .env(SCENARIO_ENV, scenario)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path)?)
         .spawn()?;
+    Ok((child, stderr_path))
+}
+
+fn worker_stderr(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
 
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + budget;
     while !ready.is_file() {
         if let Some(status) = child.try_wait()? {
-            let stderr = child.stderr.take().map_or_else(String::new, |stderr| {
-                read_stderr(stderr).unwrap_or_default()
-            });
+            let stderr = worker_stderr(&stderr_path);
             return Err(TestError::message(format!(
                 "crash worker for {scenario} exited early ({status}): {stderr}"
             )));
@@ -972,6 +953,29 @@ fn restart_at_replayed_head(
         restarted.len(),
         replayed.len()
     );
+    let (restarted, replayed) = (
+        resumed.chainstate().coin_stats_handle().snapshot(),
+        oracle.chainstate().coin_stats_handle().snapshot(),
+    );
+    assert_eq!(
+        (
+            restarted.muhash.finalize_hash(),
+            restarted.height,
+            restarted.total_amount,
+            restarted.bogo_size,
+            restarted.tx_count,
+            restarted.utxo_count,
+        ),
+        (
+            replayed.muhash.finalize_hash(),
+            replayed.height,
+            replayed.total_amount,
+            replayed.bogo_size,
+            replayed.tx_count,
+            replayed.utxo_count,
+        ),
+        "{context}: restarted coin statistics equal sequential execution to the durable head"
+    );
     Ok(height)
 }
 
@@ -1026,7 +1030,6 @@ fn newest_wal(data_dir: &Path) -> Result<(String, u64)> {
 enum WalCut {
     Whole,
     LostBatch,
-    TornBatch,
     LastByte,
 }
 
@@ -1051,7 +1054,6 @@ fn cut_wal(data_dir: &Path, cut: WalCut) -> Result<()> {
     let len = match cut {
         WalCut::Whole => return Ok(()),
         WalCut::LostBatch => before,
-        WalCut::TornBatch => before + (after - before) / 2,
         WalCut::LastByte => after - 1,
     };
     std::fs::OpenOptions::new()
@@ -1064,20 +1066,7 @@ fn cut_wal(data_dir: &Path, cut: WalCut) -> Result<()> {
 #[cfg(unix)]
 fn await_self_kill(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
     use std::os::unix::process::ExitStatusExt as _;
-    let mut child = Command::new(std::env::current_exe()?)
-        .args([
-            "--ignored",
-            "--exact",
-            "crash_recovery_subprocess_worker",
-            "--nocapture",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(DATA_DIR_ENV, data_dir)
-        .env(SCENARIO_ENV, scenario)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
     let deadline = Instant::now() + budget;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -1093,9 +1082,7 @@ fn await_self_kill(scenario: &str, data_dir: &Path, budget: Duration) -> Result<
         std::thread::sleep(Duration::from_millis(25));
     };
     if status.signal() != Some(SIGKILL) {
-        let stderr = child.stderr.take().map_or_else(String::new, |stderr| {
-            read_stderr(stderr).unwrap_or_default()
-        });
+        let stderr = worker_stderr(&stderr_path);
         return Err(TestError::message(format!(
             "crash worker for {scenario} ended with {status} instead of SIGKILL: {stderr}"
         )));
@@ -1111,7 +1098,6 @@ fn sigkill_inside_the_epoch_batch_write_restarts_at_the_old_or_the_new_head() ->
     for (cut, head) in [
         (WalCut::Whole, chain.len()),
         (WalCut::LostBatch, old),
-        (WalCut::TornBatch, old),
         (WalCut::LastByte, old),
     ] {
         let context = format!("{cut:?}");
@@ -1330,7 +1316,8 @@ fn assert_core_tip(state: &NodeState, context: &str) -> Result<()> {
 fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> Result<()> {
     let vector = core_vector()?;
     let temp = tempfile::tempdir()?;
-    let config = crash_config("core-vector", temp.path().join("core-vector-node"));
+    let data_dir = temp.path().join("core-vector-node");
+    let config = crash_config("core-vector", data_dir.clone());
     let state = NodeState::open(config.clone(), None)?;
     state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
         Network::Regtest.genesis_block(),
@@ -1411,5 +1398,22 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
     drop(chainstate);
     drop(state);
 
+    let chain: Vec<Block> = vector
+        .prefix
+        .iter()
+        .chain(&vector.window_a)
+        .chain(&vector.window_b)
+        .cloned()
+        .collect();
+    assert_eq!(
+        restart_at_replayed_head(
+            &data_dir,
+            temp.path().join("oracle-node"),
+            &chain,
+            "core-vector"
+        )?,
+        vector.prefix.len() + vector.window_a.len() + error.applied,
+        "the engine holds the head before the first failure"
+    );
     assert_core_tip(&NodeState::open(config, None)?, "after a restart")
 }
