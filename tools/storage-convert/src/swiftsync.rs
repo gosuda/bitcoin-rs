@@ -1425,6 +1425,26 @@ mod tests {
 
     // RCV-20
     #[test]
+    fn a_block_that_spends_an_output_and_repeats_its_transaction_core_rejects_is_rejected() {
+        let verdicts = parse_verdicts(SHORT_VERDICTS);
+        let (_, height, _, core) = verdicts
+            .variants
+            .iter()
+            .find(|(name, ..)| name == "bip30-spend-and-repeat-in-one-block")
+            .expect("judged");
+        assert_eq!(core, "bad-txns-BIP30");
+        let result = certify(&short_variant("bip30-spend-and-repeat-in-one-block"), 50);
+        assert!(
+            matches!(&result, Err(BootstrapError::Bip30 { height: at, .. }) if at == height),
+            "{}",
+            result
+                .err()
+                .map_or_else(String::new, |error| error.to_string())
+        );
+    }
+
+    // RCV-20
+    #[test]
     fn a_repeated_child_of_a_repeated_transaction_core_rejects_is_rejected() {
         let verdicts = parse_verdicts(SHORT_VERDICTS);
         let (_, height, _, core) = verdicts
@@ -2125,7 +2145,9 @@ mod tests {
     /// at 101, U spends the first T:0 at 202, and T repeats at 203, spending the
     /// second A:0. Variant `bip30-repeated-transaction` repeats T at 202, while
     /// the first T:0 is unspent. Variant `bip30-repeated-child` repeats U at 204,
-    /// spending the second T:0 while the first U:0 is unspent. F at 110 funds seven P2SH outputs
+    /// spending the second T:0 while the first U:0 is unspent. Variant
+    /// `bip30-spend-and-repeat-in-one-block` spends the first T:0 with U and then
+    /// repeats T in the same block at 202. F at 110 funds seven P2SH outputs
     /// whose redeem script counts 3,168 sigops; variant `p2sh-sigops-over-limit`
     /// spends four of them in one transaction and three in another at 202. Each
     /// transaction stays under the 80,000 limit (50,688 and 38,016 sigop cost, none
@@ -2294,7 +2316,7 @@ mod tests {
                 (
                     "bip30-repeated-transaction",
                     202,
-                    mine(parent, 202, vec![coinbase(202), repeat_spend]),
+                    mine(parent, 202, vec![coinbase(202), repeat_spend.clone()]),
                 ),
                 (
                     "p2sh-sigops-over-limit",
@@ -2308,7 +2330,12 @@ mod tests {
                 (
                     "bip30-repeated-child",
                     TIP,
-                    mine(&blocks[203], TIP, vec![coinbase(TIP), repeat_child]),
+                    mine(&blocks[203], TIP, vec![coinbase(TIP), repeat_child.clone()]),
+                ),
+                (
+                    "bip30-spend-and-repeat-in-one-block",
+                    202,
+                    mine(parent, 202, vec![coinbase(202), repeat_child, repeat_spend]),
                 ),
             ];
             Fixture { blocks, variants }

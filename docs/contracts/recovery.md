@@ -432,7 +432,7 @@ The crash and error points produce exactly these results:
 - A time-based BIP68 input uses the median time past of the parent of the block that created the coin.
 - The import adds a salted element for each spent output that a block creates and removes one for each coin that a block spends or a BIP30 exception overwrites. The salt is 32 bytes from the operating system and stays in memory. The residuals of all chunks MUST sum to zero.
 - BIP30 MUST hold for every repeated txid, coinbase and non-coinbase, as in Bitcoin Core 31.1 `ConnectBlock`. When a block repeats a txid, each spendable output of the earlier copy MUST be spent at a lower height, or a BIP30 exception at that block MUST overwrite it. Else the import MUST stop.
-- Proof: the `swiftsync::tests` module in `tools/storage-convert/src/swiftsync.rs` (16 block variants, the short chain that Bitcoin Core 31.1 accepted with a repeated non-coinbase transaction, and three short-chain variants with Bitcoin Core 31.1 verdicts in `testdata/swiftsync/regtest/`, chunk naming, residuals and trust), and `e2e/tests/swiftsync_import.rs::swiftsync_import_names_every_edited_chunk_and_writes_nothing`.
+- Proof: the `swiftsync::tests` module in `tools/storage-convert/src/swiftsync.rs` (16 block variants, the short chain that Bitcoin Core 31.1 accepted with a repeated non-coinbase transaction, and four short-chain variants with Bitcoin Core 31.1 verdicts in `testdata/swiftsync/regtest/`, chunk naming, residuals and trust), and `e2e/tests/swiftsync_import.rs::swiftsync_import_names_every_edited_chunk_and_writes_nothing`.
 
 ### `RCV-21`: SwiftSync assembly
 
