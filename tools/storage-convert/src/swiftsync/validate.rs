@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin_rs_consensus::bip30::is_bip30_exception;
 use bitcoin_rs_consensus::bip34::check_bip34;
@@ -41,7 +41,7 @@ pub(crate) struct Validated {
     pub(crate) transactions: u64,
     pub(crate) inputs: u64,
     pub(crate) outputs: u64,
-    pub(crate) coinbase_duplicates: usize,
+    pub(crate) repeated_transactions: usize,
     pub(crate) stats: CoinStats,
     pub(crate) coins: Vec<(Txid, OwnedUtxoOut)>,
     pub(crate) undo: Vec<(usize, Vec<u8>)>,
@@ -54,17 +54,16 @@ struct Context<'a> {
     network: Network,
 }
 
-struct CoinbaseRecord {
+struct TxRecord {
     txid: Txid,
     height: u32,
-    spendable: Vec<u32>,
+    spendable: u32,
 }
 
-struct CoinbaseSpend {
-    outpoint: OutPoint,
+struct SpendRecord {
+    txid: Txid,
     created: u32,
     at: u32,
-    spender: Txid,
 }
 
 struct Tally {
@@ -75,8 +74,8 @@ struct Tally {
     outputs: u64,
     aggregate_added: u64,
     aggregate_removed: u64,
-    coinbases: Vec<CoinbaseRecord>,
-    coinbase_spends: Vec<CoinbaseSpend>,
+    txs: Vec<TxRecord>,
+    spends: Vec<SpendRecord>,
     overwrites: Vec<(OutPoint, u32, u32)>,
     coins: Vec<(Txid, OwnedUtxoOut)>,
     undo: Vec<(usize, Vec<u8>)>,
@@ -92,8 +91,8 @@ impl Tally {
             outputs: 0,
             aggregate_added: 0,
             aggregate_removed: 0,
-            coinbases: Vec::new(),
-            coinbase_spends: Vec::new(),
+            txs: Vec::new(),
+            spends: Vec::new(),
             overwrites: Vec::new(),
             coins: Vec::new(),
             undo: Vec::new(),
@@ -118,8 +117,8 @@ impl Tally {
         self.aggregate_removed = self
             .aggregate_removed
             .saturating_add(other.aggregate_removed);
-        self.coinbases.extend(other.coinbases);
-        self.coinbase_spends.extend(other.coinbase_spends);
+        self.txs.extend(other.txs);
+        self.spends.extend(other.spends);
         self.overwrites.extend(other.overwrites);
         self.coins.extend(other.coins);
         self.undo.extend(other.undo);
@@ -189,7 +188,7 @@ pub(crate) fn validate(
             removed: tally.aggregate_removed,
         });
     }
-    let coinbase_duplicates = check_bip30(&context, &tally)?;
+    let repeated_transactions = check_bip30(&tally)?;
     let mut stats = tally.stats;
     stats.height = u32::try_from(blocks.saturating_sub(1)).unwrap_or(u32::MAX);
     stats.tx_count = tally.transactions;
@@ -197,7 +196,7 @@ pub(crate) fn validate(
         transactions: tally.transactions,
         inputs: tally.inputs,
         outputs: tally.outputs,
-        coinbase_duplicates,
+        repeated_transactions,
         stats,
         coins: tally.coins,
         undo: tally.undo,
@@ -443,14 +442,11 @@ fn check_block(
             let outpoint = input.previous_output;
             residual.subtract(&context.salt.element(&outpoint, coin));
             tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
-            if coin.coinbase {
-                tally.coinbase_spends.push(CoinbaseSpend {
-                    outpoint,
-                    created: coin.height,
-                    at: block_number,
-                    spender: *txid,
-                });
-            }
+            tally.spends.push(SpendRecord {
+                txid: outpoint.txid,
+                created: coin.height,
+                at: block_number,
+            });
             if coin.height < block_number {
                 restores.push(UtxoAdd::new(
                     outpoint,
@@ -485,7 +481,7 @@ fn check_block(
             let input_value: u64 = prevouts.iter().map(|(_, txout)| txout.value.to_sat()).sum();
             fees = fees.saturating_add(input_value.saturating_sub(output_value));
         }
-        let mut spendable = Vec::new();
+        let mut spendable = 0_u32;
         for (vout, txout) in tx.outputs.iter().enumerate() {
             let index = output_index;
             output_index = output_index.saturating_add(1);
@@ -500,7 +496,7 @@ fn check_block(
                 }
                 continue;
             }
-            spendable.push(vout);
+            spendable = spendable.saturating_add(1);
             let outpoint = OutPoint::new(*txid, vout);
             if unspent {
                 tally
@@ -526,13 +522,11 @@ fn check_block(
                 tally.aggregate_added = tally.aggregate_added.saturating_add(1);
             }
         }
-        if coinbase {
-            tally.coinbases.push(CoinbaseRecord {
-                txid: *txid,
-                height: block_number,
-                spendable,
-            });
-        }
+        tally.txs.push(TxRecord {
+            txid: *txid,
+            height: block_number,
+            spendable,
+        });
     }
     if sigops > MAX_BLOCK_SIGOPS_COST {
         return Err(scope.consensus(ConsensusError::SigopsLimit {
@@ -568,16 +562,17 @@ fn check_block(
     Ok(())
 }
 
-/// BIP30 (`validation.cpp:2406-2479`). A repeated txid starts at a repeated
-/// coinbase: a repeated non-coinbase transaction spends only outpoints that
-/// exist twice, and the earliest one spends two copies of one repeated
-/// coinbase output. So a repeated (outpoint, spender) pair among coinbase spends
-/// is the only way a non-coinbase txid repeats; it is refused. Without it, only
-/// coinbase outpoints repeat, and the pair check below is exact for them.
-fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, BootstrapError> {
-    let mut coinbases: Vec<&CoinbaseRecord> = tally.coinbases.iter().collect();
-    coinbases.sort_unstable_by_key(|record| (record.txid, record.height));
-    let pairs: Vec<(&CoinbaseRecord, &CoinbaseRecord)> = coinbases
+/// BIP30 (`validation.cpp:2406-2479`): a block may repeat a txid only when no
+/// output of an earlier copy is unspent at its parent. A copy is checked
+/// against the next copy only, because that copy passed against the one before.
+/// The zero aggregate makes the spends and overwrites of one copy name distinct
+/// spendable outputs of it, and `check_block` admits overwrites only at a BIP30
+/// exception. So the copy is gone at the repeat when its spends below the
+/// repeat height and its overwrites at the repeat count its spendable outputs.
+fn check_bip30(tally: &Tally) -> Result<usize, BootstrapError> {
+    let mut txs: Vec<&TxRecord> = tally.txs.iter().collect();
+    txs.sort_unstable_by_key(|record| (record.txid, record.height));
+    let pairs: Vec<(&TxRecord, &TxRecord)> = txs
         .windows(2)
         .filter(|pair| pair[0].txid == pair[1].txid)
         .map(|pair| (pair[0], pair[1]))
@@ -585,59 +580,34 @@ fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, BootstrapE
     if pairs.is_empty() {
         return Ok(0);
     }
-    let mut repeated: Vec<&CoinbaseSpend> = tally
-        .coinbase_spends
+    let repeated: HashSet<Txid> = pairs.iter().map(|(earlier, _)| earlier.txid).collect();
+    let spends: Vec<&SpendRecord> = tally
+        .spends
         .iter()
-        .filter(|spend| {
-            pairs
-                .iter()
-                .any(|(earlier, _)| earlier.txid == spend.outpoint.txid)
-        })
-        .collect();
-    repeated.sort_unstable_by_key(|spend| {
-        let outpoint = spend.outpoint;
-        (outpoint.txid, outpoint.vout, spend.spender, spend.at)
-    });
-    if let Some(pair) = repeated
-        .windows(2)
-        .find(|pair| pair[0].outpoint == pair[1].outpoint && pair[0].spender == pair[1].spender)
-    {
-        return Err(BootstrapError::RepeatedTransaction {
-            height: pair[1].at,
-            txid: pair[1].spender.to_string(),
-        });
-    }
-    let spends: HashMap<(OutPoint, u32), u32> = repeated
-        .iter()
-        .map(|spend| ((spend.outpoint, spend.created), spend.at))
-        .collect();
-    let overwrites: HashMap<(OutPoint, u32), u32> = tally
-        .overwrites
-        .iter()
-        .map(|(outpoint, created, at)| ((*outpoint, *created), *at))
+        .filter(|spend| repeated.contains(&spend.txid))
         .collect();
     for (earlier, later) in &pairs {
-        let later_index = usize::try_from(later.height).unwrap_or(usize::MAX);
-        let exception = context
-            .chain
-            .headers
-            .get(later_index)
-            .is_some_and(|(_, hash)| is_bip30_exception(later.height, *hash));
-        for vout in &earlier.spendable {
-            let key = (OutPoint::new(earlier.txid, *vout), earlier.height);
-            let spent_before = spends.get(&key).is_some_and(|at| *at < later.height);
-            let overwritten = overwrites.get(&key) == Some(&later.height);
-            let allowed = if exception {
-                spent_before != overwritten
-            } else {
-                spent_before && !overwritten
-            };
-            if !allowed {
-                return Err(BootstrapError::Bip30 {
-                    height: later.height,
-                    txid: later.txid.to_string(),
-                });
-            }
+        let spent_before = spends
+            .iter()
+            .filter(|spend| {
+                spend.txid == earlier.txid
+                    && spend.created == earlier.height
+                    && spend.at < later.height
+            })
+            .count();
+        let overwritten = tally
+            .overwrites
+            .iter()
+            .filter(|(outpoint, created, at)| {
+                outpoint.txid == earlier.txid && *created == earlier.height && *at == later.height
+            })
+            .count();
+        if usize::try_from(earlier.spendable).ok() != Some(spent_before.saturating_add(overwritten))
+        {
+            return Err(BootstrapError::Bip30 {
+                height: later.height,
+                txid: later.txid.to_string(),
+            });
         }
     }
     Ok(pairs.len())

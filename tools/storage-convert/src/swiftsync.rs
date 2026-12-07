@@ -44,7 +44,7 @@ pub(crate) struct ImportReport {
     transactions: u64,
     inputs: u64,
     outputs: u64,
-    coinbase_duplicates: usize,
+    repeated_transactions: usize,
     coins: u64,
     total_amount: u64,
     muhash: String,
@@ -153,7 +153,7 @@ pub(crate) fn run_swiftsync_import(
         transactions: summary.transactions,
         inputs: summary.inputs,
         outputs: summary.outputs,
-        coinbase_duplicates: summary.coinbase_duplicates,
+        repeated_transactions: summary.repeated_transactions,
         coins: summary.coins,
         total_amount: summary.total_amount,
         muhash: summary.muhash,
@@ -254,7 +254,7 @@ struct Summary {
     transactions: u64,
     inputs: u64,
     outputs: u64,
-    coinbase_duplicates: usize,
+    repeated_transactions: usize,
     coins: u64,
     total_amount: u64,
     muhash: String,
@@ -265,7 +265,7 @@ fn summary(validated: &Validated) -> Summary {
         transactions: validated.transactions,
         inputs: validated.inputs,
         outputs: validated.outputs,
-        coinbase_duplicates: validated.coinbase_duplicates,
+        repeated_transactions: validated.repeated_transactions,
         coins: validated.stats.utxo_count,
         total_amount: validated.stats.total_amount,
         muhash: validated.stats.muhash.finalize_hash().to_string_be(),
@@ -1329,6 +1329,11 @@ mod tests {
             .map(|(name, height, digest, _)| (name.clone(), *height, digest.clone()))
             .collect();
         assert_eq!(built, judged);
+        assert_eq!(
+            fixture.blocks[203].txdata[1].compute_txid(),
+            fixture.blocks[101].txdata[1].compute_txid(),
+            "Core accepted a chain that repeats T after the first T:0 is spent"
+        );
         let (txouts, total_amount, muhash) = verdicts.utxo;
         let report = certify(&fixture.blocks, 50).expect("the Core-accepted chain validates");
         assert_eq!(
@@ -1359,6 +1364,7 @@ mod tests {
 
     fn crafted_repeat(
         blocks: &[bitcoin::Block],
+        repeat: u32,
         edit: impl Fn(&Path, &mut dyn FnMut(u32, &mut BlockUndo)),
     ) -> Result<Validated, BootstrapError> {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -1366,7 +1372,7 @@ mod tests {
         let out = directory.path().join("artifacts");
         produce::produce(&refs(&bodies), Network::Regtest, 50, &out).expect("artifacts produce");
         edit(&out, &mut |height, undo| {
-            if height == short::TIP {
+            if height == repeat {
                 undo.overwritten.clear();
             }
         });
@@ -1386,31 +1392,64 @@ mod tests {
         assert_eq!(core, "bad-txns-BIP30");
         let repeated = short_variant("bip30-repeated-transaction");
         let mut then_spent = repeated.clone();
-        then_spent.push(short::spend_of_repeat(repeated.last().expect("repeat")));
+        then_spent.push(short::spend_of_repeat(
+            repeated.last().expect("repeat"),
+            height + 1,
+        ));
         assert!(
-            certify(&repeated, 50).is_err(),
+            matches!(certify(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
             "honest artifacts record an overwrite, which only a BIP30 exception may carry"
         );
-        let both_unspent = crafted_repeat(&repeated, |out, clear| {
+        let both_unspent = crafted_repeat(&repeated, *height, |out, clear| {
             rewrite_chunk(&out.join(artifact::chunk_file(4)), clear);
             set_unspent(out, 50, 101, 1);
         });
         assert!(
-            matches!(&both_unspent, Err(BootstrapError::RepeatedTransaction { height: at, .. }) if at == height),
+            matches!(&both_unspent, Err(BootstrapError::Bip30 { height: at, .. }) if at == height),
             "both T:0 copies hinted unspent"
         );
-        let later_spends_first = crafted_repeat(&then_spent, |out, clear| {
+        let later_spends_first = crafted_repeat(&then_spent, *height, |out, clear| {
             rewrite_chunk(&out.join(artifact::chunk_file(4)), |at, undo| {
                 clear(at, undo);
-                if at == short::TIP + 1 {
+                if at == height + 1 {
                     undo.spent[0].height = 101;
                 }
             });
-            set_unspent(out, 50, short::TIP, 1);
+            set_unspent(out, 50, *height, 1);
         });
         assert!(
-            matches!(&later_spends_first, Err(BootstrapError::RepeatedTransaction { height: at, .. }) if at == height),
+            matches!(&later_spends_first, Err(BootstrapError::Bip30 { height: at, .. }) if at == height),
             "U claims the first T:0 and the second stays unspent"
+        );
+    }
+
+    // RCV-20
+    #[test]
+    fn a_repeated_child_of_a_repeated_transaction_core_rejects_is_rejected() {
+        let verdicts = parse_verdicts(SHORT_VERDICTS);
+        let (_, height, _, core) = verdicts
+            .variants
+            .iter()
+            .find(|(name, ..)| name == "bip30-repeated-child")
+            .expect("judged");
+        assert_eq!(core, "bad-txns-BIP30");
+        let repeated = short_variant("bip30-repeated-child");
+        let child = repeated.last().expect("repeat").txdata[1].compute_txid();
+        assert_eq!(child, repeated[202].txdata[1].compute_txid(), "U repeats");
+        assert!(
+            matches!(certify(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
+            "honest artifacts record an overwrite, which only a BIP30 exception may carry"
+        );
+        let first_unspent = crafted_repeat(&repeated, *height, |out, clear| {
+            rewrite_chunk(&out.join(artifact::chunk_file(4)), clear);
+            set_unspent(out, 50, 202, 1);
+        });
+        assert!(
+            matches!(&first_unspent, Err(BootstrapError::Bip30 { height: at, txid }) if at == height && *txid == child.to_string()),
+            "{}",
+            first_unspent
+                .err()
+                .map_or_else(String::new, |error| error.to_string())
         );
     }
 
@@ -2081,10 +2120,12 @@ mod tests {
         }
     }
 
-    /// A 203-block regtest chain below the BIP34 height, where coinbases can
+    /// A 205-block regtest chain below the BIP34 height, where coinbases can
     /// repeat. Coinbase A is mined at 1 and again at 102; T spends the first A:0
-    /// at 101. Variant `bip30-repeated-transaction` repeats T at 202, spending the
-    /// second A:0 while the first T:0 is unspent. F at 110 funds seven P2SH outputs
+    /// at 101, U spends the first T:0 at 202, and T repeats at 203, spending the
+    /// second A:0. Variant `bip30-repeated-transaction` repeats T at 202, while
+    /// the first T:0 is unspent. Variant `bip30-repeated-child` repeats U at 204,
+    /// spending the second T:0 while the first U:0 is unspent. F at 110 funds seven P2SH outputs
     /// whose redeem script counts 3,168 sigops; variant `p2sh-sigops-over-limit`
     /// spends four of them in one transaction and three in another at 202. Each
     /// transaction stays under the 80,000 limit (50,688 and 38,016 sigop cost, none
@@ -2105,7 +2146,7 @@ mod tests {
             TxIn, TxOut, Witness,
         };
 
-        pub const TIP: u32 = 202;
+        pub const TIP: u32 = 204;
         const COIN: u64 = 100_000_000;
 
         pub struct Fixture {
@@ -2187,14 +2228,20 @@ mod tests {
             block
         }
 
-        /// The block after the repeated T that spends T:0.
-        pub fn spend_of_repeat(parent: &Block) -> Block {
-            let repeat_spend = &parent.txdata[1];
-            let spend = transaction(
-                vec![(OutPoint::new(repeat_spend.compute_txid(), 0), Vec::new())],
+        fn child(parent: &Transaction) -> Transaction {
+            transaction(
+                vec![(OutPoint::new(parent.compute_txid(), 0), Vec::new())],
                 vec![(48 * COIN, op_true())],
-            );
-            mine(parent, TIP + 1, vec![coinbase(TIP + 1), spend])
+            )
+        }
+
+        /// The block at `height` on `parent` whose U spends T:0.
+        pub fn spend_of_repeat(parent: &Block, height: u32) -> Block {
+            mine(
+                parent,
+                height,
+                vec![coinbase(height), child(&parent.txdata[1])],
+            )
         }
 
         pub fn build() -> Fixture {
@@ -2203,6 +2250,7 @@ mod tests {
                 vec![(OutPoint::new(repeated.compute_txid(), 0), Vec::new())],
                 vec![(49 * COIN, op_true())],
             );
+            let repeat_child = child(&repeat_spend);
             let redeem = sigop_redeem();
             let funding = transaction(
                 vec![(OutPoint::new(coinbase(10).compute_txid(), 0), Vec::new())],
@@ -2229,8 +2277,11 @@ mod tests {
                 } else {
                     coinbase(height)
                 }];
-                if height == 101 {
+                if height == 101 || height == 203 {
                     txdata.push(repeat_spend.clone());
+                }
+                if height == 202 {
+                    txdata.push(repeat_child.clone());
                 }
                 if height == 110 {
                     txdata.push(funding.clone());
@@ -2238,21 +2289,26 @@ mod tests {
                 let block = mine(blocks.last().expect("parent"), height, txdata);
                 blocks.push(block);
             }
-            let parent = &blocks[usize::try_from(TIP - 1).expect("height")];
+            let parent = &blocks[201];
             let variants = vec![
                 (
                     "bip30-repeated-transaction",
-                    TIP,
-                    mine(parent, TIP, vec![coinbase(TIP), repeat_spend]),
+                    202,
+                    mine(parent, 202, vec![coinbase(202), repeat_spend]),
                 ),
                 (
                     "p2sh-sigops-over-limit",
-                    TIP,
+                    202,
                     mine(
                         parent,
-                        TIP,
-                        vec![coinbase(TIP), sigop_spend(0..4), sigop_spend(4..7)],
+                        202,
+                        vec![coinbase(202), sigop_spend(0..4), sigop_spend(4..7)],
                     ),
+                ),
+                (
+                    "bip30-repeated-child",
+                    TIP,
+                    mine(&blocks[203], TIP, vec![coinbase(TIP), repeat_child]),
                 ),
             ];
             Fixture { blocks, variants }

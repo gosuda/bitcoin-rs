@@ -194,14 +194,8 @@ pub(crate) enum BootstrapError {
     SpendOrder { height: u32, outpoint: String },
     #[error("block {height} carries an overwrite record outside a BIP30 exception")]
     Overwrite { height: u32 },
-    #[error(
-        "BIP30: block {height} repeats coinbase txid {txid} while an earlier output is unspent"
-    )]
+    #[error("BIP30: block {height} repeats txid {txid} while an earlier output is unspent")]
     Bip30 { height: u32, txid: String },
-    #[error(
-        "BIP30: block {height} repeats non-coinbase transaction {txid}; the validator refuses every repeated non-coinbase transaction"
-    )]
-    RepeatedTransaction { height: u32, txid: String },
     #[error(
         "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so the manifest is wrong and a refetch cannot fix it"
     )]
@@ -301,7 +295,6 @@ impl BootstrapError {
             Self::SpendOrder { .. } => "spend_order",
             Self::Overwrite { .. } => "overwrite",
             Self::Bip30 { .. } => "bip30",
-            Self::RepeatedTransaction { .. } => "repeated_transaction",
             Self::AggregateUnbalanced { .. } => "aggregate_unbalanced",
             Self::UndoLength { .. } => "undo_length",
             Self::UnknownPrevout { .. } => "unknown_prevout",
