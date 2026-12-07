@@ -140,26 +140,50 @@ impl WindowWorkspace {
         &mut self,
         pending_count: usize,
     ) -> Result<WindowDelta, UtxoError> {
+        use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
+        use rayon::slice::ParallelSliceMut as _;
         let end = (self.flushed_transitions + pending_count).min(self.transitions.len());
-        let mut states = HashMap::new();
-        for transition in &self.transitions[self.flushed_transitions..end] {
-            Self::apply_transition(&mut states, &self.initial_records, transition)?;
+        let pending = &self.transitions[self.flushed_transitions..end];
+        let touched: Vec<Txid> = pending
+            .iter()
+            .flat_map(transition_txids)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let initial_records = &self.initial_records;
+        let mut states: HashMap<Txid, CoinState> = touched
+            .into_par_iter()
+            .map(|txid| (txid, initial_state(initial_records, txid)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect();
+        for transition in pending {
+            Self::apply_transition(&mut states, initial_records, transition)?;
         }
+        let entries: Vec<Result<_, UtxoError>> = states
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(txid, state)| {
+                let current_outputs: Vec<_> = state.into_values().collect();
+                Ok(
+                    txid_entry(initial_records, txid, &current_outputs)?.map(|(key, record)| {
+                        let bytes = record
+                            .as_ref()
+                            .map(|record| Bytes::copy_from_slice(record.bytes()));
+                        (txid, key, record, bytes)
+                    }),
+                )
+            })
+            .collect();
         let mut delta = WindowDelta::default();
-        for (txid, state) in states {
-            let current_outputs: Vec<_> = state.into_values().collect();
-            if let Some((key, record)) = txid_entry(&self.initial_records, txid, &current_outputs)?
-            {
-                delta.push_final(
-                    key,
-                    record
-                        .as_ref()
-                        .map(|record| Bytes::copy_from_slice(record.bytes())),
-                );
+        for entry in entries {
+            if let Some((txid, key, record, bytes)) = entry? {
+                delta.push_final(key, bytes);
                 self.initial_records.insert(txid, record);
             }
         }
-        delta.records.sort_by_key(|(key, _)| *key);
+        delta.records.par_sort_unstable_by_key(|(key, _)| *key);
         self.flushed_transitions = end;
         Ok(delta)
     }
@@ -556,24 +580,28 @@ fn outputs_for<'s>(
 ) -> &'s mut CoinState {
     states
         .entry(txid)
-        .or_insert_with(|| match initial_records.get(&txid) {
-            Some(Some(record)) => record
-                .outputs()
-                .map(|out| {
-                    (
-                        out.vout,
-                        OwnedUtxoOut {
-                            vout: out.vout,
-                            value: out.value,
-                            script_pubkey: out.script_pubkey.to_vec(),
-                            coinbase: out.coinbase,
-                            height: out.height,
-                        },
-                    )
-                })
-                .collect(),
-            _ => BTreeMap::new(),
-        })
+        .or_insert_with(|| initial_state(initial_records, txid))
+}
+
+fn initial_state(initial_records: &HashMap<Txid, Option<UtxoRecord>>, txid: Txid) -> CoinState {
+    match initial_records.get(&txid) {
+        Some(Some(record)) => record
+            .outputs()
+            .map(|out| {
+                (
+                    out.vout,
+                    OwnedUtxoOut {
+                        vout: out.vout,
+                        value: out.value,
+                        script_pubkey: out.script_pubkey.to_vec(),
+                        coinbase: out.coinbase,
+                        height: out.height,
+                    },
+                )
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    }
 }
 
 fn index_transition(
