@@ -2211,7 +2211,9 @@ mod coin_stats_tests {
     };
     use bitcoin_rs_storage::commit::CommitFault;
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
-    use bitcoin_rs_storage::utxo::stats::{CoinStats, scan_coin_stats};
+    use bitcoin_rs_storage::utxo::stats::{
+        CoinStats, CoinStatsListener, StatsDelta, scan_coin_stats,
+    };
     use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
     use bitcoin_rs_storage::{
         AcceptedPrefix, CoinStore, CommitError, DurableHead, DurableReceipt, KvStore, StorageError,
@@ -2363,6 +2365,46 @@ mod coin_stats_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    // RCV-19
+    #[test]
+    fn a_row_that_names_an_older_commit_falls_back_to_a_full_scan() -> TestResult {
+        let corpus = Corpus::build(&[CorpusBlockPlan {
+            spends: vec![CorpusSpendPlan {
+                spend: CorpusSpend::MatureCoinbase { height: 1 },
+            }],
+        }])?;
+        let store = Arc::new(MemoryKvStore::new());
+        let chain = funded_chain(&store, &corpus)?;
+        let older_head = durable_head(&chain)?;
+        let older_stats = chain.coin_stats.snapshot();
+        apply_headers(&chain, &corpus.blocks.iter().collect::<Vec<_>>())?;
+        let images = corpus.payloads();
+        chain.apply_window(&images.iter().collect::<Vec<_>>())?;
+        let head = durable_head(&chain)?;
+        assert!(head.commit_id > older_head.commit_id);
+
+        let engine: Arc<dyn KvStore> = Arc::<MemoryKvStore>::clone(&store);
+        let older_binary = CoinStore::open(Arc::clone(&engine), 1 << 20);
+        older_binary.track_coin_stats(CoinStatsListener::new(older_stats));
+        let mut batch = engine.new_batch();
+        older_binary.append_stats(&mut batch, &StatsDelta::default(), &older_head);
+        engine.write(batch)?;
+
+        let reopened = tracked_chain(&store);
+        reopened.applied_tip.store(chain.applied_tip.load_full());
+        assert!(reopened.coins.committed_stats(&head)?.is_none());
+        crate::recovery::settle_restored_coin_stats(&reopened, None)
+            .map_err(|_| TestError::Missing("coin statistics seed"))?;
+        assert!(
+            same_coins(
+                &reopened.coin_stats.snapshot(),
+                &scan_engine(&store, head.height)?
+            ),
+            "a row of an older commit is rejected and recovery scans the coins"
+        );
         Ok(())
     }
 

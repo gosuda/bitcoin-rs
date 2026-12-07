@@ -237,10 +237,11 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// Resolves the rolling coin stats of a restored chainstate.
 ///
 /// The restore seeds the listener with the stats published at the restore
-/// base. Boot reconciliation can replay blocks between that base and the
-/// durable head over an engine that already holds the committed coin rows of
-/// the head. A replayed commit cannot advance seeded stats correctly: its
-/// stored pre-image is already the post-image. When the restored base differs
+/// base. Boot reconciliation replays blocks between that base and the durable
+/// head and keeps the head, so a replay batch writes no coin statistics row and
+/// adds no change to the listener: a cold restore rebuilds every coin row, and
+/// a warm restore mixes the coin rows of the head with checkpoint rows that the
+/// replay deletes. When the restored base differs
 /// from the durable head, the listener is reseeded from the coin statistics row
 /// of the head, or from a full scan of the committed coin set at the head when
 /// recovery does not accept the row (RCV-19), before boot recovery publishes a

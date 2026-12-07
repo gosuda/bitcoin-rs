@@ -3235,6 +3235,50 @@ mod tests {
             Ok((dir, state, config))
         }
 
+        // RCV-19
+        #[test]
+        fn gap_replay_keeps_the_coin_statistics_row_of_the_head() -> Result<(), TestError> {
+            let (_dir, state, config) = applied_regtest_chain(3, 1)?;
+            let head = state
+                .durable_head()
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            let row = state.chainstate().coins().committed_stats(&head)?;
+            assert!(row.is_some(), "the last commit wrote the row of its head");
+            drop(state);
+
+            let reopened = NodeState::open(config, None)?;
+            assert_eq!(reopened.durable_head().load()?, Some(head));
+            assert_eq!(
+                reopened.chainstate().coins().committed_stats(&head)?,
+                row,
+                "the gap replay keeps the head and writes no row"
+            );
+            let listener = reopened.chainstate().coin_stats_handle().snapshot();
+            let scanned = reopened
+                .chainstate()
+                .utxo_reader()
+                .with_stable_view(|view| {
+                    bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, head.height, true)
+                })??;
+            assert_eq!(
+                (
+                    listener.muhash.finalize_hash(),
+                    listener.total_amount,
+                    listener.utxo_count,
+                    listener.bogo_size
+                ),
+                (
+                    scanned.muhash.finalize_hash(),
+                    scanned.total_amount,
+                    scanned.utxo_count,
+                    scanned.bogo_size
+                ),
+                "recovery reseeds the listener at the head after the replay"
+            );
+            Ok(())
+        }
+
         #[test]
         fn missing_checkpoint_replays_durable_head_chain_at_startup() -> Result<(), TestError> {
             let (_dir, state, config) = applied_regtest_chain(2, 1)?;

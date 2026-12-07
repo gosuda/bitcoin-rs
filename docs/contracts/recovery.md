@@ -389,7 +389,7 @@ The crash and error points produce exactly these results:
 - The row holds a format version, the `commit_id` of its head, and the coin statistics at that head.
 - The coin statistics change of a batch is the change from the committed coin rows to the coin rows of the batch. A dirty coin record whose key has no engine row (`WIN-04`) has no committed row, so the change does not read one.
 - The statistics in the row MUST be equal to a full scan of the committed coins at that head.
-- A replay batch writes coin rows that the engine already holds and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row.
+- A replay batch rebuilds coin rows below the durable head and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row. Recovery reseeds the listener after replay and rewind.
 - Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
 - When recovery does not accept the row, or the row is missing or unreadable, recovery MUST do a full scan of the coins at the head.
