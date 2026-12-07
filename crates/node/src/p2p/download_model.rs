@@ -263,13 +263,6 @@ fn admits(head: bool, len: u64, reserved: u64, free: u64) -> bool {
     head || len.saturating_sub(reserved) <= free
 }
 
-fn reservation(flavor: Flavor, size_memo: Option<u64>, estimate: u64) -> u64 {
-    match flavor {
-        Flavor::Witness => size_memo.unwrap_or(estimate),
-        Flavor::Compact => size_memo.unwrap_or(0),
-    }
-}
-
 fn rate_cmp(a: (u64, u64), b: (u64, u64)) -> Ordering {
     let left = u128::from(a.0) * u128::from(b.1);
     let right = u128::from(b.0) * u128::from(a.1);
@@ -984,7 +977,10 @@ impl Download {
 
     fn need(&self, height: u32, flavor: Flavor) -> u64 {
         let memo = self.state(height).and_then(|state| state.size_memo);
-        reservation(flavor, memo, self.params.estimate)
+        match flavor {
+            Flavor::Witness => memo.unwrap_or(self.params.estimate),
+            Flavor::Compact => memo.unwrap_or(0),
+        }
     }
 
     fn send(

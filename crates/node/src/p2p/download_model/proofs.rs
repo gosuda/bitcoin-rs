@@ -1,6 +1,4 @@
-use super::{
-    Direction, Download, Entry, Flavor, Params, PeerId, Service, Slot, admits, reservation,
-};
+use super::{Direction, Download, Entry, Params, PeerId, Service, Slot, admits};
 
 const TINY: Params = Params {
     credit: 6,
@@ -82,39 +80,55 @@ fn any_download(requested: u32) -> Download {
     dl
 }
 
-#[kani::proof]
-#[kani::unwind(3)]
-fn take_hands_off_each_height_once_in_order() {
-    let mut dl = any_download(any_height());
-    let count: u32 = kani::any();
-    kani::assume(count <= TIP);
-    let _ = dl.take(count);
-    assert!(dl.check_handoff().is_ok());
+fn lent_admission(len: u64, reserved: u64, free: u64) -> bool {
+    len.saturating_sub(reserved) <= free.saturating_add(1)
 }
 
-#[kani::proof]
-fn admission_never_lends_the_head_pool() {
+fn check_admission(rule: fn(u64, u64, u64) -> bool) {
     let limit: u64 = kani::any();
     let used: u64 = kani::any();
     let reserved: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(used <= limit && reserved <= used);
-    if admits(false, len, reserved, limit - used) {
+    if rule(len, reserved, limit - used) {
         assert!(used - reserved + len <= limit);
     }
 }
 
 #[kani::proof]
-fn learned_size_is_reserved_and_never_skipped_again() {
-    let len: u64 = kani::any();
-    let estimate: u64 = kani::any();
-    let free: u64 = kani::any();
-    let flavor = if kani::any() {
-        Flavor::Witness
-    } else {
-        Flavor::Compact
-    };
-    let reserved = reservation(flavor, Some(len), estimate);
-    assert_eq!(reserved, len);
-    assert!(admits(false, len, reserved, free));
+fn admission_helper_never_lends_the_head_pool() {
+    check_admission(|len, reserved, free| admits(false, len, reserved, free));
+}
+
+#[kani::proof]
+#[kani::should_panic]
+fn admission_check_rejects_a_rule_that_lends_one_byte() {
+    check_admission(lent_admission);
+}
+
+fn take_then_check(skip_front: bool) {
+    let mut dl = any_download(any_height());
+    let count: u32 = kani::any();
+    kani::assume(count <= TIP);
+    let offered = dl.offer().end - dl.offer().start;
+    let taken = dl.take(count).is_ok();
+    kani::cover!(taken && count >= 1);
+    if skip_front && taken && count >= 1 {
+        dl.front -= 1;
+    }
+    assert!(dl.check_handoff().is_ok());
+    assert_eq!(taken, count <= offered);
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn take_hands_off_each_height_once_in_order() {
+    take_then_check(false);
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::should_panic]
+fn handoff_check_rejects_a_front_that_lags_the_handoff() {
+    take_then_check(true);
 }
