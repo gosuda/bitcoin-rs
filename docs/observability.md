@@ -238,6 +238,8 @@ if verification runs. Consumers must not require every field on a single event.
 `spend_checks_us` times one walk over the transactions of the block. This walk
 does the sigop, coinbase maturity, and BIP68 checks. When the block skips script
 verification, the walk also does the input and value checks of each transaction.
+Thus, for such a block, `node.apply_block.script_verify_seconds` and the
+`script_verify_us` field do not include the input and value checks.
 
 ## Evidence and checks
 

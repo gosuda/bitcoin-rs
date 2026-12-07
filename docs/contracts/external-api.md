@@ -536,6 +536,17 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - Context-free checks run in Core `CheckBlock` order: merkle root and mutation, size limits, coinbase placement, transaction checks, then legacy sigops.
 - Witness malleation and block weight run after them, in Core `ContextualCheckBlock` order.
 - Owner: `verify_block_rules_precomputed` in `crates/consensus/src/verify_block.rs`.
+- The spend checks of a connected block run rule by rule over all transactions of the block, not transaction by transaction.
+- Owner: `SpendChecks::check` in `crates/chain/src/connect.rs`.
+- The order is:
+  1. The input and value checks of each transaction. Script verification does these checks when it runs. When the block skips script verification, `SpendChecks` does them.
+  2. The block sigop cost.
+  3. Coinbase maturity.
+  4. BIP68 sequence locks.
+  5. The block value totals and the coinbase amount (`bad-cb-amount`).
+- In one rule, the first failing transaction names the reason.
+- Core checks these rules transaction by transaction. Thus a block that fails more than one of these rules can have a different reason than in Core. The order does not change which blocks are valid.
+- Proof: `several_failing_spend_checks_report_one_fixed_first_failure` in `crates/chain/src/connect.rs` checks this order on the direct, proposal, window, and assume-valid paths.
 - A body without a coinbase holding a 64-byte witness-stripped transaction is a mutated body, not an invalid header, and still projects `bad-cb-missing`.
 - A signet block failing BIP325 solution is `bad-signet-blksig`, checked at commit after block rules and not by proposal mode.
 - Storage, UTXO, durable-head, and internal-verifier failures propagate as `MiningControlError::Failed`, never as BIP22 rejection (same for `generateblock` prevalidation).
