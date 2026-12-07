@@ -392,7 +392,6 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
-- The window flush decodes the touched coin records and encodes the final coin rows on the global pool as parallel maps. The calling thread applies the block transitions in block order.
 - An offline import reads the archive on the calling thread. It parses each import buffer on the global pool as one parallel map over the records. One pool task hashes the same buffer while the calling thread connects it.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
