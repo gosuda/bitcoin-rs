@@ -754,23 +754,6 @@ fn run_window_commit_worker(state: &NodeState, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn coin_records(
-    state: &NodeState,
-    txids: &[bitcoin_rs_consensus::primitives::Txid],
-) -> Result<Vec<Option<Vec<u8>>>> {
-    let coins = state.coins();
-    txids
-        .iter()
-        .map(|txid| {
-            let key = bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes());
-            let record = coins
-                .get(&key)
-                .map_err(|error| TestError::message(error.to_string()))?;
-            Ok(record.map(|bytes| bytes.to_vec()))
-        })
-        .collect()
-}
-
 // RCV-04
 #[test]
 fn sigkill_during_window_commit_restarts_to_sequential_prefix() -> Result<()> {
@@ -778,48 +761,22 @@ fn sigkill_during_window_commit_restarts_to_sequential_prefix() -> Result<()> {
     let data_dir = temp.path().join("window-commit-node");
     spawn_and_kill_worker("window-commit", &data_dir, Duration::from_secs(120))?;
 
-    let resumed = NodeState::open(crash_config("window-commit", data_dir), None)?;
-    let oracle = NodeState::open(
-        crash_config("window-commit", temp.path().join("oracle-node")),
-        None,
-    )?;
     let (prefix, window_a, window_b) = window_commit_blocks()?;
-    let touched: Vec<_> = prefix
+    let chain: Vec<Block> = prefix
         .iter()
         .chain(&window_a)
         .chain(&window_b)
-        .flat_map(|block| {
-            block
-                .txs
-                .iter()
-                .map(bitcoin_rs_consensus::primitives::Tx::txid)
-        })
+        .cloned()
         .collect();
-    let genesis =
-        bitcoin_rs_consensus::primitives::BlockImage::from_local(Network::Regtest.genesis_block());
-    oracle.apply_block(&genesis)?;
-    for block in prefix.iter().chain(&window_a) {
-        oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
-            block.clone(),
-        ))?;
-    }
-
-    let last_committed = window_a
-        .last()
-        .ok_or_else(|| std::io::Error::other("window A has blocks"))?;
-    let resumed_tip = resumed
-        .chainstate()
-        .applied_tip_snapshot()
-        .ok_or_else(|| std::io::Error::other("restarted node has no applied tip"))?;
     assert_eq!(
-        (resumed_tip.height, resumed_tip.hash),
-        (102, last_committed.block_hash().0),
+        restart_at_replayed_head(
+            &data_dir,
+            temp.path().join("oracle-node"),
+            &chain,
+            "window-commit"
+        )?,
+        prefix.len() + window_a.len(),
         "a window killed inside its commit must leave the last durable window as the tip"
-    );
-    assert_eq!(
-        coin_records(&resumed, &touched)?,
-        coin_records(&oracle, &touched)?,
-        "restarted coins must equal sequential execution of the durable prefix"
     );
     Ok(())
 }
@@ -922,7 +879,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
     ))
 }
 
-fn coin_family(state: &NodeState) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn coin_family(state: &NodeState) -> Result<CoinRows> {
     Ok(state
         .coins()
         .store()
@@ -941,22 +898,51 @@ fn epoch_chain() -> Result<(usize, Vec<Block>)> {
     Ok((prefix.len(), chain))
 }
 
-fn replayed_head(
-    resumed: &NodeState,
+type CoinRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn engine_state(data_dir: &Path) -> Result<(usize, CoinRows)> {
+    let backend = test_config(data_dir.to_path_buf()).storage.backend;
+    if backend != StorageBackend::RocksDb {
+        return Err(TestError::message(format!(
+            "the engine read before restart supports RocksDB only, not {backend:?}"
+        )));
+    }
+    let store = std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+        data_dir.join("chainstate"),
+        0,
+    )?);
+    let head = bitcoin_rs_storage::DurableHeadStore::load(
+        &bitcoin_rs_storage::KvDurableHeadStore::new(std::sync::Arc::clone(&store)),
+    )?
+    .ok_or_else(|| TestError::message("the engine holds no durable head"))?;
+    let coins = store
+        .iter_prefix(ColumnFamily::Coins, &[])?
+        .collect::<core::result::Result<Vec<_>, _>>()?;
+    Ok((usize::try_from(head.height)?, coins))
+}
+
+fn restart_at_replayed_head(
+    data_dir: &Path,
     oracle_dir: PathBuf,
     chain: &[Block],
     context: &str,
 ) -> Result<usize> {
+    let (height, engine_coins) = engine_state(data_dir)?;
+    let resumed = NodeState::open(crash_config(context, data_dir.to_path_buf()), None)?;
     let tip = resumed
         .chainstate()
         .applied_tip_snapshot()
         .ok_or_else(|| std::io::Error::other("restarted node has no applied tip"))?;
-    let height = usize::try_from(tip.height)?;
+    assert_eq!(
+        usize::try_from(tip.height)?,
+        height,
+        "{context}: restart lands on the durable head the engine holds"
+    );
     let head = height
         .checked_sub(1)
         .and_then(|index| chain.get(index))
         .ok_or_else(|| {
-            TestError::message(format!("{context}: tip height {height} is off the chain"))
+            TestError::message(format!("{context}: head height {height} is off the chain"))
         })?;
     assert_eq!(
         tip.hash,
@@ -972,10 +958,17 @@ fn replayed_head(
             block.clone(),
         ))?;
     }
-    let (restarted, replayed) = (coin_family(resumed)?, coin_family(&oracle)?);
+    let replayed = coin_family(&oracle)?;
+    assert!(
+        engine_coins == replayed,
+        "{context}: engine coins before restart ({} rows) differ from sequential execution to the durable head ({} rows)",
+        engine_coins.len(),
+        replayed.len()
+    );
+    let restarted = coin_family(&resumed)?;
     assert!(
         restarted == replayed,
-        "{context}: restarted coins ({} rows) differ from sequential execution to the restarted head ({} rows)",
+        "{context}: restarted coins ({} rows) differ from sequential execution to the durable head ({} rows)",
         restarted.len(),
         replayed.len()
     );
@@ -995,9 +988,8 @@ fn sigkill_around_an_epoch_commit_restarts_at_the_old_or_the_new_head() -> Resul
         let data_dir = temp.path().join(format!("{scenario}-node"));
         spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120))?;
 
-        let resumed = NodeState::open(crash_config(scenario, data_dir), None)?;
         assert_eq!(
-            replayed_head(&resumed, temp.path().join("oracle-node"), &chain, scenario)?,
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, scenario)?,
             head,
             "scenario {scenario} restarts at the head its last durable batch names"
         );
@@ -1006,6 +998,7 @@ fn sigkill_around_an_epoch_commit_restarts_at_the_old_or_the_new_head() -> Resul
 }
 
 const WAL_BEFORE_BATCH: &str = "wal-before-batch";
+#[cfg(unix)]
 const SIGKILL: i32 = 9;
 
 fn newest_wal(data_dir: &Path) -> Result<(String, u64)> {
@@ -1028,6 +1021,7 @@ fn newest_wal(data_dir: &Path) -> Result<(String, u64)> {
         .ok_or_else(|| TestError::message("the chainstate engine has no write-ahead log"))
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum WalCut {
     Whole,
@@ -1036,6 +1030,7 @@ enum WalCut {
     LastByte,
 }
 
+#[cfg(unix)]
 fn cut_wal(data_dir: &Path, cut: WalCut) -> Result<()> {
     let record = std::fs::read_to_string(data_dir.join(WAL_BEFORE_BATCH))?;
     let (name, before) = record
@@ -1125,9 +1120,8 @@ fn sigkill_inside_the_epoch_batch_write_restarts_at_the_old_or_the_new_head() ->
         await_self_kill("epoch-inside-batch", &data_dir, Duration::from_secs(120))?;
         cut_wal(&data_dir, cut)?;
 
-        let resumed = NodeState::open(crash_config(&context, data_dir), None)?;
         assert_eq!(
-            replayed_head(&resumed, temp.path().join("oracle-node"), &chain, &context)?,
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, &context)?,
             head,
             "{context}: the engine resolves the killed batch to the whole batch or none of it"
         );
@@ -1150,8 +1144,8 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
     ] {
         let context = format!("{fault:?}");
         let temp = tempfile::tempdir()?;
-        let config = crash_config(&context, temp.path().join("faulted-node"));
-        let state = NodeState::open(config.clone(), None)?;
+        let data_dir = temp.path().join("faulted-node");
+        let state = NodeState::open(crash_config(&context, data_dir.clone()), None)?;
         state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
             Network::Regtest.genesis_block(),
         ))?;
@@ -1197,9 +1191,8 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
         drop(chainstate);
         drop(state);
 
-        let resumed = NodeState::open(config, None)?;
         assert_eq!(
-            replayed_head(&resumed, temp.path().join("oracle-node"), &chain, &context)?,
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, &context)?,
             head,
             "{context}: restart resolves the failed batch by the durable head"
         );

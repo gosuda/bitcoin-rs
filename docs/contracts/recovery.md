@@ -228,7 +228,7 @@ The crash and error points produce exactly these results:
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
 - Fault-injection storage tests must exercise lost writes, partial writes, and failures around sync completion in addition to child-process kill tests.
-- A crash test that compares the restarted coins with a replay publishes a checkpoint before the crash. Without a checkpoint, restart deletes the engine coins and replays from genesis, so the comparison proves only the replay.
+- A crash test that compares coins with a replay reads the durable head and the engine coins before restart. Restart can delete the engine coins and replay them from block files, so a comparison after restart alone proves only the replay.
 
 ### `RCV-05`: Deep rollback and selective rebuild
 

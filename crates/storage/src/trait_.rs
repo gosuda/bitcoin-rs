@@ -93,7 +93,12 @@ impl PersistFault {
 
 #[cfg(any(test, feature = "test-seam"))]
 fn kill_process() -> ! {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))]
     let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     std::process::abort()
 }
