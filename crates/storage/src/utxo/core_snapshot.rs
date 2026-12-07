@@ -280,7 +280,7 @@ pub fn read_verified_observed<O: SnapshotCoinObserver>(
 pub struct CoreSnapshotStream<'a, R> {
     decoder: Decoder<'a, R>,
     metadata: SnapshotMetadata,
-    anchor: &'static AssumeUtxoData,
+    anchor: &'a AssumeUtxoData,
 }
 
 pub struct StreamedCoreSnapshot {
@@ -300,16 +300,45 @@ impl<'a, R: Read> CoreSnapshotStream<'a, R> {
         })
     }
 
+    pub fn open_with_anchor(
+        reader: &'a mut R,
+        network: Network,
+        anchor: &'a AssumeUtxoData,
+    ) -> Result<Self, SnapshotError> {
+        let mut decoder = Decoder::new(reader, SnapshotLimits::default().max_file_bytes);
+        let metadata = decoder.metadata()?;
+        if metadata.network_magic != network.magic() {
+            return Err(SnapshotError::WrongNetwork {
+                expected: network.magic(),
+                actual: metadata.network_magic,
+            });
+        }
+        if metadata.base_block_hash != anchor.block_hash {
+            return Err(SnapshotError::UnsupportedAnchor {
+                network,
+                base_hash: metadata.base_block_hash,
+            });
+        }
+        Ok(Self {
+            decoder,
+            metadata,
+            anchor,
+        })
+    }
+
     #[must_use]
     pub const fn metadata(&self) -> &SnapshotMetadata {
         &self.metadata
     }
 
     #[must_use]
-    pub const fn anchor(&self) -> &'static AssumeUtxoData {
+    pub const fn anchor(&self) -> &'a AssumeUtxoData {
         self.anchor
     }
 
+    /// Delivers each record to `sink` before the commitment check at the end of
+    /// the stream. A record is verified only when `stream` returns `Ok`, so on an
+    /// error the caller must discard every effect of `sink`.
     pub fn stream<E>(
         mut self,
         mut sink: impl FnMut(Hash256, &UtxoRecord) -> Result<(), E>,
@@ -452,6 +481,51 @@ pub fn write_core_v2<W: Write + ?Sized>(
     for shard_idx in 0_u8..=u8::MAX {
         let shard = view.shard(usize::from(shard_idx));
         shard.with_table(|table| encoder.write_table(table))?;
+    }
+    encoder.finish()
+}
+
+/// Writes a Core `dumptxoutset` v2 file from the `Coins` rows of one engine snapshot.
+///
+/// The rows must be in strictly ascending little-endian txid order, which is the
+/// Core coin order, so the output is byte-identical to Core for the same set.
+pub fn write_core_v2_snapshot<W: Write + ?Sized>(
+    snapshot: &dyn crate::KvSnapshot,
+    base: &CoreV2Base,
+    writer: &mut W,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<CoreV2WriteReport, SnapshotError> {
+    if should_stop() {
+        return Err(SnapshotError::Interrupted);
+    }
+    write_v2_header(writer, base)?;
+    let mut encoder = CoreV2Encoder {
+        writer,
+        base_height: base.base_height,
+        coins_count: base.coins_count,
+        coins_written: 0,
+        last_polled_coins: 0,
+        total_bytes: HEADER_BYTES,
+        commitment: SerializedUtxoHasher::new(),
+        varint_buf: Vec::with_capacity(10),
+        should_stop,
+    };
+    let mut previous: Option<crate::coins::CoinKey> = None;
+    let rows = snapshot
+        .iter_prefix(crate::ColumnFamily::Coins, &[])
+        .map_err(UtxoError::from)?;
+    for row in rows {
+        let (key, value) = row.map_err(UtxoError::from)?;
+        let key = crate::coins::CoinKey::from_slice(&key).map_err(UtxoError::from)?;
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(SnapshotError::TransactionOrder);
+        }
+        previous = Some(key);
+        let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
+        if key.as_bytes() != &record.txid().to_le_bytes() {
+            return Err(SnapshotError::Utxo(UtxoError::CorruptRecord));
+        }
+        encoder.write_record(&record)?;
     }
     encoder.finish()
 }
@@ -1576,6 +1650,96 @@ mod tests {
         assert_eq!(reloaded.hash_serialized, loaded.hash_serialized);
         assert_eq!(reloaded.metadata, loaded.metadata);
         assert_eq!(reloaded.bytes_read, report.bytes);
+    }
+
+    fn core200_engine() -> crate::MemoryKvStore {
+        let store = crate::MemoryKvStore::new();
+        let mut reader = Cursor::new(CORE);
+        let stream =
+            super::CoreSnapshotStream::open(&mut reader, Network::Regtest).expect("open core200");
+        let mut batch = crate::KvStore::new_batch(&store);
+        stream
+            .stream::<SnapshotError>(|txid, record| {
+                batch.put(
+                    crate::ColumnFamily::Coins,
+                    &txid.to_le_bytes(),
+                    record.bytes(),
+                );
+                Ok(())
+            })
+            .expect("stream core200");
+        crate::KvStore::write(&store, batch).expect("write coins");
+        store
+    }
+
+    // RCV-16
+    #[test]
+    fn engine_snapshot_writer_emits_byte_identical_core200_snapshot() {
+        let store = core200_engine();
+        let snapshot = crate::KvStore::snapshot(&store).expect("snapshot");
+        let metadata = read_metadata(&mut Cursor::new(CORE)).expect("metadata");
+        let mut written = Vec::new();
+        let report = super::write_core_v2_snapshot(
+            snapshot.as_ref(),
+            &CoreV2Base {
+                network: Network::Regtest,
+                base_hash: metadata.base_block_hash,
+                base_height: 200,
+                coins_count: metadata.coins_count,
+            },
+            &mut written,
+            &|| false,
+        )
+        .expect("engine writer succeeds");
+        assert_eq!(written, CORE);
+        assert_eq!(report.coins, 200);
+        assert_eq!(
+            report.txoutset_hash.to_string_be(),
+            "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a"
+        );
+    }
+
+    #[test]
+    fn explicit_anchor_stream_refuses_a_commitment_other_than_the_anchor() {
+        let pinned = *Network::Regtest
+            .assume_utxo_for_height(200)
+            .expect("regtest pin at 200");
+        let mut wrong = pinned;
+        wrong.hash_serialized = Hash256::from_le_bytes(&[7_u8; 32]);
+        let mut reader = Cursor::new(CORE);
+        let stream =
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Regtest, &wrong)
+                .expect("open with explicit anchor");
+        assert!(matches!(
+            stream.stream::<SnapshotError>(|_, _| Ok(())),
+            Err(SnapshotError::CommitmentMismatch { .. })
+        ));
+        let mut reader = Cursor::new(CORE);
+        let stream =
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Regtest, &pinned)
+                .expect("open with explicit anchor");
+        assert!(stream.stream::<SnapshotError>(|_, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn explicit_anchor_open_refuses_another_network_and_another_base_block() {
+        let pinned = *Network::Regtest
+            .assume_utxo_for_height(200)
+            .expect("regtest pin at 200");
+        let mut reader = Cursor::new(CORE);
+        assert!(matches!(
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Testnet4, &pinned),
+            Err(SnapshotError::WrongNetwork { expected, actual })
+                if expected == Network::Testnet4.magic() && actual == Network::Regtest.magic()
+        ));
+        let mut other_base = pinned;
+        other_base.block_hash = Hash256::from_le_bytes(&[7_u8; 32]);
+        let mut reader = Cursor::new(CORE);
+        assert!(matches!(
+            super::CoreSnapshotStream::open_with_anchor(&mut reader, Network::Regtest, &other_base),
+            Err(SnapshotError::UnsupportedAnchor { network: Network::Regtest, base_hash })
+                if base_hash == pinned.block_hash
+        ));
     }
 
     #[test]

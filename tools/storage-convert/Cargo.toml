@@ -26,6 +26,8 @@ bytes = { workspace = true }
 cap-std = { workspace = true }
 cap-fs-ext = { workspace = true }
 hashbrown = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
 clap = { workspace = true }
 fjall = { workspace = true }
 redb = { workspace = true }

@@ -15,6 +15,7 @@ mod reorg;
 mod reorg_state;
 mod rpc_tip_waits;
 mod scantxoutset;
+mod snapshot_bootstrap;
 mod snapshot_export;
 mod tx_download;
 mod tx_relay_policy;
