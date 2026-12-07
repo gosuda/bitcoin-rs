@@ -4064,8 +4064,7 @@ mod tests {
             for field in [
                 "contextual_header_us",
                 "script_verify_us",
-                "coinbase_maturity_us",
-                "bip68_us",
+                "spend_checks_us",
                 "utxo_changes_us",
             ] {
                 assert!(
@@ -4126,7 +4125,7 @@ mod tests {
             ));
             assert!(fields.0.lock().contains("script_resolution_us"));
             assert!(fields.0.lock().contains("script_verify_us"));
-            assert!(!fields.0.lock().contains("coinbase_maturity_us"));
+            assert!(!fields.0.lock().contains("spend_checks_us"));
             assert!(!fields.0.lock().contains("utxo_commit_us"));
             Ok(())
         }
