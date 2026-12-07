@@ -236,21 +236,23 @@ fn commit_witness_root(block: &mut Block) -> Result<()> {
     Ok(())
 }
 
-fn cltv_failure_block(
+fn script_failure_block(
     core: &mut ProcessNode,
     valid: &Transaction,
     prevout: bitcoin::TxOut,
+    lock_script: Vec<u8>,
+    unlock_script_sig: Vec<u8>,
 ) -> Result<Block> {
     let mut block = core_candidate(core, &[serialize_hex(valid)])?;
     let lock = &mut block.txdata[1];
-    lock.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51, 0xb1]);
+    lock.output[0].script_pubkey = ScriptBuf::from_bytes(lock_script);
     sign_p2pkh_inputs(lock, &[prevout])?;
     let unlock = Transaction {
-        version: bitcoin::transaction::Version::ONE,
+        version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: vec![bitcoin::TxIn {
             previous_output: bitcoin::OutPoint::new(lock.compute_txid(), 0),
-            script_sig: ScriptBuf::new(),
+            script_sig: ScriptBuf::from_bytes(unlock_script_sig),
             sequence: Sequence::ZERO,
             witness: bitcoin::Witness::new(),
         }],
@@ -487,7 +489,13 @@ fn curated_live_acceptance() -> Result<()> {
     }
     commit_witness_root(&mut version_max)?;
     update_merkle_and_pow(&mut version_max)?;
-    let cltv_failure = cltv_failure_block(&mut core, &valid, funding_prevout.clone())?;
+    let cltv_failure = script_failure_block(
+        &mut core,
+        &valid,
+        funding_prevout.clone(),
+        vec![0x51, 0xb1],
+        Vec::new(),
+    )?;
     compare_case(
         &mut core,
         &mut node,
@@ -519,6 +527,48 @@ fn curated_live_acceptance() -> Result<()> {
         Input::Block(&spend_block),
         true,
     )?;
+    core.stop()?;
+    node.stop()
+}
+
+// FLG-02
+#[test]
+fn csv_and_dersig_apply_at_regtest_height_101() -> Result<()> {
+    let mut core = spawn_isolated_core()?;
+    let mut node = spawn_isolated_node()?;
+    let funds = mine_common_chain(&mut core, &mut node, 100)?;
+    let valid = funds.signed_spend(1_000, Sequence::MAX)?;
+    let (_, prevout) = funds.confirmed_output(0)?;
+    let mut checksig_not = vec![0x21, 0x02];
+    checksig_not.extend_from_slice(&[
+        0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
+        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8,
+        0x17, 0x98,
+    ]);
+    checksig_not.extend_from_slice(&[0xac, 0x91]);
+    for (name, lock_script, unlock_script_sig) in [
+        ("csv-script-failure", vec![0x51, 0xb2], Vec::new()),
+        ("non-der-signature", checksig_not, vec![0x01, 0x01]),
+    ] {
+        let block = script_failure_block(
+            &mut core,
+            &valid,
+            prevout.clone(),
+            lock_script,
+            unlock_script_sig,
+        )?;
+        let reply = core.rpc(
+            "getblocktemplate",
+            &json!([{"mode": "proposal", "data": serialize_hex(&block)}]),
+        )?;
+        assert!(
+            reply
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("block-script-verify-flag-failed")),
+            "Core must reject {name} on a script flag: {reply}"
+        );
+        compare_case(&mut core, &mut node, name, Input::Block(&block), false)?;
+    }
     core.stop()?;
     node.stop()
 }

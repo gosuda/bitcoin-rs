@@ -792,7 +792,7 @@ mod tests {
     use crate::ConsensusError;
     use crate::bip9::SoftforkState;
     use crate::block_view::BlockFacts;
-    use crate::script::{PreparedTransaction, VerifyFlags};
+    use crate::script::{PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags};
 
     type BindingCase = (Vec<[u8; 32]>, Vec<Vec<u8>>, Result<(), ConsensusError>);
 
@@ -1276,7 +1276,7 @@ mod tests {
             400_000,
             ordinary,
             SoftforkState {
-                csv_active: true,
+                csv_active: false,
                 segwit_active: false,
             },
         );
@@ -1289,13 +1289,20 @@ mod tests {
                 segwit_active: true,
             },
         );
-        for (name, script_pubkey, witness, flags) in [
-            ("p2wsh without witness", p2wsh, Vec::new(), pre_segwit),
+        for (name, script_pubkey, witness, flags, code) in [
+            (
+                "p2wsh without witness",
+                p2wsh,
+                Vec::new(),
+                pre_segwit,
+                ScriptErrCode::WitnessProgramWitnessEmpty,
+            ),
             (
                 "p2tr bad key-path signature",
                 p2tr,
                 vec![vec![0x01; 64]],
                 pre_taproot,
+                ScriptErrCode::SchnorrSig,
             ),
         ] {
             let (tx, rows) = spend_of(script_pubkey, witness);
@@ -1303,9 +1310,10 @@ mod tests {
                 Ok(prepared) => prepared,
                 Err(error) => panic!("{name}: prevouts must bind: {error:?}"),
             };
-            assert!(
-                !matches!(prepared.verify_input(0, flags, None), Ok(true)),
-                "{name}: Core 31.1 rejects this spend before activation"
+            assert_eq!(
+                prepared.verify_input(0, flags, None),
+                Err(ScriptError::Invalid { code }),
+                "{name}"
             );
         }
     }

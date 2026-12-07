@@ -15515,7 +15515,6 @@ mod mining_raw_sigops {
         script_sig: Vec<u8>,
         witness: Vec<Vec<u8>>,
         active_cost: u32,
-        inactive_cost: u32,
     }
 
     #[test]
@@ -15525,20 +15524,15 @@ mod mining_raw_sigops {
             let tx = raw_tx(&case);
             let prevout = previous_output(&case);
             assert_eq!(oracle_cost(&tx, &prevout)?, case.active_cost);
+            let expected = case.active_cost;
+            let selection = GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]);
+            let snapshot = snapshot_for_selection(
+                pool.mining_snapshot(),
+                &selection,
+                &[(tx.inputs[0].previous_output, prevout.clone())],
+            )?;
+            assert_eq!(snapshot.entries[0].sigop_cost, expected);
             for segwit_active in [false, true] {
-                let expected = if segwit_active {
-                    case.active_cost
-                } else {
-                    case.inactive_cost
-                };
-                let selection = GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]);
-                let snapshot = snapshot_for_selection(
-                    pool.mining_snapshot(),
-                    &selection,
-                    &[(tx.inputs[0].previous_output, prevout.clone())],
-                    segwit_active,
-                )?;
-                assert_eq!(snapshot.entries[0].sigop_cost, expected);
                 let mut context = CandidateContext {
                     segwit_active,
                     max_sigops: u64::from(expected) + 4,
@@ -15582,8 +15576,7 @@ mod mining_raw_sigops {
                     parent_selection,
                     GenerateTx::Raw(child.clone()),
                 ]);
-                let snapshot =
-                    snapshot_for_selection(pool.mining_snapshot(), &selection, &[], true)?;
+                let snapshot = snapshot_for_selection(pool.mining_snapshot(), &selection, &[])?;
                 assert_eq!(snapshot.entries[1].sigop_cost, case.active_cost);
             }
             for items in [
@@ -15594,7 +15587,6 @@ mod mining_raw_sigops {
                     pool.mining_snapshot(),
                     &GenerateSelection::Ordered(items),
                     &[],
-                    true,
                 )?;
                 assert_eq!(snapshot.entries[0].sigop_cost, 4);
             }
@@ -15612,7 +15604,6 @@ mod mining_raw_sigops {
                 script_sig: vec![],
                 witness: vec![],
                 active_cost: 4,
-                inactive_cost: 4,
             },
             RawCase {
                 previous_script: bitcoin::ScriptBuf::from_bytes(redeem.clone())
@@ -15621,21 +15612,18 @@ mod mining_raw_sigops {
                 script_sig: push_data(&redeem),
                 witness: vec![],
                 active_cost: 8,
-                inactive_cost: 8,
             },
             RawCase {
                 previous_script: witness_program.clone().into_bytes(),
                 script_sig: vec![],
                 witness: vec![vec![], witness_script.clone()],
                 active_cost: 5,
-                inactive_cost: 4,
             },
             RawCase {
                 previous_script: witness_program.to_p2sh().into_bytes(),
                 script_sig: push_data(witness_program.as_bytes()),
                 witness: vec![vec![], witness_script],
                 active_cost: 5,
-                inactive_cost: 4,
             },
         ]
     }

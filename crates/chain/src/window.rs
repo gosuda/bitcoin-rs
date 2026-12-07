@@ -825,20 +825,12 @@ fn prepare_window<'a>(
     Ok(Some((prepared, workspace)))
 }
 
-fn window_commitments_match(
-    payloads: &[&BlockImage],
-    prepared: &mut [PreparedApply<'_>],
-    contexts: &[BlockValidationContext],
-) -> bool {
-    for ((&payload, unit), context) in payloads.iter().zip(prepared.iter_mut()).zip(contexts) {
+fn window_commitments_match(payloads: &[&BlockImage], prepared: &mut [PreparedApply<'_>]) -> bool {
+    for (&payload, unit) in payloads.iter().zip(prepared.iter_mut()) {
         if !unit.view.merkle_root_matches(payload.header().merkle_root) {
             return false;
         }
-        if context
-            .flags
-            .contains(bitcoin_rs_consensus::script::VerifyFlags::WITNESS)
-            && unit.view.facts().has_witness()
-        {
+        if unit.view.facts().has_witness() {
             let commitment_matches = {
                 let wtxids = unit.view.witness_ids();
                 bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
@@ -972,7 +964,7 @@ fn prove_window<'a, 'h>(
         return Ok(ProvenWindow::default());
     };
     let (proven, takes, take_starts, prevouts) =
-        if window_commitments_match(payloads, &mut prepared, &contexts) {
+        if window_commitments_match(payloads, &mut prepared) {
             match prove_window_scripts(handles, payloads, &mut prepared, &contexts) {
                 Some((takes, take_starts, skipped, prevouts)) => {
                     let proven = prepared
