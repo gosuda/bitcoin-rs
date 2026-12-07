@@ -199,8 +199,8 @@ below):
 | --- | --- |
 | `node.apply_block.contextual_header_seconds` | `tracing::debug!("apply_block: profile")` field `contextual_header_us` |
 | `node.apply_block.pow_self_consistency_seconds` | `"apply_block: profile"` field `pow_self_us` |
-| `node.apply_block.coinbase_maturity_seconds` | `"apply_block: profile"` field `coinbase_maturity_us` |
-| `node.apply_block.bip68_seconds` | `"apply_block: profile"` field `bip68_us` |
+| `node.apply_block.coinbase_maturity_seconds` | `"apply_block: profile"` field `spend_checks_us` |
+| `node.apply_block.bip68_seconds` | `"apply_block: profile"` field `spend_checks_us` |
 | `node.apply_block.utxo_changes_seconds` | `"apply_block: profile"` field `utxo_changes_us` |
 | `node.apply_block.durable_sync_seconds` | `tracing::debug!("apply_block: publish profile")` field `durable_sync_us` |
 | `node.apply_block.durable_commit_seconds` | `"apply_block: publish profile"` field `durable_commit_us` |
@@ -236,6 +236,11 @@ and prevout-resolution clocks start only when DEBUG tracing is enabled; no
 retired metric is restored. `script_verify: profile` emits `script_resolution_us`
 before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
+`spend_checks_us` times one walk over the transactions of the block. This walk
+does the sigop, coinbase maturity, and BIP68 checks. When the block skips script
+verification, the walk also does the input and value checks of each transaction.
+Thus, for such a block, `node.apply_block.script_verify_seconds` and the
+`script_verify_us` field do not include the input and value checks.
 
 ## Evidence and checks
 
