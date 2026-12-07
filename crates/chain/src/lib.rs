@@ -7197,7 +7197,11 @@ mod tests {
         };
 
         fn chained_spends(blocks: u32) -> TestResult<Corpus> {
-            let plans: Vec<CorpusBlockPlan> = (0..blocks)
+            Corpus::build(&chained_plans(blocks))
+        }
+
+        fn chained_plans(blocks: u32) -> Vec<CorpusBlockPlan> {
+            (0..blocks)
                 .map(|index| {
                     let mut spends = vec![
                         CorpusSpendPlan {
@@ -7217,8 +7221,29 @@ mod tests {
                     }
                     CorpusBlockPlan { spends }
                 })
-                .collect();
-            Corpus::build(&plans)
+                .collect()
+        }
+
+        fn reused_coinbase_corpus() -> TestResult<Corpus> {
+            const REUSE: usize = 4;
+            let mut plans = chained_plans(12);
+            plans.resize_with(REUSE + 100, CorpusBlockPlan::default);
+            plans.push(CorpusBlockPlan {
+                spends: vec![CorpusSpendPlan {
+                    spend: CorpusSpend::MatureCoinbase { height: 1 },
+                }],
+            });
+            let mut corpus = Corpus::build(&plans)?;
+            corpus.blocks[REUSE].txs[0] = corpus.prefix[0].txs[0].clone();
+            let mut parent = corpus.blocks[REUSE - 1].block_hash();
+            for block in &mut corpus.blocks[REUSE..] {
+                block.header.prev_blockhash = parent;
+                block.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&block.txs)
+                    .ok_or(TestError::Missing("merkle root"))?;
+                crate::chain::regtest_fixture::mine_block_to_declared_target(block)?;
+                parent = block.block_hash();
+            }
+            Ok(corpus)
         }
 
         fn family(chain: &Chainstate, family: ColumnFamily) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -7251,7 +7276,7 @@ mod tests {
         // WIN-04, WIN-05, RCV-03, CMT-02
         #[test]
         fn one_epoch_and_one_epoch_per_window_leave_byte_equal_coins_and_undo() -> TestResult {
-            let corpus = chained_spends(12)?;
+            let corpus = reused_coinbase_corpus()?;
             let payloads = corpus.payloads();
             let per_window = funded_chain(&corpus, EVERY_WINDOW)?;
             let single = funded_chain(&corpus, NEVER)?;

@@ -324,10 +324,9 @@ impl NodeSyncChain {
             Err(EpochStop::Refused {
                 applied, refusal, ..
             }) => {
-                tracing::error!(
-                    original = %error.source,
-                    refusal = %refusal,
-                    "window application failed before follower settlement was refused"
+                log::error!(
+                    "window application failed before follower settlement was refused: original={}, refusal={refusal}",
+                    error.source
                 );
                 EpochStop::Refused {
                     applied,
