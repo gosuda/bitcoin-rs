@@ -889,25 +889,30 @@ mod stats_change_tests {
         let delta = WindowDelta {
             records: committed
                 .iter()
+                .take(32)
                 .map(|(key, _)| (*key, Some(row(key.0[0], 2_000).1)))
                 .collect(),
         };
+        let caller = std::thread::current().id();
+        let all_on_caller = || {
+            let reads = store.coin_reads.lock();
+            !reads.is_empty() && reads.iter().all(|thread| *thread == caller)
+        };
         coins.stats_change(&delta).expect("batch change");
+        assert!(
+            all_on_caller(),
+            "every committed read of a batch change runs on the calling thread"
+        );
+        store.coin_reads.lock().clear();
         let (fresh_key, fresh_row) = row(200, 5);
         coins.stage(fresh_key, Some(fresh_row), PriorCoin::Absent);
         for (key, _) in committed.iter().skip(32) {
             coins.stage(*key, None, PriorCoin::Present);
         }
         coins.dirty_stats_change().expect("epoch change");
-        let caller = std::thread::current().id();
-        let reads = store.coin_reads.lock();
         assert!(
-            !reads.is_empty(),
-            "the cache is cold, so the change reads the engine"
-        );
-        assert!(
-            reads.iter().all(|thread| *thread == caller),
-            "every committed read of the change runs on the calling thread"
+            all_on_caller(),
+            "every committed read of an epoch change runs on the calling thread"
         );
     }
 }
