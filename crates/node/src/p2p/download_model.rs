@@ -83,7 +83,6 @@ impl Params {
     }
 }
 
-/// A height in flight always has a live request at a connected peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {
     Wanted,
@@ -686,7 +685,10 @@ impl Download {
                     self.head_received_ms = Some(self.now_ms);
                 }
             }
-            ApplyOutcome::Fatal => self.halted = true,
+            ApplyOutcome::Fatal => {
+                self.halted = true;
+                self.head_received_ms = None;
+            }
         }
         Ok(actions)
     }
@@ -2025,6 +2027,9 @@ mod tests {
         dl.peer_gone(peers[0]);
         assert!(dl.tick(100)?.is_empty());
         assert_eq!(dl.last_stop(), Stop::Halted);
+        dl.tick(200_000)?;
+        assert_eq!(dl.counters().apply_side_stall_escalations, 0);
+        assert!(matches!(dl.slot(0), Some(Slot::Received { .. })));
         Ok(())
     }
 }
