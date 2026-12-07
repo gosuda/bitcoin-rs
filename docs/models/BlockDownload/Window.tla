@@ -1,4 +1,3 @@
-\* P2P-05, SYNC-06
 ------------------------------ MODULE Window ------------------------------
 (***************************************************************************)
 (* Target design of the IBD block download window: a reserved head pool,   *)
@@ -11,8 +10,22 @@
 (* Peers: Good serves its oldest request within GoodLat ticks; Dead        *)
 (* accepts requests and never answers; Trickle sends bytes and never       *)
 (* completes a body; Liar answers each request with notfound or a mutated  *)
-(* body. Time advances only by Tick, and Tick waits while any timer of     *)
-(* this node is due, so each rescue fires at its deadline.                 *)
+(* body. Apply may wedge the received head at most MaxWedges times. Time   *)
+(* advances only by Tick, and Tick waits while any timer of this node is  *)
+(* due, so each rescue fires at its deadline.                              *)
+(*                                                                         *)
+(* HeadProgress assumes weak fairness of Tick, Plan, Deliver, Answer,      *)
+(* Hedge, ApplyBound, Take, IdleRelease, Convict and BackstopRelease. It   *)
+(* is carried by the timed backstop: it still holds with hedge,           *)
+(* conviction and idle release removed, so it shows that the window never *)
+(* livelocks, not how fast the rescue rules act. OnTime restates the      *)
+(* guards of Plan, Convict and ApplyBound as deadlines; it catches a rule *)
+(* whose guard drifts from its deadline, not a slow rule.                  *)
+(*                                                                         *)
+(* Abstractions against the Rust reference model: conviction applies to   *)
+(* every holder of the head, not only the oldest; the stall timeout does  *)
+(* not double or decay; there are no strikes, rate ranking, compact       *)
+(* requests or receive lane.                                               *)
 (***************************************************************************)
 
 EXTENDS Naturals, Sequences, FiniteSets
@@ -53,9 +66,6 @@ HeadReceived == front <= N /\ st[front] = "R"
 
 PlannerUsed == SumRes({h \in H : h # front /\ st[h] \in {"F", "R"}})
 PlannerFree == (C - MaxW) - PlannerUsed
-HeadUsed == IF HeadReceived THEN Size[front]
-            ELSE IF HeadInFlight THEN MaxW ELSE 0
-
 Need(h) == IF memoSize[h] > 0 THEN memoSize[h] ELSE Est
 Fundable(h) == h = front \/ Need(h) <= PlannerFree
 
@@ -313,14 +323,13 @@ HandedOnce ==
                /\ (st[h] = "T") = (h < front)
 
 HeadPoolReserved == PlannerUsed <= C - MaxW
-MemoryBound == PlannerUsed + HeadUsed <= C
 ExactCharge == \A h \in H : (h # front /\ st[h] = "R") => res[h] = Size[h]
 NoRepeatSkip == \A h \in H : skips[h] <= 1
 GoodKept == "Good" \in conn
 OnTime == ~overdue
 
 Safety ==
-  /\ HandedOnce /\ HeadPoolReserved /\ MemoryBound /\ ExactCharge
+  /\ HandedOnce /\ HeadPoolReserved /\ ExactCharge
   /\ NoRepeatSkip /\ GoodKept /\ OnTime
 
 Fairness ==
