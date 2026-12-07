@@ -137,6 +137,11 @@ impl NodeState {
         Arc::clone(&self.block_memory)
     }
 
+    pub(crate) fn staged_image_headroom(&self) -> u64 {
+        self.budget
+            .available(bitcoin_rs_storage::budget::BudgetOwner::StagedImages)
+    }
+
     #[cfg(any(test, feature = "test-seam"))]
     #[doc(hidden)]
     #[must_use]
