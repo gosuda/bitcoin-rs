@@ -688,7 +688,13 @@ fn prepare_window<'a>(
     let parsed: Vec<core::result::Result<_, ApplyError>> = payloads
         .par_iter()
         .copied()
-        .map(|payload| parse_block_for_apply(payload, handles.validation_engine))
+        .map(|payload| {
+            parse_block_for_apply(payload, handles.validation_engine).map(|(source, facts)| {
+                let tx_plan = plan_block_transactions(payload, facts.txids());
+                let external = ResolvedUtxoView::external_outpoints(payload, &tx_plan);
+                (source, facts, tx_plan, external)
+            })
+        })
         .collect();
     metrics::histogram!("node.window.parse_seconds").record(parse_started.elapsed().as_secs_f64());
 
@@ -698,7 +704,7 @@ fn prepare_window<'a>(
     let mut window_txids: Vec<Txid> = parsed
         .iter()
         .filter_map(|parsed| parsed.as_ref().ok())
-        .flat_map(|(_, facts)| facts.txids().iter().copied())
+        .flat_map(|(_, facts, _, _)| facts.txids().iter().copied())
         .collect();
     window_txids.sort_unstable();
     window_txids.dedup();
@@ -709,10 +715,9 @@ fn prepare_window<'a>(
     for (index, ((&payload, parsed), context)) in
         payloads.iter().zip(parsed).zip(contexts).enumerate()
     {
-        let Ok((script_source, facts)) = parsed else {
+        let Ok((script_source, facts, tx_plan, external)) = parsed else {
             return Ok(None);
         };
-        let tx_plan = plan_block_transactions(payload, facts.txids());
         let view = bitcoin_rs_consensus::BlockView::from_image(payload, facts);
         let mut duplicates_visible = false;
         for txid in view.txids() {
@@ -735,22 +740,6 @@ fn prepare_window<'a>(
             && !bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash)
         {
             break;
-        }
-        let mut external = Vec::new();
-        for tx in (0..payload.tx_count()).map(|index| payload.tx(index)) {
-            if tx.is_coinbase() {
-                continue;
-            }
-            for input_index in 0..tx.input_count() {
-                let previous_output = tx.input_outpoint(input_index);
-                let is_same_block_spent = tx_plan
-                    .same_block_spent
-                    .as_ref()
-                    .is_some_and(|set| set.contains(&previous_output));
-                if !is_same_block_spent {
-                    external.push(previous_output);
-                }
-            }
         }
         if let Err(source) = workspace.resolve_external_batch(handles.coins.as_ref(), &external) {
             return Err(match source {
