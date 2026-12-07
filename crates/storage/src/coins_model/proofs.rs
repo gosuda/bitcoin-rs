@@ -70,7 +70,7 @@ fn any_valid_write(view: &CoinView, key: usize) -> (Option<Record>, Write) {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_1_a_creation_over_a_confirmed_miss_is_fresh() {
+fn a_creation_over_a_confirmed_miss_is_fresh() {
     let mut view = any_consistent_view();
     let key = any_key();
     kani::assume(view.entries[key].is_none() && view.engine[key].is_none());
@@ -87,7 +87,7 @@ fn rule_1_a_creation_over_a_confirmed_miss_is_fresh() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_2_a_creation_over_an_existing_entry_is_not_fresh() {
+fn a_creation_over_an_existing_entry_is_not_fresh() {
     let mut view = any_consistent_view();
     let key = any_key();
     kani::assume(view.entries[key].is_some() && view.read(key).is_none());
@@ -104,7 +104,7 @@ fn rule_2_a_creation_over_an_existing_entry_is_not_fresh() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_3_spending_a_fresh_entry_removes_it_without_a_row() {
+fn spending_a_fresh_entry_removes_it_without_a_row() {
     let mut view = any_consistent_view();
     let key = any_key();
     kani::assume(matches!(
@@ -126,7 +126,7 @@ fn rule_3_spending_a_fresh_entry_removes_it_without_a_row() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_4_spending_a_non_fresh_coin_leaves_a_dirty_tombstone() {
+fn spending_a_non_fresh_coin_leaves_a_dirty_tombstone() {
     let mut view = any_consistent_view();
     let key = any_key();
     kani::assume(view.read(key).is_some());
@@ -149,7 +149,7 @@ fn rule_4_spending_a_non_fresh_coin_leaves_a_dirty_tombstone() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_5_a_bip30_overwrite_is_never_fresh() {
+fn a_bip30_overwrite_is_never_fresh() {
     let mut view = any_consistent_view();
     let key = any_key();
     let record = any_record();
@@ -165,7 +165,7 @@ fn rule_5_a_bip30_overwrite_is_never_fresh() {
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn rule_6_an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
+fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
     let mut view = any_consistent_view();
     let before: [Option<Record>; KEYS] = [view.read(0), view.read(1), view.read(2)];
     view.commit();
@@ -196,5 +196,35 @@ fn a_valid_write_keeps_the_view_consistent_and_the_engine_unchanged() {
     for other in 0..KEYS {
         let expected = if other == key { next } else { before[other] };
         assert_eq!(view.read(other), expected);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn a_fill_keeps_the_view_consistent_and_every_read_unchanged() {
+    let mut view = any_consistent_view();
+    let key = any_key();
+    let engine = view.engine;
+    let reads: [Option<Record>; KEYS] = [view.read(0), view.read(1), view.read(2)];
+    view.fill(key);
+    assert!(view.is_consistent());
+    assert_eq!(view.engine, engine);
+    for other in 0..KEYS {
+        assert_eq!(view.read(other), reads[other]);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn an_evict_keeps_the_view_consistent_and_every_read_unchanged() {
+    let mut view = any_consistent_view();
+    let key = any_key();
+    let engine = view.engine;
+    let reads: [Option<Record>; KEYS] = [view.read(0), view.read(1), view.read(2)];
+    view.evict(key);
+    assert!(view.is_consistent());
+    assert_eq!(view.engine, engine);
+    for other in 0..KEYS {
+        assert_eq!(view.read(other), reads[other]);
     }
 }

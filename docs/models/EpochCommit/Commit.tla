@@ -1,15 +1,17 @@
+\* RCV-03, CMT-03, SYNC-05
 ---------------------------- MODULE Commit ----------------------------
 (***************************************************************************)
-(* Epoch commit over a write-back coin view (IBD architecture plan, P3).   *)
+(* Epoch commit over a write-back coin view.                               *)
 (*                                                                         *)
 (* The apply owner connects blocks into the coin view as dirty records,    *)
 (* then closes the epoch: sync the block files, write one atomic batch     *)
 (* that holds the dirty records and the head, mark the records clean, and  *)
 (* publish. hist[h] is the coin state after block h under write-through,   *)
-(* the oracle. A crash drops every non-durable variable. Disconnect needs   *)
-(* a closed epoch and restores the coin state of the parent. Each key       *)
-(* holds one output; the Rust model coins_model.rs covers partial spends.   *)
-(* Design model only.                                                      *)
+(* the oracle. A crash drops every non-durable variable and forgets the    *)
+(* synced block-file height above the head. Disconnect needs a closed      *)
+(* epoch, restores the coin state of the parent, and lowers the synced     *)
+(* height with the head. Each key holds one output; the Rust model         *)
+(* coins_model.rs covers partial spends. Design model only.                *)
 (***************************************************************************)
 
 EXTENDS Naturals
@@ -42,8 +44,6 @@ VARIABLES
   \* @type: Int;
   pub,
   \* @type: Int;
-  base,
-  \* @type: Int;
   bodySynced,
   \* @type: Str;
   pc,
@@ -54,7 +54,7 @@ VARIABLES
   \* @type: {key: Str, rec: Str, stale: Bool};
   fill
 
-vars == << hist, tip, head, pub, base, bodySynced, pc, engine, view, fill >>
+vars == << hist, tip, head, pub, bodySynced, pc, engine, view, fill >>
 
 Read(k) == IF view[k].st = "absent" THEN engine[k] ELSE view[k].rec
 
@@ -70,7 +70,10 @@ After(op, val, k) ==
     [] op[k] = "spend" -> None
     [] OTHER -> val[k]
 
-(* FRESH rules 1-5 of the plan, applied to one key. *)
+(* The entry written for one key. A creation is fresh only when the key
+   has no view entry and no engine row. A BIP30 overwrite is never fresh.
+   Spending a fresh entry removes it and leaves no row. Spending any other
+   entry leaves a dirty tombstone that the batch deletes. *)
 Written(op, val, k) ==
   CASE op[k] = "keep" -> view[k]
     [] op[k] = "spend" /\ view[k].st = "dirty" /\ view[k].fresh -> Absent
@@ -85,7 +88,6 @@ Init ==
   /\ tip = 0
   /\ head = 0
   /\ pub = 0
-  /\ base = 0
   /\ bodySynced = 0
   /\ pc = "open"
   /\ engine = Empty
@@ -100,24 +102,24 @@ Connect ==
        /\ hist' = [hist EXCEPT ![tip + 1] = [k \in Keys |-> After(op, val, k)]]
        /\ view' = [k \in Keys |-> Written(op, val, k)]
   /\ tip' = tip + 1
-  /\ UNCHANGED << head, pub, base, bodySynced, pc, engine, fill >>
+  /\ UNCHANGED << head, pub, bodySynced, pc, engine, fill >>
 
 SyncBlockFiles ==
   /\ pc = "open"
   /\ tip > head
   /\ pc' = "synced"
   /\ bodySynced' = IF bodySynced < tip THEN tip ELSE bodySynced
-  /\ UNCHANGED << hist, tip, head, pub, base, engine, view, fill >>
+  /\ UNCHANGED << hist, tip, head, pub, engine, view, fill >>
 
 WriteBatch ==
   /\ pc = "synced"
   /\ engine' = [k \in Keys |-> IF view[k].st = "dirty" THEN view[k].rec ELSE engine[k]]
   /\ head' = tip
   /\ pc' = "written"
-  /\ fill' = [fill EXCEPT !.stale = TRUE]
-  /\ UNCHANGED << hist, tip, pub, base, bodySynced, view >>
+  /\ fill' = IF fill.key = "idle" THEN fill ELSE [fill EXCEPT !.stale = TRUE]
+  /\ UNCHANGED << hist, tip, pub, bodySynced, view >>
 
-(* FRESH rule 6: the flip to clean clears every fresh flag. *)
+(* The flip to clean clears every fresh flag and drops every tombstone. *)
 FlipClean ==
   /\ pc = "written"
   /\ view' = [k \in Keys |->
@@ -125,12 +127,11 @@ FlipClean ==
                 ELSE IF view[k].rec = None THEN Absent
                 ELSE [st |-> "clean", rec |-> view[k].rec, fresh |-> FALSE]]
   /\ pc' = "flipped"
-  /\ UNCHANGED << hist, tip, head, pub, base, bodySynced, engine, fill >>
+  /\ UNCHANGED << hist, tip, head, pub, bodySynced, engine, fill >>
 
 Publish ==
   /\ pc = "flipped"
   /\ pub' = head
-  /\ base' = head
   /\ pc' = "open"
   /\ UNCHANGED << hist, tip, head, bodySynced, engine, view, fill >>
 
@@ -138,11 +139,11 @@ Crash ==
   /\ hist' = [h \in Heights |-> IF h <= head THEN hist[h] ELSE Empty]
   /\ tip' = head
   /\ pub' = head
-  /\ base' = head
+  /\ bodySynced' = head
   /\ pc' = "open"
   /\ view' = [k \in Keys |-> Absent]
   /\ fill' = Idle
-  /\ UNCHANGED << head, bodySynced, engine >>
+  /\ UNCHANGED << head, engine >>
 
 Disconnect ==
   /\ pc = "open"
@@ -154,15 +155,15 @@ Disconnect ==
   /\ head' = head - 1
   /\ tip' = head - 1
   /\ pub' = head - 1
-  /\ base' = head - 1
-  /\ fill' = [fill EXCEPT !.stale = TRUE]
-  /\ UNCHANGED << bodySynced, pc >>
+  /\ bodySynced' = head - 1
+  /\ fill' = IF fill.key = "idle" THEN fill ELSE [fill EXCEPT !.stale = TRUE]
+  /\ UNCHANGED << pc >>
 
 Evict ==
   /\ \E k \in Keys:
        /\ view[k].st = "clean"
        /\ view' = [view EXCEPT ![k] = Absent]
-  /\ UNCHANGED << hist, tip, head, pub, base, bodySynced, pc, engine, fill >>
+  /\ UNCHANGED << hist, tip, head, pub, bodySynced, pc, engine, fill >>
 
 FillRead ==
   /\ fill.key = "idle"
@@ -170,7 +171,7 @@ FillRead ==
        /\ view[k].st = "absent"
        /\ engine[k] # None
        /\ fill' = [key |-> k, rec |-> engine[k], stale |-> FALSE]
-  /\ UNCHANGED << hist, tip, head, pub, base, bodySynced, pc, engine, view >>
+  /\ UNCHANGED << hist, tip, head, pub, bodySynced, pc, engine, view >>
 
 FillInstall ==
   /\ fill.key # "idle"
@@ -178,7 +179,7 @@ FillInstall ==
               THEN [view EXCEPT ![fill.key] = [st |-> "clean", rec |-> fill.rec, fresh |-> FALSE]]
               ELSE view
   /\ fill' = Idle
-  /\ UNCHANGED << hist, tip, head, pub, base, bodySynced, pc, engine >>
+  /\ UNCHANGED << hist, tip, head, pub, bodySynced, pc, engine >>
 
 Next ==
   \/ Connect
@@ -197,7 +198,6 @@ TypeOK ==
   /\ tip \in Heights
   /\ head \in Heights
   /\ pub \in Heights
-  /\ base \in Heights
   /\ bodySynced \in Heights
   /\ pc \in Phases
   /\ engine \in [Keys -> Recs]
@@ -213,9 +213,10 @@ Safety ==
   /\ \A k \in Keys: PublicRead(k) = hist[head][k]
   /\ \A k \in Keys: view[k].st = "clean" => view[k].rec # None /\ view[k].rec = engine[k]
   /\ \A k \in Keys: view[k].st = "dirty" /\ view[k].fresh => view[k].rec # None
+  /\ \A k \in Keys: view[k].st # "dirty" => ~view[k].fresh
   /\ pc \in {"open", "synced"} =>
        \A k \in Keys: view[k].st = "dirty" /\ view[k].fresh => engine[k] = None
-  /\ pc \in {"open", "synced"} => head = base
+  /\ pc \in {"open", "synced"} => head = pub
   /\ pc \in {"written", "flipped"} => head = tip
   /\ tip = head /\ pc = "open" => \A k \in Keys: view[k].st # "dirty"
   /\ \A h \in Heights: h > tip => hist[h] = Empty
