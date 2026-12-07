@@ -199,8 +199,13 @@ pub fn install_engine_checkpoint(
     }
     let held = target.snapshot()?;
     let mut source_error = None;
-    let absent_coins = absent_rows(snap.iter_prefix(Coins, &[])?, held.iter_prefix(Coins, &[])?)
-        .map_while(|row| {
+    let image_coins = snap.iter_prefix(Coins, &[])?.map(|row| {
+        let (key, value) = row?;
+        bitcoin_rs_storage::CoinKey::from_slice(&key)?;
+        Ok((key, value))
+    });
+    let absent_coins =
+        absent_rows(Box::new(image_coins), held.iter_prefix(Coins, &[])?).map_while(|row| {
             let coin = row.and_then(|(key, value)| {
                 Ok((
                     bitcoin_rs_storage::CoinKey::from_slice(&key)?,
@@ -706,7 +711,7 @@ mod tests {
     use bitcoin_rs_storage::utxo::UtxoSet;
     use bitcoin_rs_storage::{
         BufferedWriteBatch, KvIter, KvSnapshot, KvStore, MemoryKvStore, PersistFault, PrefixScan,
-        PrefixScanLimit, StorageError, WriteCondition,
+        PrefixScanLimit, RocksDbStore, StorageError, WriteCondition,
     };
 
     use crate::test_fixtures::{TestResult, handles_with_store};
@@ -881,16 +886,15 @@ mod tests {
         Ok(store.iter_prefix(cf, &[])?.collect::<Result<Rows, _>>()?)
     }
 
-    fn install(target: &Arc<PointReadCount>, image: MemoryKvStore) -> TestResult<usize> {
+    fn install<S: KvStore>(target: &Arc<S>, image: MemoryKvStore) -> TestResult {
         let chain = handles_with_store(
             Network::Regtest,
             Arc::new(UtxoSet::new()),
             Arc::clone(target),
         );
         let image: Arc<dyn KvStore> = Arc::new(image);
-        target.reads.store(0, Ordering::SeqCst);
         super::install_engine_checkpoint(&chain, Some(&image))?;
-        Ok(target.reads.load(Ordering::SeqCst))
+        Ok(())
     }
 
     fn held_image_reads(rows: u32) -> TestResult<usize> {
@@ -914,7 +918,9 @@ mod tests {
                 &(0..rows).map(|i| (coin_key(i), vec![3])).collect(),
             )?;
         }
-        install(&target, image)
+        target.reads.store(0, Ordering::SeqCst);
+        install(&target, image)?;
+        Ok(target.reads.load(Ordering::SeqCst))
     }
 
     #[test]
@@ -929,13 +935,29 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_image_coin_key_fails_the_install_even_when_the_engine_holds_it() -> TestResult {
+        let target = Arc::new(MemoryKvStore::new());
+        let image = MemoryKvStore::new();
+        let short_key = Rows::from([(vec![0x11; 31], vec![3])]);
+        put_rows(&*target, Coins, &short_key)?;
+        put_rows(&image, Coins, &short_key)?;
+        assert!(install(&target, image).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_warm_install_copies_only_absent_rows_above_the_prune_line() -> TestResult {
-        let target = Arc::new(PointReadCount::default());
+        let rocks = tempfile::tempdir()?;
+        warm_install_copies_only_absent_rows(&Arc::new(MemoryKvStore::new()))?;
+        warm_install_copies_only_absent_rows(&Arc::new(RocksDbStore::open(rocks.path())?))
+    }
+
+    fn warm_install_copies_only_absent_rows<S: KvStore>(target: &Arc<S>) -> TestResult {
         target.put(UtxoMeta, b"node:pruneheight", &10_u32.to_be_bytes())?;
         let image = MemoryKvStore::new();
         for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
             put_rows(
-                &*target,
+                &**target,
                 cf,
                 &Rows::from([
                     (height_key(prefix, 20), b"live".to_vec()),
@@ -954,7 +976,7 @@ mod tests {
             )?;
         }
         put_rows(
-            &*target,
+            &**target,
             Coins,
             &Rows::from([(coin_key(2), b"live".to_vec())]),
         )?;
@@ -968,11 +990,11 @@ mod tests {
             ]),
         )?;
 
-        install(&target, image)?;
+        install(target, image)?;
 
         for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
             assert_eq!(
-                rows_of(&*target, cf)?,
+                rows_of(&**target, cf)?,
                 Rows::from([
                     (height_key(prefix, 20), b"live".to_vec()),
                     (height_key(prefix, 30), b"absent".to_vec()),
@@ -982,7 +1004,7 @@ mod tests {
             );
         }
         assert_eq!(
-            rows_of(&*target, Coins)?,
+            rows_of(&**target, Coins)?,
             Rows::from([
                 (coin_key(1), b"head".to_vec()),
                 (coin_key(2), b"live".to_vec()),
