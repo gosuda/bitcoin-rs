@@ -2,10 +2,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_consensus::primitives::hex::hex_decode;
+use bitcoin_rs_storage::utxo::stats::CoinStats;
+use swiftsync_poc::aggregate::Salt;
+use swiftsync_poc::archive::Archive;
+use swiftsync_poc::artifact::{self, Artifacts, Digest, Mode};
 use swiftsync_poc::chain::{self, Chain, ChainSpec};
 use swiftsync_poc::fold::{self, SyncOptions};
+use swiftsync_poc::hinted::{self, Order};
 use swiftsync_poc::hints::{self, HintSet};
 use swiftsync_poc::metrics::{self, Meter};
+use swiftsync_poc::produce;
 use swiftsync_poc::{Error, reconstruct};
 
 fn main() -> ExitCode {
@@ -29,6 +37,8 @@ fn run() -> Result<(), Error> {
         "sync" => run_sync(&flags),
         "verify" => verify(&flags),
         "reconstruct" => run_reconstruct(&flags),
+        "hints-from-archive" => hints_from_archive(&flags),
+        "validate-archive" => validate_archive(&flags),
         other => Err(Error::UnknownArgument {
             argument: other.to_owned(),
         }),
@@ -240,6 +250,123 @@ fn run_reconstruct(flags: &BTreeMap<String, String>) -> Result<(), Error> {
     );
     line("wall_ms", metrics::milliseconds(measure.wall));
     line("cpu_ms", metrics::milliseconds(measure.cpu));
+    line("process_peak_rss_mib", rss(measure));
+    Ok(())
+}
+
+fn stats_lines(stats: &CoinStats) {
+    line("final_coins", stats.utxo_count);
+    line("final_total_amount_sat", stats.total_amount);
+    line("final_bogo_size", stats.bogo_size);
+    line("final_muhash", stats.muhash.finalize_hash().to_string_be());
+}
+
+const CHUNK_BLOCKS: u32 = 10_000;
+
+const PINNED_FULL: &str = "2f035d89c2d48beee0c456e289676eb84762081088550f95d656dd0737e057ff";
+const PINNED_ASSUMEVALID: &str = "f909c8bb2d254db6d9cb24db057f19b8d7983a14424b7d10fe32fad096b990d1";
+
+/// The operator's `--mode` selects the one pinned C150 manifest a run
+/// accepts, so the artifact directory cannot choose the mode.
+fn pinned_manifest(mode: Mode) -> Result<Digest, Error> {
+    let hex = match mode {
+        Mode::Full => PINNED_FULL,
+        Mode::AssumeValid => PINNED_ASSUMEVALID,
+    };
+    hex_decode(hex)
+        .ok()
+        .and_then(|bytes| Digest::try_from(bytes).ok())
+        .ok_or_else(|| Error::FlagValue {
+            flag: "pinned manifest",
+            value: hex.to_owned(),
+        })
+}
+
+fn mode_flag(flags: &BTreeMap<String, String>) -> Result<Mode, Error> {
+    match flag(flags, "--mode")? {
+        "full" => Ok(Mode::Full),
+        "assumevalid" => Ok(Mode::AssumeValid),
+        other => Err(Error::FlagValue {
+            flag: "--mode",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+fn hints_from_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
+    let archive_path = PathBuf::from(flag(flags, "--archive")?);
+    let out = PathBuf::from(flag(flags, "--out")?);
+    let mode = mode_flag(flags)?;
+    let meter = Meter::start();
+    let archive = Archive::read(&archive_path, Network::Mainnet)?;
+    let report = produce::produce(&archive, Network::Mainnet, mode, CHUNK_BLOCKS, &out)?;
+    let measure = meter.finish();
+    line("mode", format!("{mode:?}"));
+    line("blocks", report.blocks);
+    line("chunks", report.chunks);
+    line("outputs", report.outputs);
+    line("unspendable_outputs", report.unspendable);
+    line("spent_coins", report.spent);
+    line("overwritten_coins", report.overwritten);
+    line("lock_times", report.lock_times);
+    stats_lines(&report.stats);
+    line("artifact_bytes", report.artifact_bytes);
+    line("manifest_sha256", artifact::digest_hex(&report.manifest));
+    line("wall_ms", metrics::milliseconds(measure.wall));
+    line("cpu_ms", metrics::milliseconds(measure.cpu));
+    line("process_peak_rss_mib", rss(measure));
+    Ok(())
+}
+
+fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
+    let order = match flags.get("order").map(String::as_str) {
+        None | Some("stride") => Order::Stride,
+        Some("forward") => Order::Forward,
+        Some(other) => {
+            return Err(Error::FlagValue {
+                flag: "--order",
+                value: other.to_owned(),
+            });
+        }
+    };
+    let meter = Meter::start();
+    let archive = Archive::read(Path::new(flag(flags, "--archive")?), Network::Mainnet)?;
+    let artifacts = Artifacts::load(
+        Path::new(flag(flags, "--artifacts")?),
+        &[pinned_manifest(mode_flag(flags)?)?],
+    )?;
+    let load = meter.finish();
+    let meter = Meter::start();
+    let report = hinted::validate(
+        &archive,
+        &artifacts,
+        Salt::from_os()?,
+        Network::Mainnet,
+        order,
+    )?;
+    let measure = meter.finish();
+    line("threads", rayon::current_num_threads());
+    line("mode", format!("{:?}", report.mode));
+    line("order", format!("{order:?}"));
+    line("blocks", report.blocks);
+    line("chunks", report.chunks);
+    line("archive_bytes", archive.byte_len());
+    line("artifact_bytes", artifacts.byte_len());
+    line("hinted_outputs", artifacts.total_outputs());
+    line("hinted_unspent", artifacts.unspent_count());
+    line("transactions", report.transactions);
+    line("inputs", report.inputs);
+    line("outputs", report.outputs);
+    line("aggregate_added", report.aggregate_added);
+    line("aggregate_removed", report.aggregate_removed);
+    line("lock_times", report.lock_times);
+    line("coinbase_duplicates", report.coinbase_duplicates);
+    stats_lines(&report.stats);
+    line("aggregate", "zero");
+    line("load_wall_ms", metrics::milliseconds(load.wall));
+    line("load_cpu_ms", metrics::milliseconds(load.cpu));
+    line("validate_wall_ms", metrics::milliseconds(measure.wall));
+    line("validate_cpu_ms", metrics::milliseconds(measure.cpu));
     line("process_peak_rss_mib", rss(measure));
     Ok(())
 }

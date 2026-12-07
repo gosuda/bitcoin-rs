@@ -1406,6 +1406,7 @@ dependencies = [
  "bitcoin",
  "bitcoin-rs-consensus",
  "bitcoin-rs-storage",
+ "rayon",
  "rustix",
  "tempfile",
  "thiserror",

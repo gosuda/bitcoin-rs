@@ -1,9 +1,14 @@
+pub mod aggregate;
+pub mod archive;
+pub mod artifact;
 pub mod chain;
 pub mod convert;
 pub mod error;
 pub mod fold;
+pub mod hinted;
 pub mod hints;
 pub mod metrics;
+pub mod produce;
 pub mod reconstruction;
 
 pub use chain::{Chain, ChainBlock, ChainBuilder, ChainSpec, Coin, UndoEntry};

@@ -1,0 +1,10 @@
+# Bitcoin Core RPC client version v31.1.0
+# bitcoind sha256 986e63b3c8770f08d0059820ad3dd085d1ab9e1bea23946c243f858a06888a08
+# flags -testactivationheight=bip34@500 -testactivationheight=dersig@1251 -testactivationheight=cltv@1351 -testactivationheight=csv@432 -testactivationheight=segwit@0
+tip 202 5c52edf6b6bbd636fe98c3a78a8b0b4685c80fbf27b955236947485a166e09d1
+utxo 209 877300000000 3d89c29b3d66c66cac3eeeb78fd1bdd59a3999ce4c8e827ff09ab49f7514596f
+mediantime 1 1700000600
+mediantime 10 1700003000
+mediantime 11 1700003600
+variant bip30-repeated-transaction 202 81b1f0f1bab24bdc201c865e584dcceea865443450119ed2536204df9ec1a533 bad-txns-BIP30
+variant p2sh-sigops-over-limit 202 20e9234ef06059a454407619dfcaecb5b729a2f5f3adfef1e315c559f069da99 bad-blk-sigops
