@@ -257,7 +257,7 @@ impl BlockSync {
             return;
         }
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let switch_pending = match (chain_tip.as_deref(), applied_tip.as_deref()) {
@@ -345,7 +345,7 @@ impl BlockSync {
     }
 
     fn prune_blocks_behind_applied_tip(&self, blocks: &mut Vec<InboundBlock>) {
-        if let Some(applied_tip) = self.chain.applied_tip() {
+        if let Some(applied_tip) = self.chain.connected_tip() {
             let tree = self.chain.block_tree();
             let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
             blocks.retain(|inbound| {
@@ -366,7 +366,7 @@ impl BlockSync {
 
     fn plan_block_admissions(&self, blocks: &mut Vec<InboundBlock>) -> Vec<BodyAdmission> {
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let scheduler = self.scheduler.lock();
@@ -682,6 +682,8 @@ impl BlockSync {
         bytes: u64,
         budget: &crate::budget::NodeBudget,
     ) -> u64 {
+        self.epoch_close_wanted
+            .store(true, core::sync::atomic::Ordering::Release);
         let expected = self.next_expected_block_hash();
         let target = usize::try_from(bytes).unwrap_or(usize::MAX);
         let charged =

@@ -1048,7 +1048,7 @@ impl BlockSync {
 
     fn anti_dos_work_threshold(&self, tree: &BlockTree) -> ChainWork {
         let minimum_work = self.chain.minimum_chain_work();
-        let Some(tip) = self.chain.applied_tip() else {
+        let Some(tip) = self.chain.connected_tip() else {
             return minimum_work;
         };
         let Ok(node) = tree.node(tip.tip_id) else {
@@ -1237,7 +1237,7 @@ mod stale_tip_routing_tests {
             self.tree.read().tip()
         }
 
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
+        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
             self.applied.read().clone()
         }
 
@@ -1284,7 +1284,7 @@ mod stale_tip_routing_tests {
             Ok(())
         }
 
-        fn commit_window(
+        fn connect_window(
             &self,
             _payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
         ) -> Result<usize, WindowCommitError> {

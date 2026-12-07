@@ -618,7 +618,13 @@ fn connect_batch(
     batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
 ) -> Result<(), OfflineImportError> {
     let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
-    if let Err(error) = chain.commit_window(&epoch) {
+    let closed = chain.connect_window(&epoch).and_then(|durable| {
+        chain.close_epoch(&epoch[durable..]).map_err(|mut error| {
+            error.applied += durable;
+            error
+        })
+    });
+    if let Err(error) = closed {
         let source = Box::new(error.source);
         return Err(match epoch.get(error.applied) {
             Some(blocker) => OfflineImportError::ConnectFailed {
@@ -1816,8 +1822,8 @@ mod tests {
             self.0.chain_tip()
         }
 
-        fn applied_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
-            self.0.applied_tip()
+        fn connected_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.0.connected_tip()
         }
 
         fn bootstrap_genesis(&self) {
@@ -1838,13 +1844,20 @@ mod tests {
             self.0.check_body_binding(block)
         }
 
-        fn commit_window(
+        fn connect_window(
             &self,
             payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
         ) -> Result<usize, crate::p2p::sync::chain::WindowCommitError> {
-            let applied = self.0.commit_window(payloads)?;
+            self.0.connect_window(payloads)
+        }
+
+        fn close_epoch(
+            &self,
+            payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+        ) -> Result<(), crate::p2p::sync::chain::WindowCommitError> {
+            self.0.close_epoch(payloads)?;
             Err(crate::p2p::sync::chain::WindowCommitError {
-                applied,
+                applied: payloads.len(),
                 disposition: crate::p2p::sync::chain::WindowApplyDisposition::Fatal,
                 invalidated: Box::default(),
                 source: crate::p2p::sync::chain::SyncChainError::Message(
