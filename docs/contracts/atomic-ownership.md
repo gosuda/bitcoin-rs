@@ -126,7 +126,6 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window execution must produce two outputs: ordered block transitions, and one window delta for the valid prefix.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
-- The coin statistics change of a window must be the change from the coin records before the window to the final coin records of its window delta. The coin statistics change of an epoch must be the combination of the changes of its windows.
 
 ### `WIN-04`: Ephemeral output suppression
 
@@ -397,7 +396,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- The coin statistics change of a window runs on the global pool as one parallel map over the touched txids of the window delta. The map runs at the end of the window, before the window delta merges into the dirty coin records.
+- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch. The map runs before the batch is written.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.

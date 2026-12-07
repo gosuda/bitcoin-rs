@@ -254,19 +254,6 @@ impl StatsDelta {
         self.inserted.combine(other.inserted);
         self.removed.combine(other.removed);
     }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn same_change(&self, other: &Self) -> bool {
-        let net = |delta: &Self| {
-            [
-                (delta.inserted.amount, delta.removed.amount),
-                (delta.inserted.bogo_size, delta.removed.bogo_size),
-                (delta.inserted.count, delta.removed.count),
-            ]
-            .map(|(inserted, removed)| i128::from(inserted) - i128::from(removed))
-        };
-        self.muhash.finalize() == other.muhash.finalize() && net(self) == net(other)
-    }
 }
 
 fn snapshot_coin_preimage(coin: &SnapshotCoin<'_>) -> Vec<u8> {

@@ -206,7 +206,7 @@ mod tests {
                 post_connect.bytes(),
             )?;
 
-            let (delta, _) = crate::disconnect::build_disconnect_delta(&chain.coins, &undo)?;
+            let delta = crate::disconnect::build_disconnect_delta(&chain.coins, &undo)?;
             let (_, remaining) = delta
                 .records
                 .iter()
@@ -316,7 +316,7 @@ mod tests {
                     "derived undo must remove the created outpoint",
                 ));
             }
-            let (delta, _) = crate::disconnect::build_disconnect_delta(&chain.coins, &derived)?;
+            let delta = crate::disconnect::build_disconnect_delta(&chain.coins, &derived)?;
             let (_, remaining) = delta
                 .records
                 .iter()
@@ -2667,7 +2667,6 @@ impl Publication<'_, '_, '_> {
                     )],
                     body_rows,
                     attestation: None,
-                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 };
                 let commit_id = handles
                     .commit_authority

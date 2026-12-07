@@ -88,7 +88,7 @@ struct DurableHead {
 The apply owner collects fully verified windows into one epoch:
 
 1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation until it commits.
-2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Add the coin statistics change of that merge to the statistics change of the epoch. Append the block-body frames. Keep the undo records in the epoch.
+2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
@@ -106,7 +106,7 @@ The apply owner collects fully verified windows into one epoch:
    - The coin statistics row (`RCV-19`), when the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
-5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote a new durable head, add the coin statistics change of the epoch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records and the statistics change of the epoch.
+5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote a new durable head, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
 6. Publish the committed chain head and coin view (applied epoch), one block at a time in commit order.
 7. Feed the committed chain update into the mempool canonical lifecycle, update the fee estimator, and reconcile projections using committed facts.
 8. Dispatch notifications and relay in the declared observable order outside all domain locks.
@@ -387,6 +387,7 @@ The crash and error points produce exactly these results:
 - The coin statistics row is derived data. It is not a chain authority.
 - When the node tracks coin statistics, a batch that writes a new durable head MUST write one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
 - The row holds a format version, the `commit_id` of its head, and the coin statistics at that head.
+- The coin statistics change of a batch is the change from the committed coin rows to the coin rows of the batch. A dirty coin record whose key has no engine row (`WIN-04`) has no committed row, so the change does not read one.
 - The statistics in the row MUST be equal to a full scan of the committed coins at that head.
 - A replay batch writes coin rows that the engine already holds and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row.
 - Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.

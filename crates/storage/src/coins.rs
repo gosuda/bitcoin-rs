@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
+use bitcoin_rs_consensus::primitives::Hash256;
 use bytes::Bytes;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 
 use crate::batch::BufferedWriteBatch;
 use crate::durable_head::DurableHead;
 use crate::utxo::UtxoError;
-use crate::utxo::record::UtxoRecord;
+use crate::utxo::record::{OneUtxoOut, UtxoRecord};
 use crate::utxo::snapshot::{SerializedUtxoHasher, SnapshotCoin, SnapshotCoinObserver};
 use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
 use crate::utxo::stats::{CoinStats, CoinStatsAccumulator, CoinStatsListener, StatsDelta};
@@ -162,6 +164,56 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
+fn decode_row(row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    row.map(|bytes| {
+        UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
+            StorageError::IncompatibleData(format!(
+                "coin row is not a valid UTXO record: {error:?}"
+            ))
+        })
+    })
+    .transpose()
+}
+
+fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
+    let mut outputs: Vec<OneUtxoOut<'_>> =
+        record.into_iter().flat_map(UtxoRecord::outputs).collect();
+    outputs.sort_unstable_by_key(|out| out.vout);
+    outputs
+}
+
+fn record_stats_change<'a>(
+    stats: &mut StatsDelta,
+    txid: Hash256,
+    before: Option<&'a UtxoRecord>,
+    after: Option<&'a UtxoRecord>,
+) {
+    let (before, after) = (outputs_by_vout(before), outputs_by_vout(after));
+    let kept = |outputs: &[OneUtxoOut<'_>], out: &OneUtxoOut<'_>| {
+        outputs
+            .binary_search_by_key(&out.vout, |other| other.vout)
+            .is_ok_and(|index| outputs[index] == *out)
+    };
+    let coin = |out: &OneUtxoOut<'a>| SnapshotCoin {
+        txid,
+        vout: out.vout,
+        value: out.value,
+        script_pubkey: out.script_pubkey,
+        height: out.height,
+        coinbase: out.coinbase,
+    };
+    for out in &before {
+        if !kept(&after, out) {
+            stats.remove(coin(out));
+        }
+    }
+    for out in &after {
+        if !kept(&before, out) {
+            stats.insert(coin(out));
+        }
+    }
+}
+
 /// The coin view of the apply owner: the engine at the durable head, a
 /// clean resident cache of engine rows, and the dirty records of the open
 /// epoch.
@@ -201,23 +253,16 @@ impl CoinStore {
     pub fn append_stats(
         &self,
         batch: &mut BufferedWriteBatch,
-        coin_delta: &WindowDelta,
         stats: &StatsDelta,
         head: &DurableHead,
-    ) -> Result<(), StorageError> {
-        let Some(listener) = self.coin_stats.read().clone() else {
-            return Ok(());
-        };
-        #[cfg(debug_assertions)]
-        self.assert_stats_delta(coin_delta, stats)?;
-        #[cfg(not(debug_assertions))]
-        let _ = coin_delta;
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            COIN_STATS_KEY,
-            &listener.snapshot().with_delta(stats).row(head.commit_id),
-        );
-        Ok(())
+    ) {
+        if let Some(listener) = self.coin_stats.read().as_ref() {
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                COIN_STATS_KEY,
+                &listener.snapshot().with_delta(stats).row(head.commit_id),
+            );
+        }
     }
 
     pub fn committed_stats(&self, head: &DurableHead) -> Result<Option<CoinStats>, StorageError> {
@@ -227,75 +272,65 @@ impl CoinStore {
             .and_then(|row| CoinStats::from_row(&row, head)))
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn assert_stats_delta(
+    #[must_use]
+    pub fn tracks_coin_stats(&self) -> bool {
+        self.coin_stats.read().is_some()
+    }
+
+    /// Coin statistics change from the committed rows to the final rows of
+    /// `delta`. When a key repeats, its last row counts.
+    pub fn stats_change(&self, delta: &WindowDelta) -> Result<StatsDelta, StorageError> {
+        let mut seen = HashSet::with_capacity(delta.records.len());
+        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = delta
+            .records
+            .iter()
+            .rev()
+            .filter(|(key, _)| seen.insert(*key))
+            .map(|(key, record)| (*key, record.clone(), false))
+            .collect();
+        self.rows_stats_change(&rows)
+    }
+
+    /// Coin statistics change from the committed rows to the dirty records
+    /// of the open epoch.
+    pub(crate) fn dirty_stats_change(&self) -> Result<StatsDelta, StorageError> {
+        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = self
+            .dirty
+            .lock()
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.record.clone(), entry.fresh))
+            .collect();
+        self.rows_stats_change(&rows)
+    }
+
+    fn rows_stats_change(
         &self,
-        coin_delta: &WindowDelta,
-        stats: &StatsDelta,
-    ) -> Result<(), StorageError> {
-        use crate::utxo::record::OneUtxoOut;
-        use bitcoin_rs_consensus::primitives::Hash256;
-        use std::collections::{BTreeMap, HashSet};
-
-        fn outputs(record: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-            record
-                .map(|bytes| {
-                    UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-                        StorageError::IncompatibleData(format!(
-                            "coin row is not a valid UTXO record: {error:?}"
-                        ))
-                    })
-                })
-                .transpose()
-        }
-
-        fn by_vout(record: Option<&UtxoRecord>) -> BTreeMap<u32, OneUtxoOut<'_>> {
-            record
-                .into_iter()
-                .flat_map(|record| record.outputs().map(|out| (out.vout, out)))
-                .collect()
-        }
-
-        fn coin<'a>(txid: Hash256, out: &OneUtxoOut<'a>) -> SnapshotCoin<'a> {
-            SnapshotCoin {
-                txid,
-                vout: out.vout,
-                value: out.value,
-                script_pubkey: out.script_pubkey,
-                height: out.height,
-                coinbase: out.coinbase,
-            }
-        }
-
-        if self.coin_stats.read().is_none() {
-            return Ok(());
-        }
-        let mut expected = StatsDelta::default();
-        let mut seen = HashSet::with_capacity(coin_delta.records.len());
-        for (key, record) in coin_delta.records.iter().rev() {
-            if !seen.insert(*key) {
-                continue;
-            }
-            let before = outputs(self.get_committed(key)?.as_ref())?;
-            let after = outputs(record.as_ref())?;
-            let txid = Hash256::from_le_bytes(key.as_bytes());
-            let (before, after) = (by_vout(before.as_ref()), by_vout(after.as_ref()));
-            for (vout, out) in &before {
-                if after.get(vout) != Some(out) {
-                    expected.remove(coin(txid, out));
-                }
-            }
-            for (vout, out) in &after {
-                if before.get(vout) != Some(out) {
-                    expected.insert(coin(txid, out));
-                }
-            }
-        }
-        assert!(
-            stats.same_change(&expected),
-            "the coin statistics change differs from the coin rows it commits"
-        );
-        Ok(())
+        rows: &[(CoinKey, Option<Bytes>, bool)],
+    ) -> Result<StatsDelta, StorageError> {
+        rows.par_iter()
+            .try_fold(StatsDelta::default, |mut stats, (key, record, fresh)| {
+                let before = if *fresh {
+                    debug_assert!(
+                        self.get_committed(key)?.is_none(),
+                        "a fresh dirty record has no committed row"
+                    );
+                    None
+                } else {
+                    self.get_committed(key)?
+                };
+                record_stats_change(
+                    &mut stats,
+                    Hash256::from_le_bytes(key.as_bytes()),
+                    decode_row(before.as_ref())?.as_ref(),
+                    decode_row(record.as_ref())?.as_ref(),
+                );
+                Ok(stats)
+            })
+            .try_reduce(StatsDelta::default, |mut stats, part| {
+                stats.combine(&part);
+                Ok(stats)
+            })
     }
 
     /// Point-in-time image of the `coins` keyspace for streaming scans.

@@ -71,7 +71,6 @@ pub(super) fn commit_disconnect_head(
     disconnected_hash: Hash256,
     chain_tx_count_after: u64,
     coin_delta: bitcoin_rs_storage::WindowDelta,
-    stats: &bitcoin_rs_storage::utxo::stats::StatsDelta,
 ) -> Result<DurableReceipt, ApplyError> {
     let prior = handles
         .durable_head
@@ -100,7 +99,7 @@ pub(super) fn commit_disconnect_head(
     };
     let _receipt = handles
         .commit_authority
-        .commit_disconnect(head, &next, coin_delta, stats)
+        .commit_disconnect(head, &next, coin_delta)
         .map_err(|error| match error {
             bitcoin_rs_storage::CommitError::Storage(s) => ApplyError::DurableHeadCommit(s),
             other => ApplyError::DurableHeadCommit(bitcoin_rs_storage::StorageError::backend(
@@ -396,7 +395,7 @@ fn rewind_one_step(
     })?;
     let tx_count_delta = tx_count_delta_for(&block);
     let parent_tip = rewound_parent(handles, head, applied, &block, tx_count_delta)?;
-    let (coin_delta, stats) = super::disconnect::build_disconnect_delta(&handles.coins, &undo)
+    let coin_delta = super::disconnect::build_disconnect_delta(&handles.coins, &undo)
         .map_err(|_| rewind_refused(handles, head, "failed to compute coin delta for rewind"))?;
     handles
         .coin_stats
@@ -420,7 +419,7 @@ fn rewind_one_step(
         })?;
     handles
         .commit_authority
-        .rewind_coins(&coin_delta, &stats)
+        .rewind_coins(&coin_delta)
         .map_err(|_| rewind_refused(handles, head, "failed to persist coin rewind"))?;
     handles.publish_applied(&parent_tip, crate::events::HintKind::Disconnected);
     Ok(())
@@ -1875,7 +1874,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2011,6 +2009,7 @@ mod tests {
             undo_extent: None,
         };
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
         chain
             .commit_authority
             .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
@@ -2019,10 +2018,10 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;
+        chain.coin_stats.finish_block(0, 1);
         let shared_bodies = Arc::clone(&bodies);
         let body_store: Arc<dyn BlockBodyStore> = shared_bodies;
         chain.block_body_store = Some(body_store);
@@ -2055,6 +2054,23 @@ mod tests {
                 "coin set after rewind must equal the set before connect",
             ));
         }
+        let scanned = chain.utxo_reader().with_stable_view(|view| {
+            bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, 0, true)
+        })??;
+        let listener = chain.coin_stats.snapshot();
+        assert_eq!(
+            (
+                listener.utxo_count,
+                listener.total_amount,
+                listener.bogo_size
+            ),
+            (scanned.utxo_count, scanned.total_amount, scanned.bogo_size),
+            "a rewind moves the listener with its coin rows"
+        );
+        assert_eq!(
+            listener.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
         Ok(())
     }
 }

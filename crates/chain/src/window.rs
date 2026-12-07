@@ -8,7 +8,6 @@ use super::{
 use crate::chain::{NodeStatus, TipSnapshot};
 use crate::error::ApplyError;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Txid};
-use bitcoin_rs_storage::utxo::stats::StatsDelta;
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -40,7 +39,6 @@ pub(super) struct EpochState {
     charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     charged: u64,
     refused: bool,
-    stats: StatsDelta,
 }
 
 impl EpochState {
@@ -203,7 +201,6 @@ impl EpochState {
                 undo_rows,
                 body_rows,
                 attestation,
-                stats: core::mem::take(&mut self.stats),
             })
             .map_err(|error| match error {
                 bitcoin_rs_storage::CommitError::Storage(source) => {
@@ -255,7 +252,6 @@ impl EpochState {
     }
 
     fn reset(&mut self) {
-        self.stats = StatsDelta::default();
         self.retained_bytes = 0;
         self.undo_bytes = 0;
         self.opened = None;
@@ -480,10 +476,9 @@ fn merge_window(
     };
     match workspace {
         Some(workspace) => {
-            let stats = workspace
+            workspace
                 .stage_prefix(&handles.coins, staged)
                 .map_err(ApplyError::UtxoCommit)?;
-            epoch.stats.combine(&stats);
         }
         None if payloads[..staged]
             .iter()
@@ -1429,7 +1424,6 @@ mod workspace_guard_tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .expect("genesis head");
     }
@@ -1580,7 +1574,7 @@ mod bip30_presence_tests {
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
     use bitcoin_rs_storage::utxo::UtxoSet;
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
-    use bitcoin_rs_storage::utxo::stats::{StatsDelta, scan_coin_stats};
+    use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
     use bitcoin_rs_storage::{
         BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
         PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
@@ -2001,17 +1995,6 @@ mod bip30_presence_tests {
         SameWindow,
     }
 
-    fn snapshot_coin(coin: &UtxoAdd) -> bitcoin_rs_storage::utxo::SnapshotCoin<'_> {
-        bitcoin_rs_storage::utxo::SnapshotCoin {
-            txid: coin.outpoint.txid.0,
-            vout: coin.outpoint.vout,
-            value: coin.txout.value.to_sat(),
-            script_pubkey: coin.txout.script_pubkey.as_slice(),
-            height: coin.height,
-            coinbase: coin.coinbase,
-        }
-    }
-
     // WIN-07, RCV-19
     #[test]
     fn exception_blocks_drop_the_overwritten_coin_from_the_window_statistics() -> TestResult {
@@ -2037,14 +2020,12 @@ mod bip30_presence_tests {
                 let (chain, _) = counted_chain(Network::Mainnet);
                 let mut window = vec![(exception_height, &exception)];
                 let mut engine = spent_prevouts(&exception);
-                let mut dirty = StatsDelta::default();
                 match duplicate_at {
                     Duplicate::Engine => engine.extend(overwritten_coins.iter().cloned()),
                     Duplicate::Dirty => {
                         let outputs: Vec<OwnedUtxoOut> = overwritten_coins
                             .iter()
                             .map(|coin| {
-                                dirty.insert(snapshot_coin(coin));
                                 OwnedUtxoOut::new(
                                     coin.outpoint.vout,
                                     coin.txout.value.to_sat(),
@@ -2102,9 +2083,8 @@ mod bip30_presence_tests {
                         .with_stable_view(|view| scan_coin_stats(view, 0, true))
                 };
                 let before = scan()??;
-                let (delta, window_stats) = workspace.build_flush_delta(window.len())?;
-                let mut folded = dirty;
-                folded.combine(&window_stats);
+                let delta = workspace.build_flush_delta(window.len())?;
+                let folded = chain.coins.stats_change(&delta)?;
                 let store = chain.commit_authority.store();
                 let mut batch = store.new_batch();
                 chain.coins.append_window(&mut batch, &delta)?;

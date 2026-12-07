@@ -853,7 +853,6 @@ mod tests {
                         undo_rows: Vec::new(),
                         body_rows: Vec::new(),
                         attestation: None,
-                        stats: crate::utxo::stats::StatsDelta::default(),
                     })
                     .unwrap_or_else(|error| panic!("epoch commit: {error}"));
                 self.head = Some(next);
