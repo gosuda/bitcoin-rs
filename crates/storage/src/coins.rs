@@ -417,7 +417,7 @@ impl CoinStore {
     }
 
     /// One final row for each dirty key, sorted by key.
-    pub(crate) fn dirty_delta(&self) -> WindowDelta {
+    pub fn dirty_delta(&self) -> WindowDelta {
         self.dirty.lock().delta()
     }
 

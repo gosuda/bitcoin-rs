@@ -139,7 +139,6 @@ impl WindowWorkspace {
         }
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn unflushed(&self, count: usize) -> &[BlockTransition] {
         let start = self.flushed_transitions;
@@ -194,19 +193,33 @@ impl WindowWorkspace {
 
     /// Merges the final coin rows of the first `blocks` transitions into
     /// the dirty records of the open epoch and returns their coin statistics
-    /// change. A key counts as absent before the window only when the
-    /// window's own presence read found no record.
+    /// change. A key counts as absent before the window when the window's own
+    /// presence read found no record, or when a non-coinbase transaction of
+    /// the window created it over no read record: only a coinbase can repeat
+    /// a txid.
     pub(crate) fn stage_prefix(
         &mut self,
         coin_store: &CoinStore,
         blocks: usize,
     ) -> Result<StatsDelta, UtxoError> {
+        let created_by_spends: HashSet<Txid> = self
+            .unflushed(blocks)
+            .iter()
+            .flat_map(|transition| &transition.created)
+            .filter(|created| {
+                !created.coinbase
+                    && !matches!(self.initial_records.get(&created.txid), Some(Some(_)))
+            })
+            .map(|created| created.txid)
+            .collect();
         let (delta, stats) = self.build_flush_delta(blocks)?;
         for (key, record) in delta.records {
             let txid = Txid(Hash256::from_le_bytes(&key.0));
             let prior = match self.engine_presence.get(&txid) {
                 Some(false) => PriorCoin::Absent,
-                Some(true) | None => PriorCoin::Present,
+                Some(true) => PriorCoin::Present,
+                None if created_by_spends.contains(&txid) => PriorCoin::Absent,
+                None => PriorCoin::Present,
             };
             coin_store.stage(key, record, prior);
         }
@@ -1949,6 +1962,95 @@ mod tests {
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), 16 + 1);
         Ok(())
+    }
+
+    // WIN-04
+    #[test]
+    fn a_spend_created_coin_spent_in_a_later_window_leaves_the_epoch_without_a_delete() {
+        use super::CoinStore;
+        use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::KvStore as _;
+        use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+        use hashbrown::HashSet;
+        use std::sync::Arc;
+
+        let funding = coinbase(1);
+        let store = Arc::new(MemoryKvStore::new());
+        let record = UtxoRecord::from_owned_outputs(
+            funding.txid().0,
+            &[OwnedUtxoOut::new(
+                0,
+                funding.outputs[0].value.to_sat(),
+                funding.outputs[0].script_pubkey.to_vec(),
+                true,
+                1,
+            )],
+        )
+        .expect("funding record");
+        store
+            .put(
+                bitcoin_rs_storage::ColumnFamily::Coins,
+                CoinKey(funding.txid().0.to_le_bytes()).as_bytes(),
+                record.bytes(),
+            )
+            .expect("engine funding row");
+        let coins = CoinStore::open(store, 1 << 20);
+
+        let mut created = coinbase(2);
+        created.inputs[0].previous_output = OutPoint::new(funding.txid(), 0);
+        let first_coinbase = coinbase(300);
+        let mut spender = coinbase(3);
+        spender.inputs[0].previous_output = OutPoint::new(created.txid(), 0);
+        let mut coinbase_input = spender.inputs[0].clone();
+        coinbase_input.previous_output = OutPoint::new(first_coinbase.txid(), 0);
+        spender.inputs.push(coinbase_input);
+
+        let mut prev = Network::Regtest.genesis_block().block_hash();
+        for (height, txs) in [
+            (300, vec![first_coinbase.clone(), created.clone()]),
+            (301, vec![coinbase(301), spender]),
+        ] {
+            let spent: Vec<OutPoint> = txs
+                .iter()
+                .skip(1)
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
+                .collect();
+            let txids: Vec<Txid> = txs.iter().map(|tx| tx.txid()).collect();
+            let block = mined_block_with_prev_hash(prev, height, txs).expect("fixture block");
+            prev = block.block_hash();
+            let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+            workspace
+                .resolve_external_batch(&coins, &spent)
+                .expect("resolve prevouts");
+            workspace
+                .advance(
+                    &BlockImage::from_local(block),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
+                .expect("advance");
+            workspace.stage_prefix(&coins, 1).expect("stage window");
+        }
+
+        let rows = coins.dirty_delta().records;
+        let row = |txid: Txid| {
+            rows.iter()
+                .find(|(key, _)| *key == CoinKey(txid.0.to_le_bytes()))
+                .map(|(_, row)| row.clone())
+        };
+        assert_eq!(
+            row(created.txid()),
+            None,
+            "Core adds the outputs of a non-coinbase transaction as fresh, so their spend \
+             inside the epoch writes nothing"
+        );
+        assert_eq!(
+            row(first_coinbase.txid()),
+            Some(None),
+            "Core adds coinbase outputs as possible overwrites, so their spend writes a delete"
+        );
     }
 
     // WIN-07, RCV-19

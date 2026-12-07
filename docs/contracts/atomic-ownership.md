@@ -132,7 +132,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
 - An output that is created and spent inside one epoch must not enter the persistent coin store.
-- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when the read of its writer found no record in the dirty coin records or the engine.
+- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when one of these is true:
+  - The read of its writer found no record in the dirty coin records or the engine.
+  - A non-coinbase transaction of the window created the key, and the window read no record for it. Only a coinbase transaction can repeat a txid, so Bitcoin Core adds the outputs of a non-coinbase transaction as fresh (`AddCoins`).
 
 ### `WIN-05`: Packed coin record coalescing
 
