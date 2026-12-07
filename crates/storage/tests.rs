@@ -3875,12 +3875,12 @@ mod overhaul_atomic_durability {
                 | PersistFault::LostApply
                 | PersistFault::PartialApply
                 | PersistFault::FailSync
-                | PersistFault::LostSync
-                | PersistFault::KillBeforeSync => assert!(
+                | PersistFault::LostSync => assert!(
                     !reported_success,
                     "{label}: durable route reported success despite an observed fault"
                 ),
                 PersistFault::FailFlush | PersistFault::LostFlush => {}
+                PersistFault::KillBeforeSync => unreachable!("KillBeforeSync ends the process"),
             },
             Route::FlushDeferred => match fault {
                 PersistFault::FailApply
@@ -3891,7 +3891,8 @@ mod overhaul_atomic_durability {
                     !reported_success,
                     "{label}: deferred+flush route reported success despite an observed fault"
                 ),
-                PersistFault::FailSync | PersistFault::LostSync | PersistFault::KillBeforeSync => {}
+                PersistFault::FailSync | PersistFault::LostSync => {}
+                PersistFault::KillBeforeSync => unreachable!("KillBeforeSync ends the process"),
             },
         }
     }
