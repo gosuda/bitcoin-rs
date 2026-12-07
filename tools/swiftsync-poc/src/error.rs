@@ -113,16 +113,26 @@ pub enum Error {
     MissingBlock { height: usize },
     #[error("{path}: {reason}")]
     FileFormat { path: PathBuf, reason: String },
-    #[error("archive holds {blocks} blocks, hints cover {hinted} and undo covers {undone}")]
-    HintShape {
-        blocks: usize,
-        hinted: usize,
-        undone: usize,
-    },
+    #[error("archive holds {blocks} blocks, the manifest covers {hinted} or names another network")]
+    HintShape { blocks: usize, hinted: usize },
     #[error("hints name a tip that is not the archive tip")]
     HintTip,
-    #[error("block {height} reaches a soft fork this probe does not check")]
-    Unsupported { height: u32 },
+    #[error(
+        "network {network} has difficulty or block-solution rules this validator does not check"
+    )]
+    UnsupportedNetwork { network: &'static str },
+    #[error("manifest digest {digest} is not pinned")]
+    ManifestNotPinned { digest: String },
+    #[error("chunks {chunks:?} are missing or differ from the pinned manifest; refetch them")]
+    ChunkArtifacts { chunks: Vec<usize> },
+    #[error("block {height} version {version} is below {required}, required at this height")]
+    BadVersion {
+        height: u32,
+        version: i32,
+        required: i32,
+    },
+    #[error("block {height} undo lock times differ from the median time past of the header chain")]
+    UndoLockTime { height: u32 },
     #[error("block {height} does not link to the previous header")]
     HeaderLink { height: u32 },
     #[error("block {height} header: {source}")]
@@ -161,7 +171,9 @@ pub enum Error {
         "BIP30: block {height} repeats coinbase txid {txid} while an earlier output is unspent"
     )]
     Bip30 { height: u32, txid: String },
-    #[error("aggregate is not zero after {added} additions and {removed} removals")]
+    #[error(
+        "aggregate is not zero after {added} additions and {removed} removals; every chunk matches the pinned manifest, so the manifest is wrong and a refetch cannot fix it"
+    )]
     AggregateUnbalanced { added: u64, removed: u64 },
     #[error("utxo: {0}")]
     Utxo(#[from] UtxoError),
@@ -172,7 +184,7 @@ pub enum Error {
     #[error("missing required flag {flag}")]
     MissingFlag { flag: String },
     #[error(
-        "usage: swiftsync-poc gen --out <dir> | sync --chain <file> --hints <file> [--checkpoint <file>] [--simulate-crash-after <blocks>] | verify --chain <file> --hints <file> [--snapshot <file>] | hints-from-archive --archive <file> --out <dir> | validate-archive --archive <file> --hints <file> --undo <file> [--scripts on|off] [--order forward|stride] [--flip-hint <index>]"
+        "usage: swiftsync-poc gen --out <dir> | sync --chain <file> --hints <file> [--checkpoint <file>] [--simulate-crash-after <blocks>] | verify --chain <file> --hints <file> [--snapshot <file>] | hints-from-archive --archive <file> --out <dir> --mode full|assumevalid | validate-archive --archive <file> --artifacts <dir> [--order forward|stride]"
     )]
     Usage,
 }

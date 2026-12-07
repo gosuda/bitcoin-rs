@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_consensus::primitives::hex::hex_decode;
 use bitcoin_rs_storage::utxo::stats::CoinStats;
 use swiftsync_poc::aggregate::Salt;
 use swiftsync_poc::archive::Archive;
+use swiftsync_poc::artifact::{self, Artifacts, Digest, Mode};
 use swiftsync_poc::chain::{self, Chain, ChainSpec};
 use swiftsync_poc::fold::{self, SyncOptions};
-use swiftsync_poc::hint_file::{Hints, UndoFile};
-use swiftsync_poc::hinted::{self, Options, Order};
+use swiftsync_poc::hinted::{self, Order};
 use swiftsync_poc::hints::{self, HintSet};
 use swiftsync_poc::metrics::{self, Meter};
 use swiftsync_poc::produce;
@@ -260,25 +261,56 @@ fn stats_lines(stats: &CoinStats) {
     line("final_muhash", stats.muhash.finalize_hash().to_string_be());
 }
 
+const CHUNK_BLOCKS: u32 = 10_000;
+
+const PINNED_MANIFESTS: [&str; 2] = [
+    "ba14da416bdad7900427f79ea617bd9b50c179bf84b0dcea3e038ce910626cd5",
+    "0500733f1703d60396fbe4a3374bbe34fa4afe1e493b5da1d4afe17c973cf429",
+];
+
+fn pinned_manifests() -> Result<Vec<Digest>, Error> {
+    PINNED_MANIFESTS
+        .iter()
+        .map(|hex| {
+            hex_decode(hex)
+                .ok()
+                .and_then(|bytes| Digest::try_from(bytes).ok())
+                .ok_or_else(|| Error::FlagValue {
+                    flag: "pinned manifest",
+                    value: (*hex).to_owned(),
+                })
+        })
+        .collect()
+}
+
 fn hints_from_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
     let archive_path = PathBuf::from(flag(flags, "--archive")?);
     let out = PathBuf::from(flag(flags, "--out")?);
-    std::fs::create_dir_all(&out).map_err(|source| Error::Io {
-        path: out.clone(),
-        source,
-    })?;
+    let mode = match flag(flags, "--mode")? {
+        "full" => Mode::Full,
+        "assumevalid" => Mode::AssumeValid,
+        other => {
+            return Err(Error::FlagValue {
+                flag: "--mode",
+                value: other.to_owned(),
+            });
+        }
+    };
     let meter = Meter::start();
-    let archive = Archive::read(&archive_path)?;
-    let report = produce::produce(&archive, &out.join("hints.bin"), &out.join("undo.bin"))?;
+    let archive = Archive::read(&archive_path, Network::Mainnet)?;
+    let report = produce::produce(&archive, Network::Mainnet, mode, CHUNK_BLOCKS, &out)?;
     let measure = meter.finish();
+    line("mode", format!("{mode:?}"));
     line("blocks", report.blocks);
+    line("chunks", report.chunks);
     line("outputs", report.outputs);
     line("unspendable_outputs", report.unspendable);
     line("spent_coins", report.spent);
     line("overwritten_coins", report.overwritten);
+    line("lock_times", report.lock_times);
     stats_lines(&report.stats);
-    line("hints_bytes", report.hints_bytes);
-    line("undo_bytes", report.undo_bytes);
+    line("artifact_bytes", report.artifact_bytes);
+    line("manifest_sha256", artifact::digest_hex(&report.manifest));
     line("wall_ms", metrics::milliseconds(measure.wall));
     line("cpu_ms", metrics::milliseconds(measure.cpu));
     line("process_peak_rss_mib", rss(measure));
@@ -286,16 +318,6 @@ fn hints_from_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
 }
 
 fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
-    let scripts = match flags.get("scripts").map(String::as_str) {
-        None | Some("on") => true,
-        Some("off") => false,
-        Some(other) => {
-            return Err(Error::FlagValue {
-                flag: "--scripts",
-                value: other.to_owned(),
-            });
-        }
-    };
     let order = match flags.get("order").map(String::as_str) {
         None | Some("stride") => Order::Stride,
         Some("forward") => Order::Forward,
@@ -306,44 +328,34 @@ fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
             });
         }
     };
-    let flip = match flags.get("flip-hint") {
-        Some(value) => Some(value.parse::<u64>().map_err(|_| Error::FlagValue {
-            flag: "--flip-hint",
-            value: value.clone(),
-        })?),
-        None => None,
-    };
     let meter = Meter::start();
-    let archive = Archive::read(Path::new(flag(flags, "--archive")?))?;
-    let mut hints = Hints::read(Path::new(flag(flags, "--hints")?))?;
-    let undo = UndoFile::read(Path::new(flag(flags, "--undo")?))?;
-    if let Some(index) = flip {
-        hints.flip(index);
-    }
+    let archive = Archive::read(Path::new(flag(flags, "--archive")?), Network::Mainnet)?;
+    let artifacts = Artifacts::load(Path::new(flag(flags, "--artifacts")?), &pinned_manifests()?)?;
     let load = meter.finish();
     let meter = Meter::start();
     let report = hinted::validate(
         &archive,
-        &hints,
-        &undo,
+        &artifacts,
         Salt::from_os()?,
         Network::Mainnet,
-        Options { scripts, order },
+        order,
     )?;
     let measure = meter.finish();
     line("threads", rayon::current_num_threads());
-    line("scripts", if scripts { "on" } else { "off" });
+    line("mode", format!("{:?}", report.mode));
     line("order", format!("{order:?}"));
     line("blocks", report.blocks);
+    line("chunks", report.chunks);
     line("archive_bytes", archive.byte_len());
-    line("undo_bytes", undo.byte_len());
-    line("hinted_outputs", hints.total());
-    line("hinted_unspent", hints.unspent_count());
+    line("artifact_bytes", artifacts.byte_len());
+    line("hinted_outputs", artifacts.total_outputs());
+    line("hinted_unspent", artifacts.unspent_count());
     line("transactions", report.transactions);
     line("inputs", report.inputs);
     line("outputs", report.outputs);
     line("aggregate_added", report.aggregate_added);
     line("aggregate_removed", report.aggregate_removed);
+    line("lock_times", report.lock_times);
     line("coinbase_duplicates", report.coinbase_duplicates);
     stats_lines(&report.stats);
     line("aggregate", "zero");

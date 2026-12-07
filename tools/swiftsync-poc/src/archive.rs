@@ -1,9 +1,10 @@
 use std::ops::Range;
 use std::path::Path;
 
+use bitcoin_rs_consensus::primitives::Network;
+
 use crate::error::Error;
 
-const FRAME_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
 const FRAME_HEADER_LEN: usize = 8;
 
 #[derive(Debug)]
@@ -13,7 +14,7 @@ pub struct Archive {
 }
 
 impl Archive {
-    pub fn read(path: &Path) -> Result<Self, Error> {
+    pub fn read(path: &Path, network: Network) -> Result<Self, Error> {
         let bytes = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -25,7 +26,7 @@ impl Archive {
                 .checked_add(FRAME_HEADER_LEN)
                 .and_then(|end| bytes.get(offset..end))
                 .ok_or(Error::ArchiveFrame { offset })?;
-            if header[..4] != FRAME_MAGIC {
+            if header[..4] != network.magic() {
                 return Err(Error::ArchiveFrame { offset });
             }
             let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);

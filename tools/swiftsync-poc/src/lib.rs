@@ -1,10 +1,10 @@
 pub mod aggregate;
 pub mod archive;
+pub mod artifact;
 pub mod chain;
 pub mod convert;
 pub mod error;
 pub mod fold;
-pub mod hint_file;
 pub mod hinted;
 pub mod hints;
 pub mod metrics;

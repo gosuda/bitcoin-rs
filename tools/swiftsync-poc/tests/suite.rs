@@ -1,16 +1,22 @@
 #![expect(clippy::expect_used, reason = "test assertions")]
 
+use std::fmt::Write as _;
+
 use bitcoin::{Amount, ScriptBuf, TxOut};
 
+use bitcoin_rs_consensus::primitives::layout::ParsedBlock;
 use bitcoin_rs_consensus::primitives::{self as consensus, Network, OutPoint, Txid};
+use bitcoin_rs_consensus::{BlockFacts, ConsensusError, compute_merkle_root};
 use swiftsync_poc::aggregate::{Aggregate, Salt};
 use swiftsync_poc::archive::Archive;
+use swiftsync_poc::artifact::{
+    self, Artifacts, BlockUndo, Chunk, ChunkWriter, HintCoin, Manifest, Mode,
+};
 use swiftsync_poc::chain::{
     self, Chain, ChainBuilder, ChainSpec, Spend, coinbase_script, replay_final_set,
 };
 use swiftsync_poc::fold::{Fold, SyncOptions, sync};
-use swiftsync_poc::hint_file::{BlockUndo, HintCoin, Hints, UndoFile, UndoWriter};
-use swiftsync_poc::hinted::{self, Options, Order};
+use swiftsync_poc::hinted::{self, Order};
 use swiftsync_poc::hints::{HintSet, compare};
 use swiftsync_poc::produce;
 use swiftsync_poc::{Error, reconstruct};
@@ -585,47 +591,190 @@ fn outpoint(byte: u8, vout: u32) -> OutPoint {
 #[test]
 fn hint_aggregate_is_zero_only_when_the_spent_multiset_equals_the_created_multiset() {
     let salt = Salt::new([7; 32]);
-    let first = salt.element(&outpoint(1, 0), &hint_coin(5, true, 50));
-    let second = salt.element(&outpoint(2, 1), &hint_coin(6, false, 20));
-    let third = salt.element(&outpoint(3, 0), &hint_coin(7, false, 30));
-    let mut balanced = Aggregate::ZERO;
-    for created in [&first, &second, &third] {
-        balanced.add(created);
-    }
-    for spent in [&third, &first, &second] {
-        balanced.subtract(spent);
-    }
-    assert!(balanced.is_zero(), "the same multiset in any order cancels");
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        let first = salt.element(&outpoint(1, 0), &hint_coin(5, true, 50), mode);
+        let second = salt.element(&outpoint(2, 1), &hint_coin(6, false, 20), mode);
+        let third = salt.element(&outpoint(3, 0), &hint_coin(7, false, 30), mode);
+        let mut balanced = Aggregate::ZERO;
+        for created in [&first, &second, &third] {
+            balanced.add(created);
+        }
+        for spent in [&third, &first, &second] {
+            balanced.subtract(spent);
+        }
+        assert!(balanced.is_zero(), "the same multiset in any order cancels");
 
-    let mut double_spend = Aggregate::ZERO;
-    for created in [&first, &second, &third] {
-        double_spend.add(created);
+        let mut double_spend = Aggregate::ZERO;
+        for created in [&first, &second, &third] {
+            double_spend.add(created);
+        }
+        for spent in [&first, &first, &second] {
+            double_spend.subtract(spent);
+        }
+        assert!(
+            !double_spend.is_zero(),
+            "spending one coin twice must not cancel"
+        );
+
+        for (changed, what) in [
+            (hint_coin(6, true, 50), "creation height"),
+            (hint_coin(5, false, 50), "coinbase flag"),
+            (hint_coin(5, true, 51), "value"),
+        ] {
+            let mut edited = Aggregate::ZERO;
+            edited.add(&first);
+            edited.subtract(&salt.element(&outpoint(1, 0), &changed, mode));
+            assert!(
+                !edited.is_zero(),
+                "the {what} is part of the {mode:?} element"
+            );
+        }
     }
-    for spent in [&first, &first, &second] {
-        double_spend.subtract(spent);
-    }
-    assert!(
-        !double_spend.is_zero(),
-        "spending one coin twice must not cancel"
+    let mut script = hint_coin(5, true, 50);
+    script.txout.script_pubkey = consensus::Script::from_bytes(vec![0x00]);
+    let original = hint_coin(5, true, 50);
+    assert_ne!(
+        salt.element(&outpoint(1, 0), &original, Mode::Full),
+        salt.element(&outpoint(1, 0), &script, Mode::Full),
+        "full mode binds the script"
     );
+    assert_eq!(
+        salt.element(&outpoint(1, 0), &original, Mode::AssumeValid),
+        salt.element(&outpoint(1, 0), &script, Mode::AssumeValid),
+        "assumevalid mode leaves the script out, which is what it gives up"
+    );
+}
 
-    let mut wrong_height = Aggregate::ZERO;
-    wrong_height.add(&first);
-    wrong_height.subtract(&salt.element(&outpoint(1, 0), &hint_coin(6, true, 50)));
+#[test]
+fn median_time_past_matches_core_get_median_time_past() {
+    let times = [10, 50, 20, 40, 30, 70, 60, 90, 80, 110, 100, 5, 200];
+    let mtp = produce::median_time_pasts(&times);
+    assert_eq!(mtp[0], 10, "one block: its own time");
+    assert_eq!(
+        mtp[1], 50,
+        "two blocks: Core takes the upper median, index len/2"
+    );
+    assert_eq!(mtp[2], 20);
+    assert_eq!(mtp[10], 60, "eleven blocks 10..=110 sorted, sixth is 60");
+    assert_eq!(mtp[11], 60, "window 50..5 drops the first time");
+    assert_eq!(mtp[12], 70, "window 20..200");
+}
+
+fn reference_block(height: u32) -> consensus::Block {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../testdata/consensus/blocks/{height}.bin"));
+    let bytes = std::fs::read(path).expect("reference block reads");
+    consensus::deserialize::<consensus::Block>(&bytes).expect("reference block decodes")
+}
+
+fn block_rules(height: u32, block: &consensus::Block) -> Result<(), Error> {
+    let bytes = consensus::consensus_bytes(block);
+    let parsed = ParsedBlock::parse_exact(&bytes).expect("block layout");
+    let facts = BlockFacts::from_parsed(&parsed);
+    hinted::check_version(Network::Mainnet, height, block.header.version)?;
+    hinted::check_block_rules(Network::Mainnet, height, block, &facts)
+}
+
+fn remerkle(block: &mut consensus::Block) {
+    let mut leaves: Vec<[u8; 32]> = block.txids().iter().map(|txid| *txid.as_bytes()).collect();
+    let root = compute_merkle_root(&mut leaves).expect("block has transactions");
+    block.header.merkle_root = consensus::Hash256::from_le_bytes(&root);
+}
+
+#[test]
+fn mainnet_blocks_above_bip34_pass_the_block_rules_core_accepted() {
+    for height in [
+        173_818, 363_731, 481_823, 481_824, 624_455, 709_632, 800_000, 880_000,
+    ] {
+        let block = reference_block(height);
+        block_rules(height, &block).unwrap_or_else(|error| {
+            panic!("main-chain block {height} is valid in Core 31.1: {error}")
+        });
+    }
+}
+
+#[test]
+fn bip34_reads_the_core_height_push_and_rejects_a_wrong_height() {
+    let mut block = reference_block(481_824);
+    let script_sig = block.txs[0].inputs[0].script_sig.as_bytes().to_vec();
+    assert_eq!(
+        script_sig[..4],
+        [0x03, 0x20, 0x5a, 0x07],
+        "Core CScript() << 481824: a 3-byte little-endian CScriptNum push"
+    );
+    let mut wrong = script_sig;
+    wrong[1] = 0x21;
+    block.txs[0].inputs[0].script_sig = consensus::Script::from_bytes(wrong);
+    remerkle(&mut block);
     assert!(
-        !wrong_height.is_zero(),
-        "the creation height is part of the element"
+        matches!(
+            block_rules(481_824, &block),
+            Err(Error::Consensus {
+                height: 481_824,
+                source: ConsensusError::Bip { bip: "BIP34", .. }
+            })
+        ),
+        "Core bad-cb-height"
+    );
+    let before = reference_block(173_818);
+    let mut unchecked = before;
+    unchecked.txs[0].inputs[0].script_sig = consensus::Script::from_bytes(vec![0x04, 1, 2, 3, 4]);
+    remerkle(&mut unchecked);
+    assert!(
+        block_rules(173_818, &unchecked).is_ok(),
+        "below BIP34Height 227931 Core does not read the coinbase height"
+    );
+}
+
+#[test]
+fn block_versions_below_the_buried_deployment_floor_are_rejected() {
+    for (height, version, required) in [(363_731, 2, 3), (481_824, 3, 4), (227_931, 1, 2)] {
+        assert!(
+            matches!(
+                hinted::check_version(Network::Mainnet, height, version),
+                Err(Error::BadVersion { required: found, .. }) if found == required
+            ),
+            "Core bad-version(0x{version:08x}) at {height}"
+        );
+    }
+    assert!(hinted::check_version(Network::Mainnet, 227_930, 1).is_ok());
+    assert!(hinted::check_version(Network::Mainnet, 388_380, 3).is_ok());
+}
+
+#[test]
+fn a_witness_edit_without_a_new_commitment_is_rejected() {
+    let mut block = reference_block(481_824);
+    let (index, _) = block
+        .txs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, tx)| tx.has_witness())
+        .expect("the first segwit block has a witness spend");
+    let input = block.txs[index]
+        .inputs
+        .iter_mut()
+        .find(|input| !input.witness.is_empty())
+        .expect("witness input");
+    let mut items: Vec<Vec<u8>> = input.witness.iter().map(<[u8]>::to_vec).collect();
+    items[0][4] ^= 1;
+    input.witness = consensus::Witness::from_stack(items);
+    assert_eq!(
+        block.txids(),
+        reference_block(481_824).txids(),
+        "a witness edit leaves every txid and the merkle root alone"
+    );
+    assert!(
+        matches!(block_rules(481_824, &block), Err(Error::Consensus { .. })),
+        "Core bad-witness-merkle-match"
     );
 }
 
 fn mainnet_prefix_archive(directory: &std::path::Path) -> Archive {
-    let blocks =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/consensus/blocks");
     let mut bytes = Vec::new();
     for height in [0, 1] {
-        let block =
-            std::fs::read(blocks.join(format!("{height}.bin"))).expect("reference block reads");
-        bytes.extend_from_slice(&[0xf9, 0xbe, 0xb4, 0xd9]);
+        let block = consensus::consensus_bytes(&reference_block(height));
+        bytes.extend_from_slice(&Network::Mainnet.magic());
         bytes.extend_from_slice(
             &u32::try_from(block.len())
                 .expect("block length fits")
@@ -635,37 +784,25 @@ fn mainnet_prefix_archive(directory: &std::path::Path) -> Archive {
     }
     let path = directory.join("prefix.archive.bin");
     std::fs::write(&path, bytes).expect("archive writes");
-    Archive::read(&path).expect("archive frames parse")
-}
-
-fn validate_prefix(
-    archive: &Archive,
-    hints: &Hints,
-    undo: &UndoFile,
-) -> Result<hinted::Report, Error> {
-    hinted::validate(
-        archive,
-        hints,
-        undo,
-        Salt::new([9; 32]),
-        Network::Mainnet,
-        Options {
-            scripts: true,
-            order: Order::Stride,
-        },
-    )
+    Archive::read(&path, Network::Mainnet).expect("archive frames parse")
 }
 
 #[test]
 fn mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let archive = mainnet_prefix_archive(directory.path());
-    let hints_path = directory.path().join("hints.bin");
-    let undo_path = directory.path().join("undo.bin");
-    produce::produce(&archive, &hints_path, &undo_path).expect("hints produce");
-    let hints = Hints::read(&hints_path).expect("hints read");
-    let undo = UndoFile::read(&undo_path).expect("undo reads");
-    let report = validate_prefix(&archive, &hints, &undo).expect("the prefix validates");
+    let out = directory.path().join("artifacts");
+    let produced = produce::produce(&archive, Network::Mainnet, Mode::Full, 1, &out)
+        .expect("artifacts produce");
+    let artifacts = Artifacts::load(&out, &[produced.manifest]).expect("pinned artifacts load");
+    let report = hinted::validate(
+        &archive,
+        &artifacts,
+        Salt::new([9; 32]),
+        Network::Mainnet,
+        Order::Stride,
+    )
+    .expect("the prefix validates");
     assert_eq!(report.blocks, 2);
     assert_eq!(
         report.stats.utxo_count, 1,
@@ -675,15 +812,17 @@ fn mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints() {
         report.stats.total_amount, 5_000_000_000,
         "the height 1 subsidy"
     );
+}
 
-    let mut flipped = hints;
-    flipped.flip(1);
+#[test]
+fn an_unpinned_manifest_is_refused() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = mainnet_prefix_archive(directory.path());
+    let out = directory.path().join("artifacts");
+    produce::produce(&archive, Network::Mainnet, Mode::Full, 1, &out).expect("artifacts produce");
     assert!(matches!(
-        validate_prefix(&archive, &flipped, &undo),
-        Err(Error::AggregateUnbalanced {
-            added: 1,
-            removed: 0
-        })
+        Artifacts::load(&out, &[[0; 32]]),
+        Err(Error::ManifestNotPinned { .. })
     ));
 }
 
@@ -691,28 +830,1073 @@ fn mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints() {
 fn an_overwrite_record_outside_a_bip30_exception_is_rejected() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let archive = mainnet_prefix_archive(directory.path());
-    let hints_path = directory.path().join("hints.bin");
-    let undo_path = directory.path().join("undo.bin");
-    produce::produce(&archive, &hints_path, &undo_path).expect("hints produce");
-    let hints = Hints::read(&hints_path).expect("hints read");
-    let mut forged = UndoWriter::default();
-    forged.push(&BlockUndo::default());
-    let block_one = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testdata/consensus/blocks/1.txids.txt"),
-    )
-    .expect("reference txids read");
-    let txid_hex = String::from_utf8(block_one).expect("txids are text");
-    let txid: Txid = txid_hex.trim().parse().expect("txid parses");
-    forged.push(&BlockUndo {
-        spent: Vec::new(),
-        overwritten: vec![(OutPoint::new(txid, 0), hint_coin(0, true, 5_000_000_000))],
+    let out = directory.path().join("artifacts");
+    produce::produce(&archive, Network::Mainnet, Mode::Full, 2, &out).expect("artifacts produce");
+    let txid = reference_block(1).txids()[0];
+    let path = out.join(artifact::chunk_file(0));
+    rewrite_chunk(&path, |height, undo| {
+        if height == 1 {
+            undo.overwritten = vec![(OutPoint::new(txid, 0), hint_coin(0, true, 5_000_000_000))];
+        }
     });
-    let forged_path = directory.path().join("forged-undo.bin");
-    forged.write(&forged_path).expect("forged undo writes");
-    let undo = UndoFile::read(&forged_path).expect("forged undo reads");
+    let manifest = reseal(&out);
+    let artifacts = Artifacts::load(&out, &[manifest]).expect("resealed artifacts load");
     assert!(matches!(
-        validate_prefix(&archive, &hints, &undo),
+        hinted::validate(
+            &archive,
+            &artifacts,
+            Salt::new([9; 32]),
+            Network::Mainnet,
+            Order::Forward
+        ),
         Err(Error::Overwrite { height: 1 })
     ));
+}
+
+fn rewrite_chunk(path: &std::path::Path, mut edit: impl FnMut(u32, &mut BlockUndo)) {
+    let bytes = std::fs::read(path).expect("chunk reads");
+    let chunk = Chunk::parse(bytes, path).expect("chunk parses");
+    let mut writer = ChunkWriter::new(chunk.mode(), chunk.first_height());
+    for local in 0..chunk.blocks() {
+        let (start, count) = chunk.outputs(local).expect("block outputs");
+        let mut undo = chunk.block_undo(local).expect("block undo");
+        let height = chunk.first_height() + u32::try_from(local).expect("local fits");
+        edit(height, &mut undo);
+        writer.push(count, &undo);
+        for index in start..start + u64::from(count) {
+            if chunk.is_unspent(index) {
+                writer.set_unspent(index);
+            }
+        }
+    }
+    std::fs::write(path, writer.encode()).expect("chunk writes");
+}
+
+fn flip_hint(path: &std::path::Path, index: u64) {
+    let bytes = std::fs::read(path).expect("chunk reads");
+    let chunk = Chunk::parse(bytes, path).expect("chunk parses");
+    let mut writer = ChunkWriter::new(chunk.mode(), chunk.first_height());
+    for local in 0..chunk.blocks() {
+        let (start, count) = chunk.outputs(local).expect("block outputs");
+        writer.push(count, &chunk.block_undo(local).expect("block undo"));
+        for output in start..start + u64::from(count) {
+            if chunk.is_unspent(output) != (output == index) {
+                writer.set_unspent(output);
+            }
+        }
+    }
+    std::fs::write(path, writer.encode()).expect("chunk writes");
+}
+
+fn reseal(dir: &std::path::Path) -> artifact::Digest {
+    let path = dir.join(artifact::MANIFEST_FILE);
+    let manifest =
+        Manifest::decode(&std::fs::read(&path).expect("manifest reads"), &path).expect("decodes");
+    artifact::seal(dir, &manifest).expect("manifest seals")
+}
+
+const CORE_VERDICTS: &str = include_str!("../testdata/regtest/core-verdicts.txt");
+
+fn block_hex(block: &bitcoin::Block) -> String {
+    consensus::hex::hex_encode(&bitcoin::consensus::encode::serialize(block))
+}
+
+fn block_digest(block: &bitcoin::Block) -> String {
+    artifact::digest_hex(&artifact::digest(&bitcoin::consensus::encode::serialize(
+        block,
+    )))
+}
+
+#[test]
+#[ignore = "writes the regtest fixture for testdata/regtest/core_verdicts.py"]
+fn export_regtest_fixture_for_the_core_oracle() {
+    let out = std::path::PathBuf::from(
+        std::env::var("SWIFTSYNC_FIXTURE_OUT").expect("SWIFTSYNC_FIXTURE_OUT names a directory"),
+    );
+    std::fs::create_dir_all(&out).expect("fixture directory");
+    let fixture = regtest::build();
+    let mut blocks = String::new();
+    for (height, block) in fixture.blocks.iter().enumerate().skip(1) {
+        writeln!(blocks, "{height} {}", block_hex(block)).expect("string write");
+    }
+    std::fs::write(out.join("blocks.txt"), blocks).expect("blocks write");
+    let mut variants = String::new();
+    for (name, height, block) in &fixture.variants {
+        let digest = block_digest(block);
+        writeln!(variants, "{name} {height} {digest} {}", block_hex(block)).expect("string write");
+    }
+    std::fs::write(out.join("variants.txt"), variants).expect("variants write");
+}
+
+struct CoreVerdicts {
+    tip: (u32, String),
+    utxo: (u64, u64, String),
+    mediantime: Vec<(u32, u32)>,
+    variants: Vec<(String, u32, String, String)>,
+}
+
+fn core_verdicts() -> CoreVerdicts {
+    let mut verdicts = CoreVerdicts {
+        tip: (0, String::new()),
+        utxo: (0, 0, String::new()),
+        mediantime: Vec::new(),
+        variants: Vec::new(),
+    };
+    for line in CORE_VERDICTS.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let number = |index: usize| fields[index].parse::<u64>().expect("number field");
+        match fields[0] {
+            "tip" => {
+                verdicts.tip = (
+                    u32::try_from(number(1)).expect("height"),
+                    fields[2].to_owned(),
+                );
+            }
+            "utxo" => verdicts.utxo = (number(1), number(2), fields[3].to_owned()),
+            "mediantime" => verdicts.mediantime.push((
+                u32::try_from(number(1)).expect("height"),
+                u32::try_from(number(2)).expect("time"),
+            )),
+            "variant" => verdicts.variants.push((
+                fields[1].to_owned(),
+                u32::try_from(number(2)).expect("height"),
+                fields[3].to_owned(),
+                fields[4..].join(" "),
+            )),
+            other => panic!("unknown verdict line {other}"),
+        }
+    }
+    verdicts
+}
+
+fn regtest_archive(blocks: &[bitcoin::Block], directory: &std::path::Path) -> Archive {
+    let mut bytes = Vec::new();
+    for block in blocks {
+        let block = bitcoin::consensus::encode::serialize(block);
+        bytes.extend_from_slice(&Network::Regtest.magic());
+        bytes.extend_from_slice(&u32::try_from(block.len()).expect("length").to_le_bytes());
+        bytes.extend_from_slice(&block);
+    }
+    let path = directory.join("regtest.archive.bin");
+    std::fs::write(&path, bytes).expect("archive writes");
+    Archive::read(&path, Network::Regtest).expect("archive frames parse")
+}
+
+fn certify(
+    blocks: &[bitcoin::Block],
+    mode: Mode,
+    chunk_blocks: u32,
+) -> Result<hinted::Report, Error> {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    let produced = produce::produce(&archive, Network::Regtest, mode, chunk_blocks, &out)?;
+    let artifacts = Artifacts::load(&out, &[produced.manifest])?;
+    hinted::validate(
+        &archive,
+        &artifacts,
+        Salt::new([3; 32]),
+        Network::Regtest,
+        Order::Stride,
+    )
+}
+
+fn regtest_fixture() -> &'static regtest::Fixture {
+    static FIXTURE: std::sync::OnceLock<regtest::Fixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(regtest::build)
+}
+
+#[test]
+fn the_regtest_fixture_is_the_chain_core_judged() {
+    let fixture = regtest_fixture();
+    let verdicts = core_verdicts();
+    let tip = fixture.blocks.last().expect("tip");
+    assert_eq!(
+        (regtest::TIP, tip.block_hash().to_string()),
+        verdicts.tip,
+        "the generator still builds the chain Core 31.1 accepted"
+    );
+    let judged: Vec<(String, u32, String)> = verdicts
+        .variants
+        .iter()
+        .map(|(name, height, digest, _)| (name.clone(), *height, digest.clone()))
+        .collect();
+    let built: Vec<(String, u32, String)> = fixture
+        .variants
+        .iter()
+        .map(|(name, height, block)| ((*name).to_owned(), *height, block_digest(block)))
+        .collect();
+    assert_eq!(built, judged, "every variant is the block Core judged");
+}
+
+#[test]
+fn median_time_past_of_the_regtest_chain_equals_core_mediantime() {
+    let fixture = regtest_fixture();
+    let times: Vec<u32> = fixture
+        .blocks
+        .iter()
+        .map(|block| block.header.time)
+        .collect();
+    let mtp = produce::median_time_pasts(&times);
+    let verdicts = core_verdicts();
+    assert_eq!(verdicts.mediantime.len(), 12);
+    for (height, mediantime) in verdicts.mediantime {
+        assert_eq!(
+            mtp[usize::try_from(height).expect("height")],
+            mediantime,
+            "Core getblockheader mediantime at {height}"
+        );
+    }
+}
+
+#[test]
+fn the_regtest_chain_above_every_activation_certifies_core_muhash_in_both_modes() {
+    let fixture = regtest_fixture();
+    let (txouts, total_amount, muhash) = core_verdicts().utxo;
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        let report =
+            certify(&fixture.blocks, mode, 200).expect("the Core-accepted chain validates");
+        assert_eq!(report.chunks, 7);
+        assert_eq!(report.stats.utxo_count, txouts, "{mode:?} txouts");
+        assert_eq!(
+            report.stats.total_amount, total_amount,
+            "{mode:?} total_amount"
+        );
+        assert_eq!(
+            report.stats.muhash.finalize_hash().to_string_be(),
+            muhash,
+            "{mode:?} Core gettxoutsetinfo muhash"
+        );
+        assert_eq!(report.lock_times, 1, "one time-based BIP68 input at 440");
+    }
+}
+
+fn variant_chain(name: &str) -> (u32, Vec<bitcoin::Block>) {
+    let fixture = regtest_fixture();
+    let (_, height, block) = fixture
+        .variants
+        .iter()
+        .find(|(candidate, _, _)| *candidate == name)
+        .expect("named variant");
+    let index = usize::try_from(*height).expect("height");
+    let mut blocks = fixture.blocks[..index].to_vec();
+    blocks.push(block.clone());
+    (*height, blocks)
+}
+
+fn rule_of(error: &Error) -> String {
+    match error {
+        Error::BadVersion { required, .. } => format!("version>={required}"),
+        Error::Consensus { source, .. } => match source {
+            ConsensusError::Bip { bip, .. } => (*bip).to_owned(),
+            ConsensusError::Script { .. } => "script".to_owned(),
+            ConsensusError::BlockWeight { .. } => "weight".to_owned(),
+            ConsensusError::UnexpectedWitness
+            | ConsensusError::WitnessNonceSize
+            | ConsensusError::WitnessCommitment => "witness".to_owned(),
+            other => format!("{other:?}"),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_variant_core_rejects_is_rejected_by_the_rule_core_names() {
+    let verdicts = core_verdicts();
+    assert_eq!(verdicts.variants.len(), 15);
+    for (name, height, _, core) in &verdicts.variants {
+        let expected = match core.split(' ').next().expect("reason") {
+            "bad-cb-height" => "BIP34",
+            "bad-version(0x00000001)" => "version>=2",
+            "bad-version(0x00000002)" => "version>=3",
+            "bad-version(0x00000003)" => "version>=4",
+            "bad-txns-nonfinal" if name.starts_with("bip68") => "BIP68",
+            "bad-txns-nonfinal" => "BIP113",
+            "bad-witness-merkle-match" | "unexpected-witness" => "witness",
+            "bad-blk-weight" => "weight",
+            reason if reason.contains("script-verify-flag-failed") => "script",
+            reason => panic!("{name}: no rule mapped for Core reason {reason}"),
+        };
+        let (variant_height, blocks) = variant_chain(name);
+        assert_eq!(variant_height, *height);
+        let error = certify(&blocks, Mode::Full, 200)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: Core says {core}, the validator accepted"));
+        assert!(
+            matches!(&error, Error::Consensus { height: at, .. } | Error::BadVersion { height: at, .. } if at == height),
+            "{name}: rejected at the wrong height: {error}"
+        );
+        assert_eq!(
+            rule_of(&error),
+            expected,
+            "{name}: Core says {core}; got {error}"
+        );
+    }
+}
+
+#[test]
+fn assumevalid_mode_rejects_every_variant_except_the_script_only_ones() {
+    for (name, _, _, core) in &core_verdicts().variants {
+        let (_, blocks) = variant_chain(name);
+        let result = certify(&blocks, Mode::AssumeValid, 200);
+        if core.contains("script-verify-flag-failed") {
+            assert!(result.is_ok(), "{name}: scripts are what assumevalid skips");
+        } else {
+            assert!(
+                result.is_err(),
+                "{name}: Core says {core}; assumevalid keeps this rule"
+            );
+        }
+    }
+}
+
+fn regtest_artifacts(
+    mode: Mode,
+    chunk_blocks: u32,
+) -> (tempfile::TempDir, Archive, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(&regtest_fixture().blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    produce::produce(&archive, Network::Regtest, mode, chunk_blocks, &out)
+        .expect("artifacts produce");
+    (directory, archive, out)
+}
+
+fn validate_pinned(
+    archive: &Archive,
+    out: &std::path::Path,
+    pinned: artifact::Digest,
+) -> Result<hinted::Report, Error> {
+    let artifacts = Artifacts::load(out, &[pinned])?;
+    hinted::validate(
+        archive,
+        &artifacts,
+        Salt::new([5; 32]),
+        Network::Regtest,
+        Order::Stride,
+    )
+}
+
+#[test]
+fn an_undo_lock_time_one_second_low_at_the_bip68_boundary_is_rejected() {
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        let (_directory, archive, out) = regtest_artifacts(mode, 200);
+        rewrite_chunk(&out.join(artifact::chunk_file(2)), |height, undo| {
+            if height == 440 {
+                assert_eq!(
+                    undo.lock_times,
+                    vec![regtest::median_time_past(434)],
+                    "the coin at 435 locks on Core's GetAncestor(434)->GetMedianTimePast()"
+                );
+                undo.lock_times[0] -= 1;
+            }
+        });
+        let manifest = reseal(&out);
+        assert!(
+            matches!(
+                validate_pinned(&archive, &out, manifest),
+                Err(Error::UndoLockTime { height: 440 })
+            ),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run() {
+    let (directory, archive, out) = regtest_artifacts(Mode::Full, 200);
+    let manifest_path = out.join(artifact::MANIFEST_FILE);
+    let pinned = artifact::digest(&std::fs::read(&manifest_path).expect("manifest"));
+    let pristine = directory.path().join("pristine");
+    std::fs::create_dir_all(&pristine).expect("pristine dir");
+    for index in 0..7 {
+        let name = artifact::chunk_file(index);
+        std::fs::copy(out.join(&name), pristine.join(&name)).expect("copy chunk");
+    }
+    rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
+        if height == 1_260 {
+            let coin = undo.spent.last_mut().expect("the der-post spend");
+            assert_eq!(
+                coin.height, 300,
+                "a coin created in chunk 1, spent in chunk 6"
+            );
+            coin.txout.value = consensus::Amount::from_sat(coin.txout.value.to_sat() + 1);
+        }
+    });
+    let chunk_one = out.join(artifact::chunk_file(1));
+    let block_300 = Chunk::parse(std::fs::read(&chunk_one).expect("chunk 1"), &chunk_one)
+        .expect("chunk 1 parses")
+        .outputs(100)
+        .expect("block 300 outputs")
+        .0;
+    flip_hint(&chunk_one, block_300);
+    assert!(matches!(
+        validate_pinned(&archive, &out, pinned),
+        Err(Error::ChunkArtifacts { ref chunks }) if chunks == &[1, 6]
+    ));
+    std::fs::copy(
+        pristine.join(artifact::chunk_file(6)),
+        out.join(artifact::chunk_file(6)),
+    )
+    .expect("refetch chunk 6");
+    assert!(matches!(
+        validate_pinned(&archive, &out, pinned),
+        Err(Error::ChunkArtifacts { ref chunks }) if chunks == &[1]
+    ));
+    std::fs::copy(
+        pristine.join(artifact::chunk_file(1)),
+        out.join(artifact::chunk_file(1)),
+    )
+    .expect("refetch chunk 1");
+    validate_pinned(&archive, &out, pinned).expect("the refetched artifacts validate");
+}
+
+#[test]
+fn a_manifest_that_pins_a_wrong_undo_value_fails_the_aggregate() {
+    let (_directory, archive, out) = regtest_artifacts(Mode::Full, 200);
+    rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
+        if height == 1_260 {
+            let coin = undo.spent.last_mut().expect("the der-post spend");
+            coin.txout.value = consensus::Amount::from_sat(coin.txout.value.to_sat() + 1);
+        }
+    });
+    let manifest = reseal(&out);
+    assert!(matches!(
+        validate_pinned(&archive, &out, manifest),
+        Err(Error::AggregateUnbalanced { .. })
+    ));
+}
+
+#[expect(
+    unreachable_pub,
+    reason = "the fixture module exports to the suite root only"
+)]
+mod regtest {
+    use std::collections::HashMap;
+
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::hashes::Hash;
+    use bitcoin::opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_CSV, OP_DROP, OP_NOT, OP_PUSHBYTES_0};
+    use bitcoin::script::Builder;
+    use bitcoin::transaction::Version;
+    use bitcoin::{
+        Amount, Block, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Sequence, Target,
+        Transaction, TxIn, TxOut, Witness,
+    };
+
+    pub const TIP: u32 = 1_380;
+    const BASE_TIME: u32 = 1_700_000_000;
+    const BITS: u32 = 0x207f_ffff;
+    const FEE: u64 = 1_000;
+    const HALVING: u32 = 150;
+    const SEQUENCE_FINAL: u32 = 0xffff_ffff;
+    const SEQUENCE_LOCKTIME: u32 = 0xffff_fffe;
+    const TIME_FLAG: u32 = 1 << 22;
+    const BIP34_HEIGHT: u32 = 500;
+    const BIP66_HEIGHT: u32 = 1_251;
+    const BIP65_HEIGHT: u32 = 1_351;
+    const PUBKEY: [u8; 33] = [0x02; 33];
+
+    #[derive(Clone, Debug)]
+    struct Lock {
+        script_pubkey: ScriptBuf,
+        script_sig: Vec<u8>,
+        witness: Vec<Vec<u8>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Coin {
+        outpoint: OutPoint,
+        value: u64,
+        lock: Lock,
+    }
+
+    fn push(bytes: &[u8]) -> Vec<u8> {
+        if bytes.is_empty() {
+            return vec![OP_PUSHBYTES_0.to_u8()];
+        }
+        let mut out = vec![u8::try_from(bytes.len()).expect("short push")];
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn op_true() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn bare(script: ScriptBuf) -> Lock {
+        Lock {
+            script_pubkey: script,
+            script_sig: Vec::new(),
+            witness: Vec::new(),
+        }
+    }
+
+    fn wsh(script: &ScriptBuf) -> Lock {
+        Lock {
+            script_pubkey: ScriptBuf::new_p2wsh(&script.wscript_hash()),
+            script_sig: Vec::new(),
+            witness: vec![script.to_bytes()],
+        }
+    }
+
+    fn sh(script: &ScriptBuf) -> Lock {
+        Lock {
+            script_pubkey: ScriptBuf::new_p2sh(&script.script_hash()),
+            script_sig: push(script.as_bytes()),
+            witness: Vec::new(),
+        }
+    }
+
+    fn csv_script() -> ScriptBuf {
+        Builder::new()
+            .push_int(1)
+            .push_opcode(OP_CSV)
+            .push_opcode(OP_DROP)
+            .push_int(1)
+            .into_script()
+    }
+
+    fn cltv_script() -> ScriptBuf {
+        Builder::new()
+            .push_int(500)
+            .push_opcode(OP_CLTV)
+            .push_opcode(OP_DROP)
+            .push_int(1)
+            .into_script()
+    }
+
+    fn checksig_not() -> ScriptBuf {
+        Builder::new()
+            .push_opcode(OP_CHECKSIG)
+            .push_opcode(OP_NOT)
+            .into_script()
+    }
+
+    fn subsidy(height: u32) -> u64 {
+        (50 * 100_000_000_u64) >> (height / HALVING).min(63)
+    }
+
+    fn block_time(height: u32) -> u32 {
+        BASE_TIME + height * 600
+    }
+
+    pub fn median_time_past(height: u32) -> u32 {
+        let genesis = genesis_block(Network::Regtest).header.time;
+        let mut window: Vec<u32> = (height.saturating_sub(10)..=height)
+            .map(|h| if h == 0 { genesis } else { block_time(h) })
+            .collect();
+        window.sort_unstable();
+        window[window.len() / 2]
+    }
+
+    #[derive(Clone)]
+    struct Spend {
+        coins: Vec<Coin>,
+        outputs: Vec<Lock>,
+        version: i32,
+        lock_time: u32,
+        sequence: u32,
+        script_sig: Option<Vec<u8>>,
+        witness: Option<Vec<Vec<u8>>>,
+    }
+
+    impl Spend {
+        fn new(coins: Vec<Coin>, outputs: Vec<Lock>) -> Self {
+            Self {
+                coins,
+                outputs,
+                version: 2,
+                lock_time: 0,
+                sequence: SEQUENCE_FINAL,
+                script_sig: None,
+                witness: None,
+            }
+        }
+
+        fn to(coin: Coin) -> Self {
+            Self::new(vec![coin], vec![bare(op_true())])
+        }
+
+        fn build(&self, values: &mut HashMap<OutPoint, u64>) -> (Transaction, Vec<Coin>) {
+            let total: u64 = self.coins.iter().map(|coin| coin.value).sum();
+            let count = u64::try_from(self.outputs.len()).expect("output count");
+            let each = (total - FEE) / count;
+            let tx = Transaction {
+                version: Version(self.version),
+                lock_time: LockTime::from_consensus(self.lock_time),
+                input: self
+                    .coins
+                    .iter()
+                    .map(|coin| TxIn {
+                        previous_output: coin.outpoint,
+                        script_sig: ScriptBuf::from_bytes(
+                            self.script_sig
+                                .clone()
+                                .unwrap_or_else(|| coin.lock.script_sig.clone()),
+                        ),
+                        sequence: Sequence(self.sequence),
+                        witness: Witness::from_slice(
+                            &self
+                                .witness
+                                .clone()
+                                .unwrap_or_else(|| coin.lock.witness.clone()),
+                        ),
+                    })
+                    .collect(),
+                output: self
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, lock)| TxOut {
+                        value: Amount::from_sat(if index + 1 == self.outputs.len() {
+                            total - FEE - each * (count - 1)
+                        } else {
+                            each
+                        }),
+                        script_pubkey: lock.script_pubkey.clone(),
+                    })
+                    .collect(),
+            };
+            let txid = tx.compute_txid();
+            let created: Vec<Coin> = self
+                .outputs
+                .iter()
+                .zip(&tx.output)
+                .enumerate()
+                .map(|(vout, (lock, txout))| Coin {
+                    outpoint: OutPoint::new(txid, u32::try_from(vout).expect("vout")),
+                    value: txout.value.to_sat(),
+                    lock: lock.clone(),
+                })
+                .collect();
+            for coin in &created {
+                values.insert(coin.outpoint, coin.value);
+            }
+            (tx, created)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Plan {
+        height: u32,
+        version: i32,
+        time: u32,
+        coinbase_sig: Vec<u8>,
+        txs: Vec<Transaction>,
+    }
+
+    fn coinbase_lock(height: u32) -> Lock {
+        match height % 3 {
+            0 => bare(op_true()),
+            1 => wsh(&op_true()),
+            _ => sh(&op_true()),
+        }
+    }
+
+    fn old_coinbase_sig(height: u32) -> Vec<u8> {
+        let mut sig = vec![0x04];
+        sig.extend_from_slice(&height.to_le_bytes());
+        sig
+    }
+
+    fn bip34_coinbase_sig(height: u32) -> Vec<u8> {
+        Builder::new()
+            .push_int(i64::from(height))
+            .into_script()
+            .to_bytes()
+    }
+
+    fn base_version(height: u32) -> i32 {
+        match height {
+            h if h >= BIP65_HEIGHT => 4,
+            h if h >= BIP66_HEIGHT => 3,
+            h if h >= BIP34_HEIGHT => 2,
+            _ => 1,
+        }
+    }
+
+    fn fees_of(txs: &[Transaction], values: &HashMap<OutPoint, u64>) -> u64 {
+        txs.iter()
+            .map(|tx| {
+                let input: u64 = tx
+                    .input
+                    .iter()
+                    .map(|input| values[&input.previous_output])
+                    .sum();
+                let output: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
+                input - output
+            })
+            .sum()
+    }
+
+    fn assemble(
+        plan: &Plan,
+        prev: BlockHash,
+        values: &HashMap<OutPoint, u64>,
+        commit: bool,
+    ) -> Block {
+        let witness = plan
+            .txs
+            .iter()
+            .any(|tx| tx.input.iter().any(|input| !input.witness.is_empty()));
+        let coinbase = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(plan.coinbase_sig.clone()),
+                sequence: Sequence::MAX,
+                witness: if witness && commit {
+                    Witness::from_slice(&[[0_u8; 32]])
+                } else {
+                    Witness::new()
+                },
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(subsidy(plan.height) + fees_of(&plan.txs, values)),
+                script_pubkey: coinbase_lock(plan.height).script_pubkey,
+            }],
+        };
+        let mut txdata = vec![coinbase];
+        txdata.extend(plan.txs.iter().cloned());
+        let mut block = Block {
+            header: Header {
+                version: BlockVersion::from_consensus(plan.version),
+                prev_blockhash: prev,
+                merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+                time: plan.time,
+                bits: CompactTarget::from_consensus(BITS),
+                nonce: 0,
+            },
+            txdata,
+        };
+        if witness && commit {
+            let root = block.witness_root().expect("witness root");
+            let commitment = Block::compute_witness_commitment(&root, &[0_u8; 32]);
+            let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+            script.extend_from_slice(commitment.as_byte_array());
+            block.txdata[0].output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(script),
+            });
+        }
+        mine(&mut block);
+        block
+    }
+
+    fn mine(block: &mut Block) {
+        block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+        let target = Target::from_compact(CompactTarget::from_consensus(BITS));
+        while !target.is_met_by(block.block_hash()) {
+            block.header.nonce += 1;
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct State {
+        coinbases: HashMap<u32, Coin>,
+        pool_a: HashMap<u32, Coin>,
+        pool_b: HashMap<u32, Coin>,
+        named: HashMap<&'static str, Coin>,
+        values: HashMap<OutPoint, u64>,
+    }
+
+    impl State {
+        fn take(&mut self, name: &str) -> Coin {
+            self.named.remove(name).expect("named coin")
+        }
+    }
+
+    fn funding(height: u32) -> &'static [&'static str] {
+        match height {
+            300 => &[
+                "csv-pre",
+                "csv-post",
+                "der-pre",
+                "der-post",
+                "cltv-pre",
+                "cltv-post",
+                "p2sh-false",
+                "witness",
+                "weight",
+                "bip113-pre",
+                "bip113-post",
+            ],
+            435 => &["lock-height", "lock-time"],
+            _ => &[],
+        }
+    }
+
+    fn funded_lock(name: &str) -> Lock {
+        match name {
+            "csv-pre" | "csv-post" => bare(csv_script()),
+            "der-pre" | "der-post" => bare(checksig_not()),
+            "cltv-pre" | "cltv-post" => bare(cltv_script()),
+            "p2sh-false" => sh(&ScriptBuf::from_bytes(vec![0x00])),
+            "witness" | "weight" => wsh(&op_true()),
+            _ => bare(op_true()),
+        }
+    }
+
+    fn special(height: u32, state: &mut State) -> Option<Spend> {
+        let named = |state: &mut State, name| Spend::to(state.take(name));
+        let spend = match height {
+            400 => Spend {
+                version: 1,
+                ..named(state, "csv-pre")
+            },
+            420 | 450 => Spend {
+                lock_time: median_time_past(height - 1) - u32::from(height == 450),
+                sequence: SEQUENCE_LOCKTIME,
+                ..named(
+                    state,
+                    if height == 420 {
+                        "bip113-pre"
+                    } else {
+                        "bip113-post"
+                    },
+                )
+            },
+            440 => Spend {
+                sequence: TIME_FLAG | 5,
+                ..named(state, "lock-time")
+            },
+            445 => Spend {
+                sequence: 10,
+                ..named(state, "lock-height")
+            },
+            460 => Spend {
+                sequence: 1,
+                ..named(state, "csv-post")
+            },
+            470 => named(state, "witness"),
+            1_240 => Spend {
+                script_sig: Some([push(&[0x01]), push(&PUBKEY)].concat()),
+                ..named(state, "der-pre")
+            },
+            1_260 => Spend {
+                script_sig: Some([push(&[]), push(&PUBKEY)].concat()),
+                ..named(state, "der-post")
+            },
+            1_340 => named(state, "cltv-pre"),
+            1_360 => Spend {
+                lock_time: 500,
+                sequence: SEQUENCE_LOCKTIME,
+                ..named(state, "cltv-post")
+            },
+            _ => return None,
+        };
+        Some(spend)
+    }
+
+    fn base_txs(height: u32, state: &mut State) -> Vec<Transaction> {
+        let mut txs = Vec::new();
+        if let Some(coin) = height
+            .checked_sub(100)
+            .and_then(|old| state.coinbases.remove(&old))
+        {
+            let names = funding(height);
+            if names.is_empty() {
+                let spend = Spend::new(vec![coin], vec![bare(op_true()), wsh(&op_true())]);
+                let (tx, created) = spend.build(&mut state.values);
+                state.pool_a.insert(height, created[0].clone());
+                state.pool_b.insert(height, created[1].clone());
+                txs.push(tx);
+            } else {
+                let mut locks: Vec<Lock> = names.iter().map(|name| funded_lock(name)).collect();
+                locks.push(bare(op_true()));
+                let (tx, created) = Spend::new(vec![coin], locks).build(&mut state.values);
+                for (name, coin) in names.iter().zip(created) {
+                    state.named.insert(name, coin);
+                }
+                txs.push(tx);
+            }
+        }
+        let a_height = height.wrapping_sub(1);
+        let b_height = height.wrapping_sub(2);
+        if state.pool_a.contains_key(&a_height) && state.pool_b.contains_key(&b_height) {
+            let a = state.pool_a.remove(&a_height).expect("pool a");
+            let b = state.pool_b.remove(&b_height).expect("pool b");
+            let (tx, _) = Spend::new(vec![a, b], vec![bare(op_true())]).build(&mut state.values);
+            txs.push(tx);
+        }
+        if let Some(spend) = special(height, state) {
+            txs.push(spend.build(&mut state.values).0);
+        }
+        txs
+    }
+
+    fn variant(
+        plan: &Plan,
+        prev: BlockHash,
+        values: &HashMap<OutPoint, u64>,
+        commit: bool,
+    ) -> Block {
+        let mut plan = plan.clone();
+        plan.time += 1;
+        assemble(&plan, prev, values, commit)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one arm per Core-judged variant")]
+    fn variants_at(
+        plan: &Plan,
+        before: &State,
+        prev: BlockHash,
+        block: &Block,
+    ) -> Vec<(&'static str, Block)> {
+        let mut state = before.clone();
+        let mut values = before.values.clone();
+        let with_extra = |spend: Spend, values: &mut HashMap<OutPoint, u64>| {
+            let mut plan = plan.clone();
+            plan.txs.push(spend.build(values).0);
+            plan
+        };
+        let with_last = |spend: Spend, values: &mut HashMap<OutPoint, u64>| {
+            let mut plan = plan.clone();
+            *plan.txs.last_mut().expect("special spend") = spend.build(values).0;
+            plan
+        };
+        let mut out = Vec::new();
+        let mut add = |name, plan: Plan, values: &HashMap<OutPoint, u64>, commit| {
+            out.push((name, variant(&plan, prev, values, commit)));
+        };
+        match plan.height {
+            350 => {
+                let plan = with_extra(Spend::to(state.take("p2sh-false")), &mut values);
+                add("p2sh-redeem-false", plan, &values, true);
+            }
+            439 => {
+                let spend = Spend {
+                    sequence: TIME_FLAG | 5,
+                    ..Spend::to(state.take("lock-time"))
+                };
+                let plan = with_extra(spend, &mut values);
+                add("bip68-time-early", plan, &values, true);
+            }
+            444 => {
+                let spend = Spend {
+                    sequence: 10,
+                    ..Spend::to(state.take("lock-height"))
+                };
+                let plan = with_extra(spend, &mut values);
+                add("bip68-height-early", plan, &values, true);
+            }
+            450 => {
+                let spend = Spend {
+                    lock_time: median_time_past(449),
+                    sequence: SEQUENCE_LOCKTIME,
+                    ..Spend::to(state.take("bip113-post"))
+                };
+                let plan = with_last(spend, &mut values);
+                add("bip113-locktime-at-mtp", plan, &values, true);
+            }
+            460 => {
+                let spend = Spend {
+                    version: 1,
+                    ..Spend::to(state.take("csv-post"))
+                };
+                let plan = with_last(spend, &mut values);
+                add("csv-opcode-version-one", plan, &values, true);
+            }
+            470 => {
+                add("witness-without-commitment", plan.clone(), &values, false);
+                let mut edited = block.clone();
+                let last = edited.txdata.last_mut().expect("witness spend");
+                last.input[0].witness = Witness::from_slice(&[vec![0x51], vec![0x51]]);
+                edited.header.time += 1;
+                mine(&mut edited);
+                out.push(("witness-edited-after-commitment", edited));
+            }
+            480 => {
+                let spend = Spend {
+                    witness: Some(vec![vec![0_u8; 4_000_000], vec![0x51]]),
+                    ..Spend::to(state.take("weight"))
+                };
+                let plan = with_extra(spend, &mut values);
+                add("weight-over-limit", plan, &values, true);
+            }
+            500 => {
+                let mut missing = plan.clone();
+                missing.coinbase_sig = old_coinbase_sig(500);
+                add("bip34-height-missing", missing, &values, true);
+                let mut old = plan.clone();
+                old.version = 1;
+                add("version-1-after-bip34", old, &values, true);
+            }
+            600 => {
+                let mut wrong = plan.clone();
+                wrong.coinbase_sig = bip34_coinbase_sig(601);
+                add("bip34-height-wrong", wrong, &values, true);
+            }
+            1_251 => {
+                let mut old = plan.clone();
+                old.version = 2;
+                add("version-2-after-bip66", old, &values, true);
+            }
+            1_260 => {
+                let spend = Spend {
+                    script_sig: Some([push(&[0x01]), push(&PUBKEY)].concat()),
+                    ..Spend::to(state.take("der-post"))
+                };
+                let plan = with_last(spend, &mut values);
+                add("dersig-non-der-signature", plan, &values, true);
+            }
+            1_351 => {
+                let mut old = plan.clone();
+                old.version = 3;
+                add("version-3-after-bip65", old, &values, true);
+            }
+            1_360 => {
+                let plan = with_last(Spend::to(state.take("cltv-post")), &mut values);
+                add("cltv-unsatisfied", plan, &values, true);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub struct Fixture {
+        pub blocks: Vec<Block>,
+        pub variants: Vec<(&'static str, u32, Block)>,
+    }
+
+    pub fn build() -> Fixture {
+        let genesis = genesis_block(Network::Regtest);
+        let mut prev = genesis.block_hash();
+        let mut blocks = vec![genesis];
+        let mut variants = Vec::new();
+        let mut state = State::default();
+        for height in 1..=TIP {
+            let before = state.clone();
+            let plan = Plan {
+                height,
+                version: base_version(height),
+                time: block_time(height),
+                coinbase_sig: if height >= BIP34_HEIGHT {
+                    bip34_coinbase_sig(height)
+                } else {
+                    old_coinbase_sig(height)
+                },
+                txs: base_txs(height, &mut state),
+            };
+            let block = assemble(&plan, prev, &state.values, true);
+            for (name, edited) in variants_at(&plan, &before, prev, &block) {
+                variants.push((name, height, edited));
+            }
+            let coinbase = &block.txdata[0];
+            let coin = Coin {
+                outpoint: OutPoint::new(coinbase.compute_txid(), 0),
+                value: coinbase.output[0].value.to_sat(),
+                lock: coinbase_lock(height),
+            };
+            state.values.insert(coin.outpoint, coin.value);
+            state.coinbases.insert(height, coin);
+            prev = block.block_hash();
+            blocks.push(block);
+        }
+        Fixture { blocks, variants }
+    }
 }
