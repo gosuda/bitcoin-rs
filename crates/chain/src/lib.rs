@@ -5895,14 +5895,33 @@ mod tests {
         #[test]
         fn bip30_overwrite_stays_explicit() -> TestResult {
             let genesis = Network::Regtest.genesis_block();
-            let b1 = mined_child(genesis.block_hash(), 1)?;
+            let funding =
+                bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[0x5a; 32]));
+            let repeated = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(funding, 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(40_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let mut b1 = mined_child(genesis.block_hash(), 1)?;
+            b1.txs.push(repeated.clone());
+            remine(&mut b1)?;
             let b2 = mined_child(b1.block_hash(), 2)?;
             let mut duplicate = mined_child(b2.block_hash(), 3)?;
-            duplicate.txs[0] = b1.txs[0].clone();
+            duplicate.txs.push(repeated);
             remine(&mut duplicate)?;
             let blocks = [b1.clone(), b2.clone(), duplicate.clone()];
 
             let windowed = fresh_regtest_chain_with_bodies()?;
+            insert_engine_coin(&windowed, funding)?;
             let block_refs: Vec<&Block> = blocks.iter().collect();
             apply_headers(&windowed, &block_refs)?;
             let payloads = dump_payloads(&blocks);
@@ -5917,7 +5936,7 @@ mod tests {
             assert!(
                 matches!(
                     *error.source,
-                    ApplyError::Consensus(ConsensusError::Bip { .. })
+                    ApplyError::Consensus(ConsensusError::Bip { bip: "BIP30", .. })
                 ),
                 "the duplicate must be refused by the BIP30 rule, got {:?}",
                 error.source
@@ -5938,6 +5957,7 @@ mod tests {
             assert_eq!(committed_head.tip, b2.block_hash().0);
             let committed = committed_head.height;
             let sequential = fresh_regtest_chain_with_bodies()?;
+            insert_engine_coin(&sequential, funding)?;
             for block in blocks.iter().take(usize::try_from(committed)?) {
                 sequential.apply_block(&BlockImage::from_local(block.clone()))?;
             }
@@ -6457,7 +6477,25 @@ mod tests {
             chain.apply_window(&[&b1_payload])?;
 
             let b2 = mined_child(b1.block_hash(), 2)?;
-            insert_engine_coin(&chain, b2.txs[0].txid())?;
+            let control = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&control)?;
+            commit_genesis_head(&control)?;
+            for target in [&chain, &control] {
+                insert_engine_coin(target, b2.txs[0].txid())?;
+            }
+            apply_headers(&control, &[&b1, &b2])?;
+            control.apply_block(&b1_payload)?;
+            let refused = control.apply_block(&BlockImage::from_local(b2.clone()));
+            assert!(
+                matches!(
+                    refused,
+                    Err(ApplyError::Consensus(ConsensusError::Bip {
+                        bip: "BIP30",
+                        ..
+                    }))
+                ),
+                "without the replay token the seeded coin is a BIP30 duplicate, got {refused:?}"
+            );
             apply_headers(&chain, &[&b2])?;
             let b2_payload = BlockImage::from_local(b2);
 
