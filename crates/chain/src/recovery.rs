@@ -213,6 +213,7 @@ pub fn install_engine_checkpoint(
     source_error.map_or(Ok(()), Err)
 }
 
+/// Yields the image rows whose keys the target lacks; both iterators ascend by key.
 fn absent_rows<'a>(
     image: bitcoin_rs_storage::KvIter<'a>,
     mut target: bitcoin_rs_storage::KvIter<'a>,
@@ -895,7 +896,8 @@ mod tests {
     fn held_image_reads(rows: u32) -> TestResult<usize> {
         let target = Arc::new(PointReadCount::default());
         let image = MemoryKvStore::new();
-        for store in [&*target as &dyn KvStore, &image] {
+        let live: &dyn KvStore = &*target;
+        for store in [live, &image] {
             put_rows(
                 store,
                 UndoData,
