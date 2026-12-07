@@ -9,12 +9,11 @@ use std::vec::Vec;
 
 use crate::p2p::block_stager::DrainedBlock;
 
-pub(super) fn restore_split(chunk_start: usize, stopped: usize, chunk_len: usize) -> usize {
-    let base = chunk_start.saturating_add(stopped);
+pub(super) fn restore_split(stopped: usize, chunk_len: usize) -> usize {
     if stopped < chunk_len {
-        base.saturating_add(1)
+        stopped.saturating_add(1)
     } else {
-        base
+        stopped
     }
 }
 
@@ -74,8 +73,6 @@ impl BlockSync {
         if !self.applied_is_chain_ancestor() {
             return (0, 0);
         }
-        let mut applied = 0_usize;
-        let mut failed = 0_usize;
         let Some(staged_count) = self
             .scheduler
             .lock()
@@ -86,62 +83,50 @@ impl BlockSync {
         };
         let started = Instant::now();
         let (mut drained, expected_len) = self.drain_blocks_for_apply(staged_count);
+        if drained.is_empty() {
+            return (0, 0);
+        }
         let mut applied_hashes = ExpectedBlockHashes::with_capacity(expected_len);
-        let mut failed_hash = None;
-        let mut failed_disposition: Option<WindowApplyDisposition> = None;
-        let mut chunk_start = 0_usize;
-        while chunk_start < drained.len() {
-            let chunk_end = chunk_start.saturating_add(
-                self.chain.window_len(
-                    &mut drained[chunk_start..]
-                        .iter()
-                        .map(|d| d.payload().bytes().len()),
-                ),
-            );
-            let chunk = &drained[chunk_start..chunk_end];
-            let payloads: Vec<&BlockImage> = chunk
+        let committed = {
+            let payloads: Vec<&BlockImage> = drained
                 .iter()
                 .map(super::super::block_stager::DrainedBlock::payload)
                 .collect();
-            match self.chain.commit_window(&payloads) {
-                Ok(committed) => {
-                    for drained in chunk.iter().take(committed) {
-                        applied_hashes.push(drained.hash);
-                        if let Some(source) = drained.source() {
-                            self.peer_table.note_useful_block(source);
-                        }
+            self.chain.commit_window(&payloads)
+        };
+        let (applied, failed, failed_hash, failed_disposition) = match committed {
+            Ok(committed) => {
+                for drained in drained.iter().take(committed) {
+                    applied_hashes.push(drained.hash);
+                    if let Some(source) = drained.source() {
+                        self.peer_table.note_useful_block(source);
                     }
-                    applied = applied.saturating_add(committed);
-                    chunk_start = chunk_end;
                 }
-                Err(error) => {
-                    failed = failed.saturating_add(1);
-                    let outcome = self.handle_commit_window_error(
-                        &error,
-                        chunk,
-                        chunk_start,
-                        drained.len(),
-                        &mut applied_hashes,
-                    );
-                    self.scheduler
-                        .lock()
-                        .stager
-                        .restore_many(drained.drain(outcome.restore_from..));
-                    if error.disposition == WindowApplyDisposition::Permanent {
-                        self.purge_invalidated(&error.invalidated);
-                        metrics::counter!("node.sync.invalidated_blocks")
-                            .increment(u64::try_from(error.invalidated.len()).unwrap_or(u64::MAX));
-                        if let Some((source, hash)) = outcome.failed_delivery {
-                            self.punish_permanent_delivery_source(source, hash);
-                        }
-                    }
-                    applied = applied.saturating_add(outcome.stopped);
-                    failed_hash = outcome.failed_hash;
-                    failed_disposition = Some(error.disposition);
-                    break;
-                }
+                (committed, 0, None, None)
             }
-        }
+            Err(error) => {
+                let outcome =
+                    self.handle_commit_window_error(&error, &drained, &mut applied_hashes);
+                self.scheduler
+                    .lock()
+                    .stager
+                    .restore_many(drained.drain(outcome.restore_from..));
+                if error.disposition == WindowApplyDisposition::Permanent {
+                    self.purge_invalidated(&error.invalidated);
+                    metrics::counter!("node.sync.invalidated_blocks")
+                        .increment(u64::try_from(error.invalidated.len()).unwrap_or(u64::MAX));
+                    if let Some((source, hash)) = outcome.failed_delivery {
+                        self.punish_permanent_delivery_source(source, hash);
+                    }
+                }
+                (
+                    outcome.stopped,
+                    1,
+                    outcome.failed_hash,
+                    Some(error.disposition),
+                )
+            }
+        };
         self.finish_apply_buffered_blocks(
             &applied_hashes,
             failed_hash,
@@ -172,8 +157,6 @@ impl BlockSync {
         &self,
         error: &WindowCommitError,
         chunk: &[DrainedBlock],
-        chunk_start: usize,
-        drained_len: usize,
         applied_hashes: &mut ExpectedBlockHashes,
     ) -> CommitWindowErrorOutcome {
         let stopped = error.applied.min(chunk.len());
@@ -195,7 +178,7 @@ impl BlockSync {
                 self.peer_table.note_useful_block(source);
             }
         }
-        let restore_from = restore_split(chunk_start, stopped, chunk.len()).min(drained_len);
+        let restore_from = restore_split(stopped, chunk.len());
         CommitWindowErrorOutcome {
             stopped,
             failed_hash,

@@ -220,10 +220,6 @@ impl NodeState {
             cache_allocation,
             crate::lifecycle::worker_shares(),
         ));
-        let window_limits_source: bitcoin_rs_chain::WindowLimitsSource = {
-            let budget = Arc::clone(&budget);
-            Arc::new(move || budget.window_limits())
-        };
         let (mut storage, block_files) = NodeStorage::open(
             &config,
             cache_allocation,
@@ -400,7 +396,6 @@ impl NodeState {
             capture_rawtx: false,
             capture_block_bytes: false,
             retention: storage.mandatory_retention(),
-            window_limits: window_limits_source,
             history: storage.bounded_history(),
         });
         chainstate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
@@ -786,7 +781,6 @@ impl NodeState {
             shutdown,
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
-            #[cfg(any(test, feature = "test-seam"))]
             budget,
         })
     }

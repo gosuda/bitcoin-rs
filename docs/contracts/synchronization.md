@@ -83,6 +83,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - The selected header ancestry plus the chainstate's committed applied frontier decide what block must be applied next.
 - Download-window cursors, scheduled requests, peer claims, staged bodies, and cached snapshots are transient work.
 - Transient work MUST NOT act as a chain authority.
+- Verified blocks above the durable head are transient work. They do not publish progress.
 - `P2P-05` owns the rule that an unowned frontier becomes discoverable again after cancellation, peer replacement, rejection, rollback, or reorg.
 - A stalled or cancelled scheduler run never leaves the node without a discoverable next block.
 - No transient completed state is read back as chain progress.
@@ -98,6 +99,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
 - Known bounded holds: apply holds both fences only around the mutation window (`EVT-02`).
+- A live apply pass holds the chain transition reservation for one `SyncChain::commit_window` call. That call holds only the blocks that the pass took from the block stager. The received-block limits of the sync budget bound these blocks (256 blocks and 512 MiB by default).
 - `ScriptLive` seeding never holds the live UTXO stable-view lock.
 - Seeding consumes an accepted immutable snapshot artifact or replays retained block bodies and undo records through the existing worker.
 - Missing history produces a scoped `ScriptLive` `Unavailable` response.

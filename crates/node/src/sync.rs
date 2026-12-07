@@ -93,7 +93,6 @@ fn settle_window_success(
     transition: bitcoin_rs_chain::ChainTransition<'_>,
     mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
     applied: usize,
-    committed: Vec<bitcoin_rs_chain::ConnectOutcome>,
 ) -> core::result::Result<usize, bitcoin_rs_chain::WindowApplyError> {
     let handles = transition.chainstate();
     match crate::chain_effects::ChainFollowers::finish_transition(
@@ -110,7 +109,7 @@ fn settle_window_success(
             );
             Err(bitcoin_rs_chain::WindowApplyError {
                 applied,
-                committed,
+                committed: Vec::new(),
                 source: Box::new(finish_source),
                 disposition: bitcoin_rs_chain::WindowApplyDisposition::Fatal,
                 invalidated: Box::default(),
@@ -198,20 +197,16 @@ impl SyncChain for NodeSyncChain {
         .map_err(SyncChainError::from)
     }
 
-    fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-        bitcoin_rs_chain::window_len_within(serialized_sizes, self.budget.script_batch_limits())
-    }
-
     fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-        let transition = self
-            .handles
-            .begin_transition()
-            .map_err(|source| WindowCommitError {
-                applied: 0,
-                disposition: WindowApplyDisposition::Operational,
-                invalidated: Box::default(),
-                source: source.into(),
-            })?;
+        let mut transition =
+            self.handles
+                .begin_transition()
+                .map_err(|source| WindowCommitError {
+                    applied: 0,
+                    disposition: WindowApplyDisposition::Operational,
+                    invalidated: Box::default(),
+                    source: source.into(),
+                })?;
         let mempool_change =
             self.followers
                 .begin_mempool_change()
@@ -222,50 +217,28 @@ impl SyncChain for NodeSyncChain {
                     source: source.into(),
                 })?;
         let _foreground = self.budget.cpu().acquire_foreground();
-        match transition.connect_window(payloads) {
-            Ok(outcomes) => {
-                match settle_committed_followers(&self.followers, payloads, &outcomes) {
-                    Ok(()) => {
-                        settle_window_success(transition, mempool_change, outcomes.len(), outcomes)
-                            .map_err(window_commit_error)
-                    }
-                    Err(refusal) => Err(settle_window_refused(
-                        transition,
-                        mempool_change,
-                        WindowCommitError {
-                            applied: outcomes.len(),
-                            ..refused_window(refusal)
-                        },
-                    )),
-                }
-            }
-            Err(error) => {
-                let settled =
-                    settle_committed_followers(&self.followers, payloads, &error.committed);
-                match settled {
-                    Ok(()) => Err(window_commit_error(settle_window_failure(
-                        transition,
-                        mempool_change,
-                        error,
-                    ))),
-                    Err(refusal) => {
-                        tracing::error!(
-                            original = %error.source,
-                            refusal = %refusal,
-                            "window application failed before follower settlement was refused"
-                        );
-                        Err(settle_window_refused(
-                            transition,
-                            mempool_change,
-                            WindowCommitError {
-                                applied: error.applied,
-                                invalidated: error.invalidated,
-                                ..refused_window(refusal)
-                            },
-                        ))
-                    }
-                }
-            }
+        let stopped = self.connect_epoch(&mut transition, payloads);
+        match stopped {
+            Ok(applied) => settle_window_success(transition, mempool_change, applied)
+                .map_err(window_commit_error),
+            Err(EpochStop::Apply(error)) => Err(window_commit_error(settle_window_failure(
+                transition,
+                mempool_change,
+                error,
+            ))),
+            Err(EpochStop::Refused {
+                applied,
+                invalidated,
+                refusal,
+            }) => Err(settle_window_refused(
+                transition,
+                mempool_change,
+                WindowCommitError {
+                    applied,
+                    invalidated,
+                    ..refused_window(refusal)
+                },
+            )),
         }
     }
 
@@ -287,6 +260,92 @@ impl SyncChain for NodeSyncChain {
                 self.handles.reevaluate_assume_valid();
             }
         })
+    }
+}
+
+enum EpochStop {
+    Apply(bitcoin_rs_chain::WindowApplyError),
+    Refused {
+        applied: usize,
+        invalidated: Box<[Hash256]>,
+        refusal: bitcoin_rs_mempool::MempoolError,
+    },
+}
+
+impl NodeSyncChain {
+    fn connect_epoch(
+        &self,
+        transition: &mut bitcoin_rs_chain::ChainTransition<'_>,
+        payloads: &[&BlockImage],
+    ) -> Result<usize, EpochStop> {
+        let mut epoch = transition.open_epoch();
+        let mut settled = 0_usize;
+        let mut start = 0_usize;
+        while start < payloads.len() {
+            let end = start.saturating_add(
+                bitcoin_rs_chain::window_len_within(
+                    payloads[start..]
+                        .iter()
+                        .map(|payload| payload.bytes().len()),
+                    self.budget.script_batch_limits(),
+                )
+                .max(1),
+            );
+            match epoch.connect_window(&payloads[start..end]) {
+                Ok(committed) => settled = self.settle(payloads, settled, &committed)?,
+                Err(error) => return Err(self.settle_failure(payloads, settled, error)),
+            }
+            start = end;
+        }
+        match epoch.close() {
+            Ok(committed) => self.settle(payloads, settled, &committed),
+            Err(error) => Err(self.settle_failure(payloads, settled, error)),
+        }
+    }
+
+    fn settle_failure(
+        &self,
+        payloads: &[&BlockImage],
+        settled: usize,
+        mut error: bitcoin_rs_chain::WindowApplyError,
+    ) -> EpochStop {
+        match self.settle(payloads, settled, &error.committed) {
+            Ok(applied) => {
+                error.applied = applied;
+                EpochStop::Apply(error)
+            }
+            Err(EpochStop::Refused {
+                applied, refusal, ..
+            }) => {
+                log::error!(
+                    "window application failed before follower settlement was refused: original={}, refusal={refusal}",
+                    error.source
+                );
+                EpochStop::Refused {
+                    applied,
+                    invalidated: error.invalidated,
+                    refusal,
+                }
+            }
+            Err(stop @ EpochStop::Apply(_)) => stop,
+        }
+    }
+
+    fn settle(
+        &self,
+        payloads: &[&BlockImage],
+        settled: usize,
+        committed: &[bitcoin_rs_chain::ConnectOutcome],
+    ) -> Result<usize, EpochStop> {
+        let applied = settled.saturating_add(committed.len());
+        settle_committed_followers(&self.followers, &payloads[settled..], committed).map_err(
+            |refusal| EpochStop::Refused {
+                applied,
+                invalidated: Box::default(),
+                refusal,
+            },
+        )?;
+        Ok(applied)
     }
 }
 
@@ -430,6 +489,126 @@ mod tests {
                 first.block_hash()
             );
         }
+        Ok(())
+    }
+
+    // RCV-02, WIN-08, SYNC-04
+    #[test]
+    fn a_failure_after_several_windows_settles_exactly_the_committed_prefix()
+    -> Result<(), crate::test_support::TestError> {
+        const INVALID_AT: usize = 4;
+        let genesis = Network::Regtest.genesis_block();
+        let mut blocks = Vec::new();
+        let mut parent = genesis.block_hash();
+        for height in 1..=u32::try_from(INVALID_AT)? {
+            let block = regtest_fixture::mined_block_with_prev_hash(
+                parent,
+                height,
+                vec![regtest_fixture::coinbase(height)],
+            )?;
+            parent = block.block_hash();
+            blocks.push(block);
+        }
+        let invalid_height = u32::try_from(INVALID_AT + 1)?;
+        let invalid = regtest_fixture::mined_block_with_prev_hash(
+            parent,
+            invalid_height,
+            vec![
+                regtest_fixture::coinbase(invalid_height),
+                regtest_fixture::coinbase(invalid_height + 1),
+            ],
+        )?;
+        let child = regtest_fixture::mined_block_with_prev_hash(
+            invalid.block_hash(),
+            invalid_height + 1,
+            vec![regtest_fixture::coinbase(invalid_height + 1)],
+        )?;
+        blocks.push(invalid);
+        blocks.push(child);
+
+        let mut tree = BlockTree::new();
+        let mut node = tree.insert_node(None, genesis.header, NodeStatus::HeaderValid)?;
+        for block in &blocks {
+            node = tree.insert_node(Some(node), block.header, NodeStatus::HeaderValid)?;
+        }
+        let budget = Arc::new(crate::budget::NodeBudget::new(
+            crate::budget::BudgetCaps {
+                staged_images: 256,
+                engine_cache: 0,
+                coin_cache: 0,
+                facts_queue: 0,
+                index_builder: 0,
+                query_views: 0,
+                peer_outbound: 0,
+                foreground_reserve: 0,
+            },
+            1,
+        ));
+        let mut chainstate = apply_handles(
+            tree.tip_handle(),
+            Arc::new(ArcSwapOption::empty()),
+            Arc::new(RwLock::new(tree)),
+        );
+        chainstate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
+            budget.clone(),
+            bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
+        ));
+        let handles = Arc::new(chainstate);
+        let followers = crate::chain_effects::ChainFollowers::noop();
+        let adapter = super::NodeSyncChain {
+            block_tree: handles.block_tree_reader(),
+            handles: Arc::clone(&handles),
+            followers: followers.clone(),
+            budget: Arc::clone(&budget),
+        };
+        adapter.bootstrap_genesis();
+
+        let owned_payloads: Vec<BlockImage> = blocks
+            .iter()
+            .map(|block| BlockImage::from_local(block.clone()))
+            .collect();
+        let largest = owned_payloads
+            .iter()
+            .map(|payload| payload.bytes().len())
+            .max()
+            .ok_or(TestError::Missing("payloads"))?;
+        assert!(
+            budget.script_batch_limits().max_bytes < 2 * largest,
+            "each script window must hold one block"
+        );
+        let payloads: Vec<&BlockImage> = owned_payloads.iter().collect();
+        let error = match adapter.commit_window(&payloads) {
+            Ok(count) => panic!("a window with an invalid block committed {count} blocks"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
+        assert_eq!(error.applied, INVALID_AT);
+        assert_eq!(
+            error.invalidated.as_ref(),
+            [
+                Hash256::from(blocks[INVALID_AT].block_hash()),
+                Hash256::from(blocks[INVALID_AT + 1].block_hash()),
+            ]
+        );
+        let tip = adapter
+            .applied_tip()
+            .ok_or(TestError::Missing("committed tip"))?;
+        assert_eq!(
+            (tip.height, tip.hash),
+            (
+                u32::try_from(INVALID_AT)?,
+                Hash256::from(blocks[INVALID_AT - 1].block_hash())
+            )
+        );
+        let log = followers.block_log();
+        let settled: Vec<BlockHash> = log.read().iter().skip(1).map(|entry| entry.hash).collect();
+        let expected: Vec<BlockHash> = blocks[..INVALID_AT].iter().map(Block::block_hash).collect();
+        assert_eq!(settled, expected);
+        assert_eq!(
+            budget.charged_bytes(bitcoin_rs_storage::budget::BudgetOwner::StagedImages),
+            0
+        );
         Ok(())
     }
 
@@ -822,7 +1001,6 @@ mod tests {
                     capture_rawtx: false,
                     capture_block_bytes: true,
                     retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-                    window_limits: bitcoin_rs_chain::default_window_limits_source(),
                     history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
@@ -1511,7 +1689,6 @@ mod tests {
                     capture_rawtx: false,
                     capture_block_bytes: true,
                     retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-                    window_limits: bitcoin_rs_chain::default_window_limits_source(),
                     history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
@@ -1731,7 +1908,6 @@ mod tests {
                 capture_rawtx: false,
                 capture_block_bytes: false,
                 retention: MandatoryRetention::new(Arc::clone(&retention)),
-                window_limits: bitcoin_rs_chain::default_window_limits_source(),
                 history: HistoryAccess::new(retention, RetentionBudget::from_blocks(288)),
             }));
             handles

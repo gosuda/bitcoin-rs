@@ -210,9 +210,10 @@ below):
 | `node.apply_block.script_resolution_seconds` | `tracing::debug!("script_verify: profile")` field `script_resolution_us` |
 | `node.apply_block.script_prepare_seconds` | `"script_verify: profile"` field `script_prepare_us` |
 | `node.apply_block.script_parallel_seconds` | `"script_verify: profile"` field `script_parallel_us` |
-| `node.durable_head.group_sync_seconds` | `tracing::debug!("durable_head: group commit")` field `sync_us` |
-| `node.durable_head.group_commit_seconds` | `"durable_head: group commit"` field `commit_us` |
-| `node.durable_head.group_blocks` | `"durable_head: group commit"` field `blocks` |
+| `node.durable_head.group_sync_seconds` | `tracing::debug!("durable_head: epoch commit")` field `sync_us` |
+| `node.durable_head.group_commit_seconds` | `"durable_head: epoch commit"` field `commit_us` |
+| `node.durable_head.group_blocks` | `"durable_head: epoch commit"` field `blocks` |
+| `node.durable_head.group_flushes` | `node.durable_head.epoch_commits` |
 | `node.window.checks_seconds` | `tracing::debug!("prove_window: profile")` field `checks_us` |
 | `node.utxo.listener.event_batches_seconds` | `tracing::debug!("utxo listener: event batches")` field `listener_us` |
 | `mempool_observer_leg_failed_total{leg}` | aggregate `node.mempool.observer_failures_total`; leg identity remains on `tracing::warn!(leg = *name, "mempool observer leg panicked; later legs continue")` |

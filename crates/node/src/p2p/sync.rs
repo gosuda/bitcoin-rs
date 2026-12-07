@@ -753,10 +753,6 @@ mod tests {
             self.0.check_body_binding(block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            self.0.window_len(serialized_sizes)
-        }
-
         fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
             self.0.commit_window(payloads)
         }
@@ -4897,6 +4893,57 @@ mod tests {
             Ok(())
         }
 
+        // RCV-02
+        #[test]
+        fn one_apply_pass_hands_every_ready_block_to_one_epoch() -> TestResult {
+            let (mut tree, blocks) = mined_chain(1030, 0)?;
+            let chain_tip = tree.tip_handle();
+            let block_tree = Arc::new(RwLock::new(tree));
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let chain = Arc::new(TestChain::new(
+                chain_tip,
+                Arc::clone(&applied_tip),
+                Arc::clone(&block_tree),
+            ));
+            let chain_handle: Arc<TestChain> = Arc::clone(&chain);
+            let sync = BlockSync::new(
+                chain,
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            install_budget(
+                &sync,
+                super::super::SyncBudget {
+                    max_pending_blocks: 2048,
+                    max_pending_bytes: usize::MAX,
+                    max_received_blocks: 2048,
+                    max_received_bytes: usize::MAX,
+                    ..super::super::default_sync_budget(Network::Regtest)
+                },
+            );
+            sync.chain.bootstrap_genesis();
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+
+            assert_eq!(
+                sync.apply_buffered_blocks(None),
+                (blocks.len(), 0),
+                "every ready block applies"
+            );
+            assert_eq!(
+                *chain_handle.commit_calls.lock(),
+                vec![blocks.len()],
+                "the chain, not the apply pass, bounds the windows and the epoch"
+            );
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
+            Ok(())
+        }
+
         // SYNC-04, SYNC-06
         #[test]
         fn fatal_settlement_raises_the_halt_signal_exactly_once() -> TestResult {
@@ -7249,9 +7296,9 @@ mod tests {
 
         #[test]
         fn restore_split_pins_off_by_one() {
-            assert_eq!(super::super::restore_split(2, 2, 2), 4);
-            assert_eq!(super::super::restore_split(2, 1, 2), 4);
-            assert_eq!(super::super::restore_split(0, 0, 0), 0);
+            assert_eq!(super::super::restore_split(2, 2), 2);
+            assert_eq!(super::super::restore_split(1, 2), 2);
+            assert_eq!(super::super::restore_split(0, 0), 0);
         }
 
         #[test]
@@ -15501,10 +15548,6 @@ mod tests {
             self.chain.check_body_binding(block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            self.chain.window_len(serialized_sizes)
-        }
-
         fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
             self.chain.commit_window(payloads)
         }
@@ -15758,6 +15801,7 @@ pub(crate) mod test_support {
         pub(super) scripted_commit_failure: Mutex<Option<(Hash256, WindowApplyDisposition)>>,
         pub(super) scripted_branch_switch: Mutex<Option<ScriptedBranchSwitch>>,
         pub(super) scripted_tip_update: Mutex<Option<(Arc<TipSnapshot>, Arc<TipSnapshot>)>>,
+        pub(super) commit_calls: Mutex<Vec<usize>>,
         closed_for_recovery: std::sync::atomic::AtomicBool,
     }
 
@@ -15776,6 +15820,7 @@ pub(crate) mod test_support {
                 scripted_commit_failure: Mutex::new(None),
                 scripted_branch_switch: Mutex::new(None),
                 scripted_tip_update: Mutex::new(None),
+                commit_calls: Mutex::new(Vec::new()),
                 closed_for_recovery: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -15911,26 +15956,8 @@ pub(crate) mod test_support {
             self.body_binding(&tree, block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            const MAX_BLOCKS: usize = 1024;
-            const MAX_BYTES: usize = 64 << 20;
-            let mut count = 0_usize;
-            let mut bytes = 0_usize;
-            for size in serialized_sizes {
-                if count == MAX_BLOCKS {
-                    break;
-                }
-                let next = bytes.saturating_add(size);
-                if count > 0 && next > MAX_BYTES {
-                    break;
-                }
-                bytes = next;
-                count += 1;
-            }
-            count
-        }
-
         fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            self.commit_calls.lock().push(payloads.len());
             let mut tree = self.block_tree.write();
             let mut applied = 0_usize;
             for payload in payloads {

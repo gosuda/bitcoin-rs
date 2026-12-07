@@ -927,6 +927,62 @@ mod tests {
             Ok(())
         }
 
+        struct CountingCharge(std::sync::atomic::AtomicU64);
+
+        impl BudgetCharge for CountingCharge {
+            fn reserve_bytes(&self, _owner: BudgetOwner, _bytes: u64) -> Result<(), BudgetError> {
+                Ok(())
+            }
+            fn allocate_bytes(&self, _owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+                self.0.fetch_add(bytes, Ordering::SeqCst);
+                Ok(())
+            }
+            fn release_bytes(&self, _owner: BudgetOwner, bytes: u64) {
+                self.0.fetch_sub(bytes, Ordering::SeqCst);
+            }
+            fn available_bytes(&self, _owner: BudgetOwner) -> u64 {
+                u64::MAX
+            }
+        }
+
+        // BUD-06
+        #[test]
+        fn charged_resolution_charges_each_distinct_coin_once() -> TestResult {
+            let store = Arc::new(CountingStore::default());
+            let mut chain = handles_with_store(
+                Network::Regtest,
+                Arc::new(UtxoSet::new()),
+                Arc::clone(&store),
+            );
+            let dyn_store: Arc<dyn KvStore> = store.clone();
+            chain.coins = Arc::new(CoinStore::open(dyn_store, 0));
+            let (funded, spent) = fund_many(&mut chain, crate::RESOLVE_TXIDS_PER_FETCH + 1)?;
+            let txs = vec![coinbase_tx(), spend_tx(&spent), spend_tx(&spent[..1])];
+            let txids: Vec<Txid> = txs.iter().map(Tx::txid).collect();
+            let image = BlockImage::from_local(local_block(txs));
+            let tx_plan = crate::prepare::plan_block_transactions(&image, &txids);
+            let per_entry = u64::try_from(
+                core::mem::size_of::<Option<TxOut>>() + core::mem::size_of::<OutPoint>(),
+            )?;
+            let mut expected = 0_u64;
+            for outpoint in &spent {
+                let coin = funded
+                    .iter()
+                    .find(|coin| coin.outpoint == *outpoint)
+                    .ok_or(TestError::Missing("every spent outpoint is funded"))?;
+                expected += per_entry + u64::try_from(coin.txout.script_pubkey.len())?;
+            }
+            let counter = Arc::new(CountingCharge(std::sync::atomic::AtomicU64::new(0)));
+            let handle = ChargeHandle::new(counter.clone(), BudgetOwner::StagedImages);
+            let source = ChainstateUtxoSource::new(&chain);
+            let resolved =
+                crate::ResolvedUtxoView::resolve_charged(&source, &image, &tx_plan, Some(handle))?;
+            assert_eq!(counter.0.load(Ordering::SeqCst), expected);
+            drop(resolved);
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+            Ok(())
+        }
+
         #[test]
         fn duplicate_outpoints_preserve_zip_association_and_first_seen_order() -> TestResult {
             let store = Arc::new(CountingStore::default());
@@ -1961,7 +2017,7 @@ fn application_predecessor(
     publication: &PublishMode<'_>,
 ) -> core::result::Result<(Option<Arc<TipSnapshot>>, u32), ApplyError> {
     match publication {
-        PublishMode::Grouped(group) => match group.predecessor(prev_hash)? {
+        PublishMode::Epoch(epoch) => match epoch.predecessor(prev_hash)? {
             Some((tip, height)) => Ok((Some(tip), height)),
             None => applied_predecessor(handles, block_hash, prev_hash),
         },
@@ -2424,7 +2480,6 @@ struct PersistedPayload {
     tip: TipSnapshot,
     block_bytes: bytes::Bytes,
     block_connected_dur: std::time::Duration,
-    coin_stats_height_delta: i64,
 }
 
 fn persist_payload(
@@ -2469,14 +2524,11 @@ fn persist_payload(
     timings.block_tree_insert = block_tree_insert_dur;
 
     let block_connected_dur = input.total_started.elapsed();
-    let coin_stats_height_delta =
-        i64::from(input.height) - i64::from(input.handles.coin_stats.snapshot().height);
     Ok(PersistedPayload {
         undo_record,
         tip,
         block_bytes,
         block_connected_dur,
-        coin_stats_height_delta,
     })
 }
 
@@ -2484,7 +2536,7 @@ fn finish_block_outcome(
     input: BlockOutcomeInputs<'_, '_>,
     persisted: PersistedPayload,
     timings: &mut ApplyTimings,
-) -> (ConnectOutcome, UndoRecord, i64) {
+) -> (ConnectOutcome, UndoRecord) {
     let handles = input.handles;
     debug_assert!(
         handles
@@ -2546,11 +2598,7 @@ fn finish_block_outcome(
         raw_txs,
         committed_facts: None,
     };
-    (
-        outcome,
-        persisted.undo_record,
-        persisted.coin_stats_height_delta,
-    )
+    (outcome, persisted.undo_record)
 }
 
 struct Publication<'a, 'p, 'b> {
@@ -2564,8 +2612,6 @@ struct Publication<'a, 'p, 'b> {
     undo_record: UndoRecord,
     attestation: Option<ScriptAttestation>,
     prev_hash: Hash256,
-    #[expect(dead_code)]
-    coin_stats_height_delta: i64,
 }
 
 impl Publication<'_, '_, '_> {
@@ -2580,7 +2626,6 @@ impl Publication<'_, '_, '_> {
             undo_record,
             attestation,
             prev_hash,
-            coin_stats_height_delta: _,
         } = self;
         match publication {
             PublishMode::Now => {
@@ -2603,6 +2648,15 @@ impl Publication<'_, '_, '_> {
                             "replay commit with no durable head",
                         ),
                     ))?;
+                let body_rows =
+                    super::durable::stored_body_row(handles, outcome.height, outcome.hash)?
+                        .into_iter()
+                        .collect();
+                for (key, record) in replay_coin_delta(handles, &changes)?.records {
+                    handles
+                        .coins
+                        .stage(key, record, bitcoin_rs_storage::PriorCoin::Present);
+                }
                 let prefix = bitcoin_rs_storage::AcceptedPrefix {
                     expected_head: Some(prior),
                     next_head: prior,
@@ -2611,15 +2665,8 @@ impl Publication<'_, '_, '_> {
                         outcome.hash,
                         bytes::Bytes::copy_from_slice(undo_record.as_bytes()),
                     )],
-                    body_rows: super::durable::stored_body_row(
-                        handles,
-                        outcome.height,
-                        outcome.hash,
-                    )?
-                    .into_iter()
-                    .collect(),
+                    body_rows,
                     attestation: None,
-                    coin_delta: replay_coin_delta(handles, &changes)?,
                 };
                 let commit_id = handles
                     .commit_authority
@@ -2629,7 +2676,8 @@ impl Publication<'_, '_, '_> {
                             ApplyError::DurableHeadCommit(source)
                         }
                         source @ (bitcoin_rs_storage::CommitError::AdmissionClosed
-                        | bitcoin_rs_storage::CommitError::PreconditionFailed) => {
+                        | bitcoin_rs_storage::CommitError::PreconditionFailed
+                        | bitcoin_rs_storage::CommitError::EpochOpen) => {
                             ApplyError::DurableHeadCommit(
                                 bitcoin_rs_storage::StorageError::backend(source.to_string()),
                             )
@@ -2643,10 +2691,10 @@ impl Publication<'_, '_, '_> {
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
             }
-            PublishMode::Grouped(group) => {
+            PublishMode::Epoch(epoch) => {
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
-                group.stage(PendingBlockCommit {
+                epoch.stage(PendingBlockCommit {
                     outcome: outcome.clone(),
                     undo_record,
                     prev_hash,
@@ -2994,8 +3042,7 @@ fn commit_application(
         total_started,
     };
     let persisted = persist_payload(&persist_input, timings)?;
-    let (outcome, undo_record, coin_stats_height_delta) =
-        finish_block_outcome(persist_input, persisted, timings);
+    let (outcome, undo_record) = finish_block_outcome(persist_input, persisted, timings);
     Publication {
         handles,
         image: payload,
@@ -3006,7 +3053,6 @@ fn commit_application(
         undo_record,
         attestation,
         prev_hash,
-        coin_stats_height_delta,
     }
     .run()
 }

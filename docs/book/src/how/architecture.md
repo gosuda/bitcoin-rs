@@ -23,7 +23,7 @@ node commit_window (crates/node/src/sync.rs)
   v
 chainstate connect_window (crates/chain/src/window.rs)
   |  per block: validate, persist undo/body, build coin delta
-  |  per group: one durable-head batch (64 blocks or 8 MiB)
+  |  per epoch: one durable-head batch (byte or age limit, or end of the window)
   v
 publish_applied (crates/chain/src/lib.rs)
   |  applied-tip cell, ChainEventPublisher sequence
@@ -52,13 +52,13 @@ The peer thread never applies a block. It builds an `InboundBlock`, sends it on 
 
 `node::sync::commit_window` opens one chain transition, fences the mempool generation, calls `connect_window`, then runs followers per outcome. There is no second path that mutates the applied tip.
 
-Inside chainstate, each block is applied with `PublishMode::Grouped`:
+Inside chainstate, each block is applied with `PublishMode::Epoch`:
 
 1. Consensus gates run before any write.
-2. The block body is appended; the undo record is retained for the group commit.
+2. The block body is appended; the undo record is retained for the epoch commit.
 3. The staged header tip advances and the window workspace accumulates the block's coin effects. Neither the published applied tip nor the engine coins advance here.
-4. When the group reaches 64 blocks or 8 MiB, the appended bodies are synced and the workspace builds the final `WindowDelta`. One durable-head batch then commits through `CommitAuthority::commit_prefix`: undo rows, body locator rows, the script attestation, the coin replacements in the engine `Coins` keyspace, and the new head, with a compare-and-set on the previous head.
-5. After the durable batch succeeds, `CommitAuthority::commit_prefix` calls `CoinStore::install_committed` to install the coin-cache delta and stats feed before returning its receipt. Body append and sync precede this batch; it is not the group's only write.
+4. At the end of each window, the workspace builds the final `WindowDelta` of the valid prefix and merges it into the dirty coin records of `CoinStore`.
+5. When the epoch closes, the appended bodies are synced. One durable-head batch then commits through `CommitAuthority::commit_prefix`: undo rows, body locator rows, the script attestation, the dirty coin records as puts and deletes in the engine `Coins` keyspace, the coin statistics row, and the new head, with a compare-and-set on the previous head. The worker pool computes the coin statistics change of the row from the committed rows to the dirty records before the batch is written. After the batch succeeds, the dirty records become clean coin-cache records and the coin statistics listener adds the statistics change of the epoch before the receipt returns.
 6. `publish_applied` stores the applied tip and advances the event sequence.
 
 The durable receipt exists before the tip is published. Apply returns only after the batch receipt, so a reader that sees the new tip is seeing a head that survives a crash. A head that does not match the restored tip at startup is a replay gap; `matching_durable_head_requires_no_replay` in [`crates/chain/src/durable.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/chain/src/durable.rs) pins that rule.
