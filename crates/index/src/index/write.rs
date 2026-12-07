@@ -516,7 +516,7 @@ impl<S: KvStore> IndexWriter<S> {
         let image = parse_body(body)?;
         let header = image.header_bytes();
         let mut rows = pending_rows_for_image(&image, height, capabilities, spent_scripts)?;
-        let actual_hash = encode::double_sha256(header.as_slice()).to_le_bytes();
+        let actual_hash = *image.block_hash().as_bytes();
         if actual_hash != hash {
             return Err(IndexError::BlockIdentityMismatch {
                 height,
