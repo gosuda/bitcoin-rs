@@ -131,8 +131,6 @@ pub enum Error {
         version: i32,
         required: i32,
     },
-    #[error("block {height} undo lock times differ from the median time past of the header chain")]
-    UndoLockTime { height: u32 },
     #[error("block {height} does not link to the previous header")]
     HeaderLink { height: u32 },
     #[error("block {height} header: {source}")]
@@ -171,6 +169,10 @@ pub enum Error {
         "BIP30: block {height} repeats coinbase txid {txid} while an earlier output is unspent"
     )]
     Bip30 { height: u32, txid: String },
+    #[error(
+        "BIP30: block {height} repeats non-coinbase transaction {txid}; the validator follows BIP30 through repeated coinbases only and refuses the chain (Core 31.1 accepts it only if every output of the earlier copy was spent before the repeat)"
+    )]
+    RepeatedTransaction { height: u32, txid: String },
     #[error(
         "aggregate is not zero after {added} additions and {removed} removals; every chunk matches the pinned manifest, so the manifest is wrong and a refetch cannot fix it"
     )]

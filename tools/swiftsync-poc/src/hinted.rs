@@ -8,6 +8,7 @@ use bitcoin_rs_consensus::primitives::layout::ParsedBlock;
 use bitcoin_rs_consensus::primitives::{
     Block, CompactTarget, Hash256, Header, Network, OutPoint, Tx, TxIn, TxOut, Txid,
 };
+use bitcoin_rs_consensus::script::VerifyFlags;
 use bitcoin_rs_consensus::{
     BlockFacts, BlockRuleContext, ConsensusError, LocktimeRule, MAX_BLOCK_SIGOPS_COST,
     SoftforkState, UtxoView, ValidationEngine, check_coinbase_maturity, locktime_cutoff,
@@ -26,6 +27,13 @@ use crate::produce::{
 };
 
 const PRIME_STRIDE: usize = 4_294_967_291;
+
+/// Core 31.1 `kernel/chainparams.cpp:87-88`: the mainnet block that keeps
+/// P2SH and WITNESS but not TAPROOT.
+const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
+    0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -74,8 +82,15 @@ struct Tally {
     aggregate_removed: u64,
     lock_times: u64,
     coinbases: Vec<CoinbaseRecord>,
-    coinbase_spends: Vec<(OutPoint, u32, u32)>,
+    coinbase_spends: Vec<CoinbaseSpend>,
     overwrites: Vec<(OutPoint, u32, u32)>,
+}
+
+struct CoinbaseSpend {
+    outpoint: OutPoint,
+    created: u32,
+    at: u32,
+    spender: Txid,
 }
 
 impl Tally {
@@ -252,6 +267,35 @@ pub fn check_version(network: Network, height: u32, version: i32) -> Result<(), 
     Ok(())
 }
 
+/// Core 31.1 `GetBlockScriptFlags` (`validation.cpp:2254-2292`).
+///
+/// P2SH, WITNESS and TAPROOT hold on every block except the two
+/// `script_flag_exceptions`; DERSIG, CHECKLOCKTIMEVERIFY, CHECKSEQUENCEVERIFY
+/// and NULLDUMMY follow the height as `verify_flags` sets them.
+pub fn script_flags(
+    network: Network,
+    height: u32,
+    hash: Hash256,
+    softforks: SoftforkState,
+) -> VerifyFlags {
+    let by_height = VerifyFlags::DERSIG.bits()
+        | VerifyFlags::CHECKLOCKTIMEVERIFY.bits()
+        | VerifyFlags::CHECKSEQUENCEVERIFY.bits()
+        | VerifyFlags::NULLDUMMY.bits();
+    let always = if network.is_bip16_p2sh_exception(hash) {
+        VerifyFlags::NONE
+    } else if network == Network::Mainnet && hash == TAPROOT_EXCEPTION_MAINNET {
+        VerifyFlags::P2SH.union(VerifyFlags::WITNESS)
+    } else {
+        VerifyFlags::P2SH
+            .union(VerifyFlags::WITNESS)
+            .union(VerifyFlags::TAPROOT)
+    };
+    VerifyFlags::from_bits_retain(
+        always.bits() | (verify_flags(network, height, hash, softforks).bits() & by_height),
+    )
+}
+
 /// The rules that read only the block and its height: `CheckBlock` and the
 /// BIP34, witness-commitment and weight parts of `ContextualCheckBlock`.
 pub fn check_block_rules(
@@ -354,7 +398,6 @@ impl BlockScope<'_> {
         tx_index: usize,
         input: &TxIn,
         coin: &HintCoin,
-        lock_times: &mut std::slice::Iter<'_, u32>,
     ) -> Result<bool, Error> {
         let outpoint = input.previous_output;
         let created_later = coin.height > self.height
@@ -381,7 +424,7 @@ impl BlockScope<'_> {
         let sequence = input.sequence.to_consensus();
         let timed = needs_lock_time(self.context.network, self.height, tx.version, sequence);
         let coin_mtp = if timed {
-            carried_lock_time(self.context, self.height, coin.height, lock_times.next())?
+            self.context.mtp[usize::try_from(coin.height.saturating_sub(1)).unwrap_or(0)]
         } else {
             0
         };
@@ -429,7 +472,7 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
         previous_mtp,
         positions: std::cell::OnceCell::new(),
     };
-    let flags = verify_flags(context.network, block_number, hash, softforks);
+    let flags = script_flags(context.network, block_number, hash, softforks);
     let cutoff = locktime_cutoff(
         LocktimeRule::from_csv_active(softforks.csv_active),
         previous_mtp,
@@ -474,7 +517,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
     }
     let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];
     let mut spent = undo.spent.iter();
-    let mut lock_times = undo.lock_times.iter();
     let mut output_index = first_output;
     let mut fees = 0_u64;
     let mut coinbase_value = 0_u64;
@@ -489,16 +531,19 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 carried: undo.spent.len(),
                 resolved: block_inputs,
             })?;
-            if scope.check_spend(tx, tx_index, input, coin, &mut lock_times)? {
+            if scope.check_spend(tx, tx_index, input, coin)? {
                 tally.lock_times = tally.lock_times.saturating_add(1);
             }
             let outpoint = input.previous_output;
-            residual.subtract(&context.salt.element(&outpoint, coin, mode));
+            residual.subtract(&context.salt.element(&outpoint, coin));
             tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
             if coin.coinbase {
-                tally
-                    .coinbase_spends
-                    .push((outpoint, coin.height, block_number));
+                tally.coinbase_spends.push(CoinbaseSpend {
+                    outpoint,
+                    created: coin.height,
+                    at: block_number,
+                    spender: *txid,
+                });
             }
             prevouts.push((outpoint, coin.txout.clone()));
         }
@@ -506,24 +551,21 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
             prevouts: &prevouts,
         };
         match mode {
-            Mode::Full => {
-                verify_transaction(
-                    tx,
-                    &view,
-                    block_number,
-                    cutoff,
-                    flags,
-                    ValidationEngine::Native,
-                    None,
-                )
-                .map_err(|source| scope.consensus(source))?;
-                sigops = sigops.saturating_add(transaction_sigop_cost(tx, &prevouts, flags));
-            }
+            Mode::Full => verify_transaction(
+                tx,
+                &view,
+                block_number,
+                cutoff,
+                flags,
+                ValidationEngine::Native,
+                None,
+            ),
             Mode::AssumeValid => {
                 verify_transaction_non_script(tx, &view, block_number, cutoff, flags)
-                    .map_err(|source| scope.consensus(source))?;
             }
         }
+        .map_err(|source| scope.consensus(source))?;
+        sigops = sigops.saturating_add(transaction_sigop_cost(tx, &prevouts, flags));
         let output_value: u64 = tx.outputs.iter().map(|txout| txout.value.to_sat()).sum();
         if coinbase {
             coinbase_value = output_value;
@@ -559,9 +601,9 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 let coin = HintCoin {
                     height: block_number,
                     coinbase,
-                    txout: txout.clone(),
+                    txout: mode.carried(txout),
                 };
-                residual.add(&context.salt.element(&outpoint, &coin, mode));
+                residual.add(&context.salt.element(&outpoint, &coin));
                 tally.aggregate_added = tally.aggregate_added.saturating_add(1);
             }
         }
@@ -572,11 +614,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 spendable,
             });
         }
-    }
-    if lock_times.next().is_some() {
-        return Err(Error::UndoLockTime {
-            height: block_number,
-        });
     }
     if sigops > MAX_BLOCK_SIGOPS_COST {
         return Err(scope.consensus(ConsensusError::SigopsLimit {
@@ -599,31 +636,13 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 height: block_number,
             });
         }
-        residual.subtract(&context.salt.element(outpoint, coin, mode));
+        residual.subtract(&context.salt.element(outpoint, coin));
         tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
         tally
             .overwrites
             .push((*outpoint, coin.height, block_number));
     }
     Ok(())
-}
-
-/// Core 31.1 `CalculateSequenceLocks` reads the median time past of the block
-/// before the coin's block. The header chain fixes that value, so an undo
-/// value that differs from it is refused rather than used.
-fn carried_lock_time(
-    context: &Context<'_>,
-    height: u32,
-    coin_height: u32,
-    carried: Option<&u32>,
-) -> Result<u32, Error> {
-    let parent = usize::try_from(coin_height.saturating_sub(1)).unwrap_or(0);
-    let derived = context.mtp[parent];
-    if carried == Some(&derived) {
-        Ok(derived)
-    } else {
-        Err(Error::UndoLockTime { height })
-    }
 }
 
 fn spend_order(height: u32, outpoint: &OutPoint) -> Error {
@@ -633,6 +652,12 @@ fn spend_order(height: u32, outpoint: &OutPoint) -> Error {
     }
 }
 
+/// BIP30 (`validation.cpp:2406-2479`). A repeated txid starts at a repeated
+/// coinbase: a repeated non-coinbase transaction spends only outpoints that
+/// exist twice, and the earliest one spends two copies of one repeated
+/// coinbase output. So a repeated (outpoint, spender) pair among coinbase spends
+/// is the only way a non-coinbase txid repeats; it is refused. Without it, only
+/// coinbase outpoints repeat, and the pair check below is exact for them.
 fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
     let mut coinbases: Vec<&CoinbaseRecord> = tally.coinbases.iter().collect();
     coinbases.sort_unstable_by_key(|record| (record.txid, record.height));
@@ -644,10 +669,31 @@ fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
     if pairs.is_empty() {
         return Ok(0);
     }
-    let spends: HashMap<(OutPoint, u32), u32> = tally
+    let mut repeated: Vec<&CoinbaseSpend> = tally
         .coinbase_spends
         .iter()
-        .map(|(outpoint, created, at)| ((*outpoint, *created), *at))
+        .filter(|spend| {
+            pairs
+                .iter()
+                .any(|(earlier, _)| earlier.txid == spend.outpoint.txid)
+        })
+        .collect();
+    repeated.sort_unstable_by_key(|spend| {
+        let outpoint = spend.outpoint;
+        (outpoint.txid, outpoint.vout, spend.spender, spend.at)
+    });
+    if let Some(pair) = repeated
+        .windows(2)
+        .find(|pair| pair[0].outpoint == pair[1].outpoint && pair[0].spender == pair[1].spender)
+    {
+        return Err(Error::RepeatedTransaction {
+            height: pair[1].at,
+            txid: pair[1].spender.to_string(),
+        });
+    }
+    let spends: HashMap<(OutPoint, u32), u32> = repeated
+        .iter()
+        .map(|spend| ((spend.outpoint, spend.created), spend.at))
         .collect();
     let overwrites: HashMap<(OutPoint, u32), u32> = tally
         .overwrites

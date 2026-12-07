@@ -4,7 +4,7 @@ use std::path::Path;
 use bitcoin::hashes::{Hash, HashEngine, sha256};
 use bitcoin_rs_consensus::primitives::OutPoint;
 
-use crate::artifact::{HintCoin, Mode};
+use crate::artifact::HintCoin;
 use crate::error::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,7 +80,9 @@ impl Salt {
         Ok(Self::new(secret))
     }
 
-    pub fn element(&self, outpoint: &OutPoint, coin: &HintCoin, mode: Mode) -> [u8; 32] {
+    /// The coin is the one its mode carries (`Mode::carried`), so the script
+    /// bytes bound here are the ones that the mode keeps.
+    pub fn element(&self, outpoint: &OutPoint, coin: &HintCoin) -> [u8; 32] {
         let mut engine = self.engine.clone();
         let txid = outpoint.txid;
         let vout = outpoint.vout;
@@ -88,15 +90,13 @@ impl Salt {
         engine.input(&vout.to_le_bytes());
         engine.input(&coin.code().to_le_bytes());
         engine.input(&coin.txout.value.to_sat().to_le_bytes());
-        if mode == Mode::Full {
-            let script = coin.txout.script_pubkey.as_bytes();
-            engine.input(
-                &u64::try_from(script.len())
-                    .unwrap_or(u64::MAX)
-                    .to_le_bytes(),
-            );
-            engine.input(script);
-        }
+        let script = coin.txout.script_pubkey.as_bytes();
+        engine.input(
+            &u64::try_from(script.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        engine.input(script);
         sha256::Hash::from_engine(engine).to_byte_array()
     }
 }

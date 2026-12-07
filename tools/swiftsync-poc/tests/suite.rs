@@ -591,58 +591,79 @@ fn outpoint(byte: u8, vout: u32) -> OutPoint {
 #[test]
 fn hint_aggregate_is_zero_only_when_the_spent_multiset_equals_the_created_multiset() {
     let salt = Salt::new([7; 32]);
-    for mode in [Mode::Full, Mode::AssumeValid] {
-        let first = salt.element(&outpoint(1, 0), &hint_coin(5, true, 50), mode);
-        let second = salt.element(&outpoint(2, 1), &hint_coin(6, false, 20), mode);
-        let third = salt.element(&outpoint(3, 0), &hint_coin(7, false, 30), mode);
-        let mut balanced = Aggregate::ZERO;
-        for created in [&first, &second, &third] {
-            balanced.add(created);
-        }
-        for spent in [&third, &first, &second] {
-            balanced.subtract(spent);
-        }
-        assert!(balanced.is_zero(), "the same multiset in any order cancels");
-
-        let mut double_spend = Aggregate::ZERO;
-        for created in [&first, &second, &third] {
-            double_spend.add(created);
-        }
-        for spent in [&first, &first, &second] {
-            double_spend.subtract(spent);
-        }
-        assert!(
-            !double_spend.is_zero(),
-            "spending one coin twice must not cancel"
-        );
-
-        for (changed, what) in [
-            (hint_coin(6, true, 50), "creation height"),
-            (hint_coin(5, false, 50), "coinbase flag"),
-            (hint_coin(5, true, 51), "value"),
-        ] {
-            let mut edited = Aggregate::ZERO;
-            edited.add(&first);
-            edited.subtract(&salt.element(&outpoint(1, 0), &changed, mode));
-            assert!(
-                !edited.is_zero(),
-                "the {what} is part of the {mode:?} element"
-            );
-        }
+    let first = salt.element(&outpoint(1, 0), &hint_coin(5, true, 50));
+    let second = salt.element(&outpoint(2, 1), &hint_coin(6, false, 20));
+    let third = salt.element(&outpoint(3, 0), &hint_coin(7, false, 30));
+    let mut balanced = Aggregate::ZERO;
+    for created in [&first, &second, &third] {
+        balanced.add(created);
     }
+    for spent in [&third, &first, &second] {
+        balanced.subtract(spent);
+    }
+    assert!(balanced.is_zero(), "the same multiset in any order cancels");
+
+    let mut double_spend = Aggregate::ZERO;
+    for created in [&first, &second, &third] {
+        double_spend.add(created);
+    }
+    for spent in [&first, &first, &second] {
+        double_spend.subtract(spent);
+    }
+    assert!(
+        !double_spend.is_zero(),
+        "spending one coin twice must not cancel"
+    );
+
     let mut script = hint_coin(5, true, 50);
     script.txout.script_pubkey = consensus::Script::from_bytes(vec![0x00]);
-    let original = hint_coin(5, true, 50);
-    assert_ne!(
-        salt.element(&outpoint(1, 0), &original, Mode::Full),
-        salt.element(&outpoint(1, 0), &script, Mode::Full),
-        "full mode binds the script"
-    );
-    assert_eq!(
-        salt.element(&outpoint(1, 0), &original, Mode::AssumeValid),
-        salt.element(&outpoint(1, 0), &script, Mode::AssumeValid),
-        "assumevalid mode leaves the script out, which is what it gives up"
-    );
+    for (changed, what) in [
+        (hint_coin(6, true, 50), "creation height"),
+        (hint_coin(5, false, 50), "coinbase flag"),
+        (hint_coin(5, true, 51), "value"),
+        (script, "carried script"),
+    ] {
+        let mut edited = Aggregate::ZERO;
+        edited.add(&first);
+        edited.subtract(&salt.element(&outpoint(1, 0), &changed));
+        assert!(!edited.is_zero(), "the {what} is part of the element");
+    }
+}
+
+#[test]
+fn assumevalid_coins_carry_exactly_the_prevout_scripts_core_counts_sigops_from() {
+    let p2sh = [vec![0xa9, 0x14], vec![1; 20], vec![0x87]].concat();
+    let p2wpkh = [vec![0x00, 0x14], vec![2; 20]].concat();
+    let p2wsh = [vec![0x00, 0x20], vec![3; 32]].concat();
+    let p2tr = [vec![0x51, 0x20], vec![4; 32]].concat();
+    let p2pkh = [vec![0x76, 0xa9, 0x14], vec![5; 20], vec![0x88, 0xac]].concat();
+    let bare_multisig = [vec![0x51, 0x21], vec![6; 33], vec![0x51, 0xae]].concat();
+    for (script, kept) in [
+        (p2sh, true),
+        (p2wpkh, true),
+        (p2wsh, true),
+        (p2tr, true),
+        (p2pkh, false),
+        (bare_multisig, false),
+        (vec![0x51], false),
+    ] {
+        let txout = consensus::TxOut {
+            value: consensus::Amount::from_sat(7),
+            script_pubkey: consensus::Script::from_bytes(script.clone()),
+        };
+        assert_eq!(
+            Mode::Full.carried(&txout),
+            txout,
+            "full mode keeps every script"
+        );
+        let carried = Mode::AssumeValid.carried(&txout);
+        assert_eq!(carried.value, txout.value);
+        assert_eq!(
+            carried.script_pubkey.as_bytes(),
+            if kept { script.as_slice() } else { &[] },
+            "tx_verify.cpp:150-159 reads a prevout script only to find P2SH or a witness program: {script:02x?}"
+        );
+    }
 }
 
 #[test]
@@ -896,6 +917,7 @@ fn reseal(dir: &std::path::Path) -> artifact::Digest {
 }
 
 const CORE_VERDICTS: &str = include_str!("../testdata/regtest/core-verdicts.txt");
+const SHORT_VERDICTS: &str = include_str!("../testdata/regtest/core-verdicts-short.txt");
 
 fn block_hex(block: &bitcoin::Block) -> String {
     consensus::hex::hex_encode(&bitcoin::consensus::encode::serialize(block))
@@ -913,15 +935,33 @@ fn export_regtest_fixture_for_the_core_oracle() {
     let out = std::path::PathBuf::from(
         std::env::var("SWIFTSYNC_FIXTURE_OUT").expect("SWIFTSYNC_FIXTURE_OUT names a directory"),
     );
-    std::fs::create_dir_all(&out).expect("fixture directory");
     let fixture = regtest::build();
+    write_fixture(&out, &fixture.blocks, &fixture.variants);
+}
+
+#[test]
+#[ignore = "writes the short regtest fixture for testdata/regtest/core_verdicts.py"]
+fn export_short_fixture_for_the_core_oracle() {
+    let out = std::path::PathBuf::from(
+        std::env::var("SWIFTSYNC_FIXTURE_OUT").expect("SWIFTSYNC_FIXTURE_OUT names a directory"),
+    );
+    let fixture = short::build();
+    write_fixture(&out, &fixture.blocks, &fixture.variants);
+}
+
+fn write_fixture(
+    out: &std::path::Path,
+    chain: &[bitcoin::Block],
+    judged: &[(&'static str, u32, bitcoin::Block)],
+) {
+    std::fs::create_dir_all(out).expect("fixture directory");
     let mut blocks = String::new();
-    for (height, block) in fixture.blocks.iter().enumerate().skip(1) {
+    for (height, block) in chain.iter().enumerate().skip(1) {
         writeln!(blocks, "{height} {}", block_hex(block)).expect("string write");
     }
     std::fs::write(out.join("blocks.txt"), blocks).expect("blocks write");
     let mut variants = String::new();
-    for (name, height, block) in &fixture.variants {
+    for (name, height, block) in judged {
         let digest = block_digest(block);
         writeln!(variants, "{name} {height} {digest} {}", block_hex(block)).expect("string write");
     }
@@ -936,13 +976,17 @@ struct CoreVerdicts {
 }
 
 fn core_verdicts() -> CoreVerdicts {
+    parse_verdicts(CORE_VERDICTS)
+}
+
+fn parse_verdicts(text: &str) -> CoreVerdicts {
     let mut verdicts = CoreVerdicts {
         tip: (0, String::new()),
         utxo: (0, 0, String::new()),
         mediantime: Vec::new(),
         variants: Vec::new(),
     };
-    for line in CORE_VERDICTS.lines().filter(|line| !line.starts_with('#')) {
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<&str> = line.split(' ').collect();
         let number = |index: usize| fields[index].parse::<u64>().expect("number field");
         match fields[0] {
@@ -992,13 +1036,19 @@ fn certify(
     let out = directory.path().join("artifacts");
     let produced = produce::produce(&archive, Network::Regtest, mode, chunk_blocks, &out)?;
     let artifacts = Artifacts::load(&out, &[produced.manifest])?;
-    hinted::validate(
+    let report = hinted::validate(
         &archive,
         &artifacts,
         Salt::new([3; 32]),
         Network::Regtest,
         Order::Stride,
-    )
+    )?;
+    assert_eq!(
+        produced.stats.muhash.finalize_hash(),
+        report.stats.muhash.finalize_hash(),
+        "{mode:?}: the producer's coin set is the validator's"
+    );
+    Ok(report)
 }
 
 fn regtest_fixture() -> &'static regtest::Fixture {
@@ -1178,31 +1228,6 @@ fn validate_pinned(
 }
 
 #[test]
-fn an_undo_lock_time_one_second_low_at_the_bip68_boundary_is_rejected() {
-    for mode in [Mode::Full, Mode::AssumeValid] {
-        let (_directory, archive, out) = regtest_artifacts(mode, 200);
-        rewrite_chunk(&out.join(artifact::chunk_file(2)), |height, undo| {
-            if height == 440 {
-                assert_eq!(
-                    undo.lock_times,
-                    vec![regtest::median_time_past(434)],
-                    "the coin at 435 locks on Core's GetAncestor(434)->GetMedianTimePast()"
-                );
-                undo.lock_times[0] -= 1;
-            }
-        });
-        let manifest = reseal(&out);
-        assert!(
-            matches!(
-                validate_pinned(&archive, &out, manifest),
-                Err(Error::UndoLockTime { height: 440 })
-            ),
-            "{mode:?}"
-        );
-    }
-}
-
-#[test]
 fn a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run() {
     let (directory, archive, out) = regtest_artifacts(Mode::Full, 200);
     let manifest_path = out.join(artifact::MANIFEST_FILE);
@@ -1331,7 +1356,7 @@ fn mainnet_script_flags_and_softforks_switch_at_core_heights() {
     use bitcoin_rs_consensus::script::VerifyFlags;
     let hash = consensus::Hash256::from_le_bytes(&[0x11; 32]);
     let flags = |height| {
-        bitcoin_rs_consensus::verify_flags(
+        hinted::script_flags(
             Network::Mainnet,
             height,
             hash,
@@ -1377,6 +1402,307 @@ fn mainnet_script_flags_and_softforks_switch_at_core_heights() {
             (state.csv_active, state.segwit_active),
             (csv, segwit),
             "{height}"
+        );
+    }
+}
+
+fn hash_from_display(hex: &str) -> consensus::Hash256 {
+    let mut bytes = consensus::hex::hex_decode(hex).expect("hex hash");
+    bytes.reverse();
+    consensus::Hash256::from_le_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+#[test]
+fn script_flags_follow_core_get_block_script_flags_and_its_two_exceptions() {
+    use bitcoin_rs_consensus::script::VerifyFlags;
+    let at = |height, hash| {
+        hinted::script_flags(
+            Network::Mainnet,
+            height,
+            hash,
+            hinted::softfork_state(Network::Mainnet, height),
+        )
+    };
+    let always = VerifyFlags::P2SH
+        .union(VerifyFlags::WITNESS)
+        .union(VerifyFlags::TAPROOT);
+    let ordinary = consensus::Hash256::from_le_bytes(&[0x11; 32]);
+    assert_eq!(
+        at(1, ordinary),
+        always,
+        "validation.cpp:2266: P2SH, WITNESS and TAPROOT on every block"
+    );
+    assert_eq!(
+        at(400_000, ordinary),
+        always
+            .union(VerifyFlags::DERSIG)
+            .union(VerifyFlags::CHECKLOCKTIMEVERIFY)
+    );
+    let bip16 =
+        hash_from_display("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22");
+    assert_eq!(
+        at(170_060, bip16),
+        VerifyFlags::NONE,
+        "chainparams.cpp:85-86: the BIP16 exception has SCRIPT_VERIFY_NONE"
+    );
+    let taproot =
+        hash_from_display("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad");
+    assert_eq!(
+        at(692_261, taproot),
+        VerifyFlags::P2SH
+            .union(VerifyFlags::WITNESS)
+            .union(VerifyFlags::DERSIG)
+            .union(VerifyFlags::CHECKLOCKTIMEVERIFY)
+            .union(VerifyFlags::CHECKSEQUENCEVERIFY)
+            .union(VerifyFlags::NULLDUMMY),
+        "chainparams.cpp:87-88: the taproot exception keeps P2SH and WITNESS only, then the buried deployments"
+    );
+}
+
+struct OnePrevout(OutPoint, consensus::TxOut);
+
+impl bitcoin_rs_consensus::UtxoView for OnePrevout {
+    fn lookup(&self, outpoint: &OutPoint) -> Option<consensus::TxOut> {
+        (*outpoint == self.0).then(|| self.1.clone())
+    }
+}
+
+#[test]
+fn a_witness_program_spent_without_a_witness_below_segwit_height_is_rejected() {
+    let prevout = outpoint(9, 0);
+    let view = OnePrevout(
+        prevout,
+        consensus::TxOut {
+            value: consensus::Amount::from_sat(10_000),
+            script_pubkey: consensus::Script::from_bytes([vec![0x00, 0x14], vec![2; 20]].concat()),
+        },
+    );
+    let tx = consensus::Tx {
+        version: 1,
+        lock_time: consensus::LockTime::ZERO,
+        inputs: vec![consensus::TxIn {
+            previous_output: prevout,
+            script_sig: consensus::Script::from_bytes(Vec::new()),
+            sequence: consensus::Sequence::from_consensus(u32::MAX),
+            witness: consensus::Witness::default(),
+        }],
+        outputs: vec![consensus::TxOut {
+            value: consensus::Amount::from_sat(9_000),
+            script_pubkey: consensus::Script::from_bytes(vec![0x51]),
+        }],
+    };
+    let height = 400_000;
+    let flags = hinted::script_flags(
+        Network::Mainnet,
+        height,
+        consensus::Hash256::from_le_bytes(&[0x11; 32]),
+        hinted::softfork_state(Network::Mainnet, height),
+    );
+    let result = bitcoin_rs_consensus::verify_transaction(
+        &tx,
+        &view,
+        height,
+        u32::MAX,
+        flags,
+        bitcoin_rs_consensus::ValidationEngine::Native,
+        None,
+    );
+    assert!(
+        matches!(result, Err(ConsensusError::Script { .. })),
+        "interpreter.cpp:1927: WITNESS is on below segwit height, so an empty witness fails: {result:?}"
+    );
+}
+
+fn short_fixture() -> &'static short::Fixture {
+    static FIXTURE: std::sync::OnceLock<short::Fixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(short::build)
+}
+
+fn short_variant(name: &str) -> Vec<bitcoin::Block> {
+    let fixture = short_fixture();
+    let (_, height, block) = fixture
+        .variants
+        .iter()
+        .find(|(candidate, _, _)| *candidate == name)
+        .expect("named variant");
+    let mut blocks = fixture.blocks[..usize::try_from(*height).expect("height")].to_vec();
+    blocks.push(block.clone());
+    blocks
+}
+
+#[test]
+fn the_short_chain_is_the_one_core_judged_and_certifies_its_muhash() {
+    let fixture = short_fixture();
+    let verdicts = parse_verdicts(SHORT_VERDICTS);
+    assert_eq!(
+        (
+            short::TIP,
+            fixture.blocks.last().expect("tip").block_hash().to_string()
+        ),
+        verdicts.tip
+    );
+    let built: Vec<(String, u32, String)> = fixture
+        .variants
+        .iter()
+        .map(|(name, height, block)| ((*name).to_owned(), *height, block_digest(block)))
+        .collect();
+    let judged: Vec<(String, u32, String)> = verdicts
+        .variants
+        .iter()
+        .map(|(name, height, digest, _)| (name.clone(), *height, digest.clone()))
+        .collect();
+    assert_eq!(built, judged);
+    let (txouts, total_amount, muhash) = verdicts.utxo;
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        let report = certify(&fixture.blocks, mode, 50).expect("the Core-accepted chain validates");
+        assert_eq!(
+            (
+                report.stats.utxo_count,
+                report.stats.total_amount,
+                report.stats.muhash.finalize_hash().to_string_be()
+            ),
+            (txouts, total_amount, muhash.clone()),
+            "{mode:?}: Core gettxoutsetinfo"
+        );
+    }
+}
+
+fn set_unspent(out: &std::path::Path, chunk_blocks: u32, height: u32, offset: u64) {
+    let path = out.join(artifact::chunk_file(
+        usize::try_from(height / chunk_blocks).expect("chunk"),
+    ));
+    let parsed = Chunk::parse(std::fs::read(&path).expect("chunk reads"), &path).expect("parses");
+    let local = usize::try_from(height - parsed.first_height()).expect("local block");
+    let index = parsed.outputs(local).expect("block outputs").0 + offset;
+    assert!(
+        !parsed.is_unspent(index),
+        "the output is hinted spent before the edit"
+    );
+    flip_hint(&path, index);
+}
+
+/// Artifacts for `blocks` that a dishonest producer edits so that no
+/// overwrite is recorded at the repeat; `edit` adds its own changes.
+fn crafted_repeat(
+    blocks: &[bitcoin::Block],
+    mode: Mode,
+    edit: impl Fn(&std::path::Path, &mut dyn FnMut(u32, &mut BlockUndo)),
+) -> Result<hinted::Report, Error> {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    produce::produce(&archive, Network::Regtest, mode, 50, &out).expect("artifacts produce");
+    edit(&out, &mut |height, undo| {
+        if height == short::TIP {
+            undo.overwritten.clear();
+        }
+    });
+    validate_pinned(&archive, &out, reseal(&out))
+}
+
+#[test]
+fn a_repeated_non_coinbase_transaction_core_rejects_is_rejected_in_both_modes() {
+    let verdicts = parse_verdicts(SHORT_VERDICTS);
+    let (_, height, _, core) = verdicts
+        .variants
+        .iter()
+        .find(|(name, ..)| name == "bip30-repeated-transaction")
+        .expect("judged");
+    assert_eq!(core, "bad-txns-BIP30");
+    let repeated = short_variant("bip30-repeated-transaction");
+    let mut then_spent = repeated.clone();
+    then_spent.push(short::spend_of_repeat(repeated.last().expect("repeat")));
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        assert!(
+            certify(&repeated, mode, 50).is_err(),
+            "{mode:?}: honest artifacts record an overwrite, which only a BIP30 exception may carry"
+        );
+        let both_unspent = crafted_repeat(&repeated, mode, |out, clear| {
+            rewrite_chunk(&out.join(artifact::chunk_file(4)), clear);
+            set_unspent(out, 50, 101, 1);
+        });
+        assert!(
+            matches!(&both_unspent, Err(Error::RepeatedTransaction { height: at, .. }) if at == height),
+            "{mode:?}, both T:0 copies hinted unspent: {both_unspent:?}"
+        );
+        let later_spends_first = crafted_repeat(&then_spent, mode, |out, clear| {
+            rewrite_chunk(&out.join(artifact::chunk_file(4)), |at, undo| {
+                clear(at, undo);
+                if at == short::TIP + 1 {
+                    undo.spent[0].height = 101;
+                }
+            });
+            set_unspent(out, 50, short::TIP, 1);
+        });
+        assert!(
+            matches!(&later_spends_first, Err(Error::RepeatedTransaction { height: at, .. }) if at == height),
+            "{mode:?}, U claims the first T:0 and the second stays unspent: {later_spends_first:?}"
+        );
+    }
+}
+
+#[test]
+fn p2sh_sigops_over_the_block_limit_core_rejects_are_rejected_in_both_modes() {
+    let verdicts = parse_verdicts(SHORT_VERDICTS);
+    let (_, height, _, core) = verdicts
+        .variants
+        .iter()
+        .find(|(name, ..)| name == "p2sh-sigops-over-limit")
+        .expect("judged");
+    assert_eq!(core, "bad-blk-sigops");
+    let blocks = short_variant("p2sh-sigops-over-limit");
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        let result = certify(&blocks, mode, 50);
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Consensus { height: at, source: ConsensusError::SigopsLimit { .. } }) if at == height
+            ),
+            "{mode:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_assumevalid_undo_script_dropped_or_changed_fails_the_aggregate() {
+    type Change = fn(&mut consensus::TxOut);
+    let changes: [(&str, Change); 2] = [
+        ("dropped", |txout| {
+            txout.script_pubkey = consensus::Script::from_bytes(Vec::new());
+        }),
+        ("changed", |txout| {
+            let mut bytes = txout.script_pubkey.as_bytes().to_vec();
+            *bytes.last_mut().expect("script byte") ^= 1;
+            txout.script_pubkey = consensus::Script::from_bytes(bytes);
+        }),
+    ];
+    for (what, change) in changes {
+        let (_directory, archive, out) = regtest_artifacts(Mode::AssumeValid, 200);
+        let mut edited = None;
+        for index in 0..7 {
+            if edited.is_some() {
+                break;
+            }
+            rewrite_chunk(&out.join(artifact::chunk_file(index)), |height, undo| {
+                if edited.is_none()
+                    && let Some(coin) = undo
+                        .spent
+                        .iter_mut()
+                        .find(|coin| !coin.txout.script_pubkey.as_bytes().is_empty())
+                {
+                    change(&mut coin.txout);
+                    edited = Some(height);
+                }
+            });
+        }
+        assert!(
+            edited.is_some(),
+            "the fixture spends a P2SH or witness coin"
+        );
+        let result = validate_pinned(&archive, &out, reseal(&out));
+        assert!(
+            matches!(result, Err(Error::AggregateUnbalanced { .. })),
+            "{what} at {edited:?}: {result:?}"
         );
     }
 }
@@ -2017,6 +2343,184 @@ mod regtest {
             prev = block.block_hash();
             blocks.push(block);
         }
+        Fixture { blocks, variants }
+    }
+}
+
+/// A 203-block regtest chain below the BIP34 height, where coinbases can
+/// repeat. Coinbase A is mined at 1 and again at 102; T spends the first A:0
+/// at 101. Variant `bip30-repeated-transaction` repeats T at 202, spending the
+/// second A:0 while the first T:0 is unspent. F at 110 funds seven P2SH outputs
+/// whose redeem script counts 3,168 sigops; variant `p2sh-sigops-over-limit`
+/// spends four of them in one transaction and three in another at 202. Each
+/// transaction stays under the 80,000 limit (50,688 and 38,016 sigop cost, none
+/// of it legacy); only the block sum, 88,704, is over it.
+#[expect(
+    unreachable_pub,
+    reason = "the fixture module exports to the suite root only"
+)]
+mod short {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::hashes::Hash;
+    use bitcoin::script::{Builder, PushBytesBuf};
+    use bitcoin::transaction::Version;
+    use bitcoin::{
+        Amount, Block, CompactTarget, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxOut, Witness,
+    };
+
+    pub const TIP: u32 = 202;
+    const COIN: u64 = 100_000_000;
+
+    pub struct Fixture {
+        pub blocks: Vec<Block>,
+        pub variants: Vec<(&'static str, u32, Block)>,
+    }
+
+    fn op_true() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn coinbase(height: u32) -> Transaction {
+        let mut script_sig = vec![0x04];
+        script_sig.extend_from_slice(&height.to_le_bytes());
+        transaction(
+            vec![(OutPoint::null(), script_sig)],
+            vec![(subsidy(height), op_true())],
+        )
+    }
+
+    fn subsidy(height: u32) -> u64 {
+        (50 * COIN) >> (height / 150)
+    }
+
+    fn transaction(
+        inputs: Vec<(OutPoint, Vec<u8>)>,
+        outputs: Vec<(u64, ScriptBuf)>,
+    ) -> Transaction {
+        Transaction {
+            version: Version::ONE,
+            lock_time: LockTime::ZERO,
+            input: inputs
+                .into_iter()
+                .map(|(previous_output, script_sig)| TxIn {
+                    previous_output,
+                    script_sig: ScriptBuf::from_bytes(script_sig),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: outputs
+                .into_iter()
+                .map(|(value, script_pubkey)| TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey,
+                })
+                .collect(),
+        }
+    }
+
+    /// `OP_0 OP_IF (OP_16 OP_CHECKMULTISIG) x 198 OP_ENDIF OP_1`: it runs
+    /// to true, has 200 counted opcodes, and `GetSigOpCount(true)` gives 3,168.
+    fn sigop_redeem() -> ScriptBuf {
+        let mut bytes = vec![0x00, 0x63];
+        for _ in 0..198 {
+            bytes.extend_from_slice(&[0x60, 0xae]);
+        }
+        bytes.extend_from_slice(&[0x68, 0x51]);
+        ScriptBuf::from_bytes(bytes)
+    }
+
+    pub fn mine(prev: &Block, height: u32, txdata: Vec<Transaction>) -> Block {
+        let mut block = Block {
+            header: Header {
+                version: BlockVersion::ONE,
+                prev_blockhash: prev.block_hash(),
+                merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+                time: 1_700_000_000 + height * 600,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: 0,
+            },
+            txdata,
+        };
+        block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+        let target = block.header.target();
+        while block.header.validate_pow(target).is_err() {
+            block.header.nonce += 1;
+        }
+        block
+    }
+
+    /// The block after the repeated T that spends T:0.
+    pub fn spend_of_repeat(parent: &Block) -> Block {
+        let repeat_spend = &parent.txdata[1];
+        let spend = transaction(
+            vec![(OutPoint::new(repeat_spend.compute_txid(), 0), Vec::new())],
+            vec![(48 * COIN, op_true())],
+        );
+        mine(parent, TIP + 1, vec![coinbase(TIP + 1), spend])
+    }
+
+    pub fn build() -> Fixture {
+        let repeated = coinbase(1);
+        let repeat_spend = transaction(
+            vec![(OutPoint::new(repeated.compute_txid(), 0), Vec::new())],
+            vec![(49 * COIN, op_true())],
+        );
+        let redeem = sigop_redeem();
+        let funding = transaction(
+            vec![(OutPoint::new(coinbase(10).compute_txid(), 0), Vec::new())],
+            std::iter::repeat_n((COIN, ScriptBuf::new_p2sh(&redeem.script_hash())), 7)
+                .chain([(42 * COIN, op_true())])
+                .collect(),
+        );
+        let push = Builder::new()
+            .push_slice(PushBytesBuf::try_from(redeem.to_bytes()).expect("redeem fits a push"))
+            .into_script()
+            .into_bytes();
+        let sigop_spend = |vouts: std::ops::Range<u32>| {
+            transaction(
+                vouts
+                    .map(|vout| (OutPoint::new(funding.compute_txid(), vout), push.clone()))
+                    .collect(),
+                vec![(COIN / 2, op_true())],
+            )
+        };
+        let mut blocks = vec![genesis_block(Network::Regtest)];
+        for height in 1..=TIP {
+            let mut txdata = vec![if height == 102 {
+                repeated.clone()
+            } else {
+                coinbase(height)
+            }];
+            if height == 101 {
+                txdata.push(repeat_spend.clone());
+            }
+            if height == 110 {
+                txdata.push(funding.clone());
+            }
+            let block = mine(blocks.last().expect("parent"), height, txdata);
+            blocks.push(block);
+        }
+        let parent = &blocks[usize::try_from(TIP - 1).expect("height")];
+        let variants = vec![
+            (
+                "bip30-repeated-transaction",
+                TIP,
+                mine(parent, TIP, vec![coinbase(TIP), repeat_spend]),
+            ),
+            (
+                "p2sh-sigops-over-limit",
+                TIP,
+                mine(
+                    parent,
+                    TIP,
+                    vec![coinbase(TIP), sigop_spend(0..4), sigop_spend(4..7)],
+                ),
+            ),
+        ];
         Fixture { blocks, variants }
     }
 }

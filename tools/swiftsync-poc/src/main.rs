@@ -263,39 +263,40 @@ fn stats_lines(stats: &CoinStats) {
 
 const CHUNK_BLOCKS: u32 = 10_000;
 
-const PINNED_MANIFESTS: [&str; 2] = [
-    "ba14da416bdad7900427f79ea617bd9b50c179bf84b0dcea3e038ce910626cd5",
-    "0500733f1703d60396fbe4a3374bbe34fa4afe1e493b5da1d4afe17c973cf429",
-];
+const PINNED_FULL: &str = "2f035d89c2d48beee0c456e289676eb84762081088550f95d656dd0737e057ff";
+const PINNED_ASSUMEVALID: &str = "f909c8bb2d254db6d9cb24db057f19b8d7983a14424b7d10fe32fad096b990d1";
 
-fn pinned_manifests() -> Result<Vec<Digest>, Error> {
-    PINNED_MANIFESTS
-        .iter()
-        .map(|hex| {
-            hex_decode(hex)
-                .ok()
-                .and_then(|bytes| Digest::try_from(bytes).ok())
-                .ok_or_else(|| Error::FlagValue {
-                    flag: "pinned manifest",
-                    value: (*hex).to_owned(),
-                })
+/// The operator's `--mode` selects the one pinned C150 manifest a run
+/// accepts, so the artifact directory cannot choose the mode.
+fn pinned_manifest(mode: Mode) -> Result<Digest, Error> {
+    let hex = match mode {
+        Mode::Full => PINNED_FULL,
+        Mode::AssumeValid => PINNED_ASSUMEVALID,
+    };
+    hex_decode(hex)
+        .ok()
+        .and_then(|bytes| Digest::try_from(bytes).ok())
+        .ok_or_else(|| Error::FlagValue {
+            flag: "pinned manifest",
+            value: hex.to_owned(),
         })
-        .collect()
+}
+
+fn mode_flag(flags: &BTreeMap<String, String>) -> Result<Mode, Error> {
+    match flag(flags, "--mode")? {
+        "full" => Ok(Mode::Full),
+        "assumevalid" => Ok(Mode::AssumeValid),
+        other => Err(Error::FlagValue {
+            flag: "--mode",
+            value: other.to_owned(),
+        }),
+    }
 }
 
 fn hints_from_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
     let archive_path = PathBuf::from(flag(flags, "--archive")?);
     let out = PathBuf::from(flag(flags, "--out")?);
-    let mode = match flag(flags, "--mode")? {
-        "full" => Mode::Full,
-        "assumevalid" => Mode::AssumeValid,
-        other => {
-            return Err(Error::FlagValue {
-                flag: "--mode",
-                value: other.to_owned(),
-            });
-        }
-    };
+    let mode = mode_flag(flags)?;
     let meter = Meter::start();
     let archive = Archive::read(&archive_path, Network::Mainnet)?;
     let report = produce::produce(&archive, Network::Mainnet, mode, CHUNK_BLOCKS, &out)?;
@@ -330,7 +331,10 @@ fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
     };
     let meter = Meter::start();
     let archive = Archive::read(Path::new(flag(flags, "--archive")?), Network::Mainnet)?;
-    let artifacts = Artifacts::load(Path::new(flag(flags, "--artifacts")?), &pinned_manifests()?)?;
+    let artifacts = Artifacts::load(
+        Path::new(flag(flags, "--artifacts")?),
+        &[pinned_manifest(mode_flag(flags)?)?],
+    )?;
     let load = meter.finish();
     let meter = Meter::start();
     let report = hinted::validate(

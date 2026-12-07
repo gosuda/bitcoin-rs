@@ -78,6 +78,14 @@ pub fn needs_lock_time(network: Network, height: u32, tx_version: u32, sequence:
         && sequence_lock_is_time_based(sequence)
 }
 
+fn carried(mode: Mode, coin: &HintCoin) -> HintCoin {
+    HintCoin {
+        height: coin.height,
+        coinbase: coin.coinbase,
+        txout: mode.carried(&coin.txout),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one in-order replay that fills every chunk reads best as one pass"
@@ -90,10 +98,6 @@ pub fn produce(
     out: &Path,
 ) -> Result<ProduceReport, Error> {
     let chunk_len = usize::try_from(chunk_blocks.max(1)).unwrap_or(usize::MAX);
-    let times = (0..archive.len())
-        .map(|height| decode_header(archive, height).map(|header| header.time))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let mtp = median_time_pasts(&times);
     let mut live: HashMap<OutPoint, (HintCoin, usize, u64)> = HashMap::new();
     let mut writers: Vec<ChunkWriter> = Vec::new();
     let mut tip = Hash256::from_le_bytes(&[0; 32]);
@@ -126,11 +130,9 @@ pub fn produce(
                                 outpoint: format!("{}:{}", { previous.txid }, { previous.vout }),
                             })?;
                     if needs_lock_time(network, height, tx.version, input.sequence.to_consensus()) {
-                        let parent = usize::try_from(coin.height.saturating_sub(1)).unwrap_or(0);
-                        block_undo.lock_times.push(mtp[parent]);
                         lock_times = lock_times.saturating_add(1);
                     }
-                    block_undo.spent.push(coin);
+                    block_undo.spent.push(carried(mode, &coin));
                     spent = spent.saturating_add(1);
                 }
             }
@@ -153,7 +155,7 @@ pub fn produce(
                     txout: txout.clone(),
                 };
                 if let Some((old, _, _)) = live.insert(outpoint, (coin, chunk, output_index)) {
-                    block_undo.overwritten.push((outpoint, old));
+                    block_undo.overwritten.push((outpoint, carried(mode, &old)));
                     overwritten = overwritten.saturating_add(1);
                 }
             }

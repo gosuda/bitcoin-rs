@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin_rs_consensus::primitives::hex::hex_encode;
 use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, Script, TxOut, Txid};
+use bitcoin_rs_consensus::script::{is_p2sh, is_witness_program};
 use rayon::prelude::*;
 
 use crate::error::Error;
 
-const CHUNK_MAGIC: [u8; 8] = *b"SSCHUNK1";
+const CHUNK_MAGIC: [u8; 8] = *b"SSCHUNK2";
 const MANIFEST_MAGIC: [u8; 8] = *b"SSMANIF1";
 pub const MANIFEST_FILE: &str = "manifest.bin";
 
@@ -33,6 +34,22 @@ impl Mode {
             0 => Some(Self::Full),
             1 => Some(Self::AssumeValid),
             _ => None,
+        }
+    }
+
+    /// The part of an output that a coin of this mode carries. Assumevalid
+    /// keeps a P2SH or witness-program script, the two classes whose spends
+    /// Core 31.1 `GetTransactionSigOpCost` counts from the prevout, and no
+    /// other script.
+    pub fn carried(self, txout: &TxOut) -> TxOut {
+        let script = txout.script_pubkey.as_bytes();
+        if self == Self::Full || is_p2sh(script) || is_witness_program(script) {
+            txout.clone()
+        } else {
+            TxOut {
+                value: txout.value,
+                script_pubkey: Script::from_bytes(Vec::new()),
+            }
         }
     }
 }
@@ -70,14 +87,10 @@ impl HintCoin {
     }
 }
 
-/// One block's undo record. `lock_times` holds, in input order, the median
-/// time past of the block before the spent coin's block for every input whose
-/// BIP68 lock is time-based at a CSV-active height.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockUndo {
     pub spent: Vec<HintCoin>,
     pub overwritten: Vec<(OutPoint, HintCoin)>,
-    pub lock_times: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -105,7 +118,7 @@ impl ChunkWriter {
         let mut record = Vec::new();
         put_u32(&mut record, len_u32(undo.spent.len()));
         for coin in &undo.spent {
-            put_coin(&mut record, coin, self.mode);
+            put_coin(&mut record, coin);
         }
         put_u32(&mut record, len_u32(undo.overwritten.len()));
         for (outpoint, coin) in &undo.overwritten {
@@ -113,11 +126,7 @@ impl ChunkWriter {
             let vout = outpoint.vout;
             record.extend_from_slice(txid.as_bytes());
             put_u32(&mut record, vout);
-            put_coin(&mut record, coin, self.mode);
-        }
-        put_u32(&mut record, len_u32(undo.lock_times.len()));
-        for time in &undo.lock_times {
-            put_u32(&mut record, *time);
+            put_coin(&mut record, coin);
         }
         put_u32(&mut self.records, len_u32(record.len()));
         self.records.extend_from_slice(&record);
@@ -255,27 +264,17 @@ impl Chunk {
         let spent_len = reader.u32()?;
         let mut spent = Vec::with_capacity(usize::try_from(spent_len).unwrap_or(0).min(1 << 16));
         for _ in 0..spent_len {
-            spent.push(reader.coin(self.mode)?);
+            spent.push(reader.coin()?);
         }
         let overwritten_len = reader.u32()?;
         let mut overwritten = Vec::new();
         for _ in 0..overwritten_len {
             let txid = Txid::from(Hash256::from_le_bytes(&reader.array::<32>()?));
             let vout = reader.u32()?;
-            overwritten.push((OutPoint::new(txid, vout), reader.coin(self.mode)?));
-        }
-        let lock_len = reader.u32()?;
-        let mut lock_times =
-            Vec::with_capacity(usize::try_from(lock_len).unwrap_or(0).min(1 << 16));
-        for _ in 0..lock_len {
-            lock_times.push(reader.u32()?);
+            overwritten.push((OutPoint::new(txid, vout), reader.coin()?));
         }
         reader.finish()?;
-        Ok(BlockUndo {
-            spent,
-            overwritten,
-            lock_times,
-        })
+        Ok(BlockUndo { spent, overwritten })
     }
 }
 
@@ -462,14 +461,18 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_coin(out: &mut Vec<u8>, coin: &HintCoin, mode: Mode) {
+fn put_coin(out: &mut Vec<u8>, coin: &HintCoin) {
     put_u32(out, coin.code());
     out.extend_from_slice(&coin.txout.value.to_sat().to_le_bytes());
-    if mode == Mode::Full {
-        let script = coin.txout.script_pubkey.as_bytes();
-        put_u32(out, len_u32(script.len()));
-        out.extend_from_slice(script);
+    let script = coin.txout.script_pubkey.as_bytes();
+    match u8::try_from(script.len()) {
+        Ok(len) if len < u8::MAX => out.push(len),
+        _ => {
+            out.push(u8::MAX);
+            put_u32(out, len_u32(script.len()));
+        }
     }
+    out.extend_from_slice(script);
 }
 
 fn len_u32(len: usize) -> u32 {
@@ -549,16 +552,20 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn coin(&mut self, mode: Mode) -> Result<HintCoin, Error> {
+    fn coin(&mut self) -> Result<HintCoin, Error> {
         let code = self.u32()?;
         let value = self.u64()?;
-        let script = match mode {
-            Mode::Full => {
-                let len = usize::try_from(self.u32()?).unwrap_or(usize::MAX);
-                self.take(len)?.to_vec()
+        let short = self.array::<1>()?[0];
+        let len = if short == u8::MAX {
+            let long = self.u32()?;
+            if long < u32::from(u8::MAX) {
+                return Err(self.bad("non-canonical script length"));
             }
-            Mode::AssumeValid => Vec::new(),
+            usize::try_from(long).unwrap_or(usize::MAX)
+        } else {
+            usize::from(short)
         };
+        let script = self.take(len)?.to_vec();
         Ok(HintCoin::from_code(
             code,
             TxOut {

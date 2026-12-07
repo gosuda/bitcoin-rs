@@ -59,7 +59,7 @@ def main():
                 info["txouts"], int(info["total_amount"] * 100_000_000), info["muhash"]
             ),
         ]
-        for height in MEDIANTIME_HEIGHTS:
+        for height in [h for h in MEDIANTIME_HEIGHTS if h <= tip_height]:
             header = json.loads(cli("getblockheader", cli("getblockhash", str(height))[1])[1])
             lines.append(f"mediantime {height} {header['mediantime']}")
         for line in (fixture / "variants.txt").read_text().splitlines():
