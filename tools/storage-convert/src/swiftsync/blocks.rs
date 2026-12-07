@@ -80,7 +80,9 @@ fn index_frames(
             .ok_or_else(|| bad(offset))?;
         let mut head = [0_u8; HEADER_LEN];
         head.copy_from_slice(&bytes[start..start + HEADER_LEN]);
-        frames.entry(header_hash(&head)).or_insert((file, start..end));
+        frames
+            .entry(header_hash(&head))
+            .or_insert((file, start..end));
         offset = end;
     }
     Ok(())

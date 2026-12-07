@@ -31,8 +31,8 @@ use super::manifest::{
 use super::trust::{MANIFEST_PINS, TrustSource, compiled_pin, trust_root};
 use super::undo_archive::{UndoArchiveHeader, UndoArchiveReader};
 use super::{
-    Phases, StagingGuard, check_destination, header_hash, image_positions, publish_staging, staging_dir,
-    undo_codec_version,
+    Phases, StagingGuard, check_destination, header_hash, image_positions, publish_staging,
+    staging_dir, undo_codec_version,
 };
 use crate::rebuild::{BlockArchive, read_record_body, scan_archive};
 
@@ -285,7 +285,13 @@ fn assemble(
         )?),
         chain_tx_count: manifest.anchor.chain_tx_count,
     };
-    ingest_utxo(request, artifact(UTXO)?, &anchor, assembly.coins(), manifest)?;
+    ingest_utxo(
+        request,
+        artifact(UTXO)?,
+        &anchor,
+        assembly.coins(),
+        manifest,
+    )?;
     phases.record("utxo", clock);
 
     let clock = Instant::now();
@@ -331,7 +337,6 @@ fn assemble(
         phases.record("indexes", clock);
     }
     fs::remove_dir_all(&scratch).map_err(BootstrapError::io(&scratch))
-
 }
 
 fn read_headers(

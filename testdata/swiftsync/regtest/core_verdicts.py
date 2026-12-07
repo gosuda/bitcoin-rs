@@ -1,9 +1,9 @@
-"""Submit the swiftsync-poc regtest fixture to Bitcoin Core; record its verdicts.
+"""Submit the SwiftSync regtest fixture to Bitcoin Core; record its verdicts.
 
 Usage: core_verdicts.py BITCOIND BITCOIN_CLI FIXTURE_DIR OUT_FILE
 
-FIXTURE_DIR is written by the ignored suite test
-export_regtest_fixture_for_the_core_oracle. The node runs with the regtest
+FIXTURE_DIR is written by the ignored bitcoin-rs-storage-convert test
+swiftsync::tests::export_regtest_fixture_for_the_core_oracle. The node runs with the regtest
 activation heights that bitcoin-rs Network::Regtest uses.
 """
 

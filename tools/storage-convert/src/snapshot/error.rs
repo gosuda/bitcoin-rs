@@ -168,7 +168,9 @@ pub(crate) enum BootstrapError {
     SwiftSyncChunks { chunks: Vec<usize> },
     #[error("network {network} has block rules that the SwiftSync validator does not check")]
     UnsupportedNetwork { network: &'static str },
-    #[error("the block files hold {blocks} blocks to the manifest tip, the manifest covers {hinted}")]
+    #[error(
+        "the block files hold {blocks} blocks to the manifest tip, the manifest covers {hinted}"
+    )]
     HintShape { blocks: usize, hinted: u32 },
     #[error(
         "the header chain to the manifest tip has chainwork {chainwork}, below the network minimum; only a compiled pin admits it"

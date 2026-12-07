@@ -211,7 +211,7 @@ pub(crate) fn is_unspendable(script: &Script) -> bool {
     is_op_return(bytes) || bytes.len() > MAX_SCRIPT_SIZE
 }
 
-const fn softfork_state(network: Network, height: u32) -> SoftforkState {
+pub(crate) const fn softfork_state(network: Network, height: u32) -> SoftforkState {
     SoftforkState {
         csv_active: network.is_csv_active(height),
         segwit_active: network.is_segwit_active(height),
