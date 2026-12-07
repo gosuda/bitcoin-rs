@@ -1836,10 +1836,6 @@ mod tests {
             self.0.check_body_binding(block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            self.0.window_len(serialized_sizes)
-        }
-
         fn commit_window(
             &self,
             payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],

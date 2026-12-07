@@ -88,8 +88,6 @@ pub trait SyncChain: Send + Sync {
 
     fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError>;
 
-    fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize;
-
     #[expect(clippy::result_large_err)]
     fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError>;
 

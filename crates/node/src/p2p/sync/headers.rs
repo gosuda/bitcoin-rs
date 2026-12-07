@@ -1284,10 +1284,6 @@ mod stale_tip_routing_tests {
             Ok(())
         }
 
-        fn window_len(&self, _serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            0
-        }
-
         fn commit_window(
             &self,
             _payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],

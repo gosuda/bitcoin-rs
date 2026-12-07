@@ -198,10 +198,6 @@ impl SyncChain for NodeSyncChain {
         .map_err(SyncChainError::from)
     }
 
-    fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-        bitcoin_rs_chain::window_len_within(serialized_sizes, self.budget.script_batch_limits())
-    }
-
     fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
         let mut transition =
             self.handles
@@ -291,10 +287,11 @@ impl NodeSyncChain {
         let mut start = 0_usize;
         while start < payloads.len() {
             let end = start.saturating_add(
-                self.window_len(
-                    &mut payloads[start..]
+                bitcoin_rs_chain::window_len_within(
+                    payloads[start..]
                         .iter()
                         .map(|payload| payload.bytes().len()),
+                    self.budget.script_batch_limits(),
                 )
                 .max(1),
             );
