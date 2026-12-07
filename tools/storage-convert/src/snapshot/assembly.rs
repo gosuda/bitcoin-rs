@@ -61,7 +61,7 @@ impl Assembly {
         if let Some(undo) = undo {
             self.undo
                 .put(ColumnFamily::UndoData, &block_undo_key(height, hash), undo);
-            if height % UNDO_WRITE_BATCH == 0 {
+            if height.is_multiple_of(UNDO_WRITE_BATCH) {
                 let full = std::mem::replace(&mut self.undo, self.store.new_batch());
                 self.store.write(full)?;
             }
