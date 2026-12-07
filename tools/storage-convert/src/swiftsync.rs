@@ -591,6 +591,7 @@ mod tests {
         );
     }
 
+    // RCV-20
     #[test]
     fn a_manifest_without_a_pin_or_operator_value_is_refused() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -621,6 +622,7 @@ mod tests {
         ));
     }
 
+    // RCV-20
     #[test]
     fn an_overwrite_record_outside_a_bip30_exception_is_rejected() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -889,6 +891,7 @@ mod tests {
         }
     }
 
+    // RCV-20
     #[test]
     fn the_regtest_chain_above_every_activation_certifies_core_muhash() {
         let fixture = regtest_fixture();
@@ -934,6 +937,7 @@ mod tests {
         }
     }
 
+    // RCV-20
     #[test]
     fn every_variant_core_rejects_is_rejected_by_the_rule_core_names() {
         let verdicts = core_verdicts();
@@ -977,6 +981,7 @@ mod tests {
         (directory, bodies, out)
     }
 
+    // RCV-20
     #[test]
     fn a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run() {
         let (directory, bodies, out) = regtest_artifacts(200);
@@ -1038,6 +1043,7 @@ mod tests {
         flip_hint(&path, index);
     }
 
+    // RCV-20
     #[test]
     fn a_trusted_manifest_with_wrong_hints_or_undo_fails_the_aggregate() {
         type Edit = fn(&Path);
@@ -1268,6 +1274,7 @@ mod tests {
         blocks
     }
 
+    // RCV-20
     #[test]
     fn the_short_chain_is_the_one_core_judged_and_certifies_its_muhash() {
         let fixture = short_fixture();
@@ -1335,6 +1342,7 @@ mod tests {
         validate_dir(&bodies, &out, Network::Regtest)
     }
 
+    // RCV-20
     #[test]
     fn a_repeated_non_coinbase_transaction_core_rejects_is_rejected() {
         let verdicts = parse_verdicts(SHORT_VERDICTS);
@@ -1374,6 +1382,7 @@ mod tests {
         );
     }
 
+    // RCV-20
     #[test]
     fn p2sh_sigops_over_the_block_limit_core_rejects_are_rejected() {
         let verdicts = parse_verdicts(SHORT_VERDICTS);

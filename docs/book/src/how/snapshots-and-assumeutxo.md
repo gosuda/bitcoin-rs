@@ -80,3 +80,37 @@ The imported index keeps a mark with the manifest SHA-256. While the mark is the
 - The import verifies integrity against the manifest you trust. It does not prove that the UTXO set or the indexes are correct.
 
 The clauses are `RCV-16`, `RCV-17`, `RCV-18` and `IDX-13`.
+
+## SwiftSync import
+
+A SwiftSync import checks every block from genesis to a known tip, scripts included, and writes a new data directory at that tip. Unlike a trusted snapshot, the result is fully validated: the node marks it `Full`. The help files only make the check fast. A wrong help file makes a valid chain fail; it cannot make an invalid chain pass.
+
+You need two inputs:
+
+- The block bodies from genesis to the tip, in Core block-file framing: Bitcoin Core `blk*.dat` files written with `-blocksxor=0`, or one block archive in the same framing.
+- A SwiftSync release: `manifest.bin` and `chunk-NNNNN.bin` files. For each block, a chunk holds one bit per output (still unspent at the tip or not) and the coins that the block spends.
+
+```sh
+bitcoin-rs-storage-convert swiftsync-import --network mainnet \
+  --manifest /srv/swiftsync/manifest.bin --chunks /srv/swiftsync \
+  --blocks /srv/archive/blocks.dat --to /srv/new-node
+```
+
+- `--network` takes `mainnet` or `regtest`.
+- `--blocks` can be given more than once.
+- `--to` must not exist. The tool builds the data directory in a hidden folder next to it and renames it into place only when everything passed.
+- The tool has a built-in digest for the mainnet release at height 150,000. For another release, add `--trust-manifest-sha256` with a value from a channel you trust. On mainnet the tool refuses such a value when the header chain to the tip has less work than the network minimum.
+- The tool first checks every chunk against the manifest. If some chunks are missing or changed, it names all of them in one error, for example `chunks [1, 3]`. Download those chunks again and run the tool again.
+- If the tool is killed, delete any `.<name>.staging-*` folder next to `--to` and run it again. The tool starts again from the first chunk.
+
+Start the node on the new directory. It opens the imported checkpoint and catches up from peers above the tip.
+
+`bitcoin-rs-storage-convert swiftsync-export --network regtest --blocks <file> --tip <hash> --height <height> --chunk-blocks <count> --out <dir>` writes a release for the chain in the block files and prints the manifest SHA-256.
+
+Limits:
+
+- Only full-mode releases exist. There is no assumevalid mode that skips scripts.
+- The tool holds all block files and chunks in memory. The mainnet range at height 150,000 needs about 1.8 GiB.
+- The tool does not read obfuscated Bitcoin Core block files.
+
+The clauses are `RCV-20` and `RCV-21`.
