@@ -18,10 +18,17 @@ pub fn digest_engine_dir(store_dir: &Dir) -> Result<EngineArtifactV1, Checkpoint
     collect_files(store_dir, &mut String::new(), &mut relative)?;
     relative.retain(|rel| !is_lock_or_log(rel.rsplit('/').next().unwrap_or(rel)));
     relative.sort();
+    let hashed: Vec<_> = {
+        use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
+        relative
+            .par_iter()
+            .map(|rel| hash_file(store_dir, rel))
+            .collect()
+    };
     let mut files = Vec::with_capacity(relative.len());
     let mut total = 0_u64;
-    for rel in &relative {
-        let (bytes, sha256) = hash_file(store_dir, rel)?;
+    for (rel, hashed) in relative.iter().zip(hashed) {
+        let (bytes, sha256) = hashed?;
         if rel.rsplit('/').next().unwrap_or(rel).ends_with(".log") && bytes > 0 {
             return Err(CheckpointError::Invalid(format!(
                 "checkpoint write-ahead log {rel:?} carries {bytes} unflushed bytes"
