@@ -497,32 +497,39 @@ fn import_corpus_archive(
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
-    let mut payloads: Vec<bitcoin_rs_consensus::primitives::BlockImage> = Vec::new();
+    let mut records: Vec<FramedRecord> = Vec::new();
     let mut buffered = 0_usize;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
-        let record = read_record(&mut stream, task.expected_magic, entry)?;
-        check_payload_against_entry(entry, &record.payload)?;
-        hasher.update(record.header);
-        hasher.update(&record.payload);
-        total += u64::try_from(record.header.len() + record.payload.len())
-            .map_err(|source| OfflineImportError::RecordLengthDoesNotFit { source })?;
+        let read = read_record(&mut stream, task.expected_magic, entry).and_then(|record| {
+            check_payload_against_entry(entry, &record.payload)?;
+            total += u64::try_from(record.header.len() + record.payload.len())
+                .map_err(|source| OfflineImportError::RecordLengthDoesNotFit { source })?;
+            Ok(record)
+        });
+        let record = match read {
+            Ok(record) => record,
+            Err(error) => {
+                hash_and_parse(&records, &mut hasher)?;
+                return Err(error);
+            }
+        };
         if index < task.skip {
+            hasher.update(record.header);
+            hasher.update(&record.payload);
             continue;
         }
-        let payload =
-            bitcoin_rs_consensus::primitives::BlockImage::from_raw(Bytes::from(record.payload))
-                .map_err(|decode_error| OfflineImportError::BlockDecode {
-                    height: entry.height,
-                    decode_error,
-                })?;
-        buffered = buffered.saturating_add(payload.bytes().len());
-        payloads.push(payload);
+        buffered = buffered.saturating_add(record.payload.len());
+        records.push(record);
         if buffered >= epoch_bytes {
+            let mut payloads = hash_and_parse(&records, &mut hasher)?;
+            records.clear();
             connect_batch(sync.chain.as_ref(), &mut payloads)?;
             buffered = 0;
         }
     }
-    if !payloads.is_empty() {
+    if !records.is_empty() {
+        let mut payloads = hash_and_parse(&records, &mut hasher)?;
+        records.clear();
         connect_batch(sync.chain.as_ref(), &mut payloads)?;
     }
     let trailing = {
@@ -547,8 +554,42 @@ fn import_corpus_archive(
 }
 
 struct FramedRecord {
+    height: u32,
     header: [u8; 8],
-    payload: Vec<u8>,
+    payload: Bytes,
+}
+
+fn hash_and_parse(
+    records: &[FramedRecord],
+    hasher: &mut sha2::Sha256,
+) -> Result<Vec<bitcoin_rs_consensus::primitives::BlockImage>, OfflineImportError> {
+    use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
+    let ((), parsed) = rayon::join(
+        || {
+            for record in records {
+                hasher.update(record.header);
+                hasher.update(&record.payload);
+            }
+        },
+        || {
+            records
+                .par_iter()
+                .map(|record| {
+                    bitcoin_rs_consensus::primitives::BlockImage::from_raw(record.payload.clone())
+                })
+                .collect::<Vec<_>>()
+        },
+    );
+    records
+        .iter()
+        .zip(parsed)
+        .map(|(record, parsed)| {
+            parsed.map_err(|decode_error| OfflineImportError::BlockDecode {
+                height: record.height,
+                decode_error,
+            })
+        })
+        .collect()
 }
 
 struct CorpusStream {
@@ -610,7 +651,11 @@ fn read_record(
             source,
         }
     })?;
-    Ok(FramedRecord { header, payload })
+    Ok(FramedRecord {
+        height: entry.height,
+        header,
+        payload: Bytes::from(payload),
+    })
 }
 
 fn connect_batch(
@@ -1472,6 +1517,30 @@ mod tests {
                 error,
                 OfflineImportError::BlockHeaderHashDiverged { height: 1 }
             ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn offline_import_reports_the_first_bad_record_in_archive_order() {
+        let mut archive = two_block_archive();
+        let first_record =
+            8 + bitcoin_rs_consensus::primitives::BlockImage::from_local(archive.blocks[0].clone())
+                .bytes()
+                .len();
+        archive.corpus[8 + 80] = 0x00;
+        archive.corpus[first_record + 8 + 40] ^= 0x01;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let error = run_offline_import(
+            offline_import_config(&dir.path().join("node")),
+            &corpus,
+            &manifest,
+            &dir.path().join("state.json"),
+        )
+        .expect_err("an undecodable block must refuse the import");
+        assert!(
+            matches!(error, OfflineImportError::BlockDecode { height: 0, .. }),
             "{error:?}"
         );
     }
