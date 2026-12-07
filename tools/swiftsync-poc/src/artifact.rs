@@ -349,7 +349,7 @@ pub fn seal(dir: &Path, manifest: &Manifest) -> Result<Digest, Error> {
 
 #[derive(Debug)]
 pub struct Artifacts {
-    pub manifest: Manifest,
+    manifest: Manifest,
     chunks: Vec<Chunk>,
 }
 
@@ -411,6 +411,10 @@ impl Artifacts {
             }
         }
         Ok(Self { manifest, chunks })
+    }
+
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
     }
 
     pub const fn mode(&self) -> Mode {

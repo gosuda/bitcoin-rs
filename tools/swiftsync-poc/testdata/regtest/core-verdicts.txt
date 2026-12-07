@@ -20,6 +20,7 @@ variant bip68-time-early 439 95c7aee2ff81322affeb97c497b259780c5461543d901135317
 variant bip68-height-early 444 b47453b55ce39833350f14a05c9e235c79005754335d1e1b886d96f16614dbd0 bad-txns-nonfinal
 variant bip113-locktime-at-mtp 450 c6c37536f8e6f08e3d959ec711dea6460e9e57fb75a7e837af16cc02da5738a3 bad-txns-nonfinal
 variant csv-opcode-version-one 460 3ee1cf82f491f124943e48b8f8694d1e76d7ba7d1dde68f63ba821ab405c9ffb block-script-verify-flag-failed (Locktime requirement not satisfied)
+variant witness-script-mismatch 470 2b3f1230a927d551b5dddb04773f63d78cc4419eb1a87e2c59e91080482bffbe block-script-verify-flag-failed (Witness program hash mismatch)
 variant witness-without-commitment 470 5e6b5ab71aff5de43788ead8217c9a238bb6db5db51f3c41987fd8cb7fe840c0 unexpected-witness
 variant witness-edited-after-commitment 470 ab275de78e9c3a171d572e34450985c24864efb80efa4557add801d818563122 bad-witness-merkle-match
 variant weight-over-limit 480 ac4352e644f543ce664aa1e38b730d35a719c0b9f58b722ae7a25c8601189eab bad-blk-weight

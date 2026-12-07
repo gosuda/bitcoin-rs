@@ -409,7 +409,7 @@ No mainnet range above height 150,000 is available on this host, so the rules
 above BIP34 are tested on a regtest chain of 1,381 blocks that crosses every
 `Network::Regtest` activation height (CSV 432, BIP34 500, BIP66 1,251,
 BIP65 1,351, segwit 0). `tests/suite.rs` builds it with `rust-bitcoin`,
-together with 15 single-rule variants. Bitcoin Core 31.1 judged all of them:
+together with 16 single-rule variants. Bitcoin Core 31.1 judged all of them:
 `testdata/regtest/core_verdicts.py` submits the chain and each variant to
 `bitcoind -regtest` with the matching `-testactivationheight` values, and
 `testdata/regtest/core-verdicts.txt` records the tip, the
@@ -515,7 +515,7 @@ MuHash equals the reconstruction's `gettxoutsetinfo` value.
 
 ## Test inventory
 
-Seventeen integration tests in `tests/suite.rs`:
+Variant B tests in `tests/suite.rs`:
 
 | Test | Property under attack |
 | :--- | :--- |
@@ -536,6 +536,35 @@ Seventeen integration tests in `tests/suite.rs`:
 | `hints_for_another_height_are_refused` | A hint from another tip is unavailable, not accepted |
 | `an_immature_coinbase_spend_is_rejected` | Coinbase maturity stays with the validator |
 | `a_transaction_spending_one_outpoint_twice_is_rejected` | Duplicate inputs stay with the validator |
+
+Archive-validation tests in the same file (hint bits, chunks and the rules
+above BIP34):
+
+| Test | Property under attack |
+| :--- | :--- |
+| `hint_aggregate_is_zero_only_when_the_spent_multiset_equals_the_created_multiset` | Height, coinbase flag and value are bound in both modes; the script only in full mode |
+| `median_time_past_matches_core_get_median_time_past`, `median_time_past_of_the_regtest_chain_equals_core_mediantime` | MTP equals Core `GetMedianTimePast` and `getblockheader mediantime` |
+| `mainnet_blocks_above_bip34_pass_the_block_rules_core_accepted` | Eight main-chain blocks from 173,818 to 880,000 pass |
+| `bip34_reads_the_core_height_push_and_rejects_a_wrong_height` | `bad-cb-height` at and only above BIP34Height |
+| `block_versions_below_the_buried_deployment_floor_are_rejected` | `bad-version` floors at the mainnet heights |
+| `a_witness_edit_without_a_new_commitment_is_rejected` | `bad-witness-merkle-match` on block 481,824 |
+| `mainnet_script_flags_and_softforks_switch_at_core_heights` | DERSIG, CLTV, CSV, NULLDUMMY and the CSV and segwit states switch at Core's heights |
+| `mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints` | Genesis is excluded; block 1 coinbase is the set |
+| `an_unpinned_manifest_is_refused` | No artifact is read under an unpinned manifest |
+| `an_overwrite_record_outside_a_bip30_exception_is_rejected` | A forged BIP30 overwrite fails |
+| `the_regtest_fixture_is_the_chain_core_judged` | The generator builds the exact blocks Core judged |
+| `the_regtest_chain_above_every_activation_certifies_core_muhash_in_both_modes` | The final set equals Core's `gettxoutsetinfo` |
+| `every_variant_core_rejects_is_rejected_by_the_rule_core_names` | 16 variants, each at its height, by Core's rule |
+| `assumevalid_mode_rejects_every_variant_except_the_script_only_ones` | Assumevalid loses scripts only |
+| `an_undo_lock_time_one_second_low_at_the_bip68_boundary_is_rejected` | The carried BIP68 time is bound to the header chain |
+| `a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run` | Bad chunks are named exactly; a refetch completes the run |
+| `a_pinned_manifest_with_wrong_hints_or_undo_fails_the_aggregate_in_both_modes` | A wrong release (both hint flips, undo value, height, coinbase flag) fails the aggregate |
+| `each_chunk_keeps_its_own_residual_and_only_their_sum_is_zero` | The residual of each chunk is its own |
+
+Ten mutants were run against these tests: BIP34 off, version floor off, BIP68
+off, BIP113 cutoff fixed to block time, segwit context off, lock-time binding
+off, script flags at height 0, WITNESS flag off, chunk digest check off, and all
+residuals in one bucket. Each one failed at least one test.
 
 Red-before evidence, stated as observed:
 

@@ -45,6 +45,7 @@ pub struct Report {
     pub aggregate_removed: u64,
     pub lock_times: u64,
     pub coinbase_duplicates: usize,
+    pub residuals: Vec<Aggregate>,
     pub stats: CoinStats,
 }
 
@@ -150,7 +151,7 @@ pub fn validate(
         });
     }
     let blocks = archive.len();
-    if artifacts.blocks() != blocks || artifacts.manifest.network_magic != network.magic() {
+    if artifacts.blocks() != blocks || artifacts.manifest().network_magic != network.magic() {
         return Err(Error::HintShape {
             blocks,
             hinted: artifacts.blocks(),
@@ -163,7 +164,7 @@ pub fn validate(
             Ok((header, header.compute_hash().0))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    if headers.last().map(|(_, hash)| *hash) != Some(artifacts.manifest.tip) {
+    if headers.last().map(|(_, hash)| *hash) != Some(artifacts.manifest().tip) {
         return Err(Error::HintTip);
     }
     let times: Vec<u32> = headers.iter().map(|(header, _)| header.time).collect();
@@ -211,6 +212,7 @@ pub fn validate(
         aggregate_removed: tally.aggregate_removed,
         lock_times: tally.lock_times,
         coinbase_duplicates,
+        residuals: tally.residuals,
         stats,
     })
 }

@@ -1103,7 +1103,7 @@ fn rule_of(error: &Error) -> String {
 #[test]
 fn every_variant_core_rejects_is_rejected_by_the_rule_core_names() {
     let verdicts = core_verdicts();
-    assert_eq!(verdicts.variants.len(), 15);
+    assert_eq!(verdicts.variants.len(), 16);
     for (name, height, _, core) in &verdicts.variants {
         let expected = match core.split(' ').next().expect("reason") {
             "bad-cb-height" => "BIP34",
@@ -1251,20 +1251,134 @@ fn a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run() {
     validate_pinned(&archive, &out, pinned).expect("the refetched artifacts validate");
 }
 
+fn flip_output(out: &std::path::Path, height: u32, offset: u64, unspent: bool) {
+    let path = out.join(artifact::chunk_file(1));
+    let parsed = Chunk::parse(std::fs::read(&path).expect("chunk reads"), &path).expect("parses");
+    let local = usize::try_from(height - parsed.first_height()).expect("local block");
+    let index = parsed.outputs(local).expect("block outputs").0 + offset;
+    assert_eq!(
+        parsed.is_unspent(index),
+        unspent,
+        "hint state before the flip"
+    );
+    flip_hint(&path, index);
+}
+
 #[test]
-fn a_manifest_that_pins_a_wrong_undo_value_fails_the_aggregate() {
-    let (_directory, archive, out) = regtest_artifacts(Mode::Full, 200);
-    rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
-        if height == 1_260 {
-            let coin = undo.spent.last_mut().expect("the der-post spend");
-            coin.txout.value = consensus::Amount::from_sat(coin.txout.value.to_sat() + 1);
+fn a_pinned_manifest_with_wrong_hints_or_undo_fails_the_aggregate_in_both_modes() {
+    type Edit = fn(&std::path::Path);
+    let edits: [(&str, Edit); 5] = [
+        ("spent hint set unspent", |out| {
+            flip_output(out, 300, 5, false);
+        }),
+        ("unspent hint set spent", |out| {
+            flip_output(out, 300, 8, true);
+        }),
+        ("undo value", |out| {
+            rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
+                if height == 1_260 {
+                    let coin = undo.spent.last_mut().expect("the der-post spend");
+                    coin.txout.value = consensus::Amount::from_sat(coin.txout.value.to_sat() + 1);
+                }
+            });
+        }),
+        ("undo height", |out| {
+            rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
+                if height == 1_260 {
+                    undo.spent.last_mut().expect("the der-post spend").height += 1;
+                }
+            });
+        }),
+        ("undo coinbase flag", |out| {
+            rewrite_chunk(&out.join(artifact::chunk_file(6)), |height, undo| {
+                if height == 1_260 {
+                    undo.spent.last_mut().expect("the der-post spend").coinbase = true;
+                }
+            });
+        }),
+    ];
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        for (what, edit) in edits {
+            let (_directory, archive, out) = regtest_artifacts(mode, 200);
+            edit(&out);
+            let manifest = reseal(&out);
+            let result = validate_pinned(&archive, &out, manifest);
+            assert!(
+                matches!(result, Err(Error::AggregateUnbalanced { .. })),
+                "{mode:?} {what}: {result:?}"
+            );
         }
-    });
-    let manifest = reseal(&out);
-    assert!(matches!(
-        validate_pinned(&archive, &out, manifest),
-        Err(Error::AggregateUnbalanced { .. })
-    ));
+    }
+}
+
+#[test]
+fn each_chunk_keeps_its_own_residual_and_only_their_sum_is_zero() {
+    let report = certify(&regtest_fixture().blocks, Mode::Full, 200).expect("chain validates");
+    assert_eq!(report.residuals.len(), 7);
+    assert!(
+        report.residuals.iter().all(|residual| !residual.is_zero()),
+        "every chunk spends coins of an earlier chunk or has its coins spent later"
+    );
+    let mut sum = Aggregate::ZERO;
+    for residual in &report.residuals {
+        sum.merge(*residual);
+    }
+    assert!(sum.is_zero());
+}
+
+#[test]
+fn mainnet_script_flags_and_softforks_switch_at_core_heights() {
+    use bitcoin_rs_consensus::script::VerifyFlags;
+    let hash = consensus::Hash256::from_le_bytes(&[0x11; 32]);
+    let flags = |height| {
+        bitcoin_rs_consensus::verify_flags(
+            Network::Mainnet,
+            height,
+            hash,
+            hinted::softfork_state(Network::Mainnet, height),
+        )
+    };
+    for (height, flag, what) in [
+        (
+            363_725,
+            VerifyFlags::DERSIG,
+            "BIP66Height, chainparams.cpp:92",
+        ),
+        (
+            388_381,
+            VerifyFlags::CHECKLOCKTIMEVERIFY,
+            "BIP65Height, chainparams.cpp:91",
+        ),
+        (
+            419_328,
+            VerifyFlags::CHECKSEQUENCEVERIFY,
+            "CSVHeight, chainparams.cpp:93",
+        ),
+        (
+            481_824,
+            VerifyFlags::NULLDUMMY,
+            "SegwitHeight, chainparams.cpp:94",
+        ),
+    ] {
+        assert!(
+            !flags(height - 1).contains(flag),
+            "{what}: off one block before"
+        );
+        assert!(flags(height).contains(flag), "{what}: on at the height");
+    }
+    for (height, csv, segwit) in [
+        (419_327, false, false),
+        (419_328, true, false),
+        (481_823, true, false),
+        (481_824, true, true),
+    ] {
+        let state = hinted::softfork_state(Network::Mainnet, height);
+        assert_eq!(
+            (state.csv_active, state.segwit_active),
+            (csv, segwit),
+            "{height}"
+        );
+    }
 }
 
 #[expect(
@@ -1802,6 +1916,12 @@ mod regtest {
                 add("csv-opcode-version-one", plan, &values, true);
             }
             470 => {
+                let spend = Spend {
+                    witness: Some(vec![vec![0x00]]),
+                    ..Spend::to(state.take("witness"))
+                };
+                let mismatched = with_last(spend, &mut values);
+                add("witness-script-mismatch", mismatched, &values, true);
                 add("witness-without-commitment", plan.clone(), &values, false);
                 let mut edited = block.clone();
                 let last = edited.txdata.last_mut().expect("witness spend");
