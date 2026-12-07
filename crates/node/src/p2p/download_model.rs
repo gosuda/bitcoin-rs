@@ -1207,8 +1207,8 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, ApplyOutcome, Direction, Download, FrameOutcome, ModelError, Params, PeerId,
-        Reason, Service, Slot, Stop, Violation,
+        Action, ApplyOutcome, Direction, Download, Flavor, FrameOutcome, ModelError, Params,
+        PeerId, Reason, Service, Slot, Stop, Violation,
     };
 
     #[derive(Debug, thiserror::Error)]
@@ -1539,6 +1539,18 @@ mod tests {
         (dl, ids)
     }
 
+    fn asked_of(actions: &[Action], peer: PeerId) -> Vec<u32> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Request {
+                    peer: to, height, ..
+                } if *to == peer => Some(*height),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn requested(actions: &[Action], peer: PeerId, height: u32) -> bool {
         actions.iter().any(|action| {
             matches!(action, Action::Request { peer: to, height: asked, .. } if *to == peer && *asked == height)
@@ -1579,7 +1591,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_peer_request_is_released_by_idle_proof_and_not_reassigned_for_a_minute()
+    fn silent_peer_request_is_released_by_idle_proof_and_memoed_for_a_minute()
     -> Result<(), SimError> {
         let params = Params::design(512 * MIB);
         let (mut dl, peers) = model(params, 4, 3);
@@ -1602,11 +1614,10 @@ mod tests {
         let released_at = released_at.ok_or(SimError::Timeout(now))?;
         assert!(released_at < dl.backstop_for(first).unwrap_or(params.block_spacing_ms));
         assert!(dl.connected(silent) && dl.memoed(silent, 3));
-        dl.peer_gone(first);
-        dl.peer_gone(second);
-        let reassign = dl.tick(now + 100)?;
-        assert!(!requested(&reassign, silent, 3));
-        assert_eq!(dl.slot(3), Some(Slot::Wanted));
+        dl.tick(released_at + 59_900)?;
+        assert!(dl.memoed(silent, 3));
+        dl.tick(released_at + 60_000)?;
+        assert!(!dl.memoed(silent, 3));
         Ok(())
     }
 
@@ -1653,15 +1664,17 @@ mod tests {
     }
 
     #[test]
-    fn hedge_budget_resets_with_each_head() -> Result<(), SimError> {
-        let (mut dl, peers) = model(Params::design(512 * MIB), 2, 3);
+    fn hedge_budget_is_two_and_resets_with_each_head() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 2, 4);
         dl.tick(0)?;
+        dl.pause(peers[0], true);
         dl.frame(peers[1], Some(1), 1_000);
         dl.tick(2_000)?;
         dl.tick(4_000)?;
         assert_eq!(dl.hedges(), 2);
         dl.tick(6_000)?;
         assert_eq!(dl.counters().hedges, 2);
+        assert!(peers.iter().any(|peer| dl.live_requests(*peer) == 0));
         dl.frame(peers[2], Some(0), 1_000);
         dl.take(2)?;
         assert_eq!(dl.hedges(), 0);
@@ -1681,12 +1694,18 @@ mod tests {
         let (mut dl, dead, good) = horizon_blocked();
         assert!(requested(&dl.tick(0)?, dead, 0));
         dl.frame(good, Some(1), 1_000);
-        assert!(dl.blocked(dl.last_stop()) || dl.tick(100)?.is_empty());
+        assert_eq!(dl.last_stop(), Stop::Horizon);
+        assert!(dl.blocked(dl.last_stop()));
         assert!(!disconnected(&dl.tick(1_900)?, dead, Reason::Staller));
         let at_timeout = dl.tick(2_000)?;
         assert!(disconnected(&at_timeout, dead, Reason::Staller));
         assert!(requested(&at_timeout, good, 0));
         assert_eq!(dl.stall_ms(), 4_000);
+        dl.frame(good, Some(0), 1_000);
+        dl.take(1)?;
+        assert_eq!(dl.stall_ms(), 3_400);
+        dl.take(1)?;
+        assert_eq!(dl.stall_ms(), 2_890);
         Ok(())
     }
 
@@ -1812,7 +1831,7 @@ mod tests {
         sim.apply = ApplyMode::NeverTakes;
         sim.add(Behavior::Fast);
         sim.start()?;
-        sim.run_for(params.apply_bound_ms - STEP_MS)?;
+        sim.run_for(120_000 - STEP_MS)?;
         assert_eq!(sim.dl.counters().apply_side_stall_escalations, 0);
         sim.run_for(2 * STEP_MS)?;
         assert_eq!(sim.dl.counters().apply_side_stall_escalations, 1);
@@ -1831,6 +1850,7 @@ mod tests {
         assert!(requested(&dl.tick(100)?, skipper, 0));
         assert_eq!(dl.frame(skipper, Some(0), 1_000), FrameOutcome::Admitted);
         assert_eq!(dl.counters().sequence_releases, 2);
+        assert!(dl.memoed(skipper, 1));
         assert_eq!(dl.slot(1), Some(Slot::Wanted));
         Ok(())
     }
@@ -1843,7 +1863,7 @@ mod tests {
         sim.start()?;
         let holders: Vec<PeerId> = (0..10).map(|_| sim.add(Behavior::SlowlorisR)).collect();
         sim.run_to_tip(600_000)?;
-        sim.run_for(4 * params.receive_hold_ms)?;
+        sim.run_for(20_000)?;
         let mut convicted = 0;
         for holder in holders {
             let held_shared = sim.peers[holder.0].held > params.receive_floor;
@@ -2030,6 +2050,238 @@ mod tests {
         dl.tick(200_000)?;
         assert_eq!(dl.counters().apply_side_stall_escalations, 0);
         assert!(matches!(dl.slot(0), Some(Slot::Received { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn faster_measured_peer_takes_the_next_heights() -> Result<(), SimError> {
+        let mut params = Params::design(512 * MIB);
+        params.horizon = 3;
+        let (mut dl, peers) = model(params, 20, 3);
+        let (fast, slow, mid) = (peers[0], peers[1], peers[2]);
+        let start = dl.tick(0)?;
+        assert!(
+            requested(&start, fast, 0) && requested(&start, slow, 1) && requested(&start, mid, 2)
+        );
+        dl.tick(100)?;
+        dl.frame(fast, Some(0), 1_000_000);
+        dl.tick(500)?;
+        dl.frame(mid, Some(2), 1_000_000);
+        dl.tick(1_000)?;
+        dl.frame(slow, Some(1), 1_000_000);
+        dl.take(3)?;
+        let next = dl.tick(1_100)?;
+        assert!((3..6).all(|height| requested(&next, fast, height)));
+        Ok(())
+    }
+
+    #[test]
+    fn unmeasured_peer_ranks_as_the_pool_median() -> Result<(), SimError> {
+        let mut params = Params::design(512 * MIB);
+        params.horizon = 3;
+        let (mut dl, peers) = model(params, 20, 3);
+        let (fast, slow, mid) = (peers[0], peers[1], peers[2]);
+        dl.tick(0)?;
+        dl.tick(100)?;
+        dl.frame(fast, Some(0), 1_000_000);
+        dl.tick(500)?;
+        dl.frame(mid, Some(2), 1_000_000);
+        dl.tick(1_000)?;
+        dl.frame(slow, Some(1), 1_000_000);
+        dl.take(3)?;
+        let fresh = dl.connect(Direction::Outbound, Service::Network, 20);
+        dl.peer_gone(fast);
+        let next = dl.tick(1_100)?;
+        assert!(requested(&next, mid, 3) && requested(&next, fresh, 4) && requested(&next, mid, 5));
+        assert_eq!(dl.live_requests(slow), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn struck_peer_is_held_to_the_penalised_depth_for_ten_minutes() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 40, 2);
+        let (struck, other) = (peers[0], peers[1]);
+        let start = dl.tick(0)?;
+        let mine = asked_of(&start, struck);
+        assert_eq!(mine.len(), 16);
+        assert_eq!(
+            dl.frame(struck, Some(mine[1]), 4_000_001),
+            FrameOutcome::Rejected
+        );
+        assert!(dl.memoed(struck, mine[1]));
+        for height in &mine[2..] {
+            dl.frame(struck, Some(*height), 1_000);
+        }
+        dl.peer_gone(other);
+        let mut now = 100;
+        let first = asked_of(&dl.tick(now)?, struck);
+        assert_eq!(first.len(), 2);
+        for height in first {
+            dl.frame(struck, Some(height), 1_000);
+        }
+        now += 100;
+        let second = asked_of(&dl.tick(now)?, struck);
+        assert_eq!(second.len(), 2);
+        for height in second {
+            dl.frame(struck, Some(height), 1_000);
+        }
+        dl.pause(struck, true);
+        let late = asked_of(&dl.tick(599_900)?, struck);
+        assert_eq!(late.len(), 2);
+        for height in late {
+            dl.frame(struck, Some(height), 1_000);
+        }
+        assert!(asked_of(&dl.tick(600_100)?, struck).len() > 2);
+        Ok(())
+    }
+
+    #[test]
+    fn inbound_peer_serves_only_when_no_outbound_peer_is_busy() -> Result<(), SimError> {
+        let mut dl = Download::new(Params::design(512 * MIB), 4);
+        let outbound = dl.connect(Direction::Outbound, Service::Network, 4);
+        let inbound = dl.connect(Direction::Inbound, Service::Network, 4);
+        let start = dl.tick(0)?;
+        assert!((0..4).all(|height| requested(&start, outbound, height)));
+        assert_eq!(dl.live_requests(inbound), 0);
+        dl.peer_gone(outbound);
+        let after = dl.tick(100)?;
+        assert!((0..4).all(|height| requested(&after, inbound, height)));
+        Ok(())
+    }
+
+    #[test]
+    fn hedge_deadline_scales_with_the_pool_median_rate() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 10, 2);
+        dl.tick(0)?;
+        assert_eq!(dl.hedge_deadline_ms(), 2_000);
+        dl.pause(peers[0], true);
+        dl.pause(peers[1], true);
+        dl.tick(10_000)?;
+        dl.frame(peers[0], Some(0), 1_000_000);
+        dl.frame(peers[1], Some(1), 1_000_000);
+        dl.take(2)?;
+        assert_eq!(dl.hedge_deadline_ms(), 30_000);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_head_owner_is_convicted_by_idle_proof_in_the_tail() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 1, 2);
+        let owner = peers[0];
+        assert!(requested(&dl.tick(0)?, owner, 0));
+        assert!(!disconnected(&dl.tick(4_900)?, owner, Reason::IdleHead));
+        assert!(disconnected(&dl.tick(5_000)?, owner, Reason::IdleHead));
+        Ok(())
+    }
+
+    #[test]
+    fn any_frame_bytes_reset_the_idle_clock() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 1, 1);
+        let owner = peers[0];
+        dl.tick(0)?;
+        dl.tick(4_900)?;
+        assert_eq!(dl.frame(owner, None, 10), FrameOutcome::Unmatched);
+        assert!(!disconnected(&dl.tick(5_000)?, owner, Reason::IdleHead));
+        assert!(disconnected(&dl.tick(9_900)?, owner, Reason::IdleHead));
+        Ok(())
+    }
+
+    #[test]
+    fn no_conviction_while_every_peer_is_at_depth() -> Result<(), SimError> {
+        let mut params = Params::design(512 * MIB);
+        params.horizon = 2;
+        params.depth = 1;
+        params.single_peer_depth = 1;
+        let (mut dl, peers) = model(params, 4, 2);
+        let (dead, good) = (peers[0], peers[1]);
+        dl.tick(0)?;
+        assert_eq!(dl.last_stop(), Stop::Horizon);
+        assert!(!dl.blocked(dl.last_stop()));
+        assert!(!disconnected(&dl.tick(2_000)?, dead, Reason::Staller));
+        dl.frame(good, Some(1), 1_000);
+        assert!(disconnected(&dl.tick(2_100)?, dead, Reason::Staller));
+        Ok(())
+    }
+
+    #[test]
+    fn backstop_follows_core_below_the_cap() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 10, 2);
+        dl.tick(0)?;
+        assert_eq!(dl.backstop_for(peers[0]), Some(900_000));
+        assert!(!disconnected(
+            &dl.tick(899_000)?,
+            peers[0],
+            Reason::Backstop
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_memo_never_excludes_the_only_peer() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 2, 1);
+        dl.tick(0)?;
+        dl.not_found(peers[0], 1);
+        assert!(dl.memoed(peers[0], 1));
+        assert!(requested(&dl.tick(100)?, peers[0], 1));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_request_reserves_nothing_and_a_full_answer_is_charged_its_length()
+    -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 20, 1);
+        let start = dl.tick(0)?;
+        let flavor_of = |height: u32| {
+            start.iter().find_map(|action| match action {
+                Action::Request {
+                    height: asked,
+                    flavor,
+                    ..
+                } if *asked == height => Some(*flavor),
+                _ => None,
+            })
+        };
+        assert_eq!(flavor_of(14), Some(Flavor::Witness));
+        assert_eq!(flavor_of(15), Some(Flavor::Compact));
+        assert_eq!(dl.slot(15), Some(Slot::InFlight { reserved: 0 }));
+        assert_eq!(
+            dl.slot(14),
+            Some(Slot::InFlight {
+                reserved: 1_000_000
+            })
+        );
+        for height in 0..15 {
+            assert_eq!(
+                dl.frame(peers[0], Some(height), 1_000_000),
+                FrameOutcome::Admitted
+            );
+        }
+        let before = dl.planner_used();
+        assert_eq!(
+            dl.frame(peers[0], Some(15), 2_500_000),
+            FrameOutcome::Admitted
+        );
+        assert_eq!(dl.planner_used(), before + 2_500_000);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_release_strikes_the_silent_peer() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 40, 2);
+        let (silent, good) = (peers[0], peers[1]);
+        let start = dl.tick(0)?;
+        let mine = asked_of(&start, silent);
+        let last = mine[mine.len() - 1];
+        for height in mine.iter().filter(|height| **height != last) {
+            dl.frame(silent, Some(*height), 1_000);
+        }
+        for height in asked_of(&start, good) {
+            dl.frame(good, Some(height), 1_000);
+        }
+        dl.tick(5_000)?;
+        assert_eq!(dl.counters().idle_releases, 1);
+        assert!(dl.live_requests(silent) <= 1);
+        assert!(dl.live_requests(good) >= 8);
         Ok(())
     }
 }
