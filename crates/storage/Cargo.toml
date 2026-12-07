@@ -15,7 +15,7 @@ workspace = true
 [features]
 default = []
 # Explicit fixture/fault-injection surface; never a production default.
-test-seam = []
+test-seam = ["rustix/process"]
 surrealkv = ["dep:surrealkv", "dep:tokio"]
 mdbx = ["dep:signet-libmdbx"]
 

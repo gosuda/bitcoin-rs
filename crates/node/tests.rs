@@ -6152,6 +6152,9 @@ mod overhaul_durable_head {
                     assert_eq!(receipt.tip(), parent.tip);
                     assert_eq!(receipt.height(), parent.height);
                 }
+                PersistFault::KillBeforeSync => {
+                    panic!("the in-process fault matrix does not arm the kill seam")
+                }
             }
             assert_whole_state(
                 &data_dir,

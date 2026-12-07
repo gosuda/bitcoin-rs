@@ -67,6 +67,7 @@ pub enum PersistFault {
     LostSync,
     FailFlush,
     LostFlush,
+    KillBeforeSync,
 }
 
 #[cfg(any(test, feature = "test-seam"))]
@@ -74,17 +75,27 @@ impl PersistFault {
     pub(crate) const fn boundary(self) -> PersistBoundary {
         match self {
             Self::FailApply | Self::LostApply | Self::PartialApply => PersistBoundary::Apply,
-            Self::FailSync | Self::LostSync => PersistBoundary::Sync,
+            Self::FailSync | Self::LostSync | Self::KillBeforeSync => PersistBoundary::Sync,
             Self::FailFlush | Self::LostFlush => PersistBoundary::Flush,
         }
     }
 
-    pub(crate) fn injected_error(self) -> StorageError {
+    pub(crate) fn strike(self) -> StorageError {
+        if self == Self::KillBeforeSync {
+            kill_process();
+        }
         let boundary = self.boundary();
         StorageError::Io(std::io::Error::other(format!(
             "injected persistence fault {self:?} at the {boundary:?} boundary"
         )))
     }
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+fn kill_process() -> ! {
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::abort()
 }
 
 #[cfg(any(test, feature = "test-seam"))]
