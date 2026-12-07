@@ -7,6 +7,7 @@ mod rebuild;
 mod report;
 mod snapshot;
 mod source;
+mod swiftsync;
 mod target;
 
 use clap::Parser;
@@ -85,6 +86,55 @@ fn main() -> ExitCode {
                     blocks,
                     to,
                     trust,
+                })?;
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
+            };
+            return snapshot_outcome(run());
+        }
+        Some(Command::SwiftsyncImport {
+            network,
+            manifest,
+            chunks,
+            blocks,
+            to,
+            trust_manifest_sha256,
+        }) => {
+            let run = || {
+                let network = snapshot::parse_network(network)?;
+                let trust = trust_manifest_sha256
+                    .as_deref()
+                    .map(snapshot::parse_trust_value)
+                    .transpose()?;
+                let report = swiftsync::run_swiftsync_import(&swiftsync::ImportRequest {
+                    network,
+                    manifest,
+                    chunks,
+                    blocks,
+                    to,
+                    trust,
+                })?;
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
+            };
+            return snapshot_outcome(run());
+        }
+        Some(Command::SwiftsyncExport {
+            network,
+            blocks,
+            tip,
+            height,
+            chunk_blocks,
+            out,
+        }) => {
+            let run = || {
+                let network = snapshot::parse_network(network)?;
+                let tip = snapshot::parse_display_hash("--tip", &tip.to_ascii_lowercase())?;
+                let report = swiftsync::run_swiftsync_export(&swiftsync::ExportRequest {
+                    network,
+                    blocks,
+                    tip,
+                    height: *height,
+                    chunk_blocks: *chunk_blocks,
+                    out,
                 })?;
                 sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
             };

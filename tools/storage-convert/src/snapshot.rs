@@ -1,3 +1,4 @@
+mod assembly;
 mod chunk;
 mod error;
 mod export;
@@ -12,9 +13,12 @@ use std::time::Instant;
 use bitcoin_rs_consensus::primitives::{BlockImage, Network};
 use bitcoin_rs_index::types::TxPosition;
 
+pub(crate) use assembly::Assembly;
 pub(crate) use error::BootstrapError;
 pub(crate) use export::{ExportRequest, run_snapshot_export};
 pub(crate) use import::{ImportRequest, run_snapshot_import};
+pub(crate) use manifest::{hex, parse_display_hash};
+pub(crate) use trust::{SWIFTSYNC_MANIFEST_PINS, TrustSource, compiled_pin, trust_root};
 
 pub(crate) fn parse_network(name: &str) -> Result<Network, BootstrapError> {
     match name {
@@ -65,6 +69,28 @@ pub(crate) fn image_positions(image: &BlockImage) -> Vec<([u8; 32], TxPosition)>
             )
         })
         .collect()
+}
+
+pub(crate) fn check_destination(to: &Path, inputs: &[PathBuf]) -> Result<(), BootstrapError> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => return Err(BootstrapError::DestinationExists(to.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(BootstrapError::io(to)(error)),
+    }
+    let parent = to
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)
+        .map_err(|_| BootstrapError::DestinationParentMissing(to.to_path_buf()))?;
+    let destination = parent.join(to.file_name().unwrap_or_default());
+    for input in inputs {
+        let input = std::fs::canonicalize(input).map_err(BootstrapError::io(input))?;
+        if input.starts_with(&destination) || destination.starts_with(&input) {
+            return Err(BootstrapError::NestedRoots(input));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn staging_dir(target: &Path) -> Result<(PathBuf, String, PathBuf), BootstrapError> {

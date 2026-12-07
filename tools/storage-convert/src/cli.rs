@@ -94,6 +94,60 @@ pub(crate) enum Command {
         #[arg(long = "trust-manifest-sha256", value_name = "HEX")]
         trust_manifest_sha256: Option<String>,
     },
+    /// Validate blocks from genesis to a SwiftSync manifest tip with its hint and undo chunks,
+    /// then assemble a new fully validated datadir at that tip.
+    SwiftsyncImport {
+        /// Network of the blocks: mainnet or regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// The SwiftSync manifest.bin.
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifest: PathBuf,
+
+        /// Directory that holds the SwiftSync chunks.
+        #[arg(long = "chunks", value_name = "DIR")]
+        chunks: PathBuf,
+
+        /// A Core-framed block file (an unobfuscated blk*.dat or a block archive); repeatable.
+        #[arg(long = "blocks", value_name = "FILE", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// New destination datadir. It must not exist.
+        #[arg(long = "to", value_name = "DIR")]
+        to: PathBuf,
+
+        /// SHA-256 of manifest.bin from a channel that the operator trusts.
+        #[arg(long = "trust-manifest-sha256", value_name = "HEX")]
+        trust_manifest_sha256: Option<String>,
+    },
+    /// Write SwiftSync hint and undo chunks and their manifest for the chain from genesis to a
+    /// tip.
+    SwiftsyncExport {
+        /// Network of the blocks: mainnet or regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// A Core-framed block file (an unobfuscated blk*.dat or a block archive); repeatable.
+        #[arg(long = "blocks", value_name = "FILE", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// Hash of the tip block.
+        #[arg(long = "tip", value_name = "HASH")]
+        tip: String,
+
+        /// Height of the tip block.
+        #[arg(long = "height", value_name = "HEIGHT")]
+        height: u32,
+
+        /// Blocks in each chunk.
+        #[arg(long = "chunk-blocks", value_name = "COUNT")]
+        chunk_blocks: u32,
+
+        /// New output directory for manifest.bin and the chunks.
+        #[arg(long = "out", value_name = "DIR")]
+        out: PathBuf,
+    },
 }
 
 impl CliArgs {

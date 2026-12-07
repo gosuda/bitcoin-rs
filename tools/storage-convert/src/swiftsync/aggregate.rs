@@ -4,20 +4,20 @@ use std::path::Path;
 use bitcoin::hashes::{Hash, HashEngine, sha256};
 use bitcoin_rs_consensus::primitives::OutPoint;
 
-use crate::artifact::HintCoin;
-use crate::error::Error;
+use super::artifact::HintCoin;
+use crate::snapshot::BootstrapError;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Aggregate([u64; 4]);
+pub(crate) struct Aggregate([u64; 4]);
 
 impl Aggregate {
-    pub const ZERO: Self = Self([0; 4]);
+    pub(crate) const ZERO: Self = Self([0; 4]);
 
-    pub fn add(&mut self, digest: &[u8; 32]) {
+    pub(crate) fn add(&mut self, digest: &[u8; 32]) {
         add_limbs(&mut self.0, limbs(digest));
     }
 
-    pub fn subtract(&mut self, digest: &[u8; 32]) {
+    pub(crate) fn subtract(&mut self, digest: &[u8; 32]) {
         let mut borrow = false;
         for (limb, other) in self.0.iter_mut().zip(limbs(digest)) {
             let (first, under_first) = limb.overflowing_sub(other);
@@ -27,11 +27,11 @@ impl Aggregate {
         }
     }
 
-    pub fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         add_limbs(&mut self.0, other.0);
     }
 
-    pub fn is_zero(self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
         self.0 == [0; 4]
     }
 }
@@ -56,33 +56,30 @@ fn add_limbs(target: &mut [u64; 4], other: [u64; 4]) {
 }
 
 #[derive(Clone)]
-pub struct Salt {
+pub(crate) struct Salt {
     engine: sha256::HashEngine,
 }
 
 impl Salt {
-    pub fn new(secret: [u8; 32]) -> Self {
+    pub(crate) fn new(secret: [u8; 32]) -> Self {
         let mut engine = sha256::HashEngine::default();
         engine.input(&secret);
         engine.input(&[0_u8; 32]);
         Self { engine }
     }
 
-    pub fn from_os() -> Result<Self, Error> {
+    pub(crate) fn from_os() -> Result<Self, BootstrapError> {
         let path = Path::new("/dev/urandom");
         let mut secret = [0_u8; 32];
         std::fs::File::open(path)
             .and_then(|mut file| file.read_exact(&mut secret))
-            .map_err(|source| Error::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            .map_err(BootstrapError::io(path))?;
         Ok(Self::new(secret))
     }
 
     /// The coin is the one its mode carries (`Mode::carried`), so the script
     /// bytes bound here are the ones that the mode keeps.
-    pub fn element(&self, outpoint: &OutPoint, coin: &HintCoin) -> [u8; 32] {
+    pub(crate) fn element(&self, outpoint: &OutPoint, coin: &HintCoin) -> [u8; 32] {
         let mut engine = self.engine.clone();
         let txid = outpoint.txid;
         let vout = outpoint.vout;

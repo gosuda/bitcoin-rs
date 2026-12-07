@@ -87,6 +87,8 @@ pub(crate) enum BootstrapError {
     },
     #[error("UTXO artifact failed: {0}")]
     Snapshot(#[from] bitcoin_rs_storage::utxo::core_snapshot::SnapshotError),
+    #[error("engine coins do not decode: {0}")]
+    Coins(#[source] Box<bitcoin_rs_storage::utxo::UtxoError>),
     #[error("UTXO {field} does not match the manifest: expected {expected}, found {found}")]
     UtxoCommitmentMismatch {
         field: &'static str,
@@ -158,6 +160,58 @@ pub(crate) enum BootstrapError {
         "the index rows came from the trusted snapshot with manifest sha256 {manifest_sha256}; run rebuild-index, or export with --utxo-only"
     )]
     IndexFromSnapshot { manifest_sha256: String },
+    #[error("block file {path} has no valid Core block frame at byte {offset}")]
+    BlockFrame { path: PathBuf, offset: usize },
+    #[error("{path}: {reason}")]
+    ArtifactFormat { path: PathBuf, reason: String },
+    #[error("SwiftSync chunks {chunks:?} are missing or differ from the manifest; refetch them")]
+    SwiftSyncChunks { chunks: Vec<usize> },
+    #[error("network {network} has block rules that the SwiftSync validator does not check")]
+    UnsupportedNetwork { network: &'static str },
+    #[error("the block files hold {blocks} blocks to the manifest tip, the manifest covers {hinted}")]
+    HintShape { blocks: usize, hinted: u32 },
+    #[error(
+        "the header chain to the manifest tip has chainwork {chainwork}, below the network minimum; only a compiled pin admits it"
+    )]
+    BelowMinimumChainWork { chainwork: String },
+    #[error("block {height}: {source}")]
+    Consensus {
+        height: u32,
+        #[source]
+        source: ConsensusError,
+    },
+    #[error("block {height} has {found} outputs but the hints count {hinted}")]
+    HintCount {
+        height: u32,
+        hinted: u32,
+        found: usize,
+    },
+    #[error("block {height} output {index} is unspendable but hinted unspent")]
+    HintOnUnspendable { height: u32, index: u64 },
+    #[error("block {height} spends {outpoint} before the block that creates it")]
+    SpendOrder { height: u32, outpoint: String },
+    #[error("block {height} carries an overwrite record outside a BIP30 exception")]
+    Overwrite { height: u32 },
+    #[error(
+        "BIP30: block {height} repeats coinbase txid {txid} while an earlier output is unspent"
+    )]
+    Bip30 { height: u32, txid: String },
+    #[error(
+        "BIP30: block {height} repeats non-coinbase transaction {txid}; the validator refuses every repeated non-coinbase transaction"
+    )]
+    RepeatedTransaction { height: u32, txid: String },
+    #[error(
+        "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so the manifest is wrong and a refetch cannot fix it"
+    )]
+    AggregateUnbalanced { added: u64, removed: u64 },
+    #[error("block {height} carries {carried} undo coins but has {resolved} inputs")]
+    UndoLength {
+        height: u32,
+        carried: usize,
+        resolved: usize,
+    },
+    #[error("block {height} spends {outpoint}, which no earlier block created")]
+    UnknownPrevout { height: u32, outpoint: String },
     #[error("UTXO artifact hash {found} does not match the compiled Core pin {expected}")]
     CorePinMismatch { expected: String, found: String },
 }
@@ -204,6 +258,7 @@ impl BootstrapError {
             Self::HeaderDecode { .. } => "header_decode",
             Self::AnchorMismatch { .. } => "anchor_mismatch",
             Self::Snapshot(_) => "utxo_artifact",
+            Self::Coins(_) => "coins",
             Self::UtxoCommitmentMismatch { .. } => "utxo_commitment_mismatch",
             Self::BlockMissing { .. } => "block_missing",
             Self::BlockDecode { .. } => "block_decode",
@@ -232,6 +287,22 @@ impl BootstrapError {
             Self::UnsupportedEngine { .. } => "unsupported_engine",
             Self::IndexFromSnapshot { .. } => "index_from_snapshot",
             Self::CorePinMismatch { .. } => "core_pin_mismatch",
+            Self::BlockFrame { .. } => "block_frame",
+            Self::ArtifactFormat { .. } => "artifact_format",
+            Self::SwiftSyncChunks { .. } => "swiftsync_chunks",
+            Self::UnsupportedNetwork { .. } => "unsupported_network",
+            Self::HintShape { .. } => "hint_shape",
+            Self::BelowMinimumChainWork { .. } => "below_minimum_chain_work",
+            Self::Consensus { .. } => "consensus",
+            Self::HintCount { .. } => "hint_count",
+            Self::HintOnUnspendable { .. } => "hint_on_unspendable",
+            Self::SpendOrder { .. } => "spend_order",
+            Self::Overwrite { .. } => "overwrite",
+            Self::Bip30 { .. } => "bip30",
+            Self::RepeatedTransaction { .. } => "repeated_transaction",
+            Self::AggregateUnbalanced { .. } => "aggregate_unbalanced",
+            Self::UndoLength { .. } => "undo_length",
+            Self::UnknownPrevout { .. } => "unknown_prevout",
         }
     }
 }

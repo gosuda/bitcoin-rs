@@ -28,6 +28,7 @@ cap-fs-ext = { workspace = true }
 hashbrown = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
+rayon = { workspace = true }
 clap = { workspace = true }
 fjall = { workspace = true }
 redb = { workspace = true }

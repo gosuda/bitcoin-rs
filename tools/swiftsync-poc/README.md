@@ -1,8 +1,7 @@
 # SwiftSync prototype
 
 Research record for SwiftSync-style synchronization hints, measured against a
-pinned regtest chain and against a mainnet block archive (see "Hint-bit
-validation of a mainnet archive"). The prototype is offline. It never enters a node build and
+pinned regtest chain. The prototype is offline. It never enters a node build and
 it shares no code with `crates/p2p`, `crates/chain`, or `crates/index`.
 
 The crate is an independent Cargo workspace, like `tools/ldk` and
@@ -274,185 +273,6 @@ Scope limits of these numbers.
   fixture and does not separate the two modes.
 - One range, one seed, one host. No campaign claim is made.
 
-## Hint-bit validation of a mainnet archive
-
-The second half of the tool runs the SwiftSync design on real mainnet blocks.
-It reads a Core-framed block archive (`magic | length | block` frames, heights
-in order from genesis).
-
-```text
-cargo run --locked --release -- hints-from-archive --archive <C150.archive.bin> \
-  --out <dir> --mode full|assumevalid
-cargo run --locked --release -- validate-archive --archive <C150.archive.bin> \
-  --artifacts <dir> --mode full|assumevalid [--order forward|stride]
-```
-
-### Artifacts
-
-`hints-from-archive` is the producer. It replays the archive once, in order,
-through an in-memory coin map. It does not validate. It cuts the range into
-chunks of 10,000 blocks and writes one file for each chunk and one manifest:
-
-- `chunk-NNNNN.bin`: the output count of each block, one hint bit for each
-  output of the chunk (set when the output is in the coin set at the tip), and
-  one undo record for each block. An undo record holds the spent coin of each
-  non-coinbase input and the coins that a BIP30 exception block overwrites. A
-  spent coin is `height and coinbase flag | value | script length | script`
-  (the length is one byte below 255). `full` mode carries every script.
-  `assumevalid` mode carries a P2SH or witness-program script, the only
-  prevout scripts that Core's `GetTransactionSigOpCost` reads
-  (`tx_verify.cpp:150-159`), and an empty script for every other coin.
-- `manifest.bin`: network, mode, chunk size, block count, tip hash, and the
-  SHA-256 of each chunk file.
-
-The validator accepts a manifest only when its SHA-256 is the pin for the
-requested `--mode` (`PINNED_FULL` and `PINNED_ASSUMEVALID` in
-`src/main.rs`, the C150 manifests). The operator, not the artifact
-directory, chooses the mode: an `assumevalid` directory under `--mode full`
-is refused as not pinned. It accepts a chunk only when its SHA-256 is the one that the
-manifest names. A missing or different chunk is reported by index, for example
-`chunks [7, 12] are missing or differ from the pinned manifest; refetch them`.
-The other chunks stay valid, so a refetch of the named chunks completes the run.
-
-### Rules
-
-`validate-archive` visits blocks in parallel and, with the default
-`--order stride`, out of height order. Each block is checked alone. The
-references are to Bitcoin Core 31.1.
-
-- Header (`ContextualCheckBlockHeader`): link, proof of work, exact retarget
-  bits (none on regtest), time above the median time past (MTP) of the parent,
-  and `bad-version`: version 2, 3 and 4 at or above the BIP34, BIP66 and BIP65
-  heights.
-- Block (`CheckBlock`, `ContextualCheckBlock`): merkle root and mutation,
-  size, coinbase placement, transaction structure, legacy sigops, BIP34 coinbase
-  height, witness commitment with the segwit flag of the height, weight. These
-  are `verify_block_rules_precomputed` and `check_bip34`, the functions that
-  the node uses.
-- Transactions, with the undo coins as prevouts: finality against the BIP113
-  cutoff (`locktime_cutoff`: the parent MTP when CSV is active, else the block
-  time), input value at least output value, and, in `full` mode, scripts with
-  the native engine and the flags of Core's `GetBlockScriptFlags`
-  (`hinted::script_flags`: P2SH, WITNESS and TAPROOT on every block except the
-  BIP16 exception, which has none, and the taproot exception, which has P2SH
-  and WITNESS; DERSIG, CHECKLOCKTIMEVERIFY, CHECKSEQUENCEVERIFY and NULLDUMMY by
-  height from `verify_flags`). In both modes, the block sigop cost including
-  P2SH and witness sigops (`validation.cpp:2567-2575`).
-- Coinbase maturity and creation order, from the undo height and coinbase flag.
-- BIP68 (`ConnectBlock` with `SequenceLocks`): at a CSV height, each input of a
-  version 2 or later transaction with the disable flag clear must meet its
-  relative lock. A height lock reads the coin height from the undo. A time lock
-  reads the MTP of the block before the coin's block
-  (`GetAncestor(nCoinHeight - 1)->GetMedianTimePast()`, `tx_verify.cpp:74`)
-  from the header chain, at the coin height that the aggregate binds.
-- The coinbase pays at most subsidy plus fees.
-- Aggregate. A spendable output with a clear bit adds a salted SHA-256 of
-  `outpoint | height and coinbase flag | value | script` to the residual of its
-  chunk, where the script is the one the mode carries. Each input subtracts the same hash of its undo
-  coin from the residual of its own chunk. Arithmetic is modulo 2^256. The salt
-  is 32 random bytes for each run. An output with a set bit goes into the final
-  set instead (MuHash, comparable with `gettxoutsetinfo`).
-
-After all blocks, the chunk residuals must sum to zero. That holds when the
-hinted-spent outputs and the undo coins are the same multiset. Then BIP30
-(`validation.cpp:2406-2479`). A repeated txid must start at a repeated
-coinbase: a repeated non-coinbase transaction spends only outpoints that exist
-twice, and the earliest such transaction spends two copies of one repeated
-coinbase output. The validator records the spender txid of every coinbase
-spend and refuses the chain when two copies of one repeated coinbase output
-have the same spender (`RepeatedTransaction`). Core rejects such a chain unless
-every output of the earlier copy was spent before the repeat; the validator
-refuses that rare case too, so it can reject a chain that Core accepts, never
-the reverse. With no repeated non-coinbase transaction, only coinbase
-outpoints repeat, and each repeat is checked exactly: every spendable output
-of the earlier copy is spent below the repeat height or, at the two exception
-blocks only, overwritten.
-
-Supported networks: mainnet and regtest. Testnets and signet have difficulty or
-block-solution rules that the validator does not check.
-
-### What assumevalid mode gives up
-
-`assumevalid` mode is for a range whose tip the release pins as the
-assumevalid block: pinning the manifest pins its tip. It keeps every rule above
-except one: scripts are not run. This is what Core skips below its
-assumevalid block. The block sigop cost, which Core still checks there
-(`bad-blk-sigops`), stays: the undo carries the P2SH and witness-program
-scripts it reads, and the aggregate binds them.
-
-The final coin set is still exact: unspent coins come from the blocks, not from
-the undo. Values, heights and coinbase flags stay bound by the aggregate, so
-amounts, fees, maturity, BIP68 and BIP30 keep their full checks.
-
-### Trust
-
-Hints and undo cannot make an invalid chain pass. A wrong bit, a wrong undo
-value, script, height or coinbase flag, a missing or extra spend, and a forged
-overwrite each leave a non-zero residual sum or fail a per-block check. A
-corrupt or missing chunk is named by its digest before validation starts. If
-every chunk matches the pinned manifest and the residual sum is not zero, the
-manifest itself is wrong. A refetch cannot fix that, and the error says so.
-
-### C150 result
-
-C150 is mainnet heights 0 to 150,000 (657 MiB). Measured on the same host as
-above, `taskset -c 20-35` (16 CPUs), with the archive in the page cache. Host
-load (1-minute) was 28 to 50 during these runs, so the walls are single samples
-on a loaded host.
-
-| Step | Wall s | CPU s | Peak RSS |
-| :--- | ---: | ---: | ---: |
-| `hints-from-archive --mode full` (one thread, 2 runs) | 21.8, 23.7 | 22.7, 24.4 | 1.1 GiB |
-| `hints-from-archive --mode assumevalid` (one thread, 2 runs) | 23.3, 24.8 | 23.5, 25.0 | 1.0 GiB |
-| `validate-archive`, `full` (3 runs) | 16.1 to 17.6 | 253 to 275 | 0.9 GiB |
-| `validate-archive`, `assumevalid` (3 runs) | 2.2 to 2.5 | 32 to 36 | 0.8 GiB |
-
-The walls exclude the load step (0.8 to 1.4 s, which includes the chunk
-digests). Both producer runs of each mode gave the same manifest digest. Both modes give 1,127,181 coins, 749,989,998,999,999 satoshis and
-MuHash `383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`, the
-Core 31.1 `gettxoutsetinfo muhash` values at height 150,000. The 16 chunk files
-are 116,476,275 bytes in `full` mode and 40,186,402 bytes in `assumevalid`
-mode. C150 is below every soft fork after BIP16, so the C150 run exercises none
-of the new rules; the regtest fixtures do. No C150 spent coin is P2SH or a witness
-program, so its `assumevalid` chunks carry no script and do not show what the
-carried scripts cost on mainnet.
-
-### Regtest fixture and the Core oracle
-
-No mainnet range above height 150,000 is available on this host, so the rules
-above BIP34 are tested on a regtest chain of 1,381 blocks that crosses every
-`Network::Regtest` activation height (CSV 432, BIP34 500, BIP66 1,251,
-BIP65 1,351, segwit 0). `tests/suite.rs` builds it with `rust-bitcoin`,
-together with 16 single-rule variants. Bitcoin Core 31.1 judged all of them:
-`testdata/regtest/core_verdicts.py` submits the chain and each variant to
-`bitcoind -regtest` with the matching `-testactivationheight` values, and
-`testdata/regtest/core-verdicts.txt` records the tip, the
-`gettxoutsetinfo muhash` values, `getblockheader` median times, and the
-`submitblock` reason for each variant with its SHA-256. The suite checks that
-the generator still builds those exact blocks, that the chain certifies Core's
-MuHash in both modes, and that each variant is rejected at its height by the
-rule that Core names. To refresh the record:
-
-```text
-SWIFTSYNC_FIXTURE_OUT=<dir> cargo test --release --locked --test suite -- \
-  --ignored export_regtest_fixture_for_the_core_oracle
-python3 -I testdata/regtest/core_verdicts.py <bitcoind> <bitcoin-cli> <dir> \
-  testdata/regtest/core-verdicts.txt
-```
-
-A second, short chain (`mod short`, 203 blocks, below BIP34) mines one
-coinbase at heights 1 and 102. Two variants of block 202 test what needs a
-repeated coinbase or P2SH coins: a repeated non-coinbase transaction
-(`bad-txns-BIP30`) and P2SH sigops over the block limit in two transactions
-that are each under it (`bad-blk-sigops`). Its record is
-`testdata/regtest/core-verdicts-short.txt`, refreshed the same way with
-`export_short_fixture_for_the_core_oracle`.
-
-Core 31.1's own regtest defaults put BIP34, BIP65, BIP66 and CSV at height 1.
-`Network::Regtest` uses the older heights above, so a default Core regtest node
-and a bitcoin-rs regtest node do not agree on those rules below those heights.
-
-
 ## What a production adoption needs
 
 Read only: this section maps the prototype against the owner contracts. No
@@ -537,7 +357,7 @@ MuHash equals the reconstruction's `gettxoutsetinfo` value.
 
 ## Test inventory
 
-Variant B tests in `tests/suite.rs`:
+Seventeen integration tests in `tests/suite.rs`:
 
 | Test | Property under attack |
 | :--- | :--- |
@@ -558,52 +378,6 @@ Variant B tests in `tests/suite.rs`:
 | `hints_for_another_height_are_refused` | A hint from another tip is unavailable, not accepted |
 | `an_immature_coinbase_spend_is_rejected` | Coinbase maturity stays with the validator |
 | `a_transaction_spending_one_outpoint_twice_is_rejected` | Duplicate inputs stay with the validator |
-
-Archive-validation tests in the same file (hint bits, chunks and the rules
-above BIP34):
-
-| Test | Property under attack |
-| :--- | :--- |
-| `hint_aggregate_is_zero_only_when_the_spent_multiset_equals_the_created_multiset` | Height, coinbase flag, value and carried script are bound |
-| `assumevalid_coins_carry_exactly_the_prevout_scripts_core_counts_sigops_from` | Assumevalid keeps P2SH and witness-program scripts only |
-| `median_time_past_matches_core_get_median_time_past`, `median_time_past_of_the_regtest_chain_equals_core_mediantime` | MTP equals Core `GetMedianTimePast` and `getblockheader mediantime` |
-| `mainnet_blocks_above_bip34_pass_the_block_rules_core_accepted` | Eight main-chain blocks from 173,818 to 880,000 pass |
-| `bip34_reads_the_core_height_push_and_rejects_a_wrong_height` | `bad-cb-height` at and only above BIP34Height |
-| `block_versions_below_the_buried_deployment_floor_are_rejected` | `bad-version` floors at the mainnet heights |
-| `a_witness_edit_without_a_new_commitment_is_rejected` | `bad-witness-merkle-match` on block 481,824 |
-| `mainnet_script_flags_and_softforks_switch_at_core_heights` | DERSIG, CLTV, CSV, NULLDUMMY and the CSV and segwit states switch at Core's heights |
-| `script_flags_follow_core_get_block_script_flags_and_its_two_exceptions` | P2SH, WITNESS, TAPROOT from height 1; the BIP16 and taproot exception blocks |
-| `a_witness_program_spent_without_a_witness_below_segwit_height_is_rejected` | WITNESS holds below the segwit height, as in Core |
-| `mainnet_blocks_zero_and_one_validate_out_of_order_with_produced_hints` | Genesis is excluded; block 1 coinbase is the set |
-| `an_unpinned_manifest_is_refused` | No artifact is read under an unpinned manifest |
-| `an_overwrite_record_outside_a_bip30_exception_is_rejected` | A forged BIP30 overwrite fails |
-| `the_regtest_fixture_is_the_chain_core_judged` | The generator builds the exact blocks Core judged |
-| `the_regtest_chain_above_every_activation_certifies_core_muhash_in_both_modes` | The final set equals Core's `gettxoutsetinfo` |
-| `every_variant_core_rejects_is_rejected_by_the_rule_core_names` | 16 variants, each at its height, by Core's rule |
-| `assumevalid_mode_rejects_every_variant_except_the_script_only_ones` | Assumevalid loses scripts only |
-| `a_bad_chunk_is_named_and_a_refetch_of_it_alone_completes_the_run` | Bad chunks are named exactly; a refetch completes the run |
-| `a_pinned_manifest_with_wrong_hints_or_undo_fails_the_aggregate_in_both_modes` | A wrong release (both hint flips, undo value, height, coinbase flag) fails the aggregate |
-| `each_chunk_keeps_its_own_residual_and_only_their_sum_is_zero` | The residual of each chunk is its own |
-| `an_assumevalid_undo_script_dropped_or_changed_fails_the_aggregate` | A carried script is bound |
-| `chunk_script_lengths_round_trip_at_the_one_byte_boundary_and_refuse_a_long_form_below_it` | Script lengths 0 to 10,000 round-trip; a non-canonical length is refused |
-| `the_short_chain_is_the_one_core_judged_and_certifies_its_muhash` | The repeated-coinbase chain equals Core's, in both modes |
-| `a_repeated_non_coinbase_transaction_core_rejects_is_rejected_in_both_modes` | `bad-txns-BIP30` for a repeated non-coinbase transaction, with honest or crafted artifacts |
-| `p2sh_sigops_over_the_block_limit_core_rejects_are_rejected_in_both_modes` | `bad-blk-sigops` from P2SH sigops summed over the block |
-
-Ten mutants were run against these tests: BIP34 off, version floor off, BIP68
-off, BIP113 cutoff fixed to block time, segwit context off, lock-time binding
-off, script flags at height 0, WITNESS flag off, chunk digest check off, and all
-residuals in one bucket. Each one failed at least one test. Those ten ran at
-`c3432744c`; the lock-time field they bound no longer exists, and they were not
-rerun on the review fixes. Nine mutants cover the review fixes, run on the
-fixed tree: repeated-transaction check off, sigops in full mode only, no
-carried scripts in assumevalid, script left out of the element, taproot
-exception off, `script_flags` returning `verify_flags`, the BIP68 time read at
-the coin height instead of its parent, and the canonical script-length check
-off each fail at least one test. The ninth, `check_block` calling
-`verify_flags` instead of `script_flags`, survives: the two differ only on a
-mainnet block below the segwit height that spends a witness program, and no
-such chain can be built here.
 
 Red-before evidence, stated as observed:
 

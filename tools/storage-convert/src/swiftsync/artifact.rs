@@ -1,80 +1,36 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use bitcoin::hashes::{Hash, sha256};
-use bitcoin_rs_consensus::primitives::hex::hex_encode;
 use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, Script, TxOut, Txid};
-use bitcoin_rs_consensus::script::{is_p2sh, is_witness_program};
 use rayon::prelude::*;
+use sha2::Digest as _;
 
-use crate::error::Error;
+use crate::snapshot::BootstrapError;
 
 const CHUNK_MAGIC: [u8; 8] = *b"SSCHUNK2";
 const MANIFEST_MAGIC: [u8; 8] = *b"SSMANIF1";
-pub const MANIFEST_FILE: &str = "manifest.bin";
+const MODE_FULL: u8 = 0;
+pub(crate) const MANIFEST_FILE: &str = "manifest.bin";
 
-pub type Digest = [u8; 32];
+pub(crate) type Digest = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Full,
-    AssumeValid,
-}
-
-impl Mode {
-    const fn tag(self) -> u8 {
-        match self {
-            Self::Full => 0,
-            Self::AssumeValid => 1,
-        }
-    }
-
-    const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Full),
-            1 => Some(Self::AssumeValid),
-            _ => None,
-        }
-    }
-
-    /// The part of an output that a coin of this mode carries. Assumevalid
-    /// keeps a P2SH or witness-program script, the two classes whose spends
-    /// Core 31.1 `GetTransactionSigOpCost` counts from the prevout, and no
-    /// other script.
-    pub fn carried(self, txout: &TxOut) -> TxOut {
-        let script = txout.script_pubkey.as_bytes();
-        if self == Self::Full || is_p2sh(script) || is_witness_program(script) {
-            txout.clone()
-        } else {
-            TxOut {
-                value: txout.value,
-                script_pubkey: Script::from_bytes(Vec::new()),
-            }
-        }
-    }
-}
-
-pub fn chunk_file(index: usize) -> String {
+pub(crate) fn chunk_file(index: usize) -> String {
     format!("chunk-{index:05}.bin")
 }
 
-pub fn digest(bytes: &[u8]) -> Digest {
-    sha256::Hash::hash(bytes).to_byte_array()
-}
-
-pub fn digest_hex(digest: &Digest) -> String {
-    hex_encode(digest)
+pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    sha2::Sha256::digest(bytes).into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HintCoin {
-    pub height: u32,
-    pub coinbase: bool,
-    pub txout: TxOut,
+pub(crate) struct HintCoin {
+    pub(crate) height: u32,
+    pub(crate) coinbase: bool,
+    pub(crate) txout: TxOut,
 }
 
 impl HintCoin {
-    pub fn code(&self) -> u32 {
+    pub(crate) fn code(&self) -> u32 {
         (self.height << 1) | u32::from(self.coinbase)
     }
 
@@ -88,14 +44,13 @@ impl HintCoin {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BlockUndo {
-    pub spent: Vec<HintCoin>,
-    pub overwritten: Vec<(OutPoint, HintCoin)>,
+pub(crate) struct BlockUndo {
+    pub(crate) spent: Vec<HintCoin>,
+    pub(crate) overwritten: Vec<(OutPoint, HintCoin)>,
 }
 
 #[derive(Debug)]
-pub struct ChunkWriter {
-    mode: Mode,
+pub(crate) struct ChunkWriter {
     first_height: u32,
     counts: Vec<u32>,
     records: Vec<u8>,
@@ -103,9 +58,8 @@ pub struct ChunkWriter {
 }
 
 impl ChunkWriter {
-    pub const fn new(mode: Mode, first_height: u32) -> Self {
+    pub(crate) const fn new(first_height: u32) -> Self {
         Self {
-            mode,
             first_height,
             counts: Vec::new(),
             records: Vec::new(),
@@ -113,7 +67,7 @@ impl ChunkWriter {
         }
     }
 
-    pub fn push(&mut self, outputs: u32, undo: &BlockUndo) {
+    pub(crate) fn push(&mut self, outputs: u32, undo: &BlockUndo) {
         self.counts.push(outputs);
         let mut record = Vec::new();
         put_u32(&mut record, len_u32(undo.spent.len()));
@@ -132,11 +86,11 @@ impl ChunkWriter {
         self.records.extend_from_slice(&record);
     }
 
-    pub fn set_unspent(&mut self, local_index: u64) {
+    pub(crate) fn set_unspent(&mut self, local_index: u64) {
         self.unspent.push(local_index);
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let total: u64 = self.counts.iter().map(|count| u64::from(*count)).sum();
         let mut bits = vec![0_u8; usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)];
         for index in &self.unspent {
@@ -153,7 +107,7 @@ impl ChunkWriter {
                 .saturating_add(17),
         );
         out.extend_from_slice(&CHUNK_MAGIC);
-        out.push(self.mode.tag());
+        out.push(MODE_FULL);
         put_u32(&mut out, self.first_height);
         put_u32(&mut out, len_u32(self.counts.len()));
         for count in &self.counts {
@@ -166,8 +120,7 @@ impl ChunkWriter {
 }
 
 #[derive(Debug)]
-pub struct Chunk {
-    mode: Mode,
+pub(crate) struct Chunk {
     first_height: u32,
     counts: Vec<u32>,
     starts: Vec<u64>,
@@ -178,11 +131,10 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub fn parse(bytes: Vec<u8>, path: &Path) -> Result<Self, Error> {
+    pub(crate) fn parse(bytes: Vec<u8>, path: &Path) -> Result<Self, BootstrapError> {
         let mut reader = Reader::new(&bytes, path);
         reader.magic(CHUNK_MAGIC)?;
-        let mode =
-            Mode::from_tag(reader.array::<1>()?[0]).ok_or_else(|| reader.bad("unknown mode"))?;
+        reader.mode()?;
         let first_height = reader.u32()?;
         let blocks = reader.u32()?;
         let mut counts = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0).min(1 << 20));
@@ -206,7 +158,6 @@ impl Chunk {
         }
         reader.finish()?;
         Ok(Self {
-            mode,
             first_height,
             counts,
             starts,
@@ -217,49 +168,33 @@ impl Chunk {
         })
     }
 
-    pub const fn mode(&self) -> Mode {
-        self.mode
-    }
-
-    pub const fn first_height(&self) -> u32 {
+    pub(crate) const fn first_height(&self) -> u32 {
         self.first_height
     }
 
-    pub fn blocks(&self) -> usize {
+    pub(crate) fn blocks(&self) -> usize {
         self.counts.len()
     }
 
-    pub fn byte_len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub fn outputs(&self, local: usize) -> Option<(u64, u32)> {
+    pub(crate) fn outputs(&self, local: usize) -> Option<(u64, u32)> {
         Some((*self.starts.get(local)?, *self.counts.get(local)?))
     }
 
-    pub fn total_outputs(&self) -> u64 {
-        self.counts.iter().map(|count| u64::from(*count)).sum()
-    }
-
-    pub fn is_unspent(&self, index: u64) -> bool {
+    pub(crate) fn is_unspent(&self, index: u64) -> bool {
         let (byte, mask) = position(index);
         self.bytes[self.bits.clone()]
             .get(byte)
             .is_some_and(|value| value & mask != 0)
     }
 
-    pub fn unspent_count(&self) -> u64 {
-        self.bytes[self.bits.clone()]
-            .iter()
-            .map(|byte| u64::from(byte.count_ones()))
-            .sum()
-    }
-
-    pub fn block_undo(&self, local: usize) -> Result<BlockUndo, Error> {
-        let range = self.records.get(local).ok_or_else(|| Error::FileFormat {
-            path: self.path.clone(),
-            reason: format!("no undo record for block {local} of the chunk"),
-        })?;
+    pub(crate) fn block_undo(&self, local: usize) -> Result<BlockUndo, BootstrapError> {
+        let range = self
+            .records
+            .get(local)
+            .ok_or_else(|| BootstrapError::ArtifactFormat {
+                path: self.path.clone(),
+                reason: format!("no undo record for block {local} of the chunk"),
+            })?;
         let mut reader = Reader::new(&self.bytes[range.clone()], &self.path);
         let spent_len = reader.u32()?;
         let mut spent = Vec::with_capacity(usize::try_from(spent_len).unwrap_or(0).min(1 << 16));
@@ -279,21 +214,20 @@ impl Chunk {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Manifest {
-    pub network_magic: [u8; 4],
-    pub mode: Mode,
-    pub chunk_blocks: u32,
-    pub blocks: u32,
-    pub tip: Hash256,
-    pub chunks: Vec<Digest>,
+pub(crate) struct Manifest {
+    pub(crate) network_magic: [u8; 4],
+    pub(crate) chunk_blocks: u32,
+    pub(crate) blocks: u32,
+    pub(crate) tip: Hash256,
+    pub(crate) chunks: Vec<Digest>,
 }
 
 impl Manifest {
-    pub fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.chunks.len().saturating_mul(32).saturating_add(61));
         out.extend_from_slice(&MANIFEST_MAGIC);
         out.extend_from_slice(&self.network_magic);
-        out.push(self.mode.tag());
+        out.push(MODE_FULL);
         put_u32(&mut out, self.chunk_blocks);
         put_u32(&mut out, self.blocks);
         out.extend_from_slice(self.tip.as_byte_array());
@@ -303,17 +237,16 @@ impl Manifest {
         out
     }
 
-    pub fn decode(bytes: &[u8], path: &Path) -> Result<Self, Error> {
+    pub(crate) fn decode(bytes: &[u8], path: &Path) -> Result<Self, BootstrapError> {
         let mut reader = Reader::new(bytes, path);
         reader.magic(MANIFEST_MAGIC)?;
         let network_magic = reader.array::<4>()?;
-        let mode =
-            Mode::from_tag(reader.array::<1>()?[0]).ok_or_else(|| reader.bad("unknown mode"))?;
+        reader.mode()?;
         let chunk_blocks = reader.u32()?;
         let blocks = reader.u32()?;
         let tip = Hash256::from_le_bytes(&reader.array::<32>()?);
-        if chunk_blocks == 0 {
-            return Err(reader.bad("zero chunk size"));
+        if chunk_blocks == 0 || blocks == 0 {
+            return Err(reader.bad("zero chunk size or block count"));
         }
         let count = blocks.div_ceil(chunk_blocks);
         let mut chunks = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(1 << 20));
@@ -323,7 +256,6 @@ impl Manifest {
         reader.finish()?;
         Ok(Self {
             network_magic,
-            mode,
             chunk_blocks,
             blocks,
             tip,
@@ -332,41 +264,37 @@ impl Manifest {
     }
 }
 
-pub fn seal(dir: &Path, manifest: &Manifest) -> Result<Digest, Error> {
+pub(crate) fn seal(dir: &Path, manifest: &Manifest) -> Result<Digest, BootstrapError> {
     let chunks = (0..manifest.chunks.len())
         .into_par_iter()
-        .map(|index| read_file(&dir.join(chunk_file(index))).map(|bytes| digest(&bytes)))
-        .collect::<Result<Vec<_>, Error>>()?;
+        .map(|index| {
+            let path = dir.join(chunk_file(index));
+            std::fs::read(&path)
+                .map(|bytes| digest(&bytes))
+                .map_err(BootstrapError::io(path))
+        })
+        .collect::<Result<Vec<_>, BootstrapError>>()?;
     let bytes = Manifest {
         chunks,
         ..manifest.clone()
     }
     .encode();
-    write_file(&dir.join(MANIFEST_FILE), &bytes)?;
+    let path = dir.join(MANIFEST_FILE);
+    std::fs::write(&path, &bytes).map_err(BootstrapError::io(path))?;
     Ok(digest(&bytes))
 }
 
 #[derive(Debug)]
-pub struct Artifacts {
+pub(crate) struct Artifacts {
     manifest: Manifest,
     chunks: Vec<Chunk>,
 }
 
 impl Artifacts {
-    /// Accepts the manifest only when its digest is pinned, then every chunk
-    /// only when its digest is the one the manifest names. A chunk that is
-    /// missing or differs is reported by index so that the caller refetches
-    /// that chunk alone.
-    pub fn load(dir: &Path, pinned: &[Digest]) -> Result<Self, Error> {
-        let manifest_path = dir.join(MANIFEST_FILE);
-        let manifest_bytes = read_file(&manifest_path)?;
-        let manifest_digest = digest(&manifest_bytes);
-        if !pinned.contains(&manifest_digest) {
-            return Err(Error::ManifestNotPinned {
-                digest: digest_hex(&manifest_digest),
-            });
-        }
-        let manifest = Manifest::decode(&manifest_bytes, &manifest_path)?;
+    /// Accepts each chunk only when its digest is the one the trusted
+    /// manifest names, and names every missing or different chunk in one
+    /// error so that only those chunks need a refetch.
+    pub(crate) fn load(dir: &Path, manifest: Manifest) -> Result<Self, BootstrapError> {
         let loaded: Vec<Option<(PathBuf, Vec<u8>)>> = manifest
             .chunks
             .par_iter()
@@ -385,13 +313,13 @@ impl Artifacts {
             .filter_map(|(index, chunk)| chunk.is_none().then_some(index))
             .collect();
         if !bad.is_empty() {
-            return Err(Error::ChunkArtifacts { chunks: bad });
+            return Err(BootstrapError::SwiftSyncChunks { chunks: bad });
         }
         let chunks = loaded
             .into_par_iter()
             .flatten()
             .map(|(path, bytes)| Chunk::parse(bytes, &path))
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Result<Vec<_>, BootstrapError>>()?;
         for (index, chunk) in chunks.iter().enumerate() {
             let first = u32::try_from(index)
                 .unwrap_or(u32::MAX)
@@ -399,55 +327,33 @@ impl Artifacts {
             let expected = manifest
                 .chunk_blocks
                 .min(manifest.blocks.saturating_sub(first));
-            if chunk.mode != manifest.mode
-                || chunk.first_height != first
-                || u32::try_from(chunk.blocks()).ok() != Some(expected)
+            if chunk.first_height != first || u32::try_from(chunk.blocks()).ok() != Some(expected)
             {
-                return Err(Error::FileFormat {
+                return Err(BootstrapError::ArtifactFormat {
                     path: chunk.path.clone(),
-                    reason: "chunk shape differs from the pinned manifest".to_owned(),
+                    reason: "chunk shape differs from the manifest".to_owned(),
                 });
             }
         }
         Ok(Self { manifest, chunks })
     }
 
-    pub const fn manifest(&self) -> &Manifest {
+    pub(crate) const fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    pub const fn mode(&self) -> Mode {
-        self.manifest.mode
-    }
-
-    pub fn blocks(&self) -> usize {
-        usize::try_from(self.manifest.blocks).unwrap_or(usize::MAX)
-    }
-
-    pub fn chunk_count(&self) -> usize {
+    pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
 
-    pub fn chunk_index(&self, height: usize) -> usize {
+    pub(crate) fn chunk_index(&self, height: usize) -> usize {
         height / usize::try_from(self.manifest.chunk_blocks).unwrap_or(usize::MAX)
     }
 
-    pub fn chunk(&self, height: usize) -> Option<(&Chunk, usize)> {
+    pub(crate) fn chunk(&self, height: usize) -> Option<(&Chunk, usize)> {
         let index = self.chunk_index(height);
         let local = height - index * usize::try_from(self.manifest.chunk_blocks).ok()?;
         Some((self.chunks.get(index)?, local))
-    }
-
-    pub fn total_outputs(&self) -> u64 {
-        self.chunks.iter().map(Chunk::total_outputs).sum()
-    }
-
-    pub fn unspent_count(&self) -> u64 {
-        self.chunks.iter().map(Chunk::unspent_count).sum()
-    }
-
-    pub fn byte_len(&self) -> usize {
-        self.chunks.iter().map(Chunk::byte_len).sum()
     }
 }
 
@@ -479,21 +385,6 @@ fn len_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-pub fn read_file(path: &Path) -> Result<Vec<u8>, Error> {
-    std::fs::read(path).map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-pub fn write_file(path: &Path, bytes: &[u8]) -> Result<u64, Error> {
-    std::fs::write(path, bytes).map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-}
-
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -509,8 +400,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn bad(&self, reason: &str) -> Error {
-        Error::FileFormat {
+    fn bad(&self, reason: &str) -> BootstrapError {
+        BootstrapError::ArtifactFormat {
             path: self.path.to_path_buf(),
             reason: reason.to_owned(),
         }
@@ -520,7 +411,7 @@ impl<'a> Reader<'a> {
         self.offset
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], BootstrapError> {
         let end = self
             .offset
             .checked_add(len)
@@ -531,28 +422,35 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], BootstrapError> {
         let mut out = [0_u8; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    fn u32(&mut self) -> Result<u32, BootstrapError> {
         Ok(u32::from_le_bytes(self.array::<4>()?))
     }
 
-    fn u64(&mut self) -> Result<u64, Error> {
+    fn u64(&mut self) -> Result<u64, BootstrapError> {
         Ok(u64::from_le_bytes(self.array::<8>()?))
     }
 
-    fn magic(&mut self, magic: [u8; 8]) -> Result<(), Error> {
+    fn magic(&mut self, magic: [u8; 8]) -> Result<(), BootstrapError> {
         if self.array::<8>()? != magic {
             return Err(self.bad("unknown magic"));
         }
         Ok(())
     }
 
-    fn coin(&mut self) -> Result<HintCoin, Error> {
+    fn mode(&mut self) -> Result<(), BootstrapError> {
+        if self.array::<1>()?[0] != MODE_FULL {
+            return Err(self.bad("only full-mode artifacts are accepted"));
+        }
+        Ok(())
+    }
+
+    fn coin(&mut self) -> Result<HintCoin, BootstrapError> {
         let code = self.u32()?;
         let value = self.u64()?;
         let short = self.array::<1>()?[0];
@@ -575,7 +473,7 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn finish(&self) -> Result<(), Error> {
+    fn finish(&self) -> Result<(), BootstrapError> {
         if self.offset == self.bytes.len() {
             Ok(())
         } else {

@@ -15,15 +15,12 @@ use bitcoin_rs_index::portable::{
 };
 use bitcoin_rs_index::types::{ScriptLiveCoin, ScriptLiveRow};
 use bitcoin_rs_index::{IndexWatermark, IndexWriter, live_admission};
-use bitcoin_rs_storage::durable_head::DurableHead;
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
 use bitcoin_rs_storage::utxo::core_snapshot::{CoreSnapshotStream, SnapshotError};
-use bitcoin_rs_storage::{
-    AcceptedPrefix, CoinKey, CoinStore, ColumnFamily, CommitAuthority, FlatFileBlockStore, KvStore,
-    RocksDbStore, ScriptAttestation, WindowDelta, block_undo_key,
-};
+use bitcoin_rs_storage::{CoinKey, CoinStore, RocksDbStore, ScriptAttestation};
 use sha2::Digest as _;
 
+use super::assembly::Assembly;
 use super::chunk::{ChunkReader, assemble_file, chunk_error, drain, precheck};
 use super::error::BootstrapError;
 use super::manifest::{
@@ -34,15 +31,13 @@ use super::manifest::{
 use super::trust::{MANIFEST_PINS, TrustSource, compiled_pin, trust_root};
 use super::undo_archive::{UndoArchiveHeader, UndoArchiveReader};
 use super::{
-    Phases, StagingGuard, header_hash, image_positions, publish_staging, staging_dir,
+    Phases, StagingGuard, check_destination, header_hash, image_positions, publish_staging, staging_dir,
     undo_codec_version,
 };
 use crate::rebuild::{BlockArchive, read_record_body, scan_archive};
 
 const COIN_INGEST_BATCH: usize = 65_536;
-const UNDO_WRITE_BATCH: u32 = 1_024;
 const LIVE_STAGE_BATCH: usize = 65_536;
-const COIN_CACHE_BYTES: u64 = 64 << 20;
 
 pub(crate) struct ImportRequest<'a> {
     pub(crate) network: Network,
@@ -83,7 +78,9 @@ pub(crate) fn run_snapshot_import(
     for artifact in &manifest.artifacts {
         precheck(request.chunks, artifact, manifest.chunk_bytes)?;
     }
-    check_destination(request)?;
+    let mut inputs = vec![request.chunks.to_path_buf()];
+    inputs.extend(request.blocks.iter().cloned());
+    check_destination(request.to, &inputs)?;
     phases.record("verify_manifest", clock);
 
     let (staging, name, parent) = staging_dir(request.to)?;
@@ -256,31 +253,6 @@ fn check_semantics(manifest: &Manifest, network: Network) -> Result<(), Bootstra
     Ok(())
 }
 
-fn check_destination(request: &ImportRequest<'_>) -> Result<(), BootstrapError> {
-    match fs::symlink_metadata(request.to) {
-        Ok(_) => return Err(BootstrapError::DestinationExists(request.to.to_path_buf())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(BootstrapError::io(request.to)(error)),
-    }
-    let parent = request
-        .to
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = fs::canonicalize(parent)
-        .map_err(|_| BootstrapError::DestinationParentMissing(request.to.to_path_buf()))?;
-    let destination = parent.join(request.to.file_name().unwrap_or_default());
-    let mut inputs = vec![request.chunks.to_path_buf()];
-    inputs.extend(request.blocks.iter().cloned());
-    for input in inputs {
-        let input = fs::canonicalize(&input).map_err(BootstrapError::io(&input))?;
-        if input.starts_with(&destination) || destination.starts_with(&input) {
-            return Err(BootstrapError::NestedRoots(input));
-        }
-    }
-    Ok(())
-}
-
 fn assemble(
     request: &ImportRequest<'_>,
     verified: &Verified,
@@ -303,9 +275,7 @@ fn assemble(
     phases.record("headers", clock);
 
     let clock = Instant::now();
-    let store = Arc::new(RocksDbStore::open(staging.join("chainstate"))?);
-    let engine: Arc<dyn KvStore> = store.clone();
-    let coins = Arc::new(CoinStore::open(Arc::clone(&engine), COIN_CACHE_BYTES));
+    let mut assembly = Assembly::open(staging)?;
     let anchor = AssumeUtxoData {
         height: anchor_height,
         block_hash: anchor_hash,
@@ -315,7 +285,7 @@ fn assemble(
         )?),
         chain_tx_count: manifest.anchor.chain_tx_count,
     };
-    ingest_utxo(request, artifact(UTXO)?, &anchor, &coins, manifest)?;
+    ingest_utxo(request, artifact(UTXO)?, &anchor, assembly.coins(), manifest)?;
     phases.record("utxo", clock);
 
     let clock = Instant::now();
@@ -325,49 +295,24 @@ fn assemble(
     let mut tx_lookup = covered
         .then(|| TxLookupArtifactBuilder::new(&scratch))
         .transpose()?;
-    let files = FlatFileBlockStore::open(staging)?;
-    let body_rows = restore_blocks(
+    restore_blocks(
         request,
         artifact(UNDO)?,
         &raw_headers,
-        &store,
-        &files,
+        &mut assembly,
         tx_lookup.as_mut(),
         manifest,
     )?;
-    files.sync()?;
-    let body_extent = files.append_cursor();
-    drop(files);
     phases.record("blocks_and_undo", clock);
 
     let clock = Instant::now();
-    let authority = CommitAuthority::new(Arc::clone(&engine), Arc::clone(&coins));
-    authority.commit_prefix(AcceptedPrefix {
-        expected_head: None,
-        next_head: DurableHead {
-            commit_id: 1,
-            height: anchor_height,
-            tip: anchor_hash,
-            chain_tx_count: manifest.anchor.chain_tx_count,
-            body_extent: Some(body_extent),
-            undo_extent: Some((anchor_height, anchor_hash)),
-        },
-        undo_rows: Vec::new(),
-        body_rows,
-        attestation: Some(ScriptAttestation::Unattested),
-        coin_delta: WindowDelta::default(),
-    })?;
-    let staging_dir = cap_std::fs::Dir::open_ambient_dir(staging, cap_std::ambient_authority())
-        .map_err(BootstrapError::io(staging))?;
-    bitcoin_rs_chain::recovery::publish_snapshot_base_checkpoint(
-        &staging_dir,
+    assembly.commit(
         staging,
         network,
         &headers,
         &anchor,
-        store.as_ref(),
-    )
-    .map_err(BootstrapError::Checkpoint)?;
+        ScriptAttestation::Unattested,
+    )?;
     phases.record("durable_head_and_checkpoint", clock);
 
     if let Some(builder) = tx_lookup {
@@ -385,12 +330,8 @@ fn assemble(
         )?;
         phases.record("indexes", clock);
     }
-    fs::remove_dir_all(&scratch).map_err(BootstrapError::io(&scratch))?;
-    drop(authority);
-    drop(coins);
-    drop(engine);
-    drop(store);
-    Ok(())
+    fs::remove_dir_all(&scratch).map_err(BootstrapError::io(&scratch))
+
 }
 
 fn read_headers(
@@ -546,11 +487,10 @@ fn restore_blocks(
     request: &ImportRequest<'_>,
     undo: &super::manifest::Artifact,
     raw_headers: &[[u8; 80]],
-    store: &Arc<RocksDbStore>,
-    files: &FlatFileBlockStore,
+    assembly: &mut Assembly,
     mut tx_lookup: Option<&mut TxLookupArtifactBuilder>,
     manifest: &Manifest,
-) -> Result<Vec<(u32, Hash256, bitcoin_rs_storage::BlockFilePosition)>, BootstrapError> {
+) -> Result<(), BootstrapError> {
     let archives = request
         .blocks
         .iter()
@@ -570,9 +510,7 @@ fn restore_blocks(
             anchor_hash_le: parse_display_hash("anchor.hash", &manifest.anchor.hash)?,
         },
     )?;
-    let mut body_rows = Vec::with_capacity(raw_headers.len());
     let mut chain_tx_count = 0_u64;
-    let mut batch = store.new_batch();
     for (height, header) in (0_u32..).zip(raw_headers) {
         let hash_le = header_hash(header);
         let hash = Hash256::from_le_bytes(&hash_le);
@@ -605,7 +543,7 @@ fn restore_blocks(
                 })?;
             }
         }
-        if height >= 1 {
+        let undo = if height >= 1 {
             let record = undo_reader
                 .next_record()?
                 .ok_or(BootstrapError::UndoCoverage { height })?;
@@ -624,17 +562,11 @@ fn restore_blocks(
                     inputs,
                 });
             }
-            batch.put(
-                ColumnFamily::UndoData,
-                &block_undo_key(height, hash),
-                &record.value,
-            );
-            if height % UNDO_WRITE_BATCH == 0 {
-                store.write(std::mem::replace(&mut batch, store.new_batch()))?;
-            }
-        }
-        let position = files.append(height, hash_le, image.bytes())?;
-        body_rows.push((height, hash, position));
+            Some(record.value)
+        } else {
+            None
+        };
+        assembly.append_block(height, hash_le, image.bytes(), undo.as_deref())?;
     }
     if undo_reader.next_record()?.is_some() {
         return Err(BootstrapError::UndoArchive("records follow the anchor"));
@@ -647,8 +579,7 @@ fn restore_blocks(
             found: chain_tx_count.to_string(),
         });
     }
-    store.write(batch)?;
-    Ok(body_rows)
+    Ok(())
 }
 
 /// Inputs that spend a coin created before this block; undo restores exactly these.

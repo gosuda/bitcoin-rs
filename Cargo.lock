@@ -638,6 +638,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "parking_lot 0.13.0",
+ "rayon",
  "redb",
  "serde",
  "sha2",
