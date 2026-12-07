@@ -71,8 +71,6 @@ impl Salt {
         Self::new(secret)
     }
 
-    /// The coin is the one its mode carries (`Mode::carried`), so the script
-    /// bytes bound here are the ones that the mode keeps.
     pub(crate) fn element(&self, outpoint: &OutPoint, coin: &HintCoin) -> [u8; 32] {
         let mut engine = self.engine.clone();
         let txid = outpoint.txid;
