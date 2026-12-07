@@ -327,7 +327,8 @@ impl Artifacts {
             let expected = manifest
                 .chunk_blocks
                 .min(manifest.blocks.saturating_sub(first));
-            if chunk.first_height != first || u32::try_from(chunk.blocks()).ok() != Some(expected) {
+            if chunk.first_height() != first || u32::try_from(chunk.blocks()).ok() != Some(expected)
+            {
                 return Err(BootstrapError::ArtifactFormat {
                     path: chunk.path.clone(),
                     reason: "chunk shape differs from the manifest".to_owned(),

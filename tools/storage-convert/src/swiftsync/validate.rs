@@ -422,6 +422,10 @@ fn check_block(
         .saturating_add(u64::try_from(block.txs.len()).unwrap_or(u64::MAX));
     tally.outputs = tally.outputs.saturating_add(u64::from(output_count));
     if height == 0 {
+        tally.undo.push((
+            height,
+            encode_undo_record(&UndoBatch::from_parts(Vec::new(), Vec::new()), hash),
+        ));
         return Ok(());
     }
     let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];

@@ -314,16 +314,15 @@ fn materialize(
 
     let clock = Instant::now();
     undo.sort_unstable_by_key(|(height, _)| *height);
-    let mut undo = undo.into_iter().peekable();
+    let mut undo = undo.into_iter();
     for (height, (body, (_, hash))) in chain.bodies.iter().zip(&chain.headers).enumerate() {
         let record = undo
-            .next_if(|(undo_height, _)| *undo_height == height)
+            .next()
+            .filter(|(undo_height, _)| *undo_height == height)
             .map(|(_, record)| record);
         let height = u32::try_from(height).unwrap_or(u32::MAX);
-        if height > 0 && record.is_none() {
-            return Err(BootstrapError::UndoCoverage { height });
-        }
-        assembly.append_block(height, *hash.as_byte_array(), body, record.as_deref())?;
+        let record = record.ok_or(BootstrapError::UndoCoverage { height })?;
+        assembly.append_block(height, *hash.as_byte_array(), body, Some(&record))?;
     }
     phases.record("blocks_and_undo", clock);
 
