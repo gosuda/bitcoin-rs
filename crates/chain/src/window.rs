@@ -8,7 +8,6 @@ use super::{
 use crate::chain::{NodeStatus, TipSnapshot};
 use crate::error::ApplyError;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Txid};
-use bitcoin_rs_storage::utxo::contract::UndoBatch;
 use bitcoin_rs_storage::utxo::stats::StatsDelta;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -42,7 +41,6 @@ pub(super) struct EpochState {
     charged: u64,
     refused: bool,
     stats: StatsDelta,
-    window_undo: Vec<UndoBatch>,
 }
 
 impl EpochState {
@@ -81,48 +79,12 @@ impl EpochState {
         Ok(Some((Arc::new(last.outcome.tip.clone()), height)))
     }
 
-    pub(super) fn stage(&mut self, pending: PendingBlockCommit, undo: UndoBatch) {
-        self.window_undo.push(undo);
+    pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
         let undo_bytes = pending.undo_record.as_bytes().len();
         self.retained_bytes += pending.outcome.block_bytes.len() + undo_bytes;
         self.undo_bytes += undo_bytes;
         self.pending.push(pending);
-    }
-
-    fn fold_window_stats(
-        &mut self,
-        transitions: &[super::workspace::BlockTransition],
-    ) -> core::result::Result<(), ApplyError> {
-        let window = self
-            .pending
-            .len()
-            .checked_sub(transitions.len())
-            .map(|start| &self.pending[start..]);
-        if transitions.len() != self.window_undo.len()
-            || window.is_none_or(|window| {
-                transitions
-                    .iter()
-                    .zip(window)
-                    .any(|(transition, pending)| transition.hash != pending.outcome.hash)
-            })
-        {
-            return Err(ApplyError::WindowWorkspaceIncomplete {
-                staged: self.window_undo.len(),
-                covered: transitions.len(),
-            });
-        }
-        let folded = transitions
-            .par_iter()
-            .zip(&self.window_undo)
-            .map(|(transition, undo)| transition.stats_delta(undo.restores()))
-            .reduce(StatsDelta::default, |mut folded, block| {
-                folded.combine(&block);
-                folded
-            });
-        self.stats.combine(&folded);
-        self.window_undo.clear();
-        Ok(())
     }
 
     fn must_close(&mut self, handles: &Chainstate) -> bool {
@@ -294,7 +256,6 @@ impl EpochState {
 
     fn reset(&mut self) {
         self.stats = StatsDelta::default();
-        self.window_undo.clear();
         self.retained_bytes = 0;
         self.undo_bytes = 0;
         self.opened = None;
@@ -519,10 +480,10 @@ fn merge_window(
     };
     match workspace {
         Some(workspace) => {
-            epoch.fold_window_stats(workspace.unflushed(staged))?;
-            workspace
+            let stats = workspace
                 .stage_prefix(&handles.coins, staged)
                 .map_err(ApplyError::UtxoCommit)?;
+            epoch.stats.combine(&stats);
         }
         None if payloads[..staged]
             .iter()
@@ -531,7 +492,6 @@ fn merge_window(
             return Err(ApplyError::WindowWorkspaceIncomplete { staged, covered: 0 });
         }
     }
-    epoch.window_undo.clear();
     epoch.newest = Some((*newest).clone());
     Ok(())
 }
@@ -2142,11 +2102,9 @@ mod bip30_presence_tests {
                         .with_stable_view(|view| scan_coin_stats(view, 0, true))
                 };
                 let before = scan()??;
+                let (delta, window_stats) = workspace.build_flush_delta(window.len())?;
                 let mut folded = dirty;
-                for (transition, (_, block)) in transitions.iter().zip(&window) {
-                    folded.combine(&transition.stats_delta(&spent_prevouts(block)));
-                }
-                let delta = workspace.build_flush_delta(window.len())?;
+                folded.combine(&window_stats);
                 let store = chain.commit_authority.store();
                 let mut batch = store.new_batch();
                 chain.coins.append_window(&mut batch, &delta)?;

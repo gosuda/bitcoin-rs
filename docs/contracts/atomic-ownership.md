@@ -126,7 +126,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window execution must produce two outputs: ordered block transitions, and one window delta for the valid prefix.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
-- The coin statistics change of an epoch must be the combination of the statistics changes of its blocks. The result must not depend on the order of the blocks.
+- The coin statistics change of a window must be the change from the coin records before the window to the final coin records of its window delta. The coin statistics change of an epoch must be the combination of the changes of its windows.
 
 ### `WIN-04`: Ephemeral output suppression
 
@@ -395,7 +395,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- The coin statistics changes of a window run on the global pool as one parallel map over the blocks of the window. The map runs at the end of the window, before the window delta merges into the dirty coin records.
+- The coin statistics change of a window runs on the global pool as one parallel map over the touched txids of the window delta. The map runs at the end of the window, before the window delta merges into the dirty coin records.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
@@ -419,7 +419,6 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 - One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, the epoch batch, verification scratch, coin cache, projection buffers, query snapshots, and backend caches.
 - The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until its apply pass ends.
 - The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds.
-- Gap: the undo data of the open window (the spent coins of each block) stays in memory without a charge until the coin statistics of that window fold into the epoch. The bound is one script window: 1,024 blocks or 64 MiB of block bytes. The heap size of this undo data is not measured.
 - Gap: an offline import buffers raw corpus blocks without a charge. The buffer stops at the staged-image headroom at the start of the import, and at most at 1 GiB. The import has no peers, so no live image ingress uses this headroom at the same time.
 - Proof: `crates/chain/src/lib.rs::the_epoch_charges_its_dirty_records_and_closes_when_the_charge_is_refused` checks the epoch charge, its release at commit, and the close on refusal under a fixed cap.
 - A shared buffer is charged once to its owner.

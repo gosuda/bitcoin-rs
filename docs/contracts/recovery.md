@@ -88,7 +88,7 @@ struct DurableHead {
 The apply owner collects fully verified windows into one epoch:
 
 1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation until it commits.
-2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Add the coin statistics changes of the blocks of the valid prefix to the statistics change of the epoch. Append the block-body frames. Keep the undo records in the epoch.
+2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Add the coin statistics change of that merge to the statistics change of the epoch. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).

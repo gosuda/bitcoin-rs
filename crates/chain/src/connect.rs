@@ -2695,15 +2695,12 @@ impl Publication<'_, '_, '_> {
             PublishMode::Epoch(epoch) => {
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
-                epoch.stage(
-                    PendingBlockCommit {
-                        outcome: outcome.clone(),
-                        undo_record,
-                        prev_hash,
-                        attestation,
-                    },
-                    undo,
-                );
+                epoch.stage(PendingBlockCommit {
+                    outcome: outcome.clone(),
+                    undo_record,
+                    prev_hash,
+                    attestation,
+                });
                 return Ok(ApplyFinish::Committed(Box::new(outcome)));
             }
         };
