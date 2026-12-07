@@ -210,7 +210,7 @@ The crash and error points produce exactly these results:
 | Body append mid-frame | The in-progress frame is discarded on next start; no durable head references it. |
 | Crash while an epoch is open | Restart at the durable head. The node gets the blocks above the head again and validates them fully. |
 | Crash after the epoch block-file sync and before the epoch batch | Restart at the durable head. The synchronized frames are orphans (`RCV-03`). |
-| Crash inside the epoch batch write, after the engine write and before its sync | Restart at the epoch head with the engine coins of that head. A process kill does not remove the write from the operating system. |
+| Process kill inside the epoch batch write, after the engine write and before its sync | Restart at the epoch head with the engine coins of that head. A process kill does not remove the write from the operating system. |
 | Power loss cuts the engine log inside the epoch batch | Restart at the durable head before the epoch with the engine coins of that head. The engine discards the incomplete batch. |
 | Crash after the epoch batch and before publication | Restart at the epoch head with the engine coins of that head. |
 | Epoch batch fails | Close admission. Drop all dirty coin records. Do not retry. |
