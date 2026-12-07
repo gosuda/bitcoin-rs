@@ -2648,6 +2648,10 @@ impl Publication<'_, '_, '_> {
                             "replay commit with no durable head",
                         ),
                     ))?;
+                let body_rows =
+                    super::durable::stored_body_row(handles, outcome.height, outcome.hash)?
+                        .into_iter()
+                        .collect();
                 for (key, record) in replay_coin_delta(handles, &changes)?.records {
                     handles
                         .coins
@@ -2661,13 +2665,7 @@ impl Publication<'_, '_, '_> {
                         outcome.hash,
                         bytes::Bytes::copy_from_slice(undo_record.as_bytes()),
                     )],
-                    body_rows: super::durable::stored_body_row(
-                        handles,
-                        outcome.height,
-                        outcome.hash,
-                    )?
-                    .into_iter()
-                    .collect(),
+                    body_rows,
                     attestation: None,
                 };
                 let commit_id = handles
