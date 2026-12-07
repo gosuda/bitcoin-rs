@@ -31,8 +31,6 @@ const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
     0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ]);
 
-/// One header-valid chain from genesis: the body, header, hash and median
-/// time past of each height.
 pub(crate) struct ChainView<'a> {
     pub(crate) bodies: Vec<&'a [u8]>,
     pub(crate) headers: Vec<(Header, Hash256)>,
@@ -245,8 +243,6 @@ pub(crate) fn script_flags(
     )
 }
 
-/// The rules that read only the block and its height: `CheckBlock` and the
-/// BIP34, witness-commitment and weight parts of `ContextualCheckBlock`.
 pub(crate) fn check_block_rules(
     network: Network,
     height: u32,
@@ -291,8 +287,6 @@ impl BlockScope<'_> {
         }
     }
 
-    /// The per-input rules that read the undo coin: spend order, coinbase
-    /// maturity and the BIP68 relative lock.
     fn check_spend(
         &self,
         tx: &Tx,

@@ -16,8 +16,6 @@ use super::error::BootstrapError;
 const UNDO_WRITE_BATCH: u32 = 1_024;
 const COIN_CACHE_BYTES: u64 = 64 << 20;
 
-/// The chainstate of a new datadir in a staging directory: engine coins,
-/// block files, undo rows and, at commit, the durable head and checkpoint.
 pub(crate) struct Assembly {
     store: Arc<RocksDbStore>,
     engine: Arc<dyn KvStore>,

@@ -14,9 +14,6 @@ pub(crate) struct Produced {
     pub(crate) manifest: Digest,
 }
 
-/// Replays the chain in height order and writes, for each block, its output
-/// count, one hint bit per output (set when the output is unspent at the
-/// tip) and the coins it spends or overwrites.
 pub(crate) fn produce(
     bodies: &[&[u8]],
     network: Network,

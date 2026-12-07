@@ -1,11 +1,8 @@
-use std::io::Read;
-use std::path::Path;
-
 use bitcoin::hashes::{Hash, HashEngine, sha256};
+use bitcoin::secp256k1::rand::{RngCore as _, rngs::OsRng};
 use bitcoin_rs_consensus::primitives::OutPoint;
 
 use super::artifact::HintCoin;
-use crate::snapshot::BootstrapError;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Aggregate([u64; 4]);
@@ -68,13 +65,10 @@ impl Salt {
         Self { engine }
     }
 
-    pub(crate) fn from_os() -> Result<Self, BootstrapError> {
-        let path = Path::new("/dev/urandom");
+    pub(crate) fn from_os() -> Self {
         let mut secret = [0_u8; 32];
-        std::fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut secret))
-            .map_err(BootstrapError::io(path))?;
-        Ok(Self::new(secret))
+        OsRng.fill_bytes(&mut secret);
+        Self::new(secret)
     }
 
     /// The coin is the one its mode carries (`Mode::carried`), so the script

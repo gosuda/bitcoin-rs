@@ -121,7 +121,7 @@ pub(crate) fn run_swiftsync_import(
     phases.record("blocks_and_headers", clock);
 
     let clock = Instant::now();
-    let validated = validate::validate(&chain, &artifacts, Salt::from_os()?, request.network)?;
+    let validated = validate::validate(&chain, &artifacts, Salt::from_os(), request.network)?;
     phases.record("validate", clock);
 
     let (staging, name, parent) = staging_dir(request.to)?;
@@ -620,6 +620,38 @@ mod tests {
             verify_manifest(&request(Some(produced.manifest))),
             Ok((_, _, TrustSource::Operator))
         ));
+    }
+
+    // RCV-20
+    #[test]
+    fn an_operator_digest_on_a_chain_below_the_minimum_chain_work_is_refused() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let bodies = mainnet_prefix();
+        let mut framed = Vec::new();
+        for body in &bodies {
+            framed.extend_from_slice(&Network::Mainnet.magic());
+            framed.extend_from_slice(&u32::try_from(body.len()).expect("length").to_le_bytes());
+            framed.extend_from_slice(body);
+        }
+        let blocks = directory.path().join("blocks.dat");
+        std::fs::write(&blocks, framed).expect("block file writes");
+        let out = directory.path().join("artifacts");
+        let produced =
+            produce::produce(&refs(&bodies), Network::Mainnet, 1, &out).expect("artifacts produce");
+        let to = directory.path().join("node");
+        let result = run_swiftsync_import(&ImportRequest {
+            network: Network::Mainnet,
+            manifest: &out.join(artifact::MANIFEST_FILE),
+            chunks: &out,
+            blocks: &[blocks],
+            to: &to,
+            trust: Some(produced.manifest),
+        });
+        assert!(
+            matches!(result, Err(BootstrapError::BelowMinimumChainWork { .. })),
+            "chainparams.cpp nMinimumChainWork: an operator digest cannot select two blocks of mainnet work"
+        );
+        assert!(!to.exists());
     }
 
     // RCV-20
