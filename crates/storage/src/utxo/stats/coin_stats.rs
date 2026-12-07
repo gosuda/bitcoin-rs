@@ -230,8 +230,6 @@ impl CoinTally {
     }
 }
 
-/// Coin statistics change of one or more blocks.
-///
 /// Insertions and removals commute, so deltas combine in any order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatsDelta {

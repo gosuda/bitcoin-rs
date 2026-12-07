@@ -2264,6 +2264,26 @@ mod coin_stats_tests {
                 (seeded.height, seeded.tx_count),
                 (head.height, head.chain_tx_count)
             );
+            if !killed_before_batch {
+                let tip = corpus
+                    .blocks
+                    .last()
+                    .ok_or(TestError::Missing("corpus tip"))?;
+                chain
+                    .disconnect_block(tip)
+                    .map_err(|_| TestError::Missing("disconnect of the tip"))?;
+                let head = durable_head(&chain)?;
+                assert_eq!(head.height, prior.height + 1);
+                let scanned = scan_engine(&store, head.height)?;
+                assert!(
+                    same_coins(&chain.coin_stats.snapshot(), &scanned),
+                    "a disconnect moves the listener with its coin rows"
+                );
+                assert!(
+                    same_coins(&reopened_stats(&store, &chain, &head)?, &scanned),
+                    "the disconnect batch writes the coin statistics row of its head"
+                );
+            }
         }
         Ok(())
     }

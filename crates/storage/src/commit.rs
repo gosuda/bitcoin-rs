@@ -172,9 +172,10 @@ impl CommitAuthority {
         }
     }
 
-    /// One atomic engine batch: head, attestation, undo rows, body index,
-    /// the dirty coin records of the epoch and the coin statistics row of a
-    /// new head (TLA `CommitBatch`, RCV-02, RCV-19, CMT-01, CMT-02 step 4).
+    /// One atomic engine batch: head, attestation, undo rows, body index and
+    /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
+    /// CMT-01, CMT-02 step 4), plus the coin statistics row of a new head
+    /// (RCV-19).
     ///
     /// The dirty records become clean strictly after durable success (TLA
     /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
@@ -212,6 +213,10 @@ impl CommitAuthority {
         self.stage_commit_rows(&mut batch, prefix)?;
         self.coins.append_window(&mut batch, &coin_delta)?;
         let new_head = prefix.expected_head != Some(prefix.next_head);
+        debug_assert!(
+            new_head || prefix.stats == StatsDelta::default(),
+            "a batch that keeps the durable head carries no coin statistics change"
+        );
         if new_head {
             self.coins
                 .append_stats(&mut batch, &coin_delta, &prefix.stats, &prefix.next_head)?;
