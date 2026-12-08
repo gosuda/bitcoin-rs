@@ -556,7 +556,7 @@ impl Download {
             for other in 0..self.peers.len() {
                 self.ghost(PeerId(other), height);
             }
-            if head {
+            if head && !self.halted {
                 self.head_received_ms = Some(self.now_ms);
             }
             self.counters.admitted += 1;
@@ -822,6 +822,9 @@ impl Download {
     }
 
     fn apply_bound(&mut self) {
+        if self.halted {
+            return;
+        }
         let Some(received) = self.head_received_ms else {
             return;
         };
@@ -2145,6 +2148,19 @@ mod tests {
         assert_eq!(dl.counters().hedges, 0);
         Ok(())
     }
+    #[test]
+    fn late_frame_after_fatal_leaves_no_apply_timer() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 1, 1);
+        dl.tick(0)?;
+        dl.outcome(0, ApplyOutcome::Fatal)?;
+        dl.frame(peers[0], Some(0), 1_000);
+        dl.tick(120_000)?;
+        assert_eq!(dl.last_stop(), Stop::Halted);
+        assert_eq!(dl.counters().apply_side_stall_escalations, 0);
+        assert!(matches!(dl.slot(0), Some(Slot::Received { .. })));
+        Ok(())
+    }
+
 
     #[test]
     fn faster_measured_peer_takes_the_next_heights() -> Result<(), SimError> {
