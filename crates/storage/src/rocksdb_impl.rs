@@ -386,6 +386,38 @@ impl KvStore for RocksDbStore {
         }
     }
 
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    fn prefetch_values(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        mut remaining: usize,
+    ) -> Vec<Option<Bytes>> {
+        let Ok(handle) = self.cf_handle(cf) else {
+            return Vec::new();
+        };
+        let mut options = ReadOptions::default();
+        options.fill_cache(false);
+        options.set_value_size_soft_limit(u64::try_from(remaining).unwrap_or(u64::MAX));
+        let sorted = keys.windows(2).all(|pair| pair[0] <= pair[1]);
+        let pinned =
+            self.db
+                .batched_multi_get_cf_opt(handle, keys.iter().copied(), sorted, &options);
+        let mut records = Vec::with_capacity(keys.len());
+        for result in pinned {
+            let Ok(value) = result else { break };
+            let copied = value
+                .filter(|slice| slice.len() <= remaining)
+                .map(|slice| Bytes::copy_from_slice(&slice));
+            remaining -= copied.as_ref().map_or(0, Bytes::len);
+            records.push(copied);
+            if remaining == 0 {
+                break;
+            }
+        }
+        records
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,

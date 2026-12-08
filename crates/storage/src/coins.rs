@@ -240,6 +240,18 @@ fn push_record_difference(old: &UtxoRecord, new: &UtxoRecord, ops: &mut Vec<Coin
     }
 }
 
+#[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+fn measure_read_batch(keys: usize, records: &[Option<Bytes>]) {
+    metrics::counter!("storage.coins.backend_batches").increment(1);
+    metrics::counter!("storage.coins.backend_keys").increment(keys as u64);
+    let bytes = records
+        .iter()
+        .flatten()
+        .map(|record| record.len() as u64)
+        .sum();
+    metrics::counter!("storage.coins.backend_value_bytes").increment(bytes);
+}
+
 pub struct CoinStore {
     store: Arc<dyn KvStore>,
     cache: CoinCache,
@@ -325,8 +337,13 @@ impl CoinStore {
                 }
             }
         }
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        metrics::counter!("storage.coins.batch_cache_hits")
+            .increment((keys.len() - missed_keys.len()) as u64);
         if !missed_keys.is_empty() {
             let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys)?;
+            #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+            measure_read_batch(missed_keys.len(), &resolved);
             for ((position, expected_epoch), value) in missed.into_iter().zip(resolved) {
                 if let Some(value) = value {
                     self.cache.fill_after_read_guarded(
@@ -339,6 +356,33 @@ impl CoinStore {
             }
         }
         Ok(results)
+    }
+
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    pub fn prefetch_bounded(&self, keys: &[CoinKey], max_bytes: usize) {
+        let misses: Vec<_> = keys
+            .iter()
+            .filter(|key| self.cache.lookup(key).is_none())
+            .map(|key| (key, self.cache.epoch(key.shard())))
+            .collect();
+        metrics::counter!("storage.coins.batch_cache_hits")
+            .increment((keys.len() - misses.len()) as u64);
+        if misses.is_empty() {
+            return;
+        }
+        let raw_keys: Vec<&[u8]> = misses
+            .iter()
+            .map(|(key, _)| key.as_bytes().as_slice())
+            .collect();
+        let records = self
+            .store
+            .prefetch_values(ColumnFamily::Coins, &raw_keys, max_bytes);
+        measure_read_batch(misses.len(), &records);
+        for ((key, epoch), value) in misses.into_iter().zip(records) {
+            if let Some(value) = value {
+                self.cache.fill_after_read_guarded(key, value, epoch);
+            }
+        }
     }
 
     /// Emits the window's final coin images into `batch` so they commit in the
@@ -619,5 +663,31 @@ mod commitment_tests {
             coin_store.commitment(10, None),
             Err(UtxoError::CorruptRecord)
         ));
+    }
+}
+
+#[cfg(all(test, feature = "prevout-prefetch", feature = "test-seam"))]
+mod prefetch_tests {
+    use super::{CoinKey, CoinStore, ColumnFamily, KvStore, StorageError};
+    use std::sync::Arc;
+
+    #[test]
+    fn oversized_prefetch_retains_earlier_hints_and_defers_the_large_value_to_demand()
+    -> Result<(), StorageError> {
+        let directory = tempfile::tempdir()?;
+        let db = Arc::new(crate::rocksdb_impl::RocksDbStore::open(directory.path())?);
+        let keys = [CoinKey([1; 32]), CoinKey([2; 32])];
+        let oversized = vec![0xab; 128 * 1024];
+        db.put(ColumnFamily::Coins, keys[0].as_bytes(), b"small")?;
+        db.put(ColumnFamily::Coins, keys[1].as_bytes(), &oversized)?;
+        let coins = CoinStore::open(db, 1024 * 1024);
+        coins.prefetch_bounded(&keys, 64);
+        assert_eq!(
+            coins.cache().lookup(&keys[0]).as_deref(),
+            Some(b"small".as_slice())
+        );
+        assert!(coins.cache().lookup(&keys[1]).is_none());
+        assert_eq!(coins.get(&keys[1])?.as_deref(), Some(oversized.as_slice()));
+        Ok(())
     }
 }
