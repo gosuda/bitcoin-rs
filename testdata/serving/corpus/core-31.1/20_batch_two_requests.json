@@ -148,7 +148,8 @@
             "pruned": false,
             "warnings": [],
             "is_closed_for_recovery": false,
-            "is_apply_halted": false
+            "is_apply_halted": false,
+            "is_consensus_quarantined": false
           },
           "id": "a"
         },
@@ -249,7 +250,8 @@
             ],
             "gap_keys": [
               "is_closed_for_recovery",
-              "is_apply_halted"
+              "is_apply_halted",
+              "is_consensus_quarantined"
             ]
           }
         },
@@ -311,6 +313,7 @@
     "body[1].result.version",
     "body[0].result.is_closed_for_recovery",
     "body[0].result.is_apply_halted",
+    "body[0].result.is_consensus_quarantined",
     "headers.content-type"
   ]
 }

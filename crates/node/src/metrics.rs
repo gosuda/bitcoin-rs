@@ -238,6 +238,10 @@ fn describe_node_metrics() {
         "configured per-engine cache capacity in bytes"
     );
     metrics::describe_gauge!(
+        bitcoin_rs_chain::quarantine::QUARANTINE_GAUGE,
+        "0 when clear, 1 while a consensus quarantine is set, 2 while it is set in memory only because its record could not be written"
+    );
+    metrics::describe_gauge!(
         TXINDEX_READINESS_GAUGE,
         "txindex capability readiness from the live getcapabilities source; 1 for the active state label, 0 for the others"
     );
@@ -504,6 +508,74 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         panic!("scrape connect failed: {last:?}");
+    }
+
+    // API-39
+    #[test]
+    fn consensus_quarantine_gauge_publishes_the_state_at_metrics_start_and_at_each_change() {
+        use bitcoin_rs_chain::quarantine::{ConsensusQuarantine, QUARANTINE_GAUGE};
+
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let evidence = || bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            source: "monitor".to_owned(),
+            reason: "reference rejects a local block".to_owned(),
+            block_hash: None,
+            block_height: None,
+            detail: String::new(),
+        };
+        let owner = ConsensusQuarantine::open(
+            directory.path(),
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+        );
+        owner
+            .set(evidence(), 1)
+            .unwrap_or_else(|error| panic!("set before the recorder exists: {error}"));
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sample_name = QUARANTINE_GAUGE.replace('.', "_");
+        let value = || {
+            handle.render().lines().find_map(|line| {
+                line.strip_prefix(sample_name.as_str())
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+            })
+        };
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(value(), None, "nothing is published before metrics start");
+            owner.reader().publish_gauge();
+            assert_eq!(
+                value(),
+                Some(1.0),
+                "metrics start publishes the standing quarantine"
+            );
+            owner
+                .clear("verified")
+                .unwrap_or_else(|error| panic!("clear: {error}"));
+            assert_eq!(value(), Some(0.0));
+            owner
+                .set(evidence(), 2)
+                .unwrap_or_else(|error| panic!("set: {error}"));
+            assert_eq!(value(), Some(1.0));
+
+            owner
+                .clear("verified again")
+                .unwrap_or_else(|error| panic!("clear: {error}"));
+            assert_eq!(value(), Some(0.0));
+            let staging = directory.path().join("consensus-quarantine.json.tmp");
+            std::fs::create_dir(&staging)
+                .unwrap_or_else(|error| panic!("block the staging path: {error}"));
+            assert!(owner.set(evidence(), 3).is_err());
+            assert_eq!(
+                value(),
+                Some(2.0),
+                "a record held in memory only is told apart from a written one"
+            );
+            std::fs::remove_dir(&staging)
+                .unwrap_or_else(|error| panic!("the fault clears: {error}"));
+            owner.retry_unsaved();
+            assert_eq!(value(), Some(1.0));
+        });
     }
 
     #[test]
