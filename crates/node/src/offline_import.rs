@@ -1963,7 +1963,8 @@ mod tests {
             target: bitcoin_rs_chain::chain::NodeId,
             staged_body: &mut dyn FnMut(
                 bitcoin_rs_consensus::primitives::Hash256,
-            ) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
+            )
+                -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
             connected_body: &mut dyn FnMut(bitcoin_rs_consensus::primitives::Hash256),
         ) -> Result<(), crate::p2p::sync::chain::ReorgError> {
             self.inner
@@ -1992,8 +1993,7 @@ mod tests {
         let node =
             crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
                 .expect("open node");
-        let ledger: std::sync::Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> =
-            node.budget();
+        let ledger: std::sync::Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = node.budget();
         let held = bitcoin_rs_storage::budget::ChargeHandle::new(
             ledger,
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
