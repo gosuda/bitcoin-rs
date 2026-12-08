@@ -7514,7 +7514,7 @@ mod tests {
                     .load_full()
                     .ok_or_else(|| std::io::Error::other("apply did not publish tip"))?
                     .height
-                    >= 1
+                    == 1
             );
             assert_eq!(
                 sync.scheduler
