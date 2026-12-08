@@ -81,6 +81,14 @@ pub(crate) struct AnsweredRequest {
 struct OwnerAnswer {
     order: u64,
     at: Instant,
+    quiet_release_at: Option<Instant>,
+}
+
+impl OwnerAnswer {
+    fn quiet_since(&self) -> Instant {
+        self.quiet_release_at
+            .map_or(self.at, |released| released.max(self.at))
+    }
 }
 
 pub(crate) struct RefusalFilter<'a> {
@@ -1668,7 +1676,11 @@ impl DownloadWindow {
                 answer.order = answer.order.max(order);
                 answer.at = now;
             })
-            .or_insert(OwnerAnswer { order, at: now })
+            .or_insert(OwnerAnswer {
+                order,
+                at: now,
+                quiet_release_at: None,
+            })
             .order;
         self.completed_elsewhere
             .retain(|_, completed| completed.owner != owner || completed.order > answered);
@@ -1783,18 +1795,18 @@ impl DownloadWindow {
             .map(|(owner, _)| *owner)
             .collect();
         let backoff = self.stall_timeout;
-        let mut pending_counts: HashMap<PeerSource, usize> = HashMap::new();
+        let mut oldest_orders: HashMap<PeerSource, u64> = HashMap::new();
         for pending in self.pending.values() {
-            *pending_counts.entry(pending.owner).or_insert(0) += 1;
+            oldest_orders
+                .entry(pending.owner)
+                .and_modify(|order| *order = (*order).min(pending.request_order))
+                .or_insert(pending.request_order);
         }
-        let quiet_last_request_owners: SmallVec<[PeerSource; 8]> = self
+        let quiet_owner_fronts: SmallVec<[(PeerSource, u64); 8]> = self
             .owner_answers
             .iter()
-            .filter(|(owner, answer)| {
-                now.saturating_duration_since(answer.at) >= backoff
-                    && pending_counts.get(*owner).copied().unwrap_or(0) == 1
-            })
-            .map(|(owner, _)| *owner)
+            .filter(|(_, answer)| now.saturating_duration_since(answer.quiet_since()) >= backoff)
+            .filter_map(|(owner, _)| oldest_orders.get(owner).map(|order| (*owner, *order)))
             .collect();
         let answers = &self.owner_answers;
         let skipped = |pending: &PendingBlock| {
@@ -1802,14 +1814,14 @@ impl DownloadWindow {
                 && answers.get(&pending.owner).is_some_and(|answer| {
                     answer.order > pending.request_order
                         || (answer.at > pending.requested_at
-                            && quiet_last_request_owners.contains(&pending.owner))
+                            && quiet_owner_fronts.contains(&(pending.owner, pending.request_order)))
                 })
         };
         if expired_owners.is_empty() && !self.pending.values().any(&skipped) {
             return Vec::new();
         }
         let mut entries = Vec::new();
-        let mut removed: Vec<(PeerSource, Instant)> = Vec::new();
+        let mut removed: Vec<(PeerSource, Instant, u64)> = Vec::new();
         let armed_observation = &mut self.pending_timeout_observation;
         {
             let pending_bytes = &mut self.pending_bytes;
@@ -1829,10 +1841,15 @@ impl DownloadWindow {
                     hash,
                     height: pending.height,
                 });
-                removed.push((pending.owner, pending.requested_at));
+                removed.push((pending.owner, pending.requested_at, pending.request_order));
             }
         }
-        for (owner, requested_at) in removed {
+        for (owner, requested_at, order) in removed {
+            if quiet_owner_fronts.contains(&(owner, order))
+                && let Some(answer) = self.owner_answers.get_mut(&owner)
+            {
+                answer.quiet_release_at = Some(now);
+            }
             self.reset_owner_queue_start(owner, requested_at, now);
         }
         if !expired_owners.is_empty() {
@@ -5331,6 +5348,51 @@ mod tests {
 
     // SYNC-04
     #[test]
+    fn trailing_requests_a_quiet_owner_skipped_are_reissued_one_backoff_apart() {
+        let mut window = DownloadWindow::new(test_budget());
+        let now = Instant::now();
+        let owner = test_source(healthy_addr());
+        let request = super::non_empty_request(
+            owner,
+            (1..=4)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        let answered_at = now + Duration::from_secs(1);
+        window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
+        let released_at = |window: &mut DownloadWindow, at: Instant| {
+            window
+                .expire_pending(at)
+                .into_iter()
+                .map(|entry| entry.height)
+                .collect::<Vec<_>>()
+        };
+        assert!(released_at(&mut window, answered_at + Duration::from_millis(1_500)).is_empty());
+        let first_quiet = answered_at + Duration::from_secs(2);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), first_quiet),
+            "the 30 s owner override must still hold the owner live"
+        );
+        assert_eq!(released_at(&mut window, first_quiet), vec![3]);
+        assert!(
+            released_at(&mut window, first_quiet + Duration::from_secs(1)).is_empty(),
+            "the next request waits one more backoff after the previous release"
+        );
+        assert_eq!(
+            released_at(&mut window, first_quiet + Duration::from_secs(2)),
+            vec![4]
+        );
+    }
+
+    // SYNC-04
+    #[test]
     fn owner_answer_from_an_older_getdata_does_not_release_its_later_requests() {
         let mut window = DownloadWindow::new(test_budget());
         let owner = test_source(staller_addr());
@@ -5360,7 +5422,7 @@ mod tests {
         )
         .unwrap_or_else(|| panic!("non-empty request"));
         window.mark_requested(&test_stager(&window), &again, owner, now);
-        let answered_at = now + Duration::from_secs(1);
+        let answered_at = now + Duration::from_secs(2);
         window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
         window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
         let past_backoff = now + Duration::from_secs(3);
