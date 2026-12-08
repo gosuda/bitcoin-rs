@@ -36,6 +36,13 @@ fn deployment_info_historical_rpc_rest_and_native_deviations() -> Result<()> {
                 );
             }
         }
+        for field in ["height", "active"] {
+            assert_eq!(
+                native["deployments"]["taproot"][field],
+                reference["deployments"]["taproot"][field],
+                "taproot.{field} at height {height}"
+            );
+        }
         assert_eq!(
             native["script_flags"], reference["script_flags"],
             "height {height}"
