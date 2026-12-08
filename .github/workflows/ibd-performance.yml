@@ -51,7 +51,7 @@ jobs:
       - run: bash scripts/ci-setup.sh apt
       - name: Download baseline evidence
         if: github.event_name == 'workflow_dispatch' && inputs.stage == 'measure' && inputs.baseline_run_id != ''
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7f # v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: ibd-measure
           path: target/benchmarks/ibd-baseline
