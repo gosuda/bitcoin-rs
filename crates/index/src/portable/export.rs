@@ -1307,7 +1307,7 @@ mod tests {
         Ok(())
     }
 
-    // IDX-13
+    // PRJ-09
     #[cfg(target_os = "linux")]
     #[test]
     fn external_sort_bounds_open_spill_files_across_merge_passes() -> TestResult {
