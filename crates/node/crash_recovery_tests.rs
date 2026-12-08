@@ -885,38 +885,25 @@ fn engine_state(data_dir: &Path) -> Result<(usize, CoinRows)> {
     let backend = test_config(data_dir.to_path_buf()).storage.backend;
     let chainstate_dir = data_dir.join("chainstate");
     match backend {
-        StorageBackend::RocksDb => {
-            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                chainstate_dir,
-                0,
-            )?))
-        }
+        StorageBackend::RocksDb => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::RocksDbStore::open_with_cache(chainstate_dir, 0)?,
+        )),
         #[cfg(feature = "surrealkv")]
-        StorageBackend::SurrealKv => {
-            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::SurrealKvStore::open_with_cache(
-                chainstate_dir,
-                0,
-            )?))
-        }
+        StorageBackend::SurrealKv => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::SurrealKvStore::open_with_cache(chainstate_dir, 0)?,
+        )),
         #[cfg(not(feature = "surrealkv"))]
-        StorageBackend::SurrealKv => {
-            Err(TestError::message(
-                "surrealkv is not compiled into this test binary",
-            ))
-        }
+        StorageBackend::SurrealKv => Err(TestError::message(
+            "surrealkv is not compiled into this test binary",
+        )),
         #[cfg(feature = "mdbx")]
-        StorageBackend::Mdbx => {
-            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::MdbxStore::open_with_cache(
-                chainstate_dir,
-                0,
-            )?))
-        }
+        StorageBackend::Mdbx => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::MdbxStore::open_with_cache(chainstate_dir, 0)?,
+        )),
         #[cfg(not(feature = "mdbx"))]
-        StorageBackend::Mdbx => {
-            Err(TestError::message(
-                "mdbx is not compiled into this test binary",
-            ))
-        }
+        StorageBackend::Mdbx => Err(TestError::message(
+            "mdbx is not compiled into this test binary",
+        )),
     }
 }
 
