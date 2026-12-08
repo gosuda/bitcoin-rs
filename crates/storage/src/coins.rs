@@ -243,11 +243,12 @@ fn push_record_difference(old: &UtxoRecord, new: &UtxoRecord, ops: &mut Vec<Coin
 #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
 fn measure_read_batch(keys: usize, records: &[Option<Bytes>]) {
     metrics::counter!("storage.coins.backend_batches").increment(1);
-    metrics::counter!("storage.coins.backend_keys").increment(keys as u64);
+    metrics::counter!("storage.coins.backend_keys")
+        .increment(u64::try_from(keys).unwrap_or(u64::MAX));
     let bytes = records
         .iter()
         .flatten()
-        .map(|record| record.len() as u64)
+        .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
         .sum();
     metrics::counter!("storage.coins.backend_value_bytes").increment(bytes);
 }
@@ -339,7 +340,7 @@ impl CoinStore {
         }
         #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
         metrics::counter!("storage.coins.batch_cache_hits")
-            .increment((keys.len() - missed_keys.len()) as u64);
+            .increment(u64::try_from(keys.len() - missed_keys.len()).unwrap_or(u64::MAX));
         if !missed_keys.is_empty() {
             let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys)?;
             #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
@@ -366,7 +367,7 @@ impl CoinStore {
             .map(|key| (key, self.cache.epoch(key.shard())))
             .collect();
         metrics::counter!("storage.coins.batch_cache_hits")
-            .increment((keys.len() - misses.len()) as u64);
+            .increment(u64::try_from(keys.len() - misses.len()).unwrap_or(u64::MAX));
         if misses.is_empty() {
             return;
         }
