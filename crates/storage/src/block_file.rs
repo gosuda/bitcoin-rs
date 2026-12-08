@@ -424,9 +424,12 @@ impl FlatFileBlockStore {
         }
         let recovered_offset = framed_stats_between(&mut file, scan_start, file_len)?.1;
         if recovered_offset != file_len {
-            log::info!(
+            tracing::info!(
                 target: "bitcoin_rs_storage::block_file",
-                "discarding incomplete block-file tail: file_no={file_no} recovered_offset={recovered_offset} file_len={file_len}"
+                file_no,
+                recovered_offset,
+                file_len,
+                "discarding incomplete block-file tail"
             );
             file.set_len(recovered_offset)?;
         }
@@ -1472,63 +1475,95 @@ mod tests {
 
     #[test]
     fn torn_tail_recovery_is_visible_to_operator_filter() -> Result<(), crate::StorageError> {
-        use std::cell::Cell;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
 
-        thread_local! {
-            static SEEN: Cell<bool> = const { Cell::new(false) };
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct RecoveryFields {
+            file_no: Option<u64>,
+            recovered_offset: Option<u64>,
+            file_len: Option<u64>,
         }
 
-        struct OperatorFilter;
-
-        impl log::Log for OperatorFilter {
-            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.level() <= log::Level::Info
-                    && metadata
-                        .target()
-                        .starts_with("bitcoin_rs_storage::block_file")
-            }
-
-            fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
-                    SEEN.set(true);
+        impl tracing::field::Visit for RecoveryFields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "file_no" => self.file_no = Some(value),
+                    "recovered_offset" => self.recovered_offset = Some(value),
+                    "file_len" => self.file_len = Some(value),
+                    _ => {}
                 }
             }
 
-            fn flush(&self) {}
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
         }
 
-        static OPERATOR_FILTER: OperatorFilter = OperatorFilter;
+        #[derive(Clone, Default)]
+        struct OperatorFilter(Arc<Mutex<RecoveryFields>>);
 
-        fn torn_tail_dir() -> Result<tempfile::TempDir, crate::StorageError> {
+        impl tracing::Subscriber for OperatorFilter {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::INFO
+                    && metadata.target() == "bitcoin_rs_storage::block_file"
+            }
+
+            fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if self.enabled(event.metadata()) {
+                    event.record(&mut *self.0.lock());
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        fn torn_tail_dir() -> Result<(tempfile::TempDir, u64), crate::StorageError> {
             let data_dir = tempdir()?;
             FlatFileBlockStore::open(data_dir.path())?.append(7, hash(7), b"complete")?;
             let mut file = OpenOptions::new()
                 .append(true)
                 .open(data_dir.path().join("blocks/blk00000.dat"))?;
+            let complete_len = file.metadata()?.len();
             file.write_all(&BLOCK_FILE_MAGIC[..2])?;
             file.flush()?;
-            Ok(data_dir)
+            Ok((data_dir, complete_len))
         }
 
-        assert!(
-            log::set_logger(&OPERATOR_FILTER).is_ok(),
-            "no other logger may be installed in this test process"
-        );
-        log::set_max_level(log::LevelFilter::Info);
-
-        let other_dir = torn_tail_dir()?;
+        let (other_dir, _) = torn_tail_dir()?;
+        let (data_dir, complete_len) = torn_tail_dir()?;
+        let seen = OperatorFilter::default();
+        let dispatch = tracing::Dispatch::new(seen.clone());
+        let quiet_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         std::thread::scope(|scope| {
             scope
-                .spawn(|| FlatFileBlockStore::open(other_dir.path()))
+                .spawn(|| {
+                    tracing::dispatcher::with_default(&quiet_dispatch, || {
+                        FlatFileBlockStore::open(other_dir.path())
+                    })
+                })
                 .join()
         })
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        assert_eq!(*seen.0.lock(), RecoveryFields::default());
 
-        let data_dir = torn_tail_dir()?;
-        FlatFileBlockStore::open(data_dir.path())?;
-        assert!(
-            SEEN.get(),
-            "torn tail recovery must be visible to bitcoin_rs_storage::block_file filter"
+        tracing::dispatcher::with_default(&dispatch, || FlatFileBlockStore::open(data_dir.path()))?;
+        assert_eq!(
+            *seen.0.lock(),
+            RecoveryFields {
+                file_no: Some(0),
+                recovered_offset: Some(complete_len),
+                file_len: Some(complete_len + 2),
+            }
         );
         Ok(())
     }

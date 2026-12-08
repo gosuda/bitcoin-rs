@@ -170,7 +170,6 @@ dependencies = [
  "cap-std",
  "crossbeam-utils",
  "hashbrown",
- "log",
  "metrics",
  "parking_lot 0.13.0",
  "rayon",
@@ -713,12 +712,6 @@ checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
-
-[[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lz4-sys"

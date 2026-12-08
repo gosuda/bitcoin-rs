@@ -346,7 +346,6 @@ dependencies = [
  "cap-std",
  "crossbeam-utils",
  "hashbrown 0.17.1",
- "log",
  "metrics",
  "parking_lot 0.13.0",
  "rayon",
