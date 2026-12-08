@@ -1,4 +1,4 @@
-use super::{CoinView, Entry, KEYS, Record, State, Write};
+use super::{CoinView, Entry, KEYS, Record, Row, State, Write};
 
 fn any_record() -> Record {
     let record = Record {
@@ -174,7 +174,18 @@ fn a_bip30_overwrite_is_never_fresh() {
 fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
     let mut view = any_consistent_view();
     let before: [Option<Record>; KEYS] = [view.read(0), view.read(1), view.read(2)];
-    view.commit();
+    let staged = view.entries;
+    let batch = view.commit();
+    for key in 0..KEYS {
+        let expected = match staged[key] {
+            Some(Entry {
+                record,
+                state: State::Dirty { .. },
+            }) => Some(record.map_or(Row::Delete, Row::Put)),
+            _ => None,
+        };
+        assert_eq!(batch[key], expected);
+    }
     assert!(view.is_consistent());
     assert_eq!(view.engine, before);
     for key in 0..KEYS {
