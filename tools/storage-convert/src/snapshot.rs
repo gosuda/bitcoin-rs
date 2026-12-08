@@ -98,8 +98,17 @@ pub(crate) fn publish_staging(
     parent: &Path,
     name: &str,
 ) -> Result<(), BootstrapError> {
+    publish_staging_with_sync(guard, parent, name, sync_dir)
+}
+
+fn publish_staging_with_sync(
+    guard: StagingGuard,
+    parent: &Path,
+    name: &str,
+    sync: impl Fn(&Path) -> Result<(), BootstrapError>,
+) -> Result<(), BootstrapError> {
     let staging = guard.path.as_path();
-    sync_dir(staging)?;
+    sync_tree(staging, &sync)?;
     let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
         .map_err(BootstrapError::io(parent))?;
     let staged_name = staging
@@ -116,9 +125,31 @@ pub(crate) fn publish_staging(
         },
     )?;
     guard.disarm();
-    sync_dir(parent)
+    sync(parent)
 }
 
+fn sync_tree(
+    staging: &Path,
+    sync: impl Fn(&Path) -> Result<(), BootstrapError>,
+) -> Result<(), BootstrapError> {
+    sync(staging)?;
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(staging).map_err(BootstrapError::io(staging))? {
+        let entry = entry.map_err(BootstrapError::io(staging))?;
+        if entry
+            .file_type()
+            .map_err(BootstrapError::io(staging))?
+            .is_dir()
+        {
+            children.push(entry.path());
+        }
+    }
+    children.sort();
+    for child in children {
+        sync(&child)?;
+    }
+    Ok(())
+}
 fn sync_dir(path: &Path) -> Result<(), BootstrapError> {
     cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
         .and_then(|dir| crate::fs_util::sync_dir(&dir))
@@ -150,5 +181,73 @@ impl Drop for StagingGuard {
                 self.path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn staged_tree(parent: &Path) -> (PathBuf, PathBuf) {
+        let staging = parent.join(".out.staging-1-1");
+        std::fs::create_dir(&staging).expect("staging");
+        let chunks = staging.join("chunks");
+        std::fs::create_dir(&chunks).expect("chunks");
+        std::fs::write(chunks.join("utxo.dat.0000"), b"chunk").expect("chunk");
+        std::fs::write(staging.join("manifest.json"), b"{}").expect("manifest");
+        (staging, chunks)
+    }
+
+    // RCV-17
+    #[test]
+    fn publishing_syncs_the_staging_tree_before_the_rename() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let (staging, chunks) = staged_tree(parent.path());
+        let synced = RefCell::new(Vec::new());
+        publish_staging_with_sync(
+            StagingGuard::new(staging.clone()),
+            parent.path(),
+            "out",
+            |path| {
+                synced.borrow_mut().push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .expect("publish");
+        assert_eq!(
+            synced.borrow().as_slice(),
+            &[staging, chunks, parent.path().to_path_buf()],
+            "the staging root, its child directory, then the destination parent"
+        );
+        assert!(
+            parent.path().join("out").is_dir(),
+            "the rename still publishes the synced tree"
+        );
+    }
+
+    // RCV-17
+    #[test]
+    fn a_child_directory_sync_failure_stops_the_publish_before_the_rename() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let (staging, chunks) = staged_tree(parent.path());
+        let result =
+            publish_staging_with_sync(StagingGuard::new(staging), parent.path(), "out", |path| {
+                if path == chunks.as_path() {
+                    Err(BootstrapError::io(path)(std::io::Error::other(
+                        "injected chunks sync failure",
+                    )))
+                } else {
+                    Ok(())
+                }
+            });
+        assert!(
+            matches!(&result, Err(BootstrapError::Io { path, .. }) if *path == chunks),
+            "a chunks sync failure must reach the caller, got {result:?}"
+        );
+        assert!(
+            !parent.path().join("out").exists(),
+            "no rename follows a failed tree sync"
+        );
     }
 }
