@@ -299,7 +299,7 @@ impl Node {
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<Batch, ModelError> {
-        self.close_epoch();
+        let forced = self.close_epoch();
         let undo = self
             .durable_undo
             .pop()
@@ -308,7 +308,14 @@ impl Node {
             self.view.write(key, prior, Write::Connect);
         }
         self.tip -= 1;
-        Ok(self.close_epoch())
+        let batch = self.close_epoch();
+        let mut merged = forced;
+        for key in 0..KEYS {
+            if batch[key].is_some() {
+                merged[key] = batch[key];
+            }
+        }
+        Ok(merged)
     }
 }
 
@@ -720,5 +727,38 @@ mod tests {
         view.write(0, None, Write::Connect);
         assert_eq!(rows(view.commit()), vec![(0, Row::Delete)]);
         assert_eq!(view.engine, [None; KEYS]);
+    }
+    // RCV-03
+    #[test]
+    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
+        let first = Record {
+            tag: 1,
+            unspent: 0b01,
+        };
+        let second = Record {
+            tag: 2,
+            unspent: 0b10,
+        };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: second
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
+        );
+        assert_eq!(node.view.engine, [Some(first), None, None]);
+        assert_eq!((node.head, node.tip), (1, 1));
     }
 }
