@@ -141,7 +141,7 @@ pub(crate) enum Command {
         height: u32,
 
         /// Blocks in each chunk.
-        #[arg(long = "chunk-blocks", value_name = "COUNT")]
+        #[arg(long = "chunk-blocks", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
         chunk_blocks: u32,
 
         /// New output directory for manifest.bin and the chunks.
@@ -232,5 +232,35 @@ impl CliArgs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export_args(chunk_blocks: &'static str) -> Vec<&'static str> {
+        vec![
+            "bitcoin-rs-storage-convert",
+            "swiftsync-export",
+            "--network",
+            "regtest",
+            "--blocks",
+            "blocks.dat",
+            "--tip",
+            "00",
+            "--height",
+            "1",
+            "--chunk-blocks",
+            chunk_blocks,
+            "--out",
+            "out",
+        ]
+    }
+
+    #[test]
+    fn swiftsync_export_refuses_zero_chunk_blocks() {
+        assert!(CliArgs::try_parse_from(export_args("0")).is_err());
+        assert!(CliArgs::try_parse_from(export_args("1")).is_ok());
     }
 }
