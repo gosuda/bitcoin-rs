@@ -7552,17 +7552,15 @@ mod tests {
             let _racer_rx = connect_peer(&peers, synthetic_peer(racer, 100));
             let racer_source = current_source(&peers, racer);
             let stale_hash = Hash256::from(blocks[0].block_hash());
-            let notfound = [Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
-                *stale_hash.as_byte_array(),
-            ))];
+            let notfound = [Inventory::WitnessBlock(
+                bitcoin::BlockHash::from_byte_array(*stale_hash.as_byte_array()),
+            )];
             assert!(sync.block_not_found(owner_source, &notfound));
-            assert!(
-                sync.scheduler.lock().body_unavailable.refuses(
-                    owner_source,
-                    stale_hash,
-                    Instant::now()
-                )
-            );
+            assert!(sync.scheduler.lock().body_unavailable.refuses(
+                owner_source,
+                stale_hash,
+                Instant::now()
+            ));
             sync.tick();
             let mut first = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
             first.source = Some(racer_source);
@@ -7575,13 +7573,11 @@ mod tests {
                     .height,
                 1
             );
-            assert!(
-                sync.scheduler.lock().body_unavailable.refuses(
-                    owner_source,
-                    stale_hash,
-                    Instant::now()
-                )
-            );
+            assert!(sync.scheduler.lock().body_unavailable.refuses(
+                owner_source,
+                stale_hash,
+                Instant::now()
+            ));
             let mut late = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
             late.source = Some(owner_source);
             blocks_tx.send(late)?;
