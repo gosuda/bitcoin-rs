@@ -273,6 +273,8 @@ fn a_killed_swiftsync_import_leaves_no_datadir_that_startup_accepts() -> Result<
             break staging;
         }
         if Instant::now() > deadline || child.try_wait()?.is_some() {
+            let _ = child.kill();
+            child.wait()?;
             return Err(Error::Assertion(
                 "the import ended before its assembly opened the staging chainstate".into(),
             ));
