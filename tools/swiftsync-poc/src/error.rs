@@ -125,6 +125,14 @@ pub enum Error {
     ManifestNotPinned { digest: String },
     #[error("chunks {chunks:?} are missing or differ from the pinned manifest; refetch them")]
     ChunkArtifacts { chunks: Vec<usize> },
+    #[error(
+        "chunk starting at height {first_height} marks unspent output {index} beyond its {outputs} outputs"
+    )]
+    UnspentBeyondChunk {
+        first_height: u32,
+        index: u64,
+        outputs: u64,
+    },
     #[error("block {height} version {version} is below {required}, required at this height")]
     BadVersion {
         height: u32,

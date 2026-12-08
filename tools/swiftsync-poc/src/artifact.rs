@@ -136,14 +136,19 @@ impl ChunkWriter {
         self.unspent.push(local_index);
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let total: u64 = self.counts.iter().map(|count| u64::from(*count)).sum();
         let mut bits = vec![0_u8; usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)];
         for index in &self.unspent {
             let (byte, mask) = position(*index);
-            if let Some(value) = bits.get_mut(byte) {
-                *value |= mask;
-            }
+            let Some(value) = bits.get_mut(byte) else {
+                return Err(Error::UnspentBeyondChunk {
+                    first_height: self.first_height,
+                    index: *index,
+                    outputs: total,
+                });
+            };
+            *value |= mask;
         }
         let mut out = Vec::with_capacity(
             self.records
@@ -161,7 +166,7 @@ impl ChunkWriter {
         }
         out.extend_from_slice(&bits);
         out.extend_from_slice(&self.records);
-        out
+        Ok(out)
     }
 }
 

@@ -176,7 +176,7 @@ pub fn produce(
     for (index, writer) in writers.iter().enumerate() {
         artifact_bytes = artifact_bytes.saturating_add(artifact::write_file(
             &out.join(artifact::chunk_file(index)),
-            &writer.encode(),
+            &writer.encode()?,
         )?);
     }
     let manifest = artifact::seal(
