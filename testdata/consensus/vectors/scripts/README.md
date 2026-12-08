@@ -5,8 +5,8 @@ Per-transaction script-verdict fixtures for
 One JSON per script class; each carries the raw transaction hex, its expected
 `txid` **and** `wtxid`, **every** input's prevout (scriptPubKey hex + amount
 in sats, because the kernel taproot path needs all prevouts for
-`PrecomputedTransactionData`), and the Core-named verify flags the production
-apply path computes at the spend height. For pre-segwit transactions
+`PrecomputedTransactionData`), and the Core-named verify flags of each rule's
+mainnet activation height. For pre-segwit transactions
 `wtxid == txid`; it is recorded (computed, not assumed) so the schema stays
 uniform. Reject cases are generated as in-code mutations by the harness,
 never stored here.
