@@ -2483,6 +2483,7 @@ mod tests {
         }
     }
 
+    // SCR-07
     #[test]
     #[cfg(feature = "p2mr-pqsig")]
     fn bip360_p2mr_experiment_runs_on_regtest_with_the_verifiers() {
