@@ -107,6 +107,7 @@ struct Peer {
     direction: Direction,
     service: Service,
     best: u32,
+    /// Response-sequence order. Send age lives in `Entry.sent_ms`.
     queue: Vec<Entry>,
     no_body_ms: u64,
     silent_ms: u64,
@@ -861,7 +862,11 @@ impl Download {
             if !state.connected || state.paused || state.silent_ms < self.params.idle_ms {
                 continue;
             }
-            let Some(height) = state.live().map(|entry| entry.height).next() else {
+            let Some(height) = state
+                .live()
+                .min_by_key(|entry| entry.sent_ms)
+                .map(|entry| entry.height)
+            else {
                 continue;
             };
             self.remember(peer, height);
@@ -2255,6 +2260,32 @@ mod tests {
         assert!(matches!(dl.slot(2), Some(Slot::InFlight { .. })));
         assert_eq!(dl.counters().sequence_releases, 0);
         assert_eq!(dl.frame(peer, Some(2), 1_000), FrameOutcome::Admitted);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_release_selects_the_oldest_live_request_by_send_time() -> Result<(), SimError> {
+        let mut dl = Download::new(Params::design(512 * MIB), 4);
+        let peer = dl.connect(Direction::Outbound, Service::Network, 4);
+        let start = dl.tick(0)?;
+        assert!(requested(&start, peer, 2) && requested(&start, peer, 3));
+        dl.frame(peer, Some(0), 1_000);
+        dl.frame(peer, Some(1), 1_000);
+        dl.tick(5_000)?;
+        assert!(matches!(dl.slot(2), Some(Slot::Wanted)));
+        let mut now = 5_000;
+        for _ in 0..59 {
+            dl.bytes(peer);
+            now += 1_000;
+            dl.tick(now)?;
+        }
+        dl.bytes(peer);
+        let retry = dl.tick(65_000)?;
+        assert!(requested(&retry, peer, 2));
+        dl.tick(70_000)?;
+        assert!(matches!(dl.slot(2), Some(Slot::InFlight { .. })));
+        assert!(matches!(dl.slot(3), Some(Slot::Wanted)));
+        assert_eq!(dl.counters().idle_releases, 2);
         Ok(())
     }
 
