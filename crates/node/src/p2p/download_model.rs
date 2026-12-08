@@ -134,11 +134,11 @@ impl Peer {
     }
 
     fn holds(&self, height: u32) -> bool {
-        self.queue.iter().any(|entry| entry.height == height)
+        self.live().any(|entry| entry.height == height)
     }
 
-    fn holds_live(&self, height: u32) -> bool {
-        self.live().any(|entry| entry.height == height)
+    fn released(&self, height: u32) -> bool {
+        self.queue.iter().any(|entry| !entry.live && entry.height == height)
     }
 }
 
@@ -452,7 +452,7 @@ impl Download {
         let live = self
             .peers
             .iter()
-            .any(|state| state.connected && state.holds_live(height));
+            .any(|state| state.connected && state.holds(height));
         if !live {
             self.set_slot(height, Slot::Wanted);
             if height == self.front {
@@ -902,11 +902,26 @@ impl Download {
     }
 
     fn spare(&self, peer: PeerId) -> bool {
-        self.peers[peer.0].queue.len() < self.depth(peer)
+        self.occupied(peer) < self.depth(peer)
+    }
+
+    fn occupied(&self, peer: PeerId) -> usize {
+        let state = &self.peers[peer.0];
+        state.live().count()
+            + state
+                .queue
+                .iter()
+                .filter(|entry| !entry.live && self.memoed(peer, entry.height))
+                .count()
+    }
+
+    fn pinned(&self, peer: PeerId, height: u32) -> bool {
+        let state = &self.peers[peer.0];
+        state.holds(height) || (state.released(height) && self.memoed(peer, height))
     }
 
     fn eligible(&self, peer: PeerId, height: u32) -> bool {
-        if !self.serves(peer, height) || !self.spare(peer) || self.peers[peer.0].holds(height) {
+        if !self.serves(peer, height) || !self.spare(peer) || self.pinned(peer, height) {
             return false;
         }
         if !self.memoed(peer, height) {
@@ -914,7 +929,11 @@ impl Download {
         }
         (0..self.peers.len())
             .map(PeerId)
-            .filter(|other| self.serves(*other, height))
+            .filter(|other| {
+                self.serves(*other, height)
+                    && self.spare(*other)
+                    && !self.pinned(*other, height)
+            })
             .all(|other| self.memoed(other, height))
     }
 
@@ -1006,6 +1025,7 @@ impl Download {
             state.no_body_ms = 0;
             state.silent_ms = 0;
         }
+        state.queue.retain(|entry| entry.live || entry.height != height);
         state.queue.push(Entry {
             height,
             sent_ms: now,
@@ -1203,7 +1223,7 @@ impl Download {
                 && !self
                     .peers
                     .iter()
-                    .any(|peer| peer.connected && peer.holds_live(height))
+                    .any(|peer| peer.connected && peer.holds(height))
             {
                 return Err(Violation::OrphanInFlight(height));
             }
@@ -2290,6 +2310,20 @@ mod tests {
     }
 
     #[test]
+    fn memo_fallback_ignores_peers_without_spare_depth() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 33, 2);
+        let start = dl.tick(0)?;
+        let owner = peers[0];
+        assert_eq!(asked_of(&start, owner).len(), 16);
+        assert_eq!(asked_of(&start, peers[1]).len(), 16);
+        dl.not_found(owner, 0);
+        assert!(dl.memoed(owner, 0));
+        let actions = dl.tick(100)?;
+        assert!(requested(&actions, owner, 0));
+        Ok(())
+    }
+
+    #[test]
     fn compact_request_reserves_nothing_and_a_full_answer_is_charged_its_length()
     -> Result<(), SimError> {
         let (mut dl, peers) = model(Params::design(512 * MIB), 20, 1);
@@ -2345,6 +2379,34 @@ mod tests {
         assert_eq!(dl.counters().idle_releases, 1);
         assert!(dl.live_requests(silent) <= 1);
         assert!(dl.live_requests(good) >= 8);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_ghost_requests_do_not_consume_peer_depth() -> Result<(), SimError> {
+        let mut params = Params::design(512 * MIB);
+        params.depth = 2;
+        params.single_peer_depth = 2;
+        let (mut dl, peers) = model(params, 3, 2);
+        let (head_owner, other) = (peers[0], peers[1]);
+        let start = dl.tick(0)?;
+        assert!(requested(&start, head_owner, 0));
+        assert!(requested(&start, other, 1));
+        assert!(requested(&start, head_owner, 2));
+        let mut now = 0;
+        while dl.counters().idle_releases == 0 && now < 60_000 {
+            now += 100;
+            dl.tick(now)?;
+        }
+        assert_eq!(dl.counters().idle_releases, 1);
+        assert!(!dl.connected(head_owner));
+        assert!(dl.connected(other));
+        assert_eq!(dl.live_requests(other), 1);
+        assert_eq!(dl.frame(other, Some(0), 1_000), FrameOutcome::Admitted);
+        dl.take(1)?;
+        // The released request occupies depth only while its refusal memo is
+        // live. Once the memo lapses the ghost no longer blocks a retry.
+        assert!(requested(&dl.tick(now + 61_000)?, other, 1));
         Ok(())
     }
 }
