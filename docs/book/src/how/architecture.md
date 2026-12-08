@@ -23,7 +23,7 @@ node commit_window (crates/node/src/sync.rs)
   v
 chainstate connect_window (crates/chain/src/window.rs)
   |  per block: validate, persist undo/body, build coin delta
-  |  per epoch: one durable-head batch (byte or age limit, or end of the window)
+  |  per epoch: one durable-head batch (body/undo/dirty-coin byte ceiling, budget refusal, age limit, non-fatal block failure, or owner close)
   v
 publish_applied (crates/chain/src/lib.rs)
   |  applied-tip cell, ChainEventPublisher sequence
