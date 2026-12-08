@@ -704,10 +704,9 @@ impl Download {
     }
 
     pub(crate) fn control(&self, peer: PeerId, len: u64) -> bool {
-        self.peers.get(peer.0).is_some_and(|state| {
-            state.connected
-                && len <= self.params.receive_floor - state.held.min(self.params.receive_floor)
-        })
+        self.peers
+            .get(peer.0)
+            .is_some_and(|state| state.connected && len <= self.params.receive_floor)
     }
 
     pub(crate) fn receive_partial(&mut self, peer: PeerId, held: u64) -> bool {
@@ -1988,6 +1987,16 @@ mod tests {
             peers[0],
             Reason::ReceiveHold
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn large_partial_body_keeps_the_control_floor() -> Result<(), SimError> {
+        let params = Params::design(512 * MIB);
+        let (mut dl, peers) = model(params, 2, 1);
+        dl.tick(0)?;
+        assert!(dl.receive_partial(peers[0], 1_000_000));
+        assert!(dl.control(peers[0], 1024));
         Ok(())
     }
 
