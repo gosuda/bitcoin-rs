@@ -212,11 +212,11 @@ impl EpochState {
                     bitcoin_rs_storage::StorageError::backend(source.to_string()),
                 ),
             })?;
-        tracing::debug!(
-            blocks = self.pending.len(),
+        log::debug!(
+            "durable_head: epoch commit blocks={} sync_us={} commit_us={}",
+            self.pending.len(),
             sync_us,
-            commit_us = commit_started.elapsed().as_micros(),
-            "durable_head: epoch commit"
+            commit_started.elapsed().as_micros()
         );
         Ok(self.publish(handles, receipt.commit_id()))
     }
