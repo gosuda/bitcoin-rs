@@ -143,6 +143,8 @@ pub(crate) enum BootstrapError {
     MissingDurableHead,
     #[error("the source head is {0:?}; only a Full or AssumeValid head can be exported")]
     ExporterNotValidated(bitcoin_rs_storage::ScriptAttestation),
+    #[error("the source head is at height 0; a snapshot needs undo data from height 1")]
+    GenesisAnchor,
     #[error(
         "the current checkpoint is not at the durable head ({0}); start the node and stop it cleanly, then export again"
     )]
@@ -285,6 +287,7 @@ impl BootstrapError {
             Self::Recovery(_) => "checkpoint_load",
             Self::MissingDurableHead => "missing_durable_head",
             Self::ExporterNotValidated(_) => "exporter_not_validated",
+            Self::GenesisAnchor => "genesis_anchor",
             Self::CheckpointNotAtHead(_) => "checkpoint_not_at_head",
             Self::IndexNotAtAnchor { .. } => "index_not_at_anchor",
             Self::PendingRecovery(_) => "pending_recovery",
