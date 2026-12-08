@@ -79,6 +79,8 @@ def _sample_report(
             "schema": "ibd-harness-result-v1",
             "backend": backend,
             "dbcache_mb": dbcache_mb,
+            "delivery": "in-order",
+            "peers": 4,
             "toolchain": {
                 "profile": "release", "features": "test-seam", "allocator": "system",
                 "rustc_version": "rustc 1.99.0", "os": "linux", "os_release": "6.8", "arch": "x86_64",
@@ -171,6 +173,8 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
 
     def test_compare_reports_requires_matching_environment_and_build_identity(self) -> None:
         paths = (
+            (("peers",), 8),
+            (("delivery",), "reverse"),
             (("toolchain", "features"), "test-seam,zmq"),
             (("toolchain", "allocator"), "mimalloc"),
             (("toolchain", "os_release"), "6.9"),

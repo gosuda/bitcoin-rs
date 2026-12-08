@@ -1197,6 +1197,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "binary_sha256": binary_sha256,
         "backend": args.backend,
         "dbcache_mb": args.dbcache,
+        "peers": 1,
         "toolchain": {
             "profile": args.profile,
             "engine": engine_label,
@@ -1230,6 +1231,7 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
         "backend": inner.get("backend"),
         "dbcache_mb": inner.get("dbcache_mb"),
         "delivery": inner.get("delivery"),
+        "peers": inner.get("peers"),
         "toolchain": toolchain,
         "mount": inner.get("mount") if isinstance(inner.get("mount"), dict) else {},
         "revision": doc.get("revision"),
@@ -1279,7 +1281,7 @@ def compare_reports(
         elif baseline != candidate:
             _record_mismatch(f"unmatched {label}: baseline={baseline!r} vs candidate={candidate!r}")
 
-    for key in ("backend", "dbcache_mb", "delivery"):
+    for key in ("backend", "dbcache_mb", "delivery", "peers"):
         _match(key, base_meta.get(key), cand_meta.get(key))
 
     for key in ("profile", "rustc_version", "features", "allocator", "os", "os_release", "arch"):

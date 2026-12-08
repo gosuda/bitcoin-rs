@@ -2629,6 +2629,7 @@ fn main() {
         "arm": args.arm,
         "mode": args.mode.label(),
         "delivery": args.delivery.label(),
+        "peers": args.peers.max(1),
         "backend": args.backend.as_str(),
         "dbcache_mb": args.dbcache_mb,
         "toolchain": toolchain_identity(),
