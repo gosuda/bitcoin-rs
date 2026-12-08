@@ -1724,6 +1724,25 @@ fn stride_order_visits_every_height_of_a_three_block_archive() {
     }
 }
 
+#[test]
+fn chunk_lookup_stops_at_the_manifest_block_count() {
+    let blocks = regtest_fixture().blocks.len();
+    let chunk_blocks = u32::try_from(blocks - 1).expect("chunk size");
+    let (_directory, _archive, out) = regtest_artifacts(Mode::Full, chunk_blocks);
+    let manifest_path = out.join(artifact::MANIFEST_FILE);
+    let pinned = artifact::digest(&std::fs::read(&manifest_path).expect("manifest"));
+    let artifacts = Artifacts::load(&out, &[pinned]).expect("artifacts load");
+    assert_eq!(artifacts.blocks(), blocks, "the fixture loads whole");
+    assert!(
+        artifacts.chunk(blocks - 1).is_some(),
+        "the last real height still resolves"
+    );
+    assert!(
+        artifacts.chunk(blocks).is_none(),
+        "a height past the manifest is not a chunk"
+    );
+}
+
 fn set_unspent(out: &std::path::Path, chunk_blocks: u32, height: u32, offset: u64) {
     let path = out.join(artifact::chunk_file(
         usize::try_from(height / chunk_blocks).expect("chunk"),

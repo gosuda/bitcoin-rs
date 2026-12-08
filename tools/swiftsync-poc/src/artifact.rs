@@ -433,6 +433,9 @@ impl Artifacts {
     }
 
     pub fn chunk(&self, height: usize) -> Option<(&Chunk, usize)> {
+        if height >= self.blocks() {
+            return None;
+        }
         let index = self.chunk_index(height);
         let local = height - index * usize::try_from(self.manifest.chunk_blocks).ok()?;
         Some((self.chunks.get(index)?, local))
