@@ -132,23 +132,25 @@ fn sync_tree(
     staging: &Path,
     sync: impl Fn(&Path) -> Result<(), BootstrapError>,
 ) -> Result<(), BootstrapError> {
-    sync(staging)?;
+    sync_tree_inner(staging, &sync)
+}
+
+fn sync_tree_inner(
+    dir: &Path,
+    sync: &impl Fn(&Path) -> Result<(), BootstrapError>,
+) -> Result<(), BootstrapError> {
     let mut children = Vec::new();
-    for entry in std::fs::read_dir(staging).map_err(BootstrapError::io(staging))? {
-        let entry = entry.map_err(BootstrapError::io(staging))?;
-        if entry
-            .file_type()
-            .map_err(BootstrapError::io(staging))?
-            .is_dir()
-        {
+    for entry in std::fs::read_dir(dir).map_err(BootstrapError::io(dir))? {
+        let entry = entry.map_err(BootstrapError::io(dir))?;
+        if entry.file_type().map_err(BootstrapError::io(dir))?.is_dir() {
             children.push(entry.path());
         }
     }
     children.sort();
     for child in children {
-        sync(&child)?;
+        sync_tree_inner(&child, sync)?;
     }
-    Ok(())
+    sync(dir)
 }
 fn sync_dir(path: &Path) -> Result<(), BootstrapError> {
     cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
@@ -189,23 +191,31 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    fn staged_tree(parent: &Path) -> Result<(PathBuf, PathBuf), BootstrapError> {
+    fn staged_tree(
+        parent: &Path,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf), BootstrapError> {
         let staging = parent.join(".out.staging-1-1");
         std::fs::create_dir(&staging).map_err(BootstrapError::io(&staging))?;
         let chunks = staging.join("chunks");
         std::fs::create_dir(&chunks).map_err(BootstrapError::io(&chunks))?;
         let chunk_file = chunks.join("utxo.dat.0000");
         std::fs::write(&chunk_file, b"chunk").map_err(BootstrapError::io(&chunk_file))?;
+        let checkpoints = staging.join("chainstate-checkpoints");
+        std::fs::create_dir(&checkpoints).map_err(BootstrapError::io(&checkpoints))?;
+        let generation = checkpoints.join("gen-00000000000000000001");
+        std::fs::create_dir(&generation).map_err(BootstrapError::io(&generation))?;
+        let image = generation.join("chainstate");
+        std::fs::create_dir(&image).map_err(BootstrapError::io(&image))?;
         let manifest = staging.join("manifest.json");
         std::fs::write(&manifest, b"{}").map_err(BootstrapError::io(&manifest))?;
-        Ok((staging, chunks))
+        Ok((staging, chunks, checkpoints, generation, image))
     }
 
     // RCV-17
     #[test]
     fn publishing_syncs_the_staging_tree_before_the_rename() -> Result<(), BootstrapError> {
         let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
-        let (staging, chunks) = staged_tree(parent.path())?;
+        let (staging, chunks, checkpoints, generation, image) = staged_tree(parent.path())?;
         let synced = RefCell::new(Vec::new());
         publish_staging_with_sync(
             StagingGuard::new(staging.clone()),
@@ -218,8 +228,15 @@ mod tests {
         )?;
         assert_eq!(
             synced.borrow().as_slice(),
-            &[staging, chunks, parent.path().to_path_buf()],
-            "the staging root, its child directory, then the destination parent"
+            &[
+                image,
+                generation,
+                checkpoints,
+                chunks,
+                staging,
+                parent.path().to_path_buf()
+            ],
+            "every staged directory syncs depth-first, children before parents, then the destination parent"
         );
         assert!(
             parent.path().join("out").is_dir(),
@@ -233,7 +250,7 @@ mod tests {
     fn a_child_directory_sync_failure_stops_the_publish_before_the_rename()
     -> Result<(), BootstrapError> {
         let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
-        let (staging, chunks) = staged_tree(parent.path())?;
+        let (staging, chunks, ..) = staged_tree(parent.path())?;
         let result =
             publish_staging_with_sync(StagingGuard::new(staging), parent.path(), "out", |path| {
                 if path == chunks.as_path() {
