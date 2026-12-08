@@ -182,7 +182,7 @@ pub enum Error {
     )]
     RepeatedTransaction { height: u32, txid: String },
     #[error(
-        "aggregate is not zero after {added} additions and {removed} removals; every chunk matches the pinned manifest, so the manifest is wrong and a refetch cannot fix it"
+        "aggregate is not zero after {added} additions and {removed} removals; every chunk matches the pinned manifest, so a refetch cannot fix it"
     )]
     AggregateUnbalanced { added: u64, removed: u64 },
     #[error("utxo: {0}")]
