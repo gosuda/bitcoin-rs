@@ -105,7 +105,8 @@ These contracts remain authoritative. This page adds no second source of truth f
   - Staged-image reclaim asks for memory (`BUD-06`).
   - The node is not in initial block download.
   - No block connected during the last second.
-  The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter thus waits for at most the current apply pass, or for one sync tick (1 second) when no pass runs.
+  The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter waits for the current apply pass, or for at most one sync tick (1 second) when no pass runs. It then waits for the epoch commit and the follower settlement of the epoch blocks. This hold is longer than one apply pass: on a loopback sync to height 150,000, one epoch commit took 0.9 to 1.7 seconds.
+- A reader that only tries the stable read without a wait (`chain_feed`) does not count as a waiter. It answers `Unavailable` while the live epoch is open.
 - Header admission by the sync owner runs under the reservation that the live epoch holds.
 - The sync owner schedules downloads from the connected tip: the newest block of the open epoch, or the durable head. The connected tip is never published (`SYNC-02`).
 - `ScriptLive` seeding never holds the live UTXO stable-view lock.

@@ -876,9 +876,8 @@ impl<'a> ChainTransition<'a> {
         Ok(committed)
     }
 
-    /// Opens an epoch that collects several windows into one durable commit.
-    /// The epoch holds this transition until it closes.
-    pub fn open_epoch(&mut self) -> Epoch<'_> {
+    #[cfg(test)]
+    pub(crate) fn open_epoch(&mut self) -> Epoch<'_> {
         Epoch {
             chainstate: self.chainstate,
             state: window::EpochState::new(self.chainstate),
@@ -897,21 +896,21 @@ impl<'a> ChainTransition<'a> {
 /// Invariant: an epoch commits before its transition ends. Dropping an
 /// epoch that still holds verified blocks drops them and closes the
 /// chainstate for recovery.
-pub struct Epoch<'a> {
+pub(crate) struct Epoch<'a> {
     chainstate: &'a Chainstate,
     state: window::EpochState,
 }
 
 impl Epoch<'_> {
     /// Returns the outcomes that a commit made durable during this call.
-    pub fn connect_window(
+    pub(crate) fn connect_window(
         &mut self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
         self.state.connect(self.chainstate, payloads)
     }
 
-    pub fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+    pub(crate) fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
         self.state.close(self.chainstate)
     }
 }

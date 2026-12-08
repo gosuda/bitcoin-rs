@@ -72,7 +72,7 @@ impl EventLoop {
                 last_progress = now;
             }
         }
-        self.sync.close_epoch_now();
+        self.sync.close_epoch_now("event loop stopped");
     }
 
     fn on_sync_tick(&self) {

@@ -92,6 +92,9 @@ impl BlockSync {
         let mut applied_hashes = ExpectedBlockHashes::with_capacity(expected_len);
         let mut open = self.open_epoch.lock();
         let held = open.blocks.len();
+        if held == 0 {
+            self.epoch_close_wanted.store(false, Ordering::Release);
+        }
         open.blocks.extend(drained);
         let connected = {
             let payloads: Vec<&BlockImage> =
@@ -108,7 +111,7 @@ impl BlockSync {
                 }
                 let total = open.blocks.len();
                 open.blocks.drain(..durable.min(total));
-                open.last_connect = Some(started);
+                open.last_connect = Some(Instant::now());
                 (total - held, 0, None, None)
             }
             Err(error) => {
@@ -139,8 +142,10 @@ impl BlockSync {
                 )
             }
         };
-        if failed == 0 && self.epoch_must_close() {
-            self.close_open_epoch(&mut open);
+        if failed == 0
+            && let Some(reason) = self.epoch_close_reason()
+        {
+            self.close_open_epoch(&mut open, reason);
         }
         drop(open);
         self.finish_apply_buffered_blocks(
@@ -152,32 +157,41 @@ impl BlockSync {
         (applied, failed)
     }
 
-    fn epoch_must_close(&self) -> bool {
-        !self.in_initial_block_download()
-            || self.epoch_close_wanted.swap(false, Ordering::AcqRel)
-            || self.chain.epoch_contended()
+    fn epoch_close_reason(&self) -> Option<&'static str> {
+        if !self.in_initial_block_download() {
+            Some("initial block download ended")
+        } else if self.epoch_close_wanted.swap(false, Ordering::AcqRel) {
+            Some("staged-image reclaim")
+        } else if self.chain.epoch_contended() {
+            Some("transition waiter")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn close_idle_epoch(&self, now: Instant) {
         let mut open = self.open_epoch.lock();
-        if open
+        let idle = open
             .last_connect
-            .is_some_and(|last| now.saturating_duration_since(last) >= EPOCH_IDLE_CLOSE)
-            || self.epoch_must_close()
-        {
-            self.close_open_epoch(&mut open);
+            .is_some_and(|last| now.saturating_duration_since(last) >= EPOCH_IDLE_CLOSE);
+        if let Some(reason) = idle.then_some("idle").or_else(|| self.epoch_close_reason()) {
+            self.close_open_epoch(&mut open, reason);
         }
     }
 
-    pub(crate) fn close_epoch_now(&self) {
-        self.close_open_epoch(&mut self.open_epoch.lock());
+    pub(crate) fn close_epoch_now(&self, reason: &'static str) {
+        self.close_open_epoch(&mut self.open_epoch.lock(), reason);
     }
 
-    fn close_open_epoch(&self, open: &mut OpenEpoch) {
+    fn close_open_epoch(&self, open: &mut OpenEpoch, reason: &'static str) {
         open.last_connect = None;
         if open.blocks.is_empty() {
             return;
         }
+        log::debug!(
+            "block sync: closing the live epoch of {} blocks: {reason}",
+            open.blocks.len()
+        );
         let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
         match self.chain.close_epoch(&payloads) {
             Ok(()) => open.blocks.clear(),
@@ -186,10 +200,10 @@ impl BlockSync {
                 open.blocks.clear();
             }
             Err(error) => {
-                tracing::warn!(
-                    error = %error.source,
-                    held = open.blocks.len(),
-                    "block sync: the open epoch could not close yet"
+                log::warn!(
+                    "block sync: the live epoch of {} blocks could not close yet: {}",
+                    open.blocks.len(),
+                    error.source
                 );
             }
         }

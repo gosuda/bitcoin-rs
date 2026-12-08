@@ -111,7 +111,7 @@ impl Drop for NodeState {
             tracing::warn!(%error, "failed to shut down derived index during node state drop");
         }
         self.chainstate.request_shutdown();
-        self.sync.close_epoch_now();
+        self.sync.close_epoch_now("node state dropped");
         let _admission = self.chainstate.close();
         self.p2p.shutdown();
         if let Err(error) = self.p2p.join() {
