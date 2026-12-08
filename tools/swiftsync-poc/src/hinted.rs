@@ -26,7 +26,7 @@ use crate::produce::{
     block_height, decode_header, is_unspendable, median_time_pasts, needs_lock_time,
 };
 
-const PRIME_STRIDE: usize = 4_294_967_291;
+const PRIME_STRIDE: u64 = 4_294_967_291;
 
 /// Core 31.1 `kernel/chainparams.cpp:87-88`: the mainnet block that keeps
 /// P2SH and WITNESS but not TAPROOT.
@@ -232,9 +232,18 @@ pub fn validate(
 fn visit_order(blocks: usize, order: Order) -> Vec<usize> {
     match order {
         Order::Forward => (0..blocks).collect(),
-        Order::Stride => (0..blocks)
-            .map(|index| index.wrapping_mul(PRIME_STRIDE) % blocks)
-            .collect(),
+        Order::Stride => {
+            let count = u64::try_from(blocks).unwrap_or(u64::MAX);
+            (0..blocks)
+                .map(|index| {
+                    u64::try_from(index)
+                        .unwrap_or(u64::MAX)
+                        .wrapping_mul(PRIME_STRIDE)
+                        % count
+                })
+                .map(|height| usize::try_from(height).unwrap_or(usize::MAX))
+                .collect()
+        }
     }
 }
 

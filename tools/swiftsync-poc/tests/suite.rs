@@ -1687,6 +1687,43 @@ fn a_consolidation_with_twenty_thousand_inputs_validates() {
     );
 }
 
+#[test]
+fn stride_order_visits_every_height_of_a_three_block_archive() {
+    let mut blocks = vec![bitcoin::blockdata::constants::genesis_block(
+        bitcoin::Network::Regtest,
+    )];
+    for height in 1..=2_u32 {
+        let next = short::mine(
+            blocks.last().expect("parent"),
+            height,
+            vec![short::coinbase(height)],
+        );
+        blocks.push(next);
+    }
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(&blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    let produced = produce::produce(&archive, Network::Regtest, Mode::Full, 50, &out)
+        .expect("artifacts produce");
+    let artifacts = Artifacts::load(&out, &[produced.manifest]).expect("artifacts load");
+    for order in [Order::Forward, Order::Stride] {
+        let report = hinted::validate(
+            &archive,
+            &artifacts,
+            Salt::new([11; 32]),
+            Network::Regtest,
+            order,
+        )
+        .expect("the three-block chain validates");
+        assert_eq!(report.blocks, 3, "{order:?}: every height validates");
+        assert_eq!(
+            produced.stats.muhash.finalize_hash(),
+            report.stats.muhash.finalize_hash(),
+            "{order:?}: the producer coin set is the validator coin set"
+        );
+    }
+}
+
 fn set_unspent(out: &std::path::Path, chunk_blocks: u32, height: u32, offset: u64) {
     let path = out.join(artifact::chunk_file(
         usize::try_from(height / chunk_blocks).expect("chunk"),
