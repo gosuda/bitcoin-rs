@@ -1783,8 +1783,6 @@ fn set_unspent(out: &std::path::Path, chunk_blocks: u32, height: u32, offset: u6
     flip_hint(&path, index);
 }
 
-/// Artifacts for `blocks` that a dishonest producer edits so that no
-/// overwrite is recorded at the repeat; `edit` adds its own changes.
 fn crafted_repeat(
     blocks: &[bitcoin::Block],
     mode: Mode,
@@ -2624,8 +2622,6 @@ mod short {
         }
     }
 
-    /// `OP_0 OP_IF (OP_16 OP_CHECKMULTISIG) x 198 OP_ENDIF OP_1`: it runs
-    /// to true, has 200 counted opcodes, and `GetSigOpCount(true)` gives 3,168.
     fn sigop_redeem() -> ScriptBuf {
         let mut bytes = vec![0x00, 0x63];
         for _ in 0..198 {
@@ -2655,7 +2651,6 @@ mod short {
         block
     }
 
-    /// The block after the repeated T that spends T:0.
     pub fn spend_of_repeat(parent: &Block) -> Block {
         let repeat_spend = &parent.txdata[1];
         let spend = transaction(
