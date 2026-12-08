@@ -359,7 +359,8 @@ hinted-spent outputs and the undo coins are the same multiset. Then BIP30
 in chain order and tracks the spendable unspent outputs of each txid. A
 transaction fails when its txid keeps an unspent output from an earlier block.
 The check reads the coins before the repeat block, so a spend inside the
-repeat block never excuses the repeat. The two exception blocks overwrite
+repeat block never excuses the repeat. A block that repeats a txid inside
+itself fails as an invalid block. The two exception blocks overwrite
 instead of failing. Each block decodes one time. That is the Core rule
 (`check_bip30_and_bip34` refuses only a txid that still has coins).
 

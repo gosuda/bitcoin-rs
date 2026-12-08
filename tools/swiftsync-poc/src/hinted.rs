@@ -187,7 +187,7 @@ pub fn validate(
             removed: tally.aggregate_removed,
         });
     }
-    let coinbase_duplicates = check_bip30(&context)?;
+    let coinbase_duplicates = check_bip30(context.archive, &context.headers)?;
     let mut stats = tally.stats;
     stats.height = block_height(blocks.saturating_sub(1));
     stats.tx_count = tally.transactions;
@@ -623,18 +623,19 @@ fn spend_order(height: u32, outpoint: &OutPoint) -> Error {
 /// in chain order, with one position per block, so forged hints cannot excuse
 /// a repeat and each block decodes a single time. The check reads the coins
 /// before the repeat block, so a spend inside the repeat block never excuses
-/// it. The two exception blocks overwrite instead of failing.
-fn check_bip30(context: &Context<'_>) -> Result<usize, Error> {
+/// it. The two exception blocks overwrite instead of failing. A block that
+/// repeats a txid inside itself fails as an invalid block.
+fn check_bip30(archive: &Archive, headers: &[(Header, Hash256)]) -> Result<usize, Error> {
     let mut unspent: HashMap<Txid, HashMap<u32, u32>> = HashMap::new();
     let mut seen: HashSet<Txid> = HashSet::new();
     let mut coinbase_duplicates = 0_usize;
-    for index in 0..context.archive.len() {
+    for (index, (_, hash)) in headers.iter().enumerate().take(archive.len()) {
         let height = block_height(index);
-        let block = decode_block(context.archive, index)?;
+        let block = decode_block(archive, index)?;
         if height == 0 {
             continue;
         }
-        let exception = is_bip30_exception(height, context.headers[index].1);
+        let exception = is_bip30_exception(height, *hash);
         for tx in &block.txs {
             let txid = tx.txid();
             if !exception && unspent.contains_key(&txid) {
@@ -673,7 +674,13 @@ fn check_bip30(context: &Context<'_>) -> Result<usize, Error> {
             if tx.is_coinbase() && !seen.insert(txid) {
                 coinbase_duplicates = coinbase_duplicates.saturating_add(1);
             }
-            if !applied.insert(txid) || (exception && cleared.insert(txid)) {
+            if !applied.insert(txid) {
+                return Err(Error::InvalidBlock {
+                    height,
+                    check: "duplicate txid",
+                });
+            }
+            if exception && cleared.insert(txid) {
                 unspent.remove(&txid);
             }
             for (vout, txout) in tx.outputs.iter().enumerate() {
@@ -691,4 +698,143 @@ fn check_bip30(context: &Context<'_>) -> Result<usize, Error> {
         }
     }
     Ok(coinbase_duplicates)
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::expect_used, reason = "test setup reads")]
+
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header as BitcoinHeader, Version as BlockVersion};
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction,
+        TxIn, TxMerkleNode, TxOut, Txid, Witness,
+    };
+
+    use bitcoin_rs_consensus::primitives::{Hash256, Header, Network};
+
+    use super::check_bip30;
+    use crate::archive::Archive;
+    use crate::produce::decode_header;
+
+    fn true_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn coinbase(height: u32) -> Transaction {
+        let mut script_sig = vec![0x04];
+        script_sig.extend_from_slice(&height.to_le_bytes());
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(script_sig),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000_000),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn spend(previous_output: OutPoint, value: u64) -> Transaction {
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn block(txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: BitcoinHeader {
+                version: BlockVersion::ONE,
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 1_700_000_000,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: 0,
+            },
+            txdata,
+        }
+    }
+
+    fn archive_of(blocks: &[Block]) -> Archive {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let mut bytes = Vec::new();
+        for block in blocks {
+            let raw = serialize(block);
+            bytes.extend_from_slice(&Network::Regtest.magic());
+            let len = u32::try_from(raw.len()).expect("block fits");
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&raw);
+        }
+        let path = dir.path().join("archive.dat");
+        std::fs::write(&path, &bytes).expect("archive writes");
+        Archive::read(&path, Network::Regtest).expect("archive reads")
+    }
+
+    fn headers_of(archive: &Archive) -> Vec<(Header, Hash256)> {
+        (0..archive.len())
+            .map(|index| {
+                let header = decode_header(archive, index).expect("header decodes");
+                (header, header.compute_hash().0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn same_block_duplicate_txid_fails_the_archive_replay() {
+        let first = spend(OutPoint::new(Txid::all_zeros(), 0), 1_000);
+        let child = spend(OutPoint::new(first.compute_txid(), 0), 900);
+        let other = spend(OutPoint::new(Txid::all_zeros(), 1), 500);
+        let prefix = vec![
+            block(vec![coinbase(0)]),
+            block(vec![coinbase(1), first.clone()]),
+            block(vec![coinbase(2), child]),
+        ];
+        let single = block(vec![coinbase(3), first.clone(), other.clone()]);
+        let doubled = block(vec![coinbase(3), first.clone(), other, first]);
+
+        let mut control = prefix.clone();
+        control.push(single);
+        let control_archive = archive_of(&control);
+        assert!(
+            matches!(
+                check_bip30(&control_archive, &headers_of(&control_archive)),
+                Ok(0)
+            ),
+            "one copy of each txid replays clean"
+        );
+
+        let mut duplicated = prefix;
+        duplicated.push(doubled);
+        let dup_archive = archive_of(&duplicated);
+        let result = check_bip30(&dup_archive, &headers_of(&dup_archive));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::InvalidBlock {
+                    height: 3,
+                    check: "duplicate txid"
+                })
+            ),
+            "the second copy of a txid in one block is an invalid block, got {result:?}"
+        );
+    }
 }
