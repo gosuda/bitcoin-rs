@@ -329,12 +329,11 @@ fn validate_archive(flags: &BTreeMap<String, String>) -> Result<(), Error> {
             });
         }
     };
+    let mode = mode_flag(flags)?;
+    let pinned = pinned_manifest(mode)?;
     let meter = Meter::start();
     let archive = Archive::read(Path::new(flag(flags, "--archive")?), Network::Mainnet)?;
-    let artifacts = Artifacts::load(
-        Path::new(flag(flags, "--artifacts")?),
-        &[pinned_manifest(mode_flag(flags)?)?],
-    )?;
+    let artifacts = Artifacts::load(Path::new(flag(flags, "--artifacts")?), &[pinned])?;
     let load = meter.finish();
     let meter = Meter::start();
     let report = hinted::validate(
