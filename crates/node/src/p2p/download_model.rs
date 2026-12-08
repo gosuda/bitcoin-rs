@@ -493,8 +493,19 @@ impl Download {
             .queue
             .iter()
             .position(|entry| entry.height == height)?;
-        let skipped: Vec<Entry> = state.queue.drain(..index).collect();
+        let sent = state.queue[index].sent_ms;
+        let drained: Vec<Entry> = state.queue.drain(..index).collect();
         let entry = state.queue.remove(0);
+        let mut skipped = Vec::with_capacity(drained.len());
+        let mut newer = Vec::new();
+        for candidate in drained {
+            if candidate.sent_ms > sent {
+                newer.push(candidate);
+            } else {
+                skipped.push(candidate);
+            }
+        }
+        state.queue.splice(..0, newer);
         Some((entry, skipped))
     }
 
@@ -2210,6 +2221,31 @@ mod tests {
         assert!(matches!(dl.slot(2), Some(Slot::Received { .. })));
         assert!(matches!(dl.slot(3), Some(Slot::InFlight { .. })));
         assert_eq!(dl.counters().sequence_releases, 0);
+        Ok(())
+    }
+    #[test]
+    fn retry_survives_response_for_earlier_sent_request() -> Result<(), SimError> {
+        let mut dl = Download::new(Params::design(512 * MIB), 4);
+        let peer = dl.connect(Direction::Outbound, Service::Network, 4);
+        let start = dl.tick(0)?;
+        assert!(requested(&start, peer, 2) && requested(&start, peer, 3));
+        dl.frame(peer, Some(0), 1_000);
+        dl.frame(peer, Some(1), 1_000);
+        dl.tick(5_000)?;
+        assert!(matches!(dl.slot(2), Some(Slot::Wanted)));
+        let mut now = 5_000;
+        for _ in 0..59 {
+            dl.bytes(peer);
+            now += 1_000;
+            dl.tick(now)?;
+        }
+        dl.bytes(peer);
+        let retry = dl.tick(65_000)?;
+        assert!(requested(&retry, peer, 2));
+        assert_eq!(dl.frame(peer, Some(3), 1_000), FrameOutcome::Admitted);
+        assert!(matches!(dl.slot(2), Some(Slot::InFlight { .. })));
+        assert_eq!(dl.counters().sequence_releases, 0);
+        assert_eq!(dl.frame(peer, Some(2), 1_000), FrameOutcome::Admitted);
         Ok(())
     }
 
