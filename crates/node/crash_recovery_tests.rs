@@ -883,17 +883,46 @@ type CoinRows = Vec<(Vec<u8>, Vec<u8>)>;
 
 fn engine_state(data_dir: &Path) -> Result<(usize, CoinRows)> {
     let backend = test_config(data_dir.to_path_buf()).storage.backend;
-    if backend != StorageBackend::RocksDb {
-        return Err(TestError::message(format!(
-            "the engine read before restart supports RocksDB only, not {backend:?}"
-        )));
+    let chainstate_dir = data_dir.join("chainstate");
+    match backend {
+        StorageBackend::RocksDb => {
+            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+                chainstate_dir,
+                0,
+            )?))
+        }
+        #[cfg(feature = "surrealkv")]
+        StorageBackend::SurrealKv => {
+            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::SurrealKvStore::open_with_cache(
+                chainstate_dir,
+                0,
+            )?))
+        }
+        #[cfg(not(feature = "surrealkv"))]
+        StorageBackend::SurrealKv => {
+            Err(TestError::message(
+                "surrealkv is not compiled into this test binary",
+            ))
+        }
+        #[cfg(feature = "mdbx")]
+        StorageBackend::Mdbx => {
+            engine_state_from(std::sync::Arc::new(bitcoin_rs_storage::MdbxStore::open_with_cache(
+                chainstate_dir,
+                0,
+            )?))
+        }
+        #[cfg(not(feature = "mdbx"))]
+        StorageBackend::Mdbx => {
+            Err(TestError::message(
+                "mdbx is not compiled into this test binary",
+            ))
+        }
     }
-    let store = std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-        data_dir.join("chainstate"),
-        0,
-    )?);
+}
+
+fn engine_state_from<S: KvStore>(store: std::sync::Arc<S>) -> Result<(usize, CoinRows)> {
     let head = bitcoin_rs_storage::DurableHeadStore::load(
-        &bitcoin_rs_storage::KvDurableHeadStore::new(std::sync::Arc::clone(&store)),
+        &bitcoin_rs_storage::KvDurableHeadStore::new(store.clone()),
     )?
     .ok_or_else(|| TestError::message("the engine holds no durable head"))?;
     let coins = store
