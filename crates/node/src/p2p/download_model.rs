@@ -932,9 +932,7 @@ impl Download {
         (0..self.peers.len())
             .map(PeerId)
             .filter(|other| {
-                self.serves(*other, height)
-                    && self.spare(*other)
-                    && !self.pinned(*other, height)
+                self.serves(*other, height) && self.spare(*other) && !self.pinned(*other, height)
             })
             .all(|other| self.memoed(other, height))
     }
@@ -1027,7 +1025,9 @@ impl Download {
             state.no_body_ms = 0;
             state.silent_ms = 0;
         }
-        state.queue.retain(|entry| entry.live || entry.height != height);
+        state
+            .queue
+            .retain(|entry| entry.live || entry.height != height);
         state.queue.push(Entry {
             height,
             sent_ms: now,
@@ -1946,13 +1946,25 @@ mod tests {
         dl.tick(0)?;
         assert!(dl.receive_partial(peers[0], floor + 100));
         dl.bytes(peers[0]);
-        assert!(!disconnected(&dl.tick(4_000)?, peers[0], Reason::ReceiveHold));
+        assert!(!disconnected(
+            &dl.tick(4_000)?,
+            peers[0],
+            Reason::ReceiveHold
+        ));
         assert!(dl.receive_partial(peers[0], floor + 50));
         dl.bytes(peers[0]);
-        assert!(!disconnected(&dl.tick(8_000)?, peers[0], Reason::ReceiveHold));
+        assert!(!disconnected(
+            &dl.tick(8_000)?,
+            peers[0],
+            Reason::ReceiveHold
+        ));
         assert!(dl.connected(peers[0]));
         dl.bytes(peers[0]);
-        assert!(disconnected(&dl.tick(13_000)?, peers[0], Reason::ReceiveHold));
+        assert!(disconnected(
+            &dl.tick(13_000)?,
+            peers[0],
+            Reason::ReceiveHold
+        ));
         Ok(())
     }
 
@@ -2130,10 +2142,11 @@ mod tests {
         dl.outcome(0, ApplyOutcome::Fatal)?;
         let actions = dl.tick(2_000)?;
         assert_eq!(dl.last_stop(), Stop::Halted);
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            Action::Request { .. } | Action::Disconnect { .. }
-        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Request { .. } | Action::Disconnect { .. }))
+        );
         assert_eq!(dl.counters().hedges, 0);
         Ok(())
     }
