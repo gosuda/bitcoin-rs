@@ -39,7 +39,7 @@ A connect commits in this order:
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch; its body, undo, and dirty coin bytes count toward the staged-image budget, and it commits as one head commit when that charge is refused, its bytes reach `EPOCH_MAX_BYTES`, its age reaches `EPOCH_MAX_AGE`, a non-fatal block failure occurs, or its owner ends it; the ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
+Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch; its undo and dirty coin bytes count toward the staged-image budget, while its retained body, undo, and dirty coin bytes count toward `EPOCH_MAX_BYTES`; it commits as one head commit when that charge is refused, its retained bytes reach `EPOCH_MAX_BYTES`, its age reaches `EPOCH_MAX_AGE`, a non-fatal block failure occurs, or its owner ends it; the ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
 
 ## Undo and the atomic batch
 
