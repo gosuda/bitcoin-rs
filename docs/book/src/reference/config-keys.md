@@ -112,7 +112,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `mining_payout_address` | `BITCOIN_RS_MINING_PAYOUT_ADDRESS` | no | unset |
 | `block_reserved_weight` | `BITCOIN_RS_BLOCK_RESERVED_WEIGHT` | no | `8000` |
 
-`bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. The node refuses it on any network other than regtest, with the `kernel` engine, and on a data directory that was created without it. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
+`bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. It also enforces post-quantum signature checks in P2MR leaves from a third-party draft. The node refuses it on any network other than regtest, with the `kernel` engine, in a binary built without the `p2mr-pqsig` feature, and on a data directory that was created without it. The `RULE_PROFILE` file records the profile name `bip360-p2mr-pqsig`. The node refuses a data directory that records the earlier name `bip360-p2mr`, with or without this key. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
 
 `mining_payout_address` is required when `pool` is true. It sets the pool payout script; solo generation takes its address in the RPC call.
 

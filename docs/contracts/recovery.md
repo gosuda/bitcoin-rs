@@ -297,7 +297,7 @@ The crash and error points produce exactly these results:
 - None of these increment `CURRENT_SCHEMA`.
 - A missing or unknown owner-local version never fails node startup.
 - The affected owner degrades to a typed, logged state and rebuilds from canonical or seeded data.
-- Exception: `RULE_PROFILE` records the consensus rule profile of the datadir ([db-migration.md](../policies/db-migration.md#rule-profile-marker)). It is an identity record, not a rebuildable store. In a datadir that has `CURRENT_SCHEMA`, a missing file means the default profile. In that datadir, unknown bytes or a recorded profile that differs from the configured profile fail startup before any store opens. A new empty regtest datadir with the `bip360-p2mr` profile gets the file after `CURRENT_SCHEMA` and before any store opens. On each other network, startup refuses that profile before it opens the datadir.
+- Exception: `RULE_PROFILE` records the consensus rule profile of the datadir ([db-migration.md](../policies/db-migration.md#rule-profile-marker)). It is an identity record, not a rebuildable store. In a datadir that has `CURRENT_SCHEMA`, a missing file means the default profile. In that datadir, unknown bytes or a recorded profile that differs from the configured profile fail startup before any store opens. A new empty regtest datadir with the `bip360-p2mr-pqsig` profile gets the file after `CURRENT_SCHEMA` and before any store opens. On each other network, startup refuses that profile before it opens the datadir.
 
 ### `RCV-12`: Recovery evidence warning and marker ordering
 

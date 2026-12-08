@@ -69,12 +69,15 @@ clippy_lane_node_runtime() {
   profile "clippy: bitcoin-rs-consensus (native)" \
     cargo clippy --locked -p bitcoin-rs-consensus \
       --no-default-features --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs-consensus (p2mr-pqsig)" \
+    cargo clippy --locked -p bitcoin-rs-consensus \
+      --no-default-features --features p2mr-pqsig --all-targets -- -D warnings
   profile "clippy: bitcoin-rs-chain (native)" \
     cargo clippy --locked -p bitcoin-rs-chain \
       --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-node (zmq,silent-payments)" \
+  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig)" \
     cargo clippy --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq,silent-payments --all-targets -- -D warnings
+      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
   # All-target builds unify test-seam features through dev-dependencies. Check
   # the operator build separately so test-only capabilities cannot hide here.
   profile "check: bitcoin-rs (production silent-payments)" \
@@ -140,6 +143,8 @@ test_crates_consensus_chain() {
   # it must run in the PR lane, not only the merge-only workspace lane.
   profile "test: bitcoin-rs-consensus" \
     cargo_test -p bitcoin-rs-consensus
+  profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
   # The offline CLI uses the checked-in Core snapshot, not a running daemon.
   profile "test: bitcoin-rs-snapshot" \
     cargo_test -p bitcoin-rs-snapshot
@@ -153,9 +158,15 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
+  profile "test: bitcoin-rs-node (bip360, p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs-node \
+      --no-default-features --features zmq,p2mr-pqsig --lib bip360
   profile "test: bitcoin-rs-node (pool-sv2)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features pool-sv2
+  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
+    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
+      --bin bitcoin-rs bip360
   # Isolated so node's default zmq feature cannot unify this package on.
   profile "test: bitcoin-rs-wire (no default features)" \
     cargo_test -p bitcoin-rs-wire --no-default-features
