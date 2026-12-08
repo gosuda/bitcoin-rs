@@ -658,7 +658,16 @@ impl Download {
         };
         match outcome {
             ApplyOutcome::Permanent => {
+                let rejected_tip = self.tip;
                 self.tip = height;
+                for purged in height + 1..rejected_tip {
+                    for state in &mut self.peers {
+                        state.queue.retain(|entry| entry.height != purged);
+                    }
+                    if self.slot_of(purged) != Slot::HandedOff {
+                        self.set_slot(purged, Slot::Wanted);
+                    }
+                }
                 self.set_slot(height, Slot::Wanted);
                 self.head_received_ms = None;
                 if let Some(peer) = source {
@@ -2018,6 +2027,28 @@ mod tests {
         let actions = dl.outcome(0, ApplyOutcome::Permanent)?;
         assert!(disconnected(&actions, peers[0], Reason::Invalid));
         assert_eq!(dl.tip(), 0);
+        assert!(dl.tick(100)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_outcome_purges_suffix_slots_and_peer_requests() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 4, 2);
+        let start = dl.tick(0)?;
+        assert!(requested(&start, peers[0], 0));
+        assert!(requested(&start, peers[1], 1));
+        assert!(requested(&start, peers[0], 2));
+        assert!(requested(&start, peers[1], 3));
+        dl.frame(peers[0], Some(0), 1_000);
+        dl.frame(peers[1], Some(1), 1_000);
+        let actions = dl.outcome(0, ApplyOutcome::Permanent)?;
+        assert!(disconnected(&actions, peers[0], Reason::Invalid));
+        assert_eq!(dl.tip(), 0);
+        assert_eq!(dl.slot(1), Some(Slot::Wanted));
+        assert_eq!(dl.slot(3), Some(Slot::Wanted));
+        assert_eq!(dl.live_requests(peers[1]), 0);
+        dl.invariants()
+            .map_err(|source| SimError::Invariant { at_ms: 0, source })?;
         assert!(dl.tick(100)?.is_empty());
         Ok(())
     }
