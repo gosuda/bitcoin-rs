@@ -514,11 +514,11 @@ fn verify_script<'a>(
                     if flags.contains(VerifyFlags::TAPROOT) {
                         verify_taproot(program, witness, flags, checker)?;
                     }
-                    succeed_witness_program(&mut stack)?;
+                    succeed_witness_program(&mut stack);
                 }
                 (2, Ok(program)) if flags.contains(VerifyFlags::P2MR) => {
                     verify_p2mr(program, witness, flags, checker)?;
-                    succeed_witness_program(&mut stack)?;
+                    succeed_witness_program(&mut stack);
                 }
                 _ => verify_witness_program(witness, version, program, flags, checker, &mut stack)?,
             }
@@ -585,7 +585,8 @@ fn verify_witness_program<'a>(
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return Err(invalid(ScriptErrCode::DiscourageUpgradableWitnessProgram));
         }
-        return succeed_witness_program(stack);
+        succeed_witness_program(stack);
+        return Ok(());
     }
 
     let mut witness_stack = Stack::new();
@@ -614,9 +615,7 @@ fn verify_witness_program<'a>(
         if element.len() > MAX_SCRIPT_ELEMENT_SIZE {
             return Err(invalid(ScriptErrCode::PushSize));
         }
-        witness_stack
-            .push(ScriptItem::Borrowed(element))
-            .map_err(|_| invalid(ScriptErrCode::StackSize))?;
+        witness_stack.push(ScriptItem::Borrowed(element));
     }
 
     let mut weight: Option<i64> = None;
@@ -639,11 +638,9 @@ fn verify_witness_program<'a>(
     Ok(())
 }
 
-fn succeed_witness_program(stack: &mut Stack<'_>) -> Result<(), ScriptError> {
+fn succeed_witness_program(stack: &mut Stack<'_>) {
     stack.clear();
-    stack
-        .push(ScriptItem::Num(1))
-        .map_err(|_| invalid(ScriptErrCode::StackSize))
+    stack.push(ScriptItem::Num(1));
 }
 
 fn p2wpkh_script_code(program: &[u8]) -> [u8; 25] {
@@ -872,9 +869,7 @@ fn verify_taproot_scriptpath<'a>(
         if element.len() > pq_leaf.max_element_size() {
             return Err(invalid(ScriptErrCode::PushSize));
         }
-        witness_stack
-            .push(ScriptItem::Borrowed(element))
-            .map_err(|_| invalid(ScriptErrCode::StackSize))?;
+        witness_stack.push(ScriptItem::Borrowed(element));
     }
 
     let witness_serialized_size: usize =
