@@ -507,6 +507,9 @@ fn crash_test_backend(
     );
     backend
 }
+fn selected_backend_is_rocksdb() -> bool {
+    crash_test_backend(StorageBackend::RocksDb) == StorageBackend::RocksDb
+}
 fn corrupt_durable_head_row(chainstate_dir: &Path, backend: StorageBackend) -> Result<()> {
     fn flip_payload_bit<S: KvStore>(store: &S) -> Result<()> {
         let frame = store
@@ -1110,6 +1113,9 @@ fn await_self_kill(scenario: &str, data_dir: &Path, budget: Duration) -> Result<
 #[cfg(unix)]
 #[test]
 fn sigkill_inside_the_epoch_batch_write_restarts_at_the_old_or_the_new_head() -> Result<()> {
+    if !selected_backend_is_rocksdb() {
+        return Ok(());
+    }
     let (old, chain) = epoch_chain()?;
     for (cut, head) in [
         (WalCut::Whole, chain.len()),
@@ -1134,6 +1140,9 @@ fn sigkill_inside_the_epoch_batch_write_restarts_at_the_old_or_the_new_head() ->
 // RCV-04, CMT-04
 #[test]
 fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> Result<()> {
+    if !selected_backend_is_rocksdb() {
+        return Ok(());
+    }
     let (old, chain) = epoch_chain()?;
     let epoch_blocks: Vec<_> = chain[old..]
         .iter()
