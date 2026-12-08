@@ -747,6 +747,7 @@ fn map_mining_control_error(error: MiningControlError) -> RpcError {
         MiningControlError::InvalidRequest(message)
         | MiningControlError::Unavailable(message)
         | MiningControlError::Failed(message) => RpcError::Internal(message.to_string()),
+        MiningControlError::Quarantined => RpcError::Internal(error.to_string()),
         MiningControlError::Rejected(message) => RpcError::TxVerifyError(message.to_string()),
     }
 }
@@ -1730,6 +1731,18 @@ mod tests {
         let error = getnetworkhashps(&ctx, &json!([120, 99]))
             .expect_err("out-of-range height from control must fail");
         assert!(matches!(error, RpcError::InvalidParameter(_)));
+    }
+
+    // API-30, API-39
+    #[test]
+    fn a_quarantine_refusal_is_an_operational_error() {
+        let control = FakeMiningControl::with_template(sample_template(), sample_mining_info());
+        *control.fail.lock() = Some(MiningControlError::Quarantined);
+        let ctx = ctx_with_control(control);
+        let error = generatetoaddress(&ctx, &json!([1, REGTEST_ADDRESS]))
+            .expect_err("a quarantined coordinator refuses generation");
+        assert!(matches!(error, RpcError::Internal(_)));
+        assert_eq!(error.code(), RpcError::INTERNAL_ERROR);
     }
 
     // API-28
