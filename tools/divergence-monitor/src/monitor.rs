@@ -481,7 +481,7 @@ fn observe(node: &Bounded<'_>) -> Result<NodeView, RpcError> {
         .ok_or(RpcError::Protocol("getchaintips did not return an array"))?
         .iter()
     {
-        if tip.get("status").and_then(|status| status.as_str()) == Some("invalid") {
+        if text(tip, "status")? == "invalid" {
             invalid_tips.push(InvalidTip {
                 hash: hash(tip, "hash")?,
                 height: height(tip, "height")?,
@@ -2350,6 +2350,32 @@ mod tests {
             poll_once(&local, &[&reference], SETTINGS)?.status,
             Status::Clear
         );
+        Ok(())
+    }
+    // CORE-08
+    #[test]
+    fn a_chain_tip_without_a_string_status_is_a_malformed_reply() -> Result<(), TestError> {
+        for entry in [
+            json!({"height": 10, "hash": hash(0, 10), "branchlen": 0}),
+            json!({"height": 10, "hash": hash(0, 10), "branchlen": 0, "status": null}),
+        ] {
+            let local = FakeNode::start(Model::new(chain(11, 0, 10)))?;
+            let mut hostile = Model::new(chain(11, 0, 10));
+            hostile.raw = vec![(
+                "getchaintips",
+                "200 OK",
+                json!({"result": [entry], "error": null, "id": 1})
+                    .to_string()
+                    .into_bytes(),
+            )];
+            let reference = FakeNode::start(hostile)?;
+            let report = poll_once(&local, &[&reference], SETTINGS)?;
+            assert_eq!(report.status, Status::Inconclusive);
+            assert!(report.references.first().is_some_and(|reference| {
+                reference.status == Status::Inconclusive && reference.error.is_some()
+            }));
+            assert_eq!(quarantine_calls(&local), 0);
+        }
         Ok(())
     }
 
