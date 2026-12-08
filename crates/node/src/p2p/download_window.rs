@@ -1596,6 +1596,11 @@ impl DownloadWindow {
         self.owner_downloading_since.get(&owner).copied()
     }
 
+    #[cfg(test)]
+    pub(crate) fn completed_elsewhere_len_for_test(&self) -> usize {
+        self.completed_elsewhere.len()
+    }
+
     pub(crate) fn credit_delivery_from(
         &mut self,
         hash: Hash256,

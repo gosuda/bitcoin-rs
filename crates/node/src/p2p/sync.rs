@@ -7491,6 +7491,69 @@ mod tests {
             assert!(!window.contains_pending(&stale_hash));
             Ok(())
         }
+        #[test]
+        fn pruned_owner_duplicate_retires_the_completed_record() -> TestResult {
+            let (tree, blocks) = mined_chain(4, 0)?;
+            let SyncHarness {
+                sync,
+                peers,
+                block_tree,
+                applied_tip,
+                ..
+            } = SyncHarness::new(tree);
+            let owner = test_addr(9371, 0)?;
+            let owner_rx = connect_peer(&peers, synthetic_peer(owner, 100));
+            let owner_source = current_source(&peers, owner);
+            assert!(
+                sync.send_getdata_for_pending_blocks(owner_source, 100, &test_frontier(&sync))
+                    .sent
+            );
+            assert!(
+                next_getdata(&owner_rx)?.iter().any(|inventory| matches!(
+                    inventory,
+                    Inventory::WitnessBlock(hash) if *hash == blocks[0].block_hash()
+                )),
+                "the owner must be asked for the first block"
+            );
+            let racer = test_addr(9372, 0)?;
+            let _racer_rx = connect_peer(&peers, synthetic_peer(racer, 100));
+            let racer_source = current_source(&peers, racer);
+            let mut first = vec![bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone())];
+            first[0].source = Some(racer_source);
+            assert_eq!(sync.buffer_received_block_chunk(&mut first, None), 1);
+            assert_eq!(
+                sync.scheduler.lock().window.completed_elsewhere_len_for_test(),
+                1
+            );
+            let applied = {
+                let tree = block_tree.read();
+                let tip_id = tree
+                    .lookup(Hash256::from(blocks[0].block_hash()))
+                    .ok_or("missing block")?;
+                let node = tree.node(tip_id)?;
+                TipSnapshot {
+                    tip_id,
+                    chain_tx_count: node.chain_tx_count,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    hash: node.hash,
+                }
+            };
+            applied_tip.store(Some(Arc::new(applied)));
+            let mut late = vec![bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone())];
+            late[0].source = Some(owner_source);
+            assert_eq!(
+                sync.buffer_received_block_chunk(&mut late, None),
+                0,
+                "the owner's late duplicate sits behind the applied tip"
+            );
+            assert_eq!(
+                sync.scheduler.lock().window.completed_elsewhere_len_for_test(),
+                0
+            );
+            Ok(())
+        }
+
 
         #[test]
         fn received_only_state_uses_scan_path_without_duplicate_request() -> TestResult {

@@ -308,7 +308,7 @@ impl BlockSync {
         blocks: &mut Vec<InboundBlock>,
         next_expected_hash: Option<Hash256>,
     ) -> usize {
-        self.prune_blocks_behind_applied_tip(blocks);
+        let pruned = self.prune_blocks_behind_applied_tip(blocks);
         let admission_plan = self.plan_block_admissions(blocks);
         let binding_results = self.check_body_bindings(blocks, &admission_plan);
         let now = Instant::now();
@@ -337,6 +337,16 @@ impl BlockSync {
             &mut retry_count,
         );
         self.deliver_peer_credits(&delivery_credits, now);
+        for (hash, source) in pruned {
+            if let Some(source) = source {
+                self.peer_table.with_current(source, || {
+                    self.scheduler
+                        .lock()
+                        .window
+                        .credit_duplicate_delivery(hash, source, now);
+                });
+            }
+        }
         self.process_reject_deliveries(reject_deliveries, now, &mut retry_count);
 
         if retry_count > 0 {
@@ -345,24 +355,34 @@ impl BlockSync {
         staged_count
     }
 
-    fn prune_blocks_behind_applied_tip(&self, blocks: &mut Vec<InboundBlock>) {
-        if let Some(applied_tip) = self.chain.applied_tip() {
-            let tree = self.chain.block_tree();
-            let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
-            blocks.retain(|inbound| {
-                let hash = Hash256::from(inbound.payload().block_hash());
-                let Some(node_id) = tree.lookup(hash) else {
-                    return true;
-                };
-                let Ok(node) = tree.node(node_id) else {
-                    return true;
-                };
-                node.height > applied_tip.height
-                    || indexed_tip.is_none_or(|tip_id| {
-                        tree.node_at_height_from(tip_id, node.height) != Some(node_id)
-                    })
-            });
-        }
+    fn prune_blocks_behind_applied_tip(
+        &self,
+        blocks: &mut Vec<InboundBlock>,
+    ) -> Vec<(Hash256, Option<PeerSource>)> {
+        let Some(applied_tip) = self.chain.applied_tip() else {
+            return Vec::new();
+        };
+        let tree = self.chain.block_tree();
+        let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
+        let mut pruned = Vec::new();
+        blocks.retain(|inbound| {
+            let hash = Hash256::from(inbound.payload().block_hash());
+            let Some(node_id) = tree.lookup(hash) else {
+                return true;
+            };
+            let Ok(node) = tree.node(node_id) else {
+                return true;
+            };
+            let keep = node.height > applied_tip.height
+                || indexed_tip.is_none_or(|tip_id| {
+                    tree.node_at_height_from(tip_id, node.height) != Some(node_id)
+                });
+            if !keep {
+                pruned.push((hash, inbound.source));
+            }
+            keep
+        });
+        pruned
     }
 
     fn plan_block_admissions(&self, blocks: &mut Vec<InboundBlock>) -> Vec<BodyAdmission> {
