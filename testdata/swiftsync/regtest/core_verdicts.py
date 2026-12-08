@@ -10,9 +10,9 @@ activation heights that bitcoin-rs Network::Regtest uses.
 import decimal
 import hashlib
 import json
-import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,15 +22,19 @@ ACTIVATION = ["bip34@500", "dersig@1251", "cltv@1351", "csv@432", "segwit@0"]
 MEDIANTIME_HEIGHTS = [1, 10, 11, 419, 434, 438, 439, 440, 443, 444, 449, 1380]
 
 
+def free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def main():
     bitcoind, cli_path, fixture, out = sys.argv[1:5]
     fixture = pathlib.Path(fixture)
     datadir = tempfile.mkdtemp(prefix="swiftsync-core-")
-    port = 20000 + os.getpid() % 20000
-    node_args = ["-regtest", f"-datadir={datadir}", f"-rpcport={port}"]
     flags = ["-listen=0", "-dnsseed=0", "-fixedseeds=0", "-server", "-printtoconsole=0"]
     flags += [f"-testactivationheight={item}" for item in ACTIVATION]
-    node = subprocess.Popen([bitcoind, *node_args, *flags])
+    node_args = ["-regtest", f"-datadir={datadir}"]
 
     def cli(*args, stdin=None):
         result = subprocess.run(
@@ -38,11 +42,25 @@ def main():
         )
         return result.returncode, result.stdout.strip() or result.stderr.strip()
 
+    node = None
     try:
-        for _ in range(120):
-            if cli("getblockcount")[0] == 0:
+        for _ in range(10):
+            node_args = ["-regtest", f"-datadir={datadir}", f"-rpcport={free_loopback_port()}"]
+            node = subprocess.Popen([bitcoind, *node_args, *flags])
+            for _ in range(50):
+                if node.poll() is not None:
+                    break
+                if cli("getblockcount")[0] == 0:
+                    break
+                time.sleep(0.2)
+            if node.poll() is None and cli("getblockcount")[0] == 0:
                 break
-            time.sleep(0.5)
+            if node.poll() is None:
+                node.terminate()
+            node.wait(timeout=60)
+            node = None
+        else:
+            raise SystemExit("bitcoind did not start on a free loopback port")
         for line in (fixture / "blocks.txt").read_text().splitlines():
             height, block = line.split(" ")
             code, result = cli("-stdin", "submitblock", stdin=block + "\n")
@@ -84,8 +102,10 @@ def main():
             lines.append(f"variant {name} {height} {digest} {result or 'accepted'}")
         pathlib.Path(out).write_text("\n".join(lines) + "\n")
     finally:
-        cli("stop")
-        node.wait(timeout=60)
+        if node is not None:
+            if node.poll() is None:
+                cli("stop")
+            node.wait(timeout=60)
         shutil.rmtree(datadir, ignore_errors=True)
 
 
