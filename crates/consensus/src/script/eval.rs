@@ -918,9 +918,13 @@ fn eval_pq_check(
                 .ok_or(ScriptError::Invalid {
                     code: ScriptErrCode::ScriptNum,
                 })?;
-            push_bytes(stack, &script_num_serialize(sum))
+            push_bytes(stack, &script_num_serialize(sum));
+            Ok(())
         }
-        (_, None) => push_bytes(stack, if success { &[1] } else { &[] }),
+        (_, None) => {
+            push_bytes(stack, if success { &[1] } else { &[] });
+            Ok(())
+        }
     }
 }
 
