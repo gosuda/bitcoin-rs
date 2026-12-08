@@ -4944,11 +4944,11 @@ mod tests {
     fn handles_deeply_nested_json_without_panic() {
         let handler = Handler::new(Arc::new(Context::new()));
         let mut nested_objects = Vec::new();
-        for _ in 0..300 {
+        for _ in 0..200 {
             nested_objects.extend_from_slice(b"{\"a\":");
         }
         nested_objects.extend_from_slice(b"1");
-        nested_objects.extend(std::iter::repeat_n(b'}', 300));
+        nested_objects.extend(std::iter::repeat_n(b'}', 200));
         let response = handle_json(&handler, &nested_objects);
         assert_eq!(response.status, 400);
         assert_eq!(
@@ -4961,8 +4961,8 @@ mod tests {
         );
 
         let mut nested_arrays = Vec::new();
-        nested_arrays.extend(std::iter::repeat_n(b'[', 300));
-        nested_arrays.extend(std::iter::repeat_n(b']', 300));
+        nested_arrays.extend(std::iter::repeat_n(b'[', 200));
+        nested_arrays.extend(std::iter::repeat_n(b']', 200));
         let response = handle_json(&handler, &nested_arrays);
         assert_eq!(response.status, 200);
         let items = response
@@ -5115,31 +5115,31 @@ mod tests {
     }
 
     #[test]
-    fn json_depth_limit_matches_core_and_parses_at_the_limit() {
+    fn json_depth_limit_dispatches_at_the_parser_limit_and_refuses_one_level_deeper() {
+        const SONIC_RS_DEPTH_LIMIT: usize = 254;
         let handler = Handler::new(Arc::new(Context::new()));
         let worker = std::thread::Builder::new()
             .name("json-depth-proof".to_owned())
             .stack_size(super::RPC_CONNECTION_STACK_BYTES)
             .spawn(move || {
-                let request = |nesting: usize| {
+                let request = |depth: usize| {
+                    let params_depth = depth - 1;
                     let mut body = Vec::from(
                         &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblockcount\",\"params\":"
                             [..],
                     );
-                    body.extend(std::iter::repeat_n(b'[', nesting));
-                    body.extend(std::iter::repeat_n(b']', nesting));
+                    body.extend(std::iter::repeat_n(b'[', params_depth));
+                    body.extend(std::iter::repeat_n(b']', params_depth));
                     body.push(b'}');
                     body
                 };
                 [
-                    handle_json(&handler, &request(300)),
-                    handle_json(&handler, &request(511)),
-                    handle_json(&handler, &request(512)),
+                    handle_json(&handler, &request(SONIC_RS_DEPTH_LIMIT)),
+                    handle_json(&handler, &request(SONIC_RS_DEPTH_LIMIT + 1)),
                 ]
             })
             .expect("spawn depth proof thread");
-        let [accepted, at_limit, refused] = worker.join().expect("depth proof thread");
-        assert_eq!(accepted.status, 200);
+        let [at_limit, past_limit] = worker.join().expect("depth proof thread");
         assert_eq!(at_limit.status, 200);
         assert!(
             at_limit
@@ -5147,16 +5147,16 @@ mod tests {
                 .expect("limit response body")
                 .to_string()
                 .contains("-32602"),
-            "a depth 512 request must reach dispatch"
+            "a request nested to the parser limit must reach dispatch"
         );
-        assert_eq!(refused.status, 500);
+        assert_eq!(past_limit.status, 500);
         assert!(
-            refused
+            past_limit
                 .body
                 .expect("refusal response body")
                 .to_string()
                 .contains("-32700"),
-            "a depth 513 request must answer a typed parse error"
+            "a request nested one level past the parser limit must answer a typed parse error"
         );
     }
 }

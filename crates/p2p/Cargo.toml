@@ -33,9 +33,10 @@ default = ["overlay"]
 
 [dependencies]
 bitcoin-rs-consensus.workspace = true
-bitcoin-rs-storage = { workspace = true, default-features = false }
 bitcoin.workspace = true
 bytes.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 arc-swap.workspace = true

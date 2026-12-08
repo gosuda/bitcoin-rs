@@ -68,16 +68,6 @@ fn rpc_network_handles(state: &NodeState) -> NetworkHandles {
 }
 
 impl ChainControl for RpcChainControl {
-    fn load_txoutset(
-        &self,
-        path: &std::path::Path,
-    ) -> core::result::Result<
-        bitcoin_rs_wire::context::SnapshotImport,
-        bitcoin_rs_wire::context::SnapshotControlError,
-    > {
-        self.snapshots.import(path).map_err(Into::into)
-    }
-
     fn dump_txoutset(
         &self,
         path: &std::path::Path,
@@ -97,7 +87,7 @@ impl ChainControl for RpcChainControl {
         bitcoin_rs_wire::context::ChainstatesInfo,
         bitcoin_rs_wire::context::SnapshotControlError,
     > {
-        self.snapshots.chainstates()
+        Ok(self.snapshots.chainstates())
     }
 
     fn invalidate_block(
@@ -998,7 +988,7 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, BlockImage, Hash256};
     use bitcoin_rs_storage::block_body::{BlockBodyReader, BlockBodyStore};
     use bitcoin_rs_storage::{BlockFilePosition, BodyExtent, BoundedReadError, StorageError};
-    use std::io::{Read, Write};
+    use std::io::{self, Cursor, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1071,16 +1061,61 @@ mod tests {
         Pending,
     }
 
-    fn classify_arrival(stream: &TcpStream, magic: bitcoin::p2p::Magic) -> Arrival {
-        let expected = magic.to_bytes();
-        let mut head = [0; 4];
-        match stream.peek(&mut head) {
-            Ok(0) => Arrival::Stranger,
-            Ok(seen) if head[..seen] != expected[..seen] => Arrival::Stranger,
-            Ok(4) => Arrival::Node,
-            Ok(_) => Arrival::Pending,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Arrival::Pending,
-            Err(_) => Arrival::Stranger,
+    struct PendingStartupPeer {
+        socket: TcpStream,
+        prefix: [u8; 4],
+        received: usize,
+    }
+
+    impl PendingStartupPeer {
+        fn read_magic(&mut self, expected: [u8; 4]) -> Arrival {
+            while self.received < self.prefix.len() {
+                match self.socket.read(&mut self.prefix[self.received..]) {
+                    Ok(0) => return Arrival::Stranger,
+                    Ok(count) => {
+                        self.received += count;
+                        if self.prefix[..self.received] != expected[..self.received] {
+                            return Arrival::Stranger;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return Arrival::Pending;
+                    }
+                    Err(_) => return Arrival::Stranger,
+                }
+            }
+            Arrival::Node
+        }
+    }
+
+    struct StartupPeerStream {
+        socket: TcpStream,
+        prefix: Cursor<[u8; 4]>,
+    }
+
+    impl Read for StartupPeerStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.prefix.read(buffer)?;
+            if count == 0 && !buffer.is_empty() {
+                self.socket.read(buffer)
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    impl Write for StartupPeerStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.socket.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.socket.flush()
         }
     }
 
@@ -1089,28 +1124,43 @@ mod tests {
         magic: bitcoin::p2p::Magic,
         lease: &bitcoin_rs_p2p::PeerLease,
         deadline: std::time::Instant,
-    ) -> Result<bitcoin_rs_p2p::Peer<TcpStream>, TestError> {
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
         let mut pending = Vec::new();
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    pending.push(stream);
-                    continue;
+        let expected = magic.to_bytes();
+        'accepting: while std::time::Instant::now() < deadline {
+            let accepted = match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true)?;
+                    pending.push(PendingStartupPeer {
+                        socket,
+                        prefix: [0; 4],
+                        received: 0,
+                    });
+                    true
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
                 Err(error) => return Err(error.into()),
-            }
+            };
             let mut index = 0;
-            while let Some(stream) = pending.get(index) {
-                match classify_arrival(stream, magic) {
+            while let Some(candidate) = pending.get_mut(index) {
+                if std::time::Instant::now() >= deadline {
+                    break 'accepting;
+                }
+                match candidate.read_magic(expected) {
                     Arrival::Stranger => drop(pending.remove(index)),
                     Arrival::Pending => index += 1,
                     Arrival::Node => {
-                        let stream = pending.remove(index);
-                        stream.set_nonblocking(false)?;
-                        stream.set_read_timeout(Some(WITNESS_BOUND))?;
-                        stream.set_write_timeout(Some(WITNESS_BOUND))?;
+                        if std::time::Instant::now() >= deadline {
+                            break 'accepting;
+                        }
+                        let PendingStartupPeer { socket, prefix, .. } = pending.remove(index);
+                        socket.set_nonblocking(false)?;
+                        socket.set_read_timeout(Some(WITNESS_BOUND))?;
+                        socket.set_write_timeout(Some(WITNESS_BOUND))?;
+                        let stream = StartupPeerStream {
+                            socket,
+                            prefix: Cursor::new(prefix),
+                        };
                         let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
                         bitcoin_rs_p2p::handshake::run_inbound_handshake(
                             &mut peer,
@@ -1126,11 +1176,12 @@ mod tests {
                     }
                 }
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(TestError::Timeout("startup outbound peer"));
+            if !accepted {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(10)));
             }
-            thread::sleep(Duration::from_millis(10));
         }
+        Err(TestError::Timeout("startup outbound peer"))
     }
 
     const STRANGER_REQUEST: &[u8] =
@@ -1175,7 +1226,7 @@ mod tests {
     fn accept_regtest_peer(
         listener: &std::net::TcpListener,
         window: Duration,
-    ) -> Result<bitcoin_rs_p2p::Peer<TcpStream>, TestError> {
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
         let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
         let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
         accept_node_peer(
@@ -1260,6 +1311,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn startup_peer_accept_does_not_select_a_peer_after_the_deadline() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        let deadline = std::time::Instant::now();
+        let frames = handshake_frames(magic, "/late-peer:1/", None)?;
+        let _late = dial(listener.local_addr()?, &frames)?;
+
+        assert!(matches!(
+            accept_node_peer(&listener, magic, &lease, deadline),
+            Err(TestError::Timeout(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_drops_a_closed_partial_magic_before_selecting_a_peer()
+    -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let mut partial = dial(address, &magic.to_bytes()[..1])?;
+        partial.shutdown(Shutdown::Write)?;
+        partial.set_read_timeout(Some(WITNESS_BOUND))?;
+        let node = BoundedThread::spawn("dial after the partial connection closes", move || {
+            assert_eq!(partial.read(&mut [0])?, 0);
+            let frames = handshake_frames(magic, "/network-peer:1/", None)?;
+            dial(address, &frames)
+        })?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND);
+        drop(node.finish()??);
+        peer?;
+        Ok(())
+    }
+
     // BUD-02, P2P-01
     #[test]
     fn startup_shares_recent_block_serving_and_ingress_memory() -> Result<(), TestError> {
@@ -1273,7 +1362,7 @@ mod tests {
         use bitcoin_rs_storage::budget::BudgetOwner;
 
         fn read_reply(
-            peer: &mut Peer<TcpStream>,
+            peer: &mut Peer<StartupPeerStream>,
             accept: impl Fn(&Message) -> bool,
         ) -> Result<Message, TestError> {
             let deadline = std::time::Instant::now() + WITNESS_BOUND;
@@ -1282,7 +1371,7 @@ mod tests {
                 if remaining.is_zero() {
                     return Err(TestError::Timeout("startup peer reply"));
                 }
-                peer.stream.set_read_timeout(Some(remaining))?;
+                peer.stream.socket.set_read_timeout(Some(remaining))?;
                 let (message, _) = read_message(&mut peer.stream, peer.magic)?;
                 if accept(&message) {
                     return Ok(message);
@@ -1431,7 +1520,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        peer.stream.shutdown(Shutdown::Both)?;
+        peer.stream.socket.shutdown(Shutdown::Both)?;
         drop(peer);
         drop(lease);
         node.shutdown_blocking()?;
@@ -1677,99 +1766,6 @@ mod tests {
                 Err(ChainControlError::Unavailable)
             ),
             "a closed chain must be unavailable, not verified"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rpc_load_txoutset_follows_core_import_behavior_independent_of_filename()
-    -> Result<(), TestError> {
-        use bitcoin_rs_chain::manifest::{ARTIFACT_SLOTS, SnapshotManifest, UTXO_SLOT};
-        use sha2::Digest;
-
-        let pinned = bitcoin_rs_consensus::primitives::Network::Regtest
-            .assume_utxo_for_height(200)
-            .ok_or(TestError::Missing("regtest height-200 anchor"))?;
-        let dir = tempfile::tempdir()?;
-        let mut config = isolated_config(dir.path());
-        config.data_dir = dir.path().join("node");
-        let state = NodeState::open(config, None)?;
-        state.apply_block(&BlockImage::from_local(
-            bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
-        ))?;
-        let headers: Vec<bitcoin_rs_consensus::primitives::Header> =
-            sonic_rs::from_str::<Vec<String>>(include_str!(
-                "../../../testdata/storage/fixtures/core-v2/blocks200.json"
-            ))?
-            .iter()
-            .map(|hex| {
-                let block: bitcoin::Block = bitcoin::consensus::encode::deserialize_hex(hex)?;
-                bitcoin_rs_consensus::primitives::deserialize(&bitcoin::consensus::serialize(
-                    &block.header,
-                ))
-                .map_err(TestError::from)
-            })
-            .collect::<Result<_, _>>()?;
-        state.chainstate().admit_headers(&headers)?;
-        let core_bytes =
-            include_bytes!("../../../testdata/storage/fixtures/core-v2/core200.dat").as_slice();
-
-        let applied_tip = || {
-            state
-                .chainstate()
-                .applied_tip_snapshot()
-                .map(|tip| tip.height)
-        };
-        assert_eq!(applied_tip(), Some(0));
-
-        let control = RpcChainControl {
-            handles: state.chainstate(),
-            followers: state.chain_followers(),
-            sync: state.sync(),
-            snapshots: Arc::clone(&state.snapshots),
-        };
-
-        let mut sizes = [0_u64; ARTIFACT_SLOTS];
-        let mut hashes = [[0_u8; 32]; ARTIFACT_SLOTS];
-        sizes[UTXO_SLOT] = u64::try_from(core_bytes.len()).map_err(std::io::Error::other)?;
-        hashes[UTXO_SLOT] = sha2::Sha256::digest(core_bytes).into();
-        let manifest = SnapshotManifest {
-            manifest_version: 1,
-            network: "regtest".to_string(),
-            genesis: bitcoin_rs_consensus::primitives::Network::Regtest
-                .genesis_block_hash()
-                .to_le_bytes(),
-            base_hash: pinned.block_hash.to_le_bytes(),
-            base_height: pinned.height,
-            schema: bitcoin_rs_index::index_format_version(),
-            utxo_commitment: pinned.hash_serialized.to_le_bytes(),
-            index_commitments: [None; 4],
-            coverage: [None; 4],
-            sizes,
-            hashes,
-            historical_verified_height: 0,
-        };
-        let manifest_path = dir.path().join("snapshot_manifest.json");
-        std::fs::write(&manifest_path, sonic_rs::to_vec_pretty(&manifest)?)?;
-
-        assert!(
-            control.load_txoutset(&manifest_path).is_err(),
-            "a valid manifest JSON must not activate through the RPC surface"
-        );
-        assert_eq!(
-            applied_tip(),
-            Some(0),
-            "the refused manifest attempt must install nothing"
-        );
-
-        let renamed = dir.path().join("core200.json");
-        std::fs::write(&renamed, core_bytes)?;
-        let imported = control.load_txoutset(&renamed)?;
-        assert_eq!(imported.base_height, 200);
-        assert_eq!(
-            applied_tip(),
-            Some(200),
-            "a Core binary named .json must follow the same Core import behavior as extensionless"
         );
         Ok(())
     }
