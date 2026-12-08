@@ -2408,9 +2408,6 @@ mod tests {
         assert_eq!(dl.counters().idle_releases, 2);
         assert_eq!(dl.live_requests(peers[0]), 1);
         assert_eq!(dl.live_requests(peers[1]), 1);
-        // Both heights below the received head are ghosted on both peers.
-        // The ghosts pin their heights only while their refusal memos are
-        // live; once a memo lapses the height becomes retryable again.
         assert!(requested(&dl.tick(66_000)?, peers[1], 1));
         Ok(())
     }
