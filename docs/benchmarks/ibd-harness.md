@@ -11,19 +11,24 @@ Runs matched in-process replay workload variants (`local-no-index`, `local-index
 
 Archive replay answers requests for the headers in the archive. Synthetic replay can add a regtest header suffix. Set `--arm control` or `--arm candidate` with `--mode window-attribution` to label all scenarios in that run.
 
-### Fast deterministic smoke check (CI)
+### Local and GitHub workflow stages
 
 ```bash
-cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence
-cargo bench --locked -p bitcoin-rs-node --no-default-features --features test-seam,zmq --bench sync_pipeline -- --smoke --allow-volatile-tmp
+scripts/ci-ibd.sh check
+scripts/ci-ibd.sh smoke
+TMPDIR=/var/tmp scripts/ci-ibd.sh measure
 ```
+
+The `IBD performance` workflow runs `check` when benchmark files change in a PR. All three stages are available on manual dispatch. `smoke` and `measure` write artifacts to `target/benchmarks/ibd` by default. Set `IBD_OUTPUT_DIR` to use another directory locally. To compare a measurement with a matched baseline, pass its JSON path as the second argument to `measure` locally or supply its workflow run ID on manual dispatch.
+
+The Rust targets require the `ibd-bench` feature. The Python `run` command enables it when it builds the harness.
 
 ### Release measurement across all three IBD variants (spend-heavy corpus)
 
 Set `TMPDIR` to a disk-backed filesystem (the harness refuses `tmpfs`/`ramfs` on measured runs):
 
 ```bash
-TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline -- \
+TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features ibd-bench,zmq --bench sync_pipeline -- \
   --mode all \
   --corpus-profile spend-heavy \
   --seed-blocks 100 \
@@ -40,7 +45,7 @@ TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --
 To measure a modern mainnet interval or Core-framed corpus (`C150`, `Cmodern`, or a sliced interval), prepare or verify the Core-framed archive with `tools/benchmark-campaign/ibd_bench.py prepare-corpus` / `verify-corpus` and pass `--archive`, `--manifest`, and `--seed-blocks` (the prefix applied from genesis outside the timed interval to populate UTXO/chainstate):
 
 ```bash
-TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline -- \
+TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features ibd-bench,zmq --bench sync_pipeline -- \
   --mode all \
   --archive /path/to/corpus.dat \
   --manifest /path/to/corpus.manifest.json \
@@ -54,7 +59,7 @@ TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --
 ### Window pipeline and durable commit attribution
 
 ```bash
-TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features zmq --bench sync_pipeline -- \
+TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features ibd-bench,zmq --bench sync_pipeline -- \
   --window-attribution candidate spend_heavy
 ```
 

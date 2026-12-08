@@ -528,7 +528,7 @@ def _run_harness_command(args: argparse.Namespace) -> int:
                 "bitcoin-rs-node",
                 "--no-default-features",
                 "--features",
-                args.features,
+                ",".join(filter(None, ("ibd-bench", args.features))),
                 "--bench",
                 "sync_pipeline",
                 "--",

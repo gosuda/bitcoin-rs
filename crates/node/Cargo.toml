@@ -25,6 +25,7 @@ test-seam = [
     "bitcoin-rs-wire/test-seam",
     "dep:toml",
 ]
+ibd-bench = ["test-seam"]
 
 # `kernel` is capability ("bitcoinkernel support is compiled in"), not
 # selection: the engine a run uses is `validation.engine` at runtime. The
@@ -113,10 +114,14 @@ noise_sv2.workspace = true
 [[bench]]
 name = "evidence"
 harness = true
+required-features = ["ibd-bench"]
+test = false
 
 [[bench]]
 name = "sync_pipeline"
 harness = false
+required-features = ["ibd-bench"]
+test = false
 
 [[test]]
 name = "suite"

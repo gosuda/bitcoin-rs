@@ -26,7 +26,7 @@ Existing authoritative owners remain unchanged:
   3. **Controlled P2P IBD**: end-to-end wire download, decode, window scheduling, validation, and commit against a deterministic serving peer profile over TCP loopback (`p2p-loopback` in `tools/benchmark-campaign/ibd_bench.py`), alongside in-process scheduler/stager replay (`scheduler-replay` in `crates/node/benches/sync_pipeline.rs`).
 - Early-chain coinbase-only fixtures alone MUST NOT be used to close a modern block, UTXO, script, or commit-window claim; hot-path measurements MUST include signed spend-heavy blocks or a pinned modern mainnet interval with a prepared starting state.
 - Runs MUST build or clone fresh per-run data directories rather than mutating operator chainstate.
-- Proof: `crates/node/benches/evidence.rs::ledger_declares_all_three_matched_ibd_workload_domains` (enforced in `test-crates node-wire`) and `tools/benchmark-campaign/test_ibd_bench.py` (`lint`).
+- Proof: `crates/node/benches/evidence.rs::ledger_declares_all_three_matched_ibd_workload_domains` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-02`: Six-identity sample custody and comparability
 
@@ -40,26 +40,26 @@ Existing authoritative owners remain unchanged:
 - Samples missing a corpus or identity field are inadmissible (`crates/node/benches/evidence.rs::Sample`).
 - Revision-to-revision comparisons MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report these differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
-- Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` (`test-crates node-wire`) and `tools/benchmark-campaign/test_ibd_bench.py` (`lint`).
+- Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-03`: Overlap-aware attribution and single-source-of-truth telemetry
 
 - Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
 - Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
 - Benchmark tooling MUST stay outside production runtime ownership; production CLI options remain unaffected (`docs/contracts/storage-footprint.md`).
-- Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`test-crates node-wire`).
+- Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-04`: Forbidden product-weakening probes
 
 - No candidate measurement or optimization may weaken consensus validation (`assume_valid_height = 0` for full-validation arms), Merkle or witness checks, undo or block-body persistence, durable window commits, `NodeBudget` bounds (`BUD-01`..`BUD-07`), crash/restart recovery (`RCV-*`), or enabled index readiness (`IDX-*`).
 - A source-level neutralization probe is diagnostic only and MUST NOT supply a promotion or baseline result.
-- Proof: `crates/node/benches/evidence.rs::full_validation_samples_reject_nonzero_assume_valid` (`test-crates node-wire`).
+- Proof: `crates/node/benches/evidence.rs::full_validation_samples_reject_nonzero_assume_valid` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-05`: Tip, index readiness, and resource attribution
 
 - Every indexed IBD measurement MUST report **time to applied tip** separately from **time to fully ready enabled indexes** (`CapabilityState::Ready` across every enabled projection).
 - Reports MUST capture useful committed throughput (blocks/s, transactions/s, block bytes/s), network bytes per unique accepted block, duplicate block deliveries and retries, peer disconnects, stage high-water occupancy, actual commit group block count, storage flushes and write bytes, process CPU time, peak RSS, and disk I/O where readable.
-- Proof: `crates/node/benches/evidence.rs::indexed_samples_require_both_tip_and_index_readiness` (`test-crates node-wire`).
+- Proof: `crates/node/benches/evidence.rs::indexed_samples_require_both_tip_and_index_readiness` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-06`: Statistical repeatability and regression accountability
 
@@ -67,10 +67,12 @@ Existing authoritative owners remain unchanged:
 - Repeated runs MUST stay attached to their cells; samples MUST NOT be collapsed or silently dropped (`crates/node/benches/evidence.rs`).
 - Establish measured baselines and host noise ranges before choosing numerical regression thresholds. Do not fabricate throughput targets or absolute wall-clock guarantees.
 - Material hot-path regressions or deliberate resource/performance trade-offs require matched baseline-vs-candidate measurements and an explicit explanation in review evidence.
-- Proof: `crates/node/benches/evidence.rs::quantiles_are_exact_order_statistics_with_a_support_floor` and `crates/node/benches/evidence.rs::repeated_samples_and_empty_cells_survive_a_round_trip` (`test-crates node-wire`).
+- Proof: `crates/node/benches/evidence.rs::quantiles_are_exact_order_statistics_with_a_support_floor` and `crates/node/benches/evidence.rs::repeated_samples_and_empty_cells_survive_a_round_trip` (`scripts/ci-ibd.sh check`).
 
 ## Evidence and checks
 
-- `cargo test --locked -p bitcoin-rs-node --no-default-features --features zmq --bench evidence` validates six-identity enforcement, full-validation `assume_valid_height` invariants, indexed tip-vs-ready custody, non-overlap interval summation, repeated-sample retention, disk-backed mount classification, and exact nearest-rank quantile statistics.
-- `cargo bench --locked -p bitcoin-rs-node --no-default-features --features test-seam,zmq --bench sync_pipeline -- --smoke --allow-volatile-tmp` exercises the fast deterministic smoke pass across `local-no-index`, `local-indexed`, and `scheduler-replay`.
-- `python3 -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v` (`tools/benchmark-campaign/test_evidence.py`, `tools/benchmark-campaign/test_ibd_bench.py`) validates canonical custody, Core-framed corpus preparation and verification, real TCP P2P loopback framing, and strict matched revision comparison.
+- `scripts/ci-ibd.sh check` runs the evidence tests, the campaign tests, and Clippy for the opt-in benchmark targets. The IBD performance workflow runs this stage on changes to benchmark files and on manual dispatch.
+- `scripts/ci-ibd.sh smoke` runs deterministic local, scheduler, and window attribution workloads. This stage is available on manual dispatch.
+- `scripts/ci-ibd.sh measure` records release-profile evidence on disk-backed storage. This stage is available on manual dispatch. Review of a material IBD performance claim MUST use matched evidence.
+- The product CI gate runs the contract index check. The IBD performance workflow owns benchmark execution and evidence artifacts independently of that gate.
+- The scheduled minimal dependency range check compiles the benchmark targets through `--all-features`. It does not run the targets.

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: scripts/ci-ibd.sh check|smoke|measure [BASELINE_JSON]'
+}
+
+if [[ ${1:-} == "--help" || ${1:-} == "-h" ]]; then
+  usage
+  exit 0
+fi
+if (( $# == 0 || $# > 2 )) || { (( $# == 2 )) && [[ $1 != measure ]]; }; then
+  usage >&2
+  exit 2
+fi
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+python_bin=${PYTHON:-python3}
+output_dir=${IBD_OUTPUT_DIR:-target/benchmarks/ibd}
+bench_args=(--locked -p bitcoin-rs-node --no-default-features --features ibd-bench)
+campaign=( "$python_bin" tools/benchmark-campaign/ibd_bench.py )
+
+case "$1" in
+  check)
+    "$python_bin" -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v
+    cargo test "${bench_args[@]}" --bench evidence
+    cargo clippy "${bench_args[@]}" --bench evidence --bench sync_pipeline -- -D warnings
+    ;;
+  smoke)
+    cargo test "${bench_args[@]}" --bench sync_pipeline -- --smoke \
+      --output "$output_dir/smoke.json"
+    cargo test "${bench_args[@]}" --bench sync_pipeline -- --mode window-attribution \
+      --arm control --output "$output_dir/smoke-window.json"
+    ;;
+  measure)
+    "${campaign[@]}" run --features "" --mode all --corpus-profile spend-heavy \
+      --seed-blocks 100 --blocks 64 --warmup 1 --runs 5 --dbcache 256 \
+      --output "$output_dir/measure.json"
+    if (( $# == 2 )); then
+      "${campaign[@]}" compare --baseline "$2" --candidate "$output_dir/measure.json" \
+        --json-out "$output_dir/compare.json" --markdown-out "$output_dir/compare.md"
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

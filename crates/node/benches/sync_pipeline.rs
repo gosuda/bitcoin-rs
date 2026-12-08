@@ -939,6 +939,9 @@ fn rustc_version() -> String {
 
 fn compiled_features() -> String {
     let mut feats = Vec::new();
+    if cfg!(feature = "ibd-bench") {
+        feats.push("ibd-bench");
+    }
     if cfg!(feature = "test-seam") {
         feats.push("test-seam");
     }
