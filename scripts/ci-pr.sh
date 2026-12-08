@@ -143,8 +143,6 @@ test_crates_consensus_chain() {
   # it must run in the PR lane, not only the merge-only workspace lane.
   profile "test: bitcoin-rs-consensus" \
     cargo_test -p bitcoin-rs-consensus
-  # The post-quantum verifiers compile only with p2mr-pqsig; their vector
-  # suites are cfg-gated and would be zero tests in the profile above.
   profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
   # The offline CLI uses the checked-in Core snapshot, not a running daemon.
@@ -160,7 +158,6 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
-  # The bip360-p2mr-pqsig experiment tests need the post-quantum verifiers.
   profile "test: bitcoin-rs-node (bip360, p2mr-pqsig)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq,p2mr-pqsig --lib bip360
