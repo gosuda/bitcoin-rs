@@ -102,6 +102,7 @@ fn a_creation_over_an_existing_entry_is_not_fresh() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn spending_a_fresh_entry_removes_it_without_a_row() {
@@ -163,6 +164,7 @@ fn a_bip30_overwrite_is_never_fresh() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
