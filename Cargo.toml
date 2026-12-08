@@ -101,18 +101,9 @@ bitcoin_hashes = { version = ">=1.2.0, <1.3", default-features = false, features
 chacha20 = { version = ">=0.10.2, <0.11", default-features = false, features = ["cipher"] }
 chacha20poly1305 = { version = ">=0.11, <0.12", default-features = false }
 hkdf = { version = ">=0.13, <0.14", default-features = false }
-# Post-quantum signature verifiers for P2MR leaves under the regtest-only
-# bip360-p2mr-pqsig rule profile (crates/consensus/src/script/pq.rs). Exact pins:
-# each release defines consensus acceptance. The crates below them follow
-# Cargo.lock, so only a --locked build fixes acceptance. fn-dsa-vrfy 0.3.0 is the last
-# release that verifies round-3 Falcon (HASH_ID_ORIGINAL_FALCON); `no_avx2`
-# removes the runtime AVX2 dispatch from verification.
 ml-dsa = { version = "=0.1.2", default-features = false }
 slh-dsa = { version = "=0.2.0", default-features = false }
 fn-dsa-vrfy = { version = "=0.3.0", default-features = false, features = ["no_avx2"] }
-# Test-only Falcon-512 key generation and signing from the same release family
-# as fn-dsa-vrfy 0.3.0 (round-3 Falcon, padded 666-byte signatures). Dev
-# dependencies of bitcoin-rs-consensus only.
 fn-dsa-kgen = { version = "=0.3.0", default-features = false }
 fn-dsa-sign = { version = "=0.3.0", default-features = false }
 cap-std = "=4.0.3"
