@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,7 @@ def main():
     finally:
         cli("stop")
         node.wait(timeout=60)
+        shutil.rmtree(datadir, ignore_errors=True)
 
 
 if __name__ == "__main__":
