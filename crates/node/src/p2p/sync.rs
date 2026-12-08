@@ -15979,6 +15979,7 @@ pub(crate) mod test_support {
                         disposition,
                         invalidated: Box::default(),
                         source: std::io::Error::other("scripted commit failure").into(),
+                    settlement_refused: false,
                     });
                 }
                 let Some(node_id) = tree.lookup(hash) else {
@@ -15987,6 +15988,7 @@ pub(crate) mod test_support {
                         disposition: WindowApplyDisposition::Operational,
                         invalidated: Box::default(),
                         source: std::io::Error::other("commit block not in tree").into(),
+                    settlement_refused: false,
                     });
                 };
                 if payload.tx_count() > 1
@@ -16005,6 +16007,7 @@ pub(crate) mod test_support {
                         disposition: WindowApplyDisposition::Permanent,
                         invalidated,
                         source: std::io::Error::other("extra coinbase").into(),
+                    settlement_refused: false,
                     });
                 }
                 if payload.tx_count() > 0 {
@@ -16014,6 +16017,7 @@ pub(crate) mod test_support {
                             disposition: WindowApplyDisposition::BodyMutated,
                             invalidated: Box::default(),
                             source,
+                            settlement_refused: false,
                         });
                     }
                 }
@@ -16023,6 +16027,7 @@ pub(crate) mod test_support {
                         disposition: WindowApplyDisposition::Operational,
                         invalidated: Box::default(),
                         source: std::io::Error::other("commit node missing").into(),
+                    settlement_refused: false,
                     });
                 };
                 self.applied_tip.store(Some(Arc::new(TipSnapshot {

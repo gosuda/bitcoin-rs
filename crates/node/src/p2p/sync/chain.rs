@@ -37,6 +37,7 @@ pub struct WindowCommitError {
     pub disposition: WindowApplyDisposition,
     pub invalidated: Box<[Hash256]>,
     pub source: SyncChainError,
+    pub settlement_refused: bool,
 }
 
 impl core::fmt::Display for WindowCommitError {
@@ -56,6 +57,7 @@ impl core::fmt::Debug for WindowCommitError {
             .field("disposition", &self.disposition)
             .field("invalidated", &self.invalidated)
             .field("source", &self.source)
+            .field("settlement_refused", &self.settlement_refused)
             .finish()
     }
 }

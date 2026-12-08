@@ -682,6 +682,9 @@ fn connect_batch(
     let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
     if let Err(error) = chain.commit_window(&epoch) {
         let source = Box::new(error.source);
+        if error.settlement_refused {
+            return Err(OfflineImportError::SettleFailed { source });
+        }
         return Err(match epoch.get(error.applied) {
             Some(blocker) => OfflineImportError::ConnectFailed {
                 hash: blocker.block_hash(),
@@ -1936,6 +1939,7 @@ mod tests {
                 source: crate::p2p::sync::chain::SyncChainError::Message(
                     "scripted settlement refusal".to_owned(),
                 ),
+                settlement_refused: true,
             })
         }
 
@@ -1977,6 +1981,103 @@ mod tests {
                 .map(|tip| (tip.height, tip.hash)),
             Some((2, blocks[2].block_hash().0)),
             "every block of the window is durable"
+        );
+    }
+
+    struct PrefixRefusingChain(std::sync::Arc<dyn crate::p2p::sync::chain::SyncChain>);
+
+    impl crate::p2p::sync::chain::SyncChain for PrefixRefusingChain {
+        fn network(&self) -> bitcoin_rs_consensus::primitives::Network {
+            self.0.network()
+        }
+
+        fn block_tree(
+            &self,
+        ) -> parking_lot::RwLockReadGuard<'_, bitcoin_rs_chain::chain::BlockTree> {
+            self.0.block_tree()
+        }
+
+        fn chain_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.0.chain_tip()
+        }
+
+        fn applied_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.0.applied_tip()
+        }
+
+        fn bootstrap_genesis(&self) {
+            self.0.bootstrap_genesis();
+        }
+
+        fn admit_headers(
+            &self,
+            headers: &[bitcoin_rs_consensus::primitives::Header],
+        ) -> crate::p2p::sync::chain::HeaderAdmission {
+            self.0.admit_headers(headers)
+        }
+
+        fn check_body_binding(
+            &self,
+            block: &bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<(), crate::p2p::sync::chain::SyncChainError> {
+            self.0.check_body_binding(block)
+        }
+
+        fn commit_window(
+            &self,
+            payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+        ) -> Result<usize, crate::p2p::sync::chain::WindowCommitError> {
+            let end = payloads.len().min(1);
+            let applied = self.0.commit_window(&payloads[..end])?;
+            Err(crate::p2p::sync::chain::WindowCommitError {
+                applied,
+                disposition: crate::p2p::sync::chain::WindowApplyDisposition::Fatal,
+                invalidated: Box::default(),
+                source: crate::p2p::sync::chain::SyncChainError::Message(
+                    "scripted prefix settlement refusal".to_owned(),
+                ),
+                settlement_refused: true,
+            })
+        }
+
+        fn switch_to_branch(
+            &self,
+            target: bitcoin_rs_chain::chain::NodeId,
+            staged_body: &mut dyn FnMut(
+                bitcoin_rs_consensus::primitives::Hash256,
+            )
+                -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
+            connected_body: &mut dyn FnMut(bitcoin_rs_consensus::primitives::Hash256),
+        ) -> Result<(), crate::p2p::sync::chain::ReorgError> {
+            self.0.switch_to_branch(target, staged_body, connected_body)
+        }
+    }
+
+    #[test]
+    fn offline_import_names_no_blocker_when_settlement_fails_after_a_committed_prefix() {
+        let blocks = regtest_chain(3, None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node =
+            crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
+                .expect("open node");
+        let chain = PrefixRefusingChain(std::sync::Arc::clone(&node.sync().chain));
+        let mut batch: Vec<_> = blocks
+            .iter()
+            .cloned()
+            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+            .collect();
+        let error = connect_batch(&chain, &mut batch)
+            .expect_err("a prefix settlement refusal must stop the import");
+        assert!(
+            matches!(error, OfflineImportError::SettleFailed { .. }),
+            "a settlement refusal after a committed prefix names no blocker, got {error:?}"
+        );
+        assert_eq!(
+            node.chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash)),
+            Some((0, blocks[0].block_hash().0)),
+            "only the committed prefix is durable"
         );
     }
 

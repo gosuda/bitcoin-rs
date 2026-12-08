@@ -206,6 +206,7 @@ impl SyncChain for NodeSyncChain {
                     disposition: WindowApplyDisposition::Operational,
                     invalidated: Box::default(),
                     source: source.into(),
+                    settlement_refused: false,
                 })?;
         let mempool_change =
             self.followers
@@ -215,6 +216,7 @@ impl SyncChain for NodeSyncChain {
                     disposition: WindowApplyDisposition::Operational,
                     invalidated: Box::default(),
                     source: source.into(),
+                    settlement_refused: false,
                 })?;
         let _foreground = self.budget.cpu().acquire_foreground();
         let stopped = self.connect_epoch(&mut transition, payloads);
@@ -236,6 +238,7 @@ impl SyncChain for NodeSyncChain {
                 WindowCommitError {
                     applied,
                     invalidated,
+                    settlement_refused: true,
                     ..refused_window(refusal)
                 },
             )),
@@ -272,6 +275,22 @@ enum EpochStop {
     },
 }
 
+struct SettleRefusal {
+    applied: usize,
+    invalidated: Box<[Hash256]>,
+    refusal: bitcoin_rs_mempool::MempoolError,
+}
+
+impl From<SettleRefusal> for EpochStop {
+    fn from(refusal: SettleRefusal) -> Self {
+        EpochStop::Refused {
+            applied: refusal.applied,
+            invalidated: refusal.invalidated,
+            refusal: refusal.refusal,
+        }
+    }
+}
+
 impl NodeSyncChain {
     fn connect_epoch(
         &self,
@@ -292,13 +311,17 @@ impl NodeSyncChain {
                 .max(1),
             );
             match epoch.connect_window(&payloads[start..end]) {
-                Ok(committed) => settled = self.settle(payloads, settled, &committed)?,
+                Ok(committed) => {
+                    settled = self
+                        .settle(payloads, settled, &committed)
+                        .map_err(EpochStop::from)?
+                }
                 Err(error) => return Err(self.settle_failure(payloads, settled, error)),
             }
             start = end;
         }
         match epoch.close() {
-            Ok(committed) => self.settle(payloads, settled, &committed),
+            Ok(committed) => self.settle(payloads, settled, &committed).map_err(EpochStop::from),
             Err(error) => Err(self.settle_failure(payloads, settled, error)),
         }
     }
@@ -314,20 +337,18 @@ impl NodeSyncChain {
                 error.applied = applied;
                 EpochStop::Apply(error)
             }
-            Err(EpochStop::Refused {
-                applied, refusal, ..
-            }) => {
+            Err(refusal) => {
                 log::error!(
-                    "window application failed before follower settlement was refused: original={}, refusal={refusal}",
-                    error.source
+                    "window application failed before follower settlement was refused: original={}, refusal={}",
+                    error.source,
+                    refusal.refusal
                 );
                 EpochStop::Refused {
-                    applied,
+                    applied: refusal.applied,
                     invalidated: error.invalidated,
-                    refusal,
+                    refusal: refusal.refusal,
                 }
             }
-            Err(stop @ EpochStop::Apply(_)) => stop,
         }
     }
 
@@ -336,10 +357,10 @@ impl NodeSyncChain {
         payloads: &[&BlockImage],
         settled: usize,
         committed: &[bitcoin_rs_chain::ConnectOutcome],
-    ) -> Result<usize, EpochStop> {
+    ) -> Result<usize, SettleRefusal> {
         let applied = settled.saturating_add(committed.len());
         settle_committed_followers(&self.followers, &payloads[settled..], committed).map_err(
-            |refusal| EpochStop::Refused {
+            |refusal| SettleRefusal {
                 applied,
                 invalidated: Box::default(),
                 refusal,
@@ -355,6 +376,7 @@ fn refused_window(source: bitcoin_rs_mempool::MempoolError) -> WindowCommitError
         disposition: WindowApplyDisposition::Fatal,
         invalidated: Box::default(),
         source: SyncChainError::Message(format!("mempool settlement refused: {source}")),
+        settlement_refused: true,
     }
 }
 
@@ -375,6 +397,7 @@ fn window_commit_error(error: bitcoin_rs_chain::WindowApplyError) -> WindowCommi
         disposition: error.disposition,
         invalidated: error.invalidated,
         source: (*error.source).into(),
+        settlement_refused: false,
     }
 }
 
