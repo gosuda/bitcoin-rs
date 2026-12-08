@@ -299,7 +299,7 @@ impl Node {
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<Batch, ModelError> {
-        self.close_epoch();
+        let forced = self.close_epoch();
         let undo = self
             .durable_undo
             .pop()
@@ -308,7 +308,14 @@ impl Node {
             self.view.write(key, prior, Write::Connect);
         }
         self.tip -= 1;
-        Ok(self.close_epoch())
+        let batch = self.close_epoch();
+        let mut merged = forced;
+        for key in 0..KEYS {
+            if batch[key].is_some() {
+                merged[key] = batch[key];
+            }
+        }
+        Ok(merged)
     }
 }
 
@@ -540,6 +547,7 @@ mod tests {
             })
         })]
 
+        // RCV-03
         #[test]
         fn write_back_engine_equals_write_through_at_every_durable_head(
             steps in prop::collection::vec(step(), 0..48)
@@ -616,6 +624,7 @@ mod tests {
         }
     }
 
+    // RCV-03
     #[test]
     fn disconnecting_a_bip30_overwrite_restores_no_coin() {
         let first = Record {
@@ -648,6 +657,7 @@ mod tests {
         assert_eq!(node.view.engine, [None; KEYS]);
     }
 
+    // RCV-03
     #[test]
     fn a_coin_created_and_spent_inside_one_epoch_never_reaches_the_engine() {
         let coin = Record {
@@ -673,6 +683,7 @@ mod tests {
         assert_eq!(node.view.engine, [None; KEYS]);
     }
 
+    // RCV-03
     #[test]
     fn a_coin_recreated_over_a_durable_spent_coin_is_deleted_by_the_epoch() {
         let first = Record {
@@ -705,6 +716,7 @@ mod tests {
         assert_eq!(node.view.engine, [None; KEYS]);
     }
 
+    // RCV-03
     #[test]
     fn a_bip30_overwrite_of_an_uncached_coin_is_written_and_its_spend_deletes_the_row() {
         let first = Record {
@@ -980,5 +992,39 @@ mod tests {
                 run(&steps);
             }
         }
+    }
+
+    // RCV-03
+    #[test]
+    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
+        let first = Record {
+            tag: 1,
+            unspent: 0b01,
+        };
+        let second = Record {
+            tag: 2,
+            unspent: 0b10,
+        };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: second
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
+        );
+        assert_eq!(node.view.engine, [Some(first), None, None]);
+        assert_eq!((node.head, node.tip), (1, 1));
     }
 }

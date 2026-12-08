@@ -6,9 +6,9 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 ## The apply window
 
-The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window the final `WindowDelta` merges into the dirty coin records of `CoinStore`.
+The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window, `WindowWorkspace::build_flush_delta` produces the valid-prefix `WindowDelta`, which `stage_prefix` merges into the dirty coin records of `CoinStore`; the final epoch delta is built at commit.
 
-An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when it is 600 seconds old, when a block fails, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when its staged-image charge is refused, when it is 600 seconds old, after a non-fatal block failure, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs` and `EpochState` in `crates/chain/src/window.rs`). `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
