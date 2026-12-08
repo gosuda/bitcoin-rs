@@ -460,6 +460,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let caught_up_args = [INDEXED_ASSUME_VALID, &[connect.as_str()]].concat();
     let mut b = spawn_at(b_dir, &caught_up_args)?;
     b.wait_block_count(ANCHOR + 10, Duration::from_secs(120))?;
+    wait_indexes(&mut a, ANCHOR + 10)?;
     wait_indexes(&mut b, ANCHOR + 10)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     for txid in &new_txids {
