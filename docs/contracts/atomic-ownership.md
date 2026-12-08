@@ -400,6 +400,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
+- Gap: no tagged test pins import buffer parsing and parallel hashing to the global pool. The import buffer bound test covers only the live-headroom flush.
+- Gap: no tagged test pins the 16-check script dispatch boundary to the global pool. Batch ordering tests cover both paths without asserting the scheduling domain.
 
 ### `BUD-05`: Reserved foreground progress
 
