@@ -152,9 +152,10 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-08`: Partial window prefix commitment
 
-- If block j of a window fails validation, the engine can commit the valid prefix that ends at block j-1.
+- If block j of a window fails with a permanent validation failure, the engine can commit the valid prefix that ends at block j-1.
 - The engine must commit the open epoch through block j-1 before it marks block j.
 - The engine must discard all speculative state for block j and subsequent blocks.
+- A fatal storage or state error abandons the open epoch and closes admission.
 
 ### `CMT-01`: Single commit authority
 
