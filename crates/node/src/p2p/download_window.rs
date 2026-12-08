@@ -1778,12 +1778,16 @@ impl DownloadWindow {
             .map(|(owner, _)| *owner)
             .collect();
         let backoff = self.stall_timeout;
+        let mut pending_counts: HashMap<PeerSource, usize> = HashMap::new();
+        for pending in self.pending.values() {
+            *pending_counts.entry(pending.owner).or_insert(0) += 1;
+        }
         let quiet_last_request_owners: SmallVec<[PeerSource; 8]> = self
             .owner_answers
             .iter()
             .filter(|(owner, answer)| {
                 now.saturating_duration_since(answer.at) >= backoff
-                    && self.pending_count_for(**owner) == 1
+                    && pending_counts.get(*owner).copied().unwrap_or(0) == 1
             })
             .map(|(owner, _)| *owner)
             .collect();
