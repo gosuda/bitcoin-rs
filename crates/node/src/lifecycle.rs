@@ -955,7 +955,7 @@ pub(crate) fn worker_shares() -> u32 {
     u32::try_from(available.min(GLOBAL_RAYON_THREADS)).unwrap_or(1)
 }
 
-fn cap_global_thread_pool() {
+pub(crate) fn cap_global_thread_pool() {
     let threads = worker_shares();
     if let Err(error) = rayon::ThreadPoolBuilder::new()
         .num_threads(usize::try_from(threads).unwrap_or(GLOBAL_RAYON_THREADS))

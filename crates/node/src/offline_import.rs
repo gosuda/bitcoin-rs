@@ -399,6 +399,7 @@ pub fn run_offline_import(
     manifest: &Path,
     state: &Path,
 ) -> Result<(), OfflineImportError> {
+    crate::lifecycle::cap_global_thread_pool();
     let manifest_doc = validate_offline_import_config_and_manifest(&mut config, manifest)?;
     let data_dir = config.data_dir.clone();
     let expected_magic = config.network.magic();
