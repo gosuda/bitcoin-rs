@@ -145,10 +145,6 @@ Crash ==
   /\ fill' = Idle
   /\ UNCHANGED << head, engine >>
 
-(* Disconnect runs only from a closed epoch and commits one durable batch
-   before publication. The action abstracts that batch atomically. Crash
-   points inside the batch belong to Crash plus recovery, not to the phase
-   order. This action is outside the CMT-03 and RCV-03 phase claims. *)
 Disconnect ==
   /\ pc = "open"
   /\ tip = head
