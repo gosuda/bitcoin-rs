@@ -220,6 +220,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertEqual(run.call_args.args[0], [*cmd, "--benchmark-identity"])
 
     def test_binary_reports_bind_the_probe_and_exclude_genesis_from_throughput(self) -> None:
+        skip_unless_tempdir_publishable(self)
         from hashlib import sha256
 
         magic = bytes.fromhex("fabfb5da")
@@ -307,6 +308,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 self.assertEqual(_binary_temp_mount(path, True)["fstype"], fstype)
 
     def test_nongenesis_corpus_and_peer_server(self) -> None:
+        skip_unless_tempdir_publishable(self)
         magic = bytes.fromhex("fabfb5da")
         anchor_hash = double_sha256(b"anchor" * 14)
         header100 = b"\x01\x00\x00\x00" + anchor_hash + b"\x11" * 44
@@ -394,6 +396,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertEqual(rc, 2)
 
     def test_run_binary_refuses_nongenesis_without_seed_datadir(self) -> None:
+        skip_unless_tempdir_publishable(self)
         magic = bytes.fromhex("fabfb5da")
         header = b"\x01\x00\x00\x00" + b"\x00" * 76
         block = header + b"\x01\x00"

@@ -29,6 +29,10 @@ class ContractError(ValueError):
     """The comparator cannot make a controlled comparison."""
 
 
+class UntrustedAncestorError(ContractError):
+    """An output ancestor lets another user rename the published path."""
+
+
 class Summary(TypedDict):
     samples: int
     p50_ns: int
@@ -382,7 +386,7 @@ def _require_trusted_link(parent: os.stat_result, child: os.stat_result) -> None
     )
     child_safe = child.st_uid == os.geteuid() and not _untrusted_writable(child)
     if not sticky_root or not child_safe:
-        raise ContractError("output ancestor must not allow untrusted renames")
+        raise UntrustedAncestorError("output ancestor must not allow untrusted renames")
 
 
 def _descend_trusted(current: int, component: str, flags: int) -> int:

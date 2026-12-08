@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from evidence import (
     ContractError,
+    UntrustedAncestorError,
     _parse_start_time,
     canonical_bytes,
     copy_pinned,
@@ -30,8 +31,20 @@ def skip_unless_tempdir_publishable(case: unittest.TestCase) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         try:
             publish_result({"schema": "probe-v1"}, Path(temporary) / "probe.json")
-        except ContractError as error:
+        except UntrustedAncestorError as error:
             case.skipTest(f"TMPDIR {tempfile.gettempdir()} is not publishable: {error}")
+
+
+class PublicationSkipGuardTests(unittest.TestCase):
+    def test_only_the_trust_walk_refusal_skips(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(sys.modules[__name__], "publish_result", side_effect=UntrustedAncestorError("untrusted")):
+            with self.assertRaises(unittest.SkipTest):
+                skip_unless_tempdir_publishable(self)
+        with patch.object(sys.modules[__name__], "publish_result", side_effect=ContractError("regression")):
+            with self.assertRaises(ContractError):
+                skip_unless_tempdir_publishable(self)
 
 
 class CanonicalBytesTests(unittest.TestCase):
