@@ -340,8 +340,9 @@ impl BlockSync {
         for (hash, source) in pruned {
             if let Some(source) = source {
                 self.peer_table.with_current(source, || {
-                    self.scheduler
-                        .lock()
+                    let mut scheduler = self.scheduler.lock();
+                    scheduler.body_unavailable.clear(source, hash);
+                    scheduler
                         .window
                         .credit_duplicate_delivery(hash, source, now);
                 });
