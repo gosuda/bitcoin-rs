@@ -87,7 +87,7 @@ struct DurableHead {
 
 The apply owner collects fully verified windows into one epoch:
 
-1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation until it commits.
+1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation and the fence until it commits. A live epoch holds both across apply passes, so mempool admission does not read the dirty coin records of the open epoch.
 2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.

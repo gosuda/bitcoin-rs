@@ -16,8 +16,13 @@ struct NodeSyncChain {
     block_tree: bitcoin_rs_chain::chain::BlockTreeReader,
     followers: crate::chain_effects::ChainFollowers,
     budget: Arc<crate::budget::NodeBudget>,
-    epoch: parking_lot::Mutex<Option<bitcoin_rs_chain::HeldEpoch>>,
+    epoch: parking_lot::Mutex<Option<LiveEpoch>>,
     connected: arc_swap::ArcSwapOption<bitcoin_rs_chain::chain::TipSnapshot>,
+}
+
+struct LiveEpoch {
+    epoch: bitcoin_rs_chain::HeldEpoch,
+    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
 }
 
 #[must_use]
@@ -170,7 +175,7 @@ impl SyncChain for NodeSyncChain {
 
     fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
         let admitted = match self.epoch.lock().as_ref() {
-            Some(epoch) => epoch.admit_headers(headers),
+            Some(live) => live.epoch.admit_headers(headers),
             None => self.handles.admit_headers(headers),
         };
         match admitted {
@@ -214,62 +219,43 @@ impl SyncChain for NodeSyncChain {
 
     fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
         let mut slot = self.epoch.lock();
-        let held = slot.as_ref().map_or(0, bitcoin_rs_chain::HeldEpoch::len);
+        let held = slot.as_ref().map_or(0, |live| live.epoch.len());
         if payloads.len() < held {
             return Err(operational(SyncChainError::Message(format!(
                 "the apply owner gave {} blocks for an epoch that holds {held}",
                 payloads.len()
             ))));
         }
-        let epoch = match slot.as_mut() {
-            Some(epoch) => epoch,
-            None => slot.insert(
-                self.handles
-                    .hold_epoch()
-                    .map_err(|source| operational(source.into()))?,
-            ),
-        };
-        let mempool_change = match self.followers.begin_mempool_change() {
-            Ok(change) => change,
-            Err(source) if held == 0 => {
-                *slot = None;
-                return Err(operational(source.into()));
-            }
-            Err(source) => {
-                self.handles.fail_closed_for_recovery();
-                return Err(WindowCommitError {
-                    disposition: WindowApplyDisposition::Fatal,
-                    ..operational(source.into())
-                });
-            }
+        let live = match slot.as_mut() {
+            Some(live) => live,
+            None => slot.insert(self.open_live_epoch()?),
         };
         let _foreground = self.budget.cpu().acquire_foreground();
-        let stopped = self.connect_epoch(epoch, held, payloads);
-        self.connected.store(epoch.tip().cloned().map(Arc::new));
-        if stopped.is_err() || epoch.is_empty() {
-            *slot = None;
+        let stopped = self.connect_epoch(&mut live.epoch, held, payloads);
+        self.connected
+            .store(live.epoch.tip().cloned().map(Arc::new));
+        match stopped {
+            Ok(durable) if !live.epoch.is_empty() => Ok(durable),
+            stopped => {
+                let mempool_change = slot.take().and_then(|live| live.mempool_change);
+                drop(slot);
+                self.settle_call(stopped, mempool_change)
+            }
         }
-        drop(slot);
-        self.settle_call(stopped, mempool_change)
     }
 
     fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
         let mut slot = self.epoch.lock();
-        if slot.is_none() {
+        let Some(mut live) = slot.take() else {
             return Ok(());
-        }
-        let mempool_change = self
-            .followers
-            .begin_mempool_change()
-            .map_err(|source| operational(source.into()))?;
-        let stopped = match slot.take() {
-            Some(mut epoch) => match epoch.commit() {
-                Ok(committed) => self.settle(payloads, 0, &committed),
-                Err(error) => Err(self.settle_failure(payloads, 0, error)),
-            },
-            None => Ok(0),
+        };
+        let stopped = match live.epoch.commit() {
+            Ok(committed) => self.settle(payloads, 0, &committed),
+            Err(error) => Err(self.settle_failure(payloads, 0, error)),
         };
         self.connected.store(None);
+        let mempool_change = live.mempool_change.take();
+        drop(live);
         drop(slot);
         self.settle_call(stopped, mempool_change).map(drop)
     }
@@ -278,7 +264,7 @@ impl SyncChain for NodeSyncChain {
         self.epoch
             .lock()
             .as_ref()
-            .is_some_and(bitcoin_rs_chain::HeldEpoch::contended)
+            .is_some_and(|live| live.epoch.contended())
     }
 
     fn switch_to_branch(
@@ -337,6 +323,22 @@ impl NodeSyncChain {
             start = end;
         }
         Ok(settled)
+    }
+
+    #[expect(clippy::result_large_err)]
+    fn open_live_epoch(&self) -> Result<LiveEpoch, WindowCommitError> {
+        let epoch = self
+            .handles
+            .hold_epoch()
+            .map_err(|source| operational(source.into()))?;
+        let mempool_change = self
+            .followers
+            .begin_mempool_change()
+            .map_err(|source| operational(source.into()))?;
+        Ok(LiveEpoch {
+            epoch,
+            mempool_change,
+        })
     }
 
     #[expect(clippy::result_large_err)]
@@ -2014,6 +2016,16 @@ mod tests {
             Arc<crate::sync::BlockSync>,
             crossbeam_channel::Sender<bitcoin_rs_p2p::InboundBlock>,
         ) {
+            live_sync_with(handles, crate::chain_effects::ChainFollowers::noop())
+        }
+
+        pub(super) fn live_sync_with(
+            handles: &Arc<bitcoin_rs_chain::Chainstate>,
+            followers: crate::chain_effects::ChainFollowers,
+        ) -> (
+            Arc<crate::sync::BlockSync>,
+            crossbeam_channel::Sender<bitcoin_rs_p2p::InboundBlock>,
+        ) {
             let (_inbound_headers_tx, inbound_headers_rx) = unbounded();
             let (inbound_blocks_tx, inbound_blocks_rx) = unbounded();
             let ibd = Arc::new(bitcoin_rs_chain::chain::InitialBlockDownload::new(
@@ -2022,7 +2034,7 @@ mod tests {
             ));
             let sync = Arc::new(crate::sync::block_sync(crate::sync::BlockSyncInputs {
                 handles: Arc::clone(handles),
-                followers: crate::chain_effects::ChainFollowers::noop(),
+                followers,
                 peer_table: Arc::new(bitcoin_rs_p2p::PeerTable::new()),
                 inbound_headers_rx,
                 inbound_blocks_rx,
@@ -2702,6 +2714,44 @@ mod tests {
             let (_wake_tx, wake_rx) = bounded::<()>(1);
             EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx).spin(&latch.reader(), || {});
             assert_eq!(applied_height(&handles), Some(3));
+            Ok(())
+        }
+
+        // RCV-02
+        #[test]
+        fn the_mempool_generation_fence_stays_closed_while_the_live_epoch_holds_blocks()
+        -> Result<(), TestError> {
+            use bitcoin_rs_mempool::{Mempool, MempoolGateway, MempoolLimits};
+
+            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let gateway = Arc::new(MempoolGateway::new(
+                Arc::new(parking_lot::RwLock::new(Mempool::new(
+                    MempoolLimits::default(),
+                ))),
+                None,
+                bitcoin_rs_consensus::ValidationEngine::Native,
+                None,
+            ));
+            let followers = crate::chain_effects::ChainFollowers::new(
+                Arc::new(parking_lot::RwLock::new(
+                    bitcoin_rs_index::block_log::BlockLog::new(),
+                )),
+                Arc::new(crate::NoOpZmqPublisher),
+                None,
+                None,
+                Arc::new(crate::mining::MiningGenerationSignal::new()),
+                Some(Arc::clone(&gateway)),
+            );
+            let (sync, inbound) = super::fatal_halt::live_sync_with(&handles, followers);
+            deliver(&inbound, &blocks[..2])?;
+            sync.tick();
+            assert!(
+                gateway.stable_generation().is_none(),
+                "between apply passes, mempool admission must not read the dirty coins of the open epoch"
+            );
+            sync.close_epoch_now("test");
+            assert!(gateway.stable_generation().is_some());
+            assert_eq!(applied_height(&handles), Some(2));
             Ok(())
         }
 
