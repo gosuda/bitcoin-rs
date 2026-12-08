@@ -173,6 +173,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - Storage durability must precede public publication.
 - After a crash that occurs after batch commit and before publication, restart recovery must restore the committed state from the engine store.
+- The EpochCommit Disconnect action abstracts one durable batch atomically. Crash points inside that batch belong to Crash plus recovery, not to the commit phase order.
 
 ### `CMT-04`: Ambiguous storage failure handling
 
