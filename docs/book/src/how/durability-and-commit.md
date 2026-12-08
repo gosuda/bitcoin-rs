@@ -15,7 +15,7 @@ The node commits a block when one atomic key-value batch writes the head, undo r
 - a `blkfile<file_no>` maximum-height row for every block file named by those locators;
 - the 9-byte `node:script-attestation` row, a commit id plus one level;
 - coin replacements for every touched txid in `Coins` (deletes for fully spent txids, serialized `UtxoRecord` for surviving outputs);
-- the `node:coin-stats` row: a format version, the new head's `commit_id`, and the coin statistics at the new head ([`RCV-19`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-19-coin-statistics-row));
+- when tracking coin statistics and writing a new durable head, the batch includes the `node:coin-stats` row: a format version, the new head's `commit_id`, and the coin statistics at the new head ([`RCV-19`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-19-coin-statistics-row));
 - the new `node:durable-head` row.
 
 The batch goes through `write_durable_if` with `WriteCondition::Equals` on the previous encoded head, or `Absent` for the first commit. If the condition fails, the commit returns `CommitError::PreconditionFailed` and writes nothing. Ambiguous storage failures permanently close admission (`CommitAuthority::close_admission`).
