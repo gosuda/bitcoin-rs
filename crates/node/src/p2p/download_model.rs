@@ -2196,12 +2196,13 @@ mod tests {
         dl.tick(5_000)?;
         assert!(matches!(dl.slot(2), Some(Slot::Wanted)));
         let mut now = 5_000;
-        for _ in 0..60 {
+        for _ in 0..59 {
             dl.bytes(peer);
             now += 1_000;
             dl.tick(now)?;
         }
-        let retry = dl.tick(now)?;
+        dl.bytes(peer);
+        let retry = dl.tick(65_000)?;
         assert!(requested(&retry, peer, 2));
         dl.frame(peer, Some(2), 1_000);
         assert!(matches!(dl.slot(2), Some(Slot::Received { .. })));
