@@ -7522,7 +7522,10 @@ mod tests {
             first[0].source = Some(racer_source);
             assert_eq!(sync.buffer_received_block_chunk(&mut first, None), 1);
             assert_eq!(
-                sync.scheduler.lock().window.completed_elsewhere_len_for_test(),
+                sync.scheduler
+                    .lock()
+                    .window
+                    .completed_elsewhere_len_for_test(),
                 1
             );
             let applied = {
@@ -7548,12 +7551,14 @@ mod tests {
                 "the owner's late duplicate sits behind the applied tip"
             );
             assert_eq!(
-                sync.scheduler.lock().window.completed_elsewhere_len_for_test(),
+                sync.scheduler
+                    .lock()
+                    .window
+                    .completed_elsewhere_len_for_test(),
                 0
             );
             Ok(())
         }
-
 
         #[test]
         fn received_only_state_uses_scan_path_without_duplicate_request() -> TestResult {
