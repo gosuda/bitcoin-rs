@@ -38,7 +38,7 @@ Existing authoritative owners remain unchanged:
   5. Toolchain and build profile (`debug` vs `release`).
   6. Hardware, OS, and mount identity.
 - Samples missing a corpus or identity field are inadmissible (`crates/node/benches/evidence.rs::Sample`).
-- Revision-to-revision comparisons MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report these differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
+- Revision-to-revision comparisons MUST refuse duplicate workload modes. They MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report identity differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 - Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
 
@@ -46,7 +46,7 @@ Existing authoritative owners remain unchanged:
 
 - Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
 - Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
-- Benchmark tooling MUST stay outside production runtime ownership; production CLI options remain unaffected (`docs/contracts/storage-footprint.md`).
+- Benchmark tooling MUST stay outside production runtime ownership. The binary identity probe is available only with the opt-in `ibd-bench` feature and exits after configuration resolution. The probe MUST finish before timing starts (`docs/contracts/storage-footprint.md`).
 - Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-04`: Forbidden product-weakening probes
@@ -58,6 +58,7 @@ Existing authoritative owners remain unchanged:
 ### `IBD-05`: Tip, index readiness, and resource attribution
 
 - Every indexed IBD measurement MUST report **time to applied tip** separately from **time to fully ready enabled indexes** (`CapabilityState::Ready` across every enabled projection).
+- Block, transaction, and byte throughput MUST use the same measured range. This range excludes genesis.
 - Reports MUST capture useful committed throughput (blocks/s, transactions/s, block bytes/s), network bytes per unique accepted block, duplicate block deliveries and retries, peer disconnects, stage high-water occupancy, actual commit group block count, storage flushes and write bytes, process CPU time, peak RSS, and disk I/O where readable.
 - Proof: `crates/node/benches/evidence.rs::indexed_samples_require_both_tip_and_index_readiness` (`scripts/ci-ibd.sh check`).
 

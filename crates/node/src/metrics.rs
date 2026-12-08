@@ -105,6 +105,27 @@ fn hardware_identity() -> String {
 }
 
 impl EvidenceIdentity {
+    #[cfg(feature = "ibd-identity")]
+    #[must_use]
+    pub fn node_features() -> Vec<&'static str> {
+        [
+            (cfg!(feature = "default"), "default"),
+            (cfg!(feature = "ibd-bench"), "ibd-bench"),
+            (cfg!(feature = "ibd-identity"), "ibd-identity"),
+            (cfg!(feature = "kernel"), "kernel"),
+            (cfg!(feature = "mdbx"), "mdbx"),
+            (cfg!(feature = "pool"), "pool"),
+            (cfg!(feature = "pool-sv2"), "pool-sv2"),
+            (cfg!(feature = "silent-payments"), "silent-payments"),
+            (cfg!(feature = "surrealkv"), "surrealkv"),
+            (cfg!(feature = "test-seam"), "test-seam"),
+            (cfg!(feature = "zmq"), "zmq"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, feature)| enabled.then_some(feature))
+        .collect()
+    }
+
     pub fn of_process(config: &crate::config::NodeConfig) -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
         let binary_sha256 = Sha256Hex::digest(&std::fs::read(&executable)?);

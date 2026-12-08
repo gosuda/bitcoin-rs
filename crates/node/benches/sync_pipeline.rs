@@ -938,39 +938,7 @@ fn rustc_version() -> String {
 }
 
 fn compiled_features() -> String {
-    let mut feats = Vec::new();
-    if cfg!(feature = "ibd-bench") {
-        feats.push("ibd-bench");
-    }
-    if cfg!(feature = "test-seam") {
-        feats.push("test-seam");
-    }
-    if cfg!(feature = "kernel") {
-        feats.push("kernel");
-    }
-    if cfg!(feature = "zmq") {
-        feats.push("zmq");
-    }
-    if cfg!(feature = "silent-payments") {
-        feats.push("silent-payments");
-    }
-    if cfg!(feature = "pool") {
-        feats.push("pool");
-    }
-    if cfg!(feature = "pool-sv2") {
-        feats.push("pool-sv2");
-    }
-    if cfg!(feature = "surrealkv") {
-        feats.push("surrealkv");
-    }
-    if cfg!(feature = "mdbx") {
-        feats.push("mdbx");
-    }
-    if feats.is_empty() {
-        "none".into()
-    } else {
-        feats.join(",")
-    }
+    EvidenceIdentity::node_features().join(",")
 }
 
 const fn validation_mode_label(mode: bitcoin_rs_chain::ValidationMode) -> &'static str {

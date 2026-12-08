@@ -25,7 +25,8 @@ test-seam = [
     "bitcoin-rs-wire/test-seam",
     "dep:toml",
 ]
-ibd-bench = ["test-seam"]
+ibd-bench = ["test-seam", "ibd-identity"]
+ibd-identity = []
 
 # `kernel` is capability ("bitcoinkernel support is compiled in"), not
 # selection: the engine a run uses is `validation.engine` at runtime. The

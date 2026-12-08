@@ -82,7 +82,7 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run \
 ### Run full `bitcoin-rs` binary (offline replay + real TCP P2P loopback with `/metrics` scrape)
 
 ```bash
-cargo build --locked --release -p bitcoin-rs
+cargo build --locked --release -p bitcoin-rs --features ibd-bench
 TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
   --binary target/release/bitcoin-rs \
   --archive /path/to/corpus.dat \
@@ -95,7 +95,9 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
 
 For an archive starting at height N, pass `--seed-datadir` with a directory certified by offline import at N−1. The first archive block must extend that certified tip. Keep the seed free of auxiliary indexes for offline replay.
 
-Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs.
+Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
+
+Before each timed run, the runner asks the benchmark-enabled executable for its build, hardware, and resolved configuration identities using the same arguments as that run. The configuration digest excludes the temporary data path and the loopback port numbers chosen for the harness. The SHA-256 of the probed executable must match the measured binary. The runner excludes genesis from the block, transaction, and byte counts.
 
 ### Compare two revisions
 
@@ -107,7 +109,7 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. The binary runner accepts externally built executables and cannot attest their feature set, allocator, or resolved configuration. Compare these reports with `--allow-unmatched` for diagnostic use. Reports from older harnesses that omit these identities also require that option.
+Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
 
 ### Prepare and verify Core-framed corpora
 

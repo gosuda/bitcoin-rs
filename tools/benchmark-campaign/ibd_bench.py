@@ -13,6 +13,7 @@ Coordinates the matched IBD measurement surfaces:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import http.client
 import json
@@ -233,8 +234,9 @@ def load_core_framed_corpus(archive_path: Path, manifest_path: Path) -> ArchiveC
             headers_by_height[height] = header_bytes
             ordered_hashes_by_height[height] = h_le
             heights_by_hash_le[h_le] = height
-            total_payload_bytes += length
-            total_txs += _count_block_txs(payload)
+            if height != 0:
+                total_payload_bytes += length
+                total_txs += _count_block_txs(payload)
         trailing = f.read(1)
         if trailing:
             raise ContractError("archive has trailing bytes beyond manifest entries")
@@ -743,6 +745,7 @@ def _run_binary_p2p_arm(
     seed_datadir: Path | None,
     timeout_s: float,
     temp_root: Path | None = None,
+    probe_identity: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
     if corpus.start_height > 0 and seed_datadir is None:
         raise ContractError(
@@ -783,6 +786,7 @@ def _run_binary_p2p_arm(
             "--p2p-listen",
             f"127.0.0.1:{p2p_port}",
             "--dns-seeds-enabled=false",
+            "--v2transport=false",
             "--connect",
             f"{peer_host}:{peer_port}",
             "--rpc-bind",
@@ -812,9 +816,12 @@ def _run_binary_p2p_arm(
             expected_index_keys.append("basic block filter index")
 
         with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
-            started_ns = time.monotonic_ns()
-            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f)
+            proc = None
             try:
+                if probe_identity is not None:
+                    probe_identity(cmd)
+                started_ns = time.monotonic_ns()
+                proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f)
                 deadline = time.monotonic() + timeout_s
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
@@ -854,12 +861,13 @@ def _run_binary_p2p_arm(
                     prom_metrics = {}
                 proc_stats = _read_proc_metrics(proc.pid)
             finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                 server.stop()
 
         storage_bytes = sum(
@@ -891,7 +899,7 @@ def _run_binary_p2p_arm(
     }
 
 
-def _rate_per_sec(count: int, wall_ns: int | None) -> float | None:
+def _rate_per_sec(count: int | float, wall_ns: int | None) -> float | None:
     if wall_ns is None or wall_ns <= 0:
         return None
     return count / (wall_ns / 1e9)
@@ -928,6 +936,42 @@ def _binary_temp_mount(path: Path, allow_volatile: bool) -> dict[str, str] | Non
     return mount
 
 
+def _probe_binary_identity(
+    cmd: list[str], binary_sha256: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        completed = subprocess.run(
+            [*cmd, "--benchmark-identity"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ContractError("binary benchmark identity probe timed out") from error
+    if completed.returncode != 0:
+        raise ContractError(
+            f"benchmark identity probe failed: {completed.stderr[-2048:].strip()}; "
+            "build bitcoin-rs with --features ibd-bench or use --diagnostic-no-identity"
+        )
+    try:
+        doc = json.loads(completed.stdout)
+        identity = doc["identity"]
+        toolchain = doc["toolchain"]
+    except (TypeError, KeyError, ValueError) as error:
+        raise ContractError("invalid benchmark identity from binary") from error
+    if not isinstance(identity, dict) or not isinstance(toolchain, dict):
+        raise ContractError("invalid benchmark identity from binary")
+    if identity.get("binary_sha256") != binary_sha256:
+        raise ContractError("benchmark identity does not match binary SHA-256")
+    for values, keys in (
+        (identity, ("config_sha256", "hardware", "durability")),
+        (toolchain, ("profile", "opt_level", "rustc_version", "features", "allocator", "os", "arch")),
+    ):
+        for key in keys:
+            if not isinstance(values.get(key), str) or not values[key]:
+                raise ContractError(f"binary did not report benchmark identity {key}")
+    if not re.fullmatch(r"[0-9a-f]{64}", identity["config_sha256"]):
+        raise ContractError("binary reported an invalid configuration SHA-256")
+    return identity, toolchain
+
+
 def _run_binary_command(args: argparse.Namespace) -> int:
     binary = Path(args.binary).resolve()
     archive = Path(args.archive).resolve()
@@ -945,8 +989,29 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         )
     temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
     mount = _binary_temp_mount(temp_root, args.allow_volatile_tmp)
+    binary_identities: dict[str, dict[str, Any]] = {}
+    build_identity: dict[str, Any] = {}
+
+    def capture_identity(mode: str, cmd: list[str]) -> None:
+        if args.diagnostic_no_identity:
+            return
+        identity, toolchain = _probe_binary_identity(cmd, binary_sha256)
+        if build_identity and build_identity != toolchain:
+            raise ContractError("binary build identity changed within the campaign")
+        if args.profile is not None and args.profile != toolchain["profile"]:
+            raise ContractError(f"requested profile {args.profile!r}, got {toolchain['profile']!r}")
+        build_identity.update(toolchain)
+        identity = {
+            **identity,
+            "corpus": {"id": corpus_meta["id"], "manifest_sha256": manifest_sha256},
+        }
+        previous = binary_identities.setdefault(mode, identity)
+        if previous != identity:
+            raise ContractError(f"binary identity changed between runs of {mode}")
+
     seed_datadir_sha256 = _dir_tree_sha256(seed_dir) if seed_dir is not None else None
     measured_blocks = len(corpus.ordered_hashes_le) - (1 if corpus.start_height == 0 else 0)
+    measured_mib = corpus.total_payload_bytes / (1024.0 * 1024.0)
     seed_blocks_count = corpus.start_height if corpus.start_height > 0 else 0
     corpus_meta: dict[str, Any] = {
         "id": f"archive.{corpus.network}.{corpus.start_height}..{corpus.stop_height}",
@@ -984,6 +1049,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "assume_valid_height": 0,
         "validation_mode": "full",
         "validation_engine": engine_label,
+        "v2_transport": False,
     }
 
     offline_walls: list[int] = []
@@ -1017,6 +1083,9 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                     "full",
                     "--assume-valid-height",
                     "0",
+                    "--txindex=false",
+                    "--scriptindex=false",
+                    "--blockfilterindex=false",
                     "--corpus",
                     str(archive),
                     "--manifest",
@@ -1024,8 +1093,8 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                     "--state",
                     str(state_path),
                 ]
-                if args.engine:
-                    cmd.extend(["--validation-engine", args.engine])
+                cmd.extend(["--validation-engine", engine_label])
+                capture_identity("local-no-index", cmd)
                 with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
                     t0 = time.monotonic_ns()
                     proc = subprocess.run(cmd, stdout=out_f, stderr=err_f, check=False)
@@ -1057,10 +1126,11 @@ def _run_binary_command(args: argparse.Namespace) -> int:
             txindex=args.txindex,
             scriptindex=args.scriptindex,
             blockfilterindex=args.blockfilterindex,
-            engine=args.engine,
+            engine=engine_label,
             seed_datadir=seed_dir,
             timeout_s=args.timeout_s,
             temp_root=temp_root,
+            probe_identity=lambda cmd: capture_identity("p2p-loopback", cmd),
         )
         p2p_run["run"] = run_idx + 1
         assert isinstance(p2p_run["tip_wall_ns"], int)
@@ -1077,17 +1147,15 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "tip_wall_ns": p2p_tip_summary,
         "index_ready_wall_ns": p2p_idx_summary,
         "throughput_tip_p50": {
-            "blocks_per_sec": _rate_per_sec(measured_blocks, p2p_tip_summary["p50"]),
-            "txs_per_sec": _rate_per_sec(corpus.total_txs, p2p_tip_summary["p50"]),
-            "mib_per_sec": (
-                _rate_per_sec(corpus.total_payload_bytes, p2p_tip_summary["p50"]) / (1024.0 * 1024.0)
-                if p2p_tip_summary["p50"] > 0
-                else None
-            ),
+            "blocks_per_sec": _rate_per_sec(measured_blocks, p2p_tip_summary["p50_ns"]),
+            "txs_per_sec": _rate_per_sec(corpus.total_txs, p2p_tip_summary["p50_ns"]),
+            "mib_per_sec": _rate_per_sec(measured_mib, p2p_tip_summary["p50_ns"]),
         },
     }
     if p2p_rss_peaks:
-        p2p_summary_doc["rss_peak_bytes"] = summarize(p2p_rss_peaks)
+        p2p_summary_doc["rss_peak_bytes"] = {
+            key.removesuffix("_ns"): value for key, value in summarize(p2p_rss_peaks).items()
+        }
 
     workloads: list[dict[str, Any]] = []
     if not args.skip_offline:
@@ -1095,13 +1163,15 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         workloads.append(
             {
                 "mode": "local-no-index",
+                "identity": binary_identities.get("local-no-index"),
                 "config": offline_cfg,
                 "corpus": corpus_meta,
                 "summary": {
                     "tip_wall_ns": offline_tip_summary,
                     "throughput_tip_p50": {
-                        "blocks_per_sec": _rate_per_sec(measured_blocks, offline_tip_summary["p50"]),
-                        "txs_per_sec": _rate_per_sec(corpus.total_txs, offline_tip_summary["p50"]),
+                        "blocks_per_sec": _rate_per_sec(measured_blocks, offline_tip_summary["p50_ns"]),
+                        "txs_per_sec": _rate_per_sec(corpus.total_txs, offline_tip_summary["p50_ns"]),
+                        "mib_per_sec": _rate_per_sec(measured_mib, offline_tip_summary["p50_ns"]),
                     },
                 },
                 "runs": offline_runs,
@@ -1110,6 +1180,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     workloads.append(
         {
             "mode": "p2p-loopback",
+            "identity": binary_identities.get("p2p-loopback"),
             "config": p2p_cfg,
             "corpus": corpus_meta,
             "summary": p2p_summary_doc,
@@ -1117,6 +1188,8 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         }
     )
 
+    if hash_regular_file(binary) != binary_sha256:
+        raise ContractError("benchmark binary changed during the campaign")
     doc: dict[str, Any] = {
         "schema": CAMPAIGN_SCHEMA,
         "revision": _git_revision(_repo_root()),
@@ -1130,6 +1203,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
             "os": platform.system().lower(),
             "os_release": platform.release(),
             "arch": platform.machine(),
+            **build_identity,
         },
         "mount": mount,
         "corpus": corpus_meta,
@@ -1165,6 +1239,8 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
     for w in inner.get("workloads", []):
         mode = w.get("mode")
         if isinstance(mode, str):
+            if mode in by_mode:
+                raise ContractError(f"duplicate workload mode: {mode!r}")
             by_mode[mode] = w
     return meta, by_mode
 
@@ -1209,6 +1285,8 @@ def compare_reports(
     for key in ("profile", "rustc_version", "features", "allocator", "os", "os_release", "arch"):
         _match(f"toolchain.{key}", base_meta["toolchain"].get(key),
                cand_meta["toolchain"].get(key), required=True)
+    _match("toolchain.opt_level", base_meta["toolchain"].get("opt_level"),
+           cand_meta["toolchain"].get("opt_level"))
     for key in ("fstype", "device", "mount_point", "options"):
         _match(f"mount.{key}", base_meta["mount"].get(key),
                cand_meta["mount"].get(key), required=True)
@@ -1276,6 +1354,7 @@ def compare_reports(
             "assume_valid_height",
             "validation_mode",
             "validation_engine",
+            "v2_transport",
         ):
             bv = base_cfg.get(cfg_key)
             cv = cand_cfg.get(cfg_key)
@@ -1497,7 +1576,10 @@ def build_parser() -> argparse.ArgumentParser:
     bin_p.add_argument("--scriptindex", default="off", choices=["off", "utxo", "full"])
     bin_p.add_argument("--blockfilterindex", action="store_true")
     bin_p.add_argument("--engine", default=None)
-    bin_p.add_argument("--profile", default="release")
+    bin_p.add_argument("--profile", help="require this binary build profile")
+    bin_p.add_argument(
+        "--diagnostic-no-identity", action="store_true", help="allow older binaries without an identity probe"
+    )
     bin_p.add_argument("--runs", type=int, default=3)
     bin_p.add_argument("--timeout-s", type=float, default=300.0)
     bin_p.add_argument(

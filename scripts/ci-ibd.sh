@@ -25,6 +25,8 @@ case "$1" in
     "$python_bin" -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v
     cargo test "${bench_args[@]}" --bench evidence
     cargo clippy "${bench_args[@]}" --bench evidence --bench sync_pipeline -- -D warnings
+    cargo clippy --locked -p bitcoin-rs --no-default-features --features ibd-bench \
+      --bin bitcoin-rs -- -D warnings
     ;;
   smoke)
     cargo test "${bench_args[@]}" --bench sync_pipeline -- --smoke \

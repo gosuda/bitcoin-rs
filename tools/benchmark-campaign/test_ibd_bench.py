@@ -25,6 +25,7 @@ from ibd_bench import (  # noqa: E402
     MSG_WITNESS_BLOCK,
     _binary_temp_mount,
     _mount_identity,
+    _probe_binary_identity,
     _run_binary_p2p_arm,
     build_version_payload,
     compare_reports,
@@ -40,6 +41,7 @@ from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 
 _CHATTY_NODE = '''import http.server, json, sys
 args = sys.argv[1:]
+assert "--v2transport=false" in args
 rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
 sys.stdout.write("x" * (4 << 20))
 sys.stdout.flush()
@@ -192,6 +194,97 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             compare_reports(old, old)
         result, _ = compare_reports(old, old, allow_unmatched=True)
         self.assertTrue(result["diagnostic_unmatched"])
+
+    def test_duplicate_workload_is_rejected_even_for_diagnostic_comparison(self) -> None:
+        candidate = _sample_report()
+        workloads = candidate["harness_result"]["workloads"]
+        workloads.append(workloads[0])
+        for allow_unmatched in (False, True):
+            with self.assertRaisesRegex(ContractError, "duplicate workload mode"):
+                compare_reports(_sample_report(), candidate, allow_unmatched=allow_unmatched)
+
+    def test_probe_rejects_identity_for_a_different_binary(self) -> None:
+        from subprocess import CompletedProcess
+
+        cmd = ["bitcoin-rs", "--network", "regtest"]
+        payload = json.dumps({"identity": {"binary_sha256": "ab" * 32}, "toolchain": {}})
+        with patch("ibd_bench.subprocess.run", return_value=CompletedProcess(cmd, 0, payload, "")) as run:
+            with self.assertRaisesRegex(ContractError, "does not match binary SHA-256"):
+                _probe_binary_identity(cmd, "cd" * 32)
+        self.assertEqual(run.call_args.args[0], [*cmd, "--benchmark-identity"])
+
+    def test_binary_reports_bind_the_probe_and_exclude_genesis_from_throughput(self) -> None:
+        from hashlib import sha256
+
+        magic = bytes.fromhex("fabfb5da")
+        genesis = bytes(80) + b"\x01"
+        child = bytes(79) + b"\x01\x02"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "binary"
+            binary.write_bytes(b"fixture binary")
+            archive = root / "archive"
+            archive.write_bytes(
+                b"".join(magic + struct.pack("<I", len(block)) + block for block in (genesis, child))
+            )
+            manifest = root / "manifest"
+            manifest.write_text(
+                json.dumps({
+                    "network": "regtest",
+                    "network_magic": magic.hex(),
+                    "blocks": [{"height": 0, "offset": 0}, {"height": 1, "offset": 8 + len(genesis)}],
+                }),
+                encoding="utf-8",
+            )
+            expected_identity = {
+                "binary_sha256": sha256(b"fixture binary").hexdigest(),
+                "config_sha256": "ab" * 32,
+                "hardware": "fixture CPU x4",
+                "durability": "atomic-batch",
+            }
+            toolchain = {
+                "profile": "release", "opt_level": "3", "rustc_version": "rustc 1.99.0",
+                "features": "ibd-bench", "allocator": "mimalloc", "os": "linux", "arch": "x86_64",
+            }
+
+            def p2p_arm(binary_path, corpus, **kwargs):
+                kwargs["probe_identity"]([str(binary_path)])
+                return {"tip_wall_ns": 1_000_000_000, "index_ready_wall_ns": 1_000_000_000}
+
+            reports = []
+            with (
+                patch("ibd_bench._binary_temp_mount", return_value={
+                    "device": "/dev/sda", "mount_point": "/", "fstype": "ext4", "options": "rw",
+                }),
+                patch("ibd_bench._probe_binary_identity", return_value=(expected_identity, toolchain)),
+                patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
+            ):
+                for arm in ("control", "candidate"):
+                    report = root / f"{arm}.json"
+                    self.assertEqual(ibd_main([
+                        "run-binary", "--binary", str(binary), "--archive", str(archive),
+                        "--manifest", str(manifest), "--skip-offline", "--runs", "1",
+                        "--arm", arm, "--output", str(report),
+                    ]), 0)
+                    reports.append(json.loads(report.read_text(encoding="utf-8")))
+        workload = reports[0]["workloads"][0]
+        self.assertEqual(workload["identity"], {
+            **expected_identity,
+            "corpus": {
+                "id": "archive.regtest.0..1",
+                "manifest_sha256": workload["corpus"]["manifest_sha256"],
+            },
+        })
+        self.assertEqual(workload["corpus"]["measured_blocks"], 1)
+        self.assertEqual(workload["corpus"]["committed_txs"], 2)
+        self.assertEqual(workload["corpus"]["committed_block_bytes"], len(child))
+        self.assertEqual(workload["summary"]["throughput_tip_p50"], {
+            "blocks_per_sec": 1.0,
+            "txs_per_sec": 2.0,
+            "mib_per_sec": len(child) / 1024**2,
+        })
+        result, _ = compare_reports(*reports)
+        self.assertFalse(result["diagnostic_unmatched"])
 
     def test_binary_rejects_volatile_mounts_unless_explicitly_allowed(self) -> None:
         path = Path("/mnt/Ram Disk/bench")
