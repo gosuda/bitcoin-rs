@@ -540,7 +540,8 @@ fn check_block(
 /// chain order, with one position per block, so forged hints cannot excuse a
 /// repeat. The check reads the coins before the repeat block, so a spend inside
 /// the repeat block never excuses it. The two exception blocks overwrite
-/// instead of failing. That is the Core rule (`check_bip30_and_bip34` refuses
+/// instead of failing. A block that repeats a txid inside itself fails as an
+/// invalid block. That is the Core rule (`check_bip30_and_bip34` refuses
 /// only a txid that still has coins).
 fn check_bip30(chain: &ChainView<'_>) -> Result<usize, BootstrapError> {
     let mut unspent: HashMap<Txid, HashMap<u32, u32>> = HashMap::new();
@@ -591,7 +592,13 @@ fn check_bip30(chain: &ChainView<'_>) -> Result<usize, BootstrapError> {
             if tx.is_coinbase() && !seen.insert(txid) {
                 coinbase_duplicates = coinbase_duplicates.saturating_add(1);
             }
-            if !applied.insert(txid) || (exception && cleared.insert(txid)) {
+            if !applied.insert(txid) {
+                return Err(BootstrapError::DuplicateTxid {
+                    height: block_number,
+                    txid: txid.to_string(),
+                });
+            }
+            if exception && cleared.insert(txid) {
                 unspent.remove(&txid);
             }
             for (vout, txout) in tx.outputs.iter().enumerate() {
@@ -609,4 +616,133 @@ fn check_bip30(chain: &ChainView<'_>) -> Result<usize, BootstrapError> {
         }
     }
     Ok(coinbase_duplicates)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions")]
+mod tests {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header as BitcoinHeader, Version as BlockVersion};
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxMerkleNode, TxOut, Txid, Witness,
+    };
+
+    use bitcoin_rs_consensus::primitives::{Hash256, Header, deserialize};
+
+    use super::{ChainView, check_bip30};
+    use crate::snapshot::BootstrapError;
+
+    fn true_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn coinbase(height: u32) -> Transaction {
+        let mut script_sig = vec![0x04];
+        script_sig.extend_from_slice(&height.to_le_bytes());
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(script_sig),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000_000),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn spend(previous_output: OutPoint, value: u64) -> Transaction {
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn block(txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: BitcoinHeader {
+                version: BlockVersion::ONE,
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 1_700_000_000,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: 0,
+            },
+            txdata,
+        }
+    }
+
+    fn headers_of(bodies: &[Vec<u8>]) -> Vec<(Header, Hash256)> {
+        bodies
+            .iter()
+            .map(|body| {
+                let header = deserialize::<Header>(&body[..Header::LEN]).expect("header decodes");
+                let hash = Hash256::from(header.compute_hash());
+                (header, hash)
+            })
+            .collect()
+    }
+
+    fn view_of<'a>(bodies: &'a [Vec<u8>], refs: &mut Vec<&'a [u8]>) -> ChainView<'a> {
+        refs.extend(bodies.iter().map(Vec::as_slice));
+        ChainView {
+            bodies: refs.to_vec(),
+            headers: headers_of(bodies),
+            mtp: vec![0_u32; bodies.len()],
+        }
+    }
+
+    // RCV-20
+    #[test]
+    fn a_second_copy_of_a_txid_inside_one_block_fails_the_replay() {
+        let first = spend(OutPoint::new(Txid::all_zeros(), 0), 1_000);
+        let child = spend(OutPoint::new(first.compute_txid(), 0), 900);
+        let other = spend(OutPoint::new(Txid::all_zeros(), 1), 500);
+        let prefix = vec![
+            block(vec![coinbase(0)]),
+            block(vec![coinbase(1), first.clone()]),
+            block(vec![coinbase(2), child]),
+        ];
+        let single = block(vec![coinbase(3), first.clone(), other.clone()]);
+        let doubled = block(vec![coinbase(3), first.clone(), other, first]);
+
+        let mut control = prefix.clone();
+        control.push(single);
+        let control_bodies: Vec<Vec<u8>> = control.iter().map(serialize).collect();
+        let mut control_refs = Vec::new();
+        let control_chain = view_of(&control_bodies, &mut control_refs);
+        assert!(
+            matches!(check_bip30(&control_chain), Ok(0)),
+            "one copy of each txid replays clean"
+        );
+
+        let mut duplicated = prefix;
+        duplicated.push(doubled);
+        let duplicated_bodies: Vec<Vec<u8>> = duplicated.iter().map(serialize).collect();
+        let mut duplicated_refs = Vec::new();
+        let duplicated_chain = view_of(&duplicated_bodies, &mut duplicated_refs);
+        let result = check_bip30(&duplicated_chain);
+        assert!(
+            matches!(result, Err(BootstrapError::DuplicateTxid { height: 3, .. })),
+            "the second copy of a txid in one block fails closed, got {result:?}"
+        );
+    }
 }
