@@ -1132,10 +1132,13 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream, peer: &SocketAddr, ordinal: u6
         });
     match spawned {
         Ok(handle) => locked(&shared.children).push(handle),
-        Err(_) => shared.emit(&ServerEvent::Refused {
-            peer: peer_value,
-            reason: RefusalReason::SpawnFailed,
-        }),
+        Err(_) => {
+            metrics::counter!("pool.sv1.connection_spawn_failures_total").increment(1);
+            shared.emit(&ServerEvent::Refused {
+                peer: peer_value,
+                reason: RefusalReason::SpawnFailed,
+            });
+        }
     }
 }
 
