@@ -121,7 +121,7 @@ pub(crate) fn run_swiftsync_import(
     phases.record("blocks_and_headers", clock);
 
     let clock = Instant::now();
-    let validated = validate::validate(&chain, &artifacts, Salt::from_os(), request.network)?;
+    let validated = validate::validate(&chain, &artifacts, Salt::from_os()?, request.network)?;
     phases.record("validate", clock);
 
     let (staging, name, parent) = staging_dir(request.to)?;

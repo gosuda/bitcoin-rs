@@ -32,6 +32,7 @@ rayon = { workspace = true }
 clap = { workspace = true }
 fjall = { workspace = true }
 redb = { workspace = true }
+getrandom = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 sonic-rs = { workspace = true }

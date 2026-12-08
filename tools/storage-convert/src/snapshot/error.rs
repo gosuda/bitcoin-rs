@@ -4,6 +4,8 @@ use bitcoin_rs_consensus::ConsensusError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BootstrapError {
+    #[error("the OS entropy source failed: {0}")]
+    Entropy(String),
     #[error("I/O failed at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -226,6 +228,7 @@ impl BootstrapError {
 
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
+            Self::Entropy(_) => "entropy",
             Self::Io { .. } => "io",
             Self::Convert(_) => "convert",
             Self::Storage(_) => "storage",

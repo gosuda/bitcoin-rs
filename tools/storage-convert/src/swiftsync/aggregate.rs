@@ -1,5 +1,5 @@
 use bitcoin::hashes::{Hash, HashEngine, sha256};
-use bitcoin::secp256k1::rand::{RngCore as _, rngs::OsRng};
+use crate::snapshot::BootstrapError;
 use bitcoin_rs_consensus::primitives::OutPoint;
 
 use super::artifact::HintCoin;
@@ -65,10 +65,11 @@ impl Salt {
         Self { engine }
     }
 
-    pub(crate) fn from_os() -> Self {
+    pub(crate) fn from_os() -> Result<Self, BootstrapError> {
         let mut secret = [0_u8; 32];
-        OsRng.fill_bytes(&mut secret);
-        Self::new(secret)
+        getrandom::fill(&mut secret)
+            .map_err(|error| BootstrapError::Entropy(error.to_string()))?;
+        Ok(Self::new(secret))
     }
 
     pub(crate) fn element(&self, outpoint: &OutPoint, coin: &HintCoin) -> [u8; 32] {
@@ -87,5 +88,37 @@ impl Salt {
         );
         engine.input(script);
         sha256::Hash::from_engine(engine).to_byte_array()
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions")]
+mod tests {
+    use super::*;
+    use bitcoin_rs_consensus::primitives::{Amount, Script, TxOut, Txid};
+
+    fn coin() -> (OutPoint, HintCoin) {
+        let outpoint = OutPoint::new(Txid::default(), 0);
+        let coin = HintCoin {
+            height: 1,
+            coinbase: false,
+            txout: TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            },
+        };
+        (outpoint, coin)
+    }
+
+    #[test]
+    fn salt_from_os_returns_fresh_entropy() {
+        let (outpoint, coin) = coin();
+        let first = Salt::from_os()
+            .expect("OS entropy")
+            .element(&outpoint, &coin);
+        let second = Salt::from_os()
+            .expect("OS entropy")
+            .element(&outpoint, &coin);
+        assert_ne!(first, second);
     }
 }
