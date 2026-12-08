@@ -230,8 +230,8 @@ mod tests {
 
     // RCV-17
     #[test]
-    fn a_child_directory_sync_failure_stops_the_publish_before_the_rename(
-    ) -> Result<(), BootstrapError> {
+    fn a_child_directory_sync_failure_stops_the_publish_before_the_rename()
+    -> Result<(), BootstrapError> {
         let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
         let (staging, chunks) = staged_tree(parent.path())?;
         let result =
