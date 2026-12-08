@@ -695,6 +695,17 @@ mod pagination_tests {
         }
     }
 
+    #[test]
+    fn nested_bulk_bodies_are_refused_with_a_bad_request() {
+        const NESTING: usize = 50_000;
+        let arrays = format!("{}{}", "[".repeat(NESTING), "]".repeat(NESTING));
+        let objects = format!("[{}1{}]", r#"{"a":"#.repeat(NESTING), "}".repeat(NESTING));
+        for body in [arrays, objects] {
+            let response = bulk_strings(body.as_bytes(), "invalid").expect_err("nested request");
+            assert_eq!(response.status, 400);
+        }
+    }
+
     // API-09, WF-02
     #[test]
     fn transaction_batch_charges_only_distinct_source_bytes() {
