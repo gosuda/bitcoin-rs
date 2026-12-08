@@ -1928,7 +1928,10 @@ fn oracle_bip30(blocks: &[bitcoin::Block]) -> Option<(u32, String)> {
                         || (spend.height == first.height && spend.index > first.index);
                     after_first
                         && spend.height < current.height
-                        && spend.inputs.iter().any(|out| out.txid == current.txid && out.vout == *vout)
+                        && spend
+                            .inputs
+                            .iter()
+                            .any(|out| out.txid == current.txid && out.vout == *vout)
                 });
                 if !spent {
                     excused = false;
@@ -1957,11 +1960,14 @@ fn forged_validate(
     let out = directory.path().join("artifacts");
     produce::produce(&archive, Network::Regtest, mode, 50, &out).expect("artifacts produce");
     if clear_overwrite.is_some() || !marks.is_empty() {
-        rewrite_chunk(&out.join(artifact::chunk_file(4)), &mut |height: u32, undo: &mut BlockUndo| {
-            if Some(height) == clear_overwrite {
-                undo.overwritten.clear();
-            }
-        });
+        rewrite_chunk(
+            &out.join(artifact::chunk_file(4)),
+            &mut |height: u32, undo: &mut BlockUndo| {
+                if Some(height) == clear_overwrite {
+                    undo.overwritten.clear();
+                }
+            },
+        );
         for (height, offset) in marks {
             set_unspent(&out, 50, *height, *offset);
         }
@@ -2082,15 +2088,25 @@ fn bip30_repeats_follow_the_core_coins_rule_in_both_modes() {
             match (&row.expected, &result) {
                 (None, Ok(report)) => assert_eq!(
                     report.coinbase_duplicates,
-                    row.duplicates.expect("excused row counts its coinbase copy"),
+                    row.duplicates
+                        .expect("excused row counts its coinbase copy"),
                     "{mode:?} {}: the excused copy is still detected",
                     row.name
                 ),
-                (Some((height, txid)), Err(Error::RepeatedTransaction { height: at, txid: id })) => {
+                (
+                    Some((height, txid)),
+                    Err(Error::RepeatedTransaction {
+                        height: at,
+                        txid: id,
+                    }),
+                ) => {
                     assert_eq!(at, height, "{mode:?} {}: the repeat height", row.name);
                     assert_eq!(id, txid, "{mode:?} {}: the repeat txid", row.name);
                 }
-                _ => panic!("{mode:?} {}: {result:?} diverges from {:?}", row.name, row.expected),
+                _ => panic!(
+                    "{mode:?} {}: {result:?} diverges from {:?}",
+                    row.name, row.expected
+                ),
             }
         }
     }
