@@ -8883,10 +8883,10 @@ mod script_stack_limits {
 
     type TestResult = Result<(), TestError>;
 
-    fn fixture(spend: Spend, initial: usize, script: Vec<u8>) -> Result<(Tx, TxOut), TestError> {
+    fn fixture(spend: Spend, stack: &[Vec<u8>], script: Vec<u8>) -> Result<(Tx, TxOut), TestError> {
         let script = ScriptBuf::from_bytes(script);
-        let mut script_sig = vec![opcode::OP_0; initial];
-        let mut witness = vec![Vec::new(); initial];
+        let mut script_sig: Vec<u8> = stack.iter().flat_map(|item| push_data(item)).collect();
+        let mut witness = stack.to_vec();
         let script_pubkey = match spend {
             Spend::Legacy => {
                 witness.clear();
@@ -8951,7 +8951,17 @@ mod script_stack_limits {
         script: Vec<u8>,
         expected: &Result<bool, ScriptError>,
     ) -> TestResult {
-        let (tx, prevout) = fixture(spend, initial, script)?;
+        check_stack(spend, &vec![Vec::new(); initial], script, expected)
+    }
+
+    fn check_stack(
+        spend: Spend,
+        stack: &[Vec<u8>],
+        script: Vec<u8>,
+        expected: &Result<bool, ScriptError>,
+    ) -> TestResult {
+        let initial = stack.len();
+        let (tx, prevout) = fixture(spend, stack, script)?;
         let rows = [(tx.inputs[0].previous_output, prevout.clone())];
         assert_eq!(
             PreparedTransaction::new(&tx, &rows)?.verify_input(0, VerifyFlags::MANDATORY, None),
@@ -9123,6 +9133,91 @@ mod script_stack_limits {
             )?;
         }
         Ok(())
+    }
+
+    fn stack_size() -> Result<bool, ScriptError> {
+        Err(ScriptError::Invalid {
+            code: ScriptErrCode::StackSize,
+        })
+    }
+
+    // VAL-02
+    #[test]
+    fn op_tuck_on_a_full_stack_fails_with_stack_size() -> TestResult {
+        for spend in SPENDS {
+            check(
+                spend,
+                998,
+                vec![
+                    opcode::OP_0,
+                    opcode::OP_0,
+                    bitcoin::opcodes::all::OP_TUCK.to_u8(),
+                ],
+                &stack_size(),
+            )?;
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn op_pick_and_op_roll_check_stack_depth_before_decoding_the_index() -> TestResult {
+        for spend in SPENDS {
+            for op in [
+                bitcoin::opcodes::all::OP_PICK.to_u8(),
+                bitcoin::opcodes::all::OP_ROLL.to_u8(),
+            ] {
+                let mut script = push_data(&[1, 2, 3, 4, 5]);
+                script.push(op);
+                check(
+                    spend,
+                    0,
+                    script,
+                    &Err(ScriptError::Invalid {
+                        code: ScriptErrCode::InvalidStackOperation,
+                    }),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn only_witness_v0_runs_a_script_on_more_than_1000_initial_items() -> TestResult {
+        let drop = vec![opcode::OP_DROP];
+        let mut oversized_last = vec![Vec::new(); 1_001];
+        oversized_last.push(vec![0xaa; 521]);
+        for spend in SPENDS {
+            let (dropped, oversized) = match spend {
+                Spend::WitnessV0 => (ScriptErrCode::CleanStack, ScriptErrCode::PushSize),
+                _ => (ScriptErrCode::StackSize, ScriptErrCode::StackSize),
+            };
+            check(
+                spend,
+                1_001,
+                drop.clone(),
+                &Err(ScriptError::Invalid { code: dropped }),
+            )?;
+            check_stack(
+                spend,
+                &oversized_last,
+                drop.clone(),
+                &Err(ScriptError::Invalid { code: oversized }),
+            )?;
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn tapscript_rejects_more_than_1000_initial_items_that_the_script_drops() -> TestResult {
+        let mut script = vec![bitcoin::opcodes::all::OP_2DROP.to_u8(); 500];
+        script.push(opcode::OP_PUSHNUM_1);
+        check(Spend::Tapscript, 1_000, script, &Ok(true))?;
+        let mut script = vec![bitcoin::opcodes::all::OP_2DROP.to_u8(); 500];
+        script.extend([opcode::OP_DROP, opcode::OP_PUSHNUM_1]);
+        check(Spend::Tapscript, 1_001, script, &stack_size())
     }
 }
 #[path = "../../testdata/consensus/taproot_spend_cases.rs"]
