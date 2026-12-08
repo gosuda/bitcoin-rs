@@ -1106,6 +1106,9 @@ impl Download {
     }
 
     fn rescue(&mut self, stop: Stop, actions: &mut Vec<Action>) -> bool {
+        if self.halted {
+            return false;
+        }
         let blocked = self.blocked(stop);
         let tail = self.tail();
         let mut changed = false;
@@ -2077,6 +2080,21 @@ mod tests {
         dl.tick(200_000)?;
         assert_eq!(dl.counters().apply_side_stall_escalations, 0);
         assert!(matches!(dl.slot(0), Some(Slot::Received { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn halted_tail_hedge_sends_no_rescue_request() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 1, 2);
+        assert!(requested(&dl.tick(0)?, peers[0], 0));
+        dl.outcome(0, ApplyOutcome::Fatal)?;
+        let actions = dl.tick(2_000)?;
+        assert_eq!(dl.last_stop(), Stop::Halted);
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::Request { .. } | Action::Disconnect { .. }
+        )));
+        assert_eq!(dl.counters().hedges, 0);
         Ok(())
     }
 
