@@ -236,9 +236,9 @@ and prevout-resolution clocks start only when DEBUG tracing is enabled; no
 retired metric is restored. `script_verify: profile` emits `script_resolution_us`
 before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
-`spend_checks_us` times one walk over the transactions of the block. This walk
-does the sigop, coinbase maturity, and BIP68 checks. When the block skips script
-verification, the walk also does the input and value checks of each transaction.
+`spend_checks_us` times one walk over the transactions of the block. The walk skips
+the coinbase transaction for the input, value, maturity, and sequence-lock checks.
+When the block skips script verification, the walk also does the input and value checks of each non-coinbase transaction. The coinbase value check runs after the timed walk.
 Thus, for such a block, `node.apply_block.script_verify_seconds` and the
 `script_verify_us` field do not include the input and value checks.
 
