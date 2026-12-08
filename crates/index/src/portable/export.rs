@@ -19,6 +19,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use zerocopy::IntoBytes;
 
@@ -508,6 +510,14 @@ fn external_sort(
     if cancelled() {
         return Err(IndexBundleError::Cancelled);
     }
+    #[cfg(unix)]
+    let private = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(spill)
+        .map_err(|error| io_error(spill, error))?;
+    #[cfg(not(unix))]
+    let private = tempfile::tempdir_in(spill).map_err(|error| io_error(spill, error))?;
+    let runs_dir = private.path();
     file.seek(SeekFrom::Start(0)).map_err(failed)?;
     let mut runs: Vec<tempfile::TempPath> = Vec::new();
     let mut at_end = false;
@@ -542,7 +552,7 @@ fn external_sort(
         }
         chunk.sort_by(|left, right| left.0.cmp(&right.0));
         let mut run =
-            tempfile::NamedTempFile::new_in(spill).map_err(|error| io_error(spill, error))?;
+            tempfile::NamedTempFile::new_in(runs_dir).map_err(|error| io_error(runs_dir, error))?;
         let mut written = 0_u64;
         for (key, payload) in &chunk {
             written = written.saturating_add(1);
@@ -564,8 +574,8 @@ fn external_sort(
             for run in group {
                 inputs.push(File::open(run).map_err(failed)?);
             }
-            let out =
-                tempfile::NamedTempFile::new_in(spill).map_err(|error| io_error(spill, error))?;
+            let out = tempfile::NamedTempFile::new_in(runs_dir)
+                .map_err(|error| io_error(runs_dir, error))?;
             let (mut out_file, out_path) = out.into_parts();
             merge_runs(&mut inputs, &mut out_file, key_len, path, cancelled)?;
             drop(out_file);
@@ -1350,6 +1360,66 @@ mod tests {
         assert_eq!(
             sorted, expected,
             "the bounded merge keeps the standard-library order"
+        );
+        Ok(())
+    }
+    // PRJ-09
+    #[cfg(unix)]
+    #[test]
+    fn external_sort_keeps_spill_runs_inside_a_private_dir() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        let spill = tempfile::tempdir()?;
+        let mut file = tempfile::tempfile()?;
+        let records = 6_000_u64;
+        for index in 0..records {
+            let key = (records - index).to_be_bytes().to_vec();
+            let payload = index.to_le_bytes().to_vec();
+            write_framed(&mut file, &key, &payload)?;
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let direct = Cell::new(0_usize);
+        let sheltered = Cell::new(0_usize);
+        let exposed_mode = Cell::new(false);
+        let observe = || {
+            if let Ok(entries) = fs::read_dir(spill.path()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        direct.set(direct.get() + 1);
+                    } else if path.is_dir() {
+                        sheltered.set(sheltered.get() + 1);
+                        let mode = entry
+                            .metadata()
+                            .map(|metadata| metadata.permissions().mode() & 0o077)
+                            .unwrap_or(0o077);
+                        if mode != 0 {
+                            exposed_mode.set(true);
+                        }
+                    }
+                }
+            }
+            false
+        };
+        external_sort(
+            &mut file,
+            8,
+            spill.path(),
+            Path::new("private-sort"),
+            &observe,
+            64,
+        )?;
+        assert_eq!(
+            direct.get(),
+            0,
+            "spill runs must not sit directly in the caller scratch where a path swap replaces them"
+        );
+        assert!(
+            sheltered.get() > 0,
+            "the sort keeps its runs in a child directory of the caller scratch"
+        );
+        assert!(
+            !exposed_mode.get(),
+            "the run directory stays closed to group and other users"
         );
         Ok(())
     }
