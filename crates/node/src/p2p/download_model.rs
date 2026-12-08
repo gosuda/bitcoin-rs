@@ -1023,14 +1023,26 @@ impl Download {
             state.no_body_ms = 0;
             state.silent_ms = 0;
         }
-        state
+        match state
             .queue
-            .retain(|entry| entry.live || entry.height != height);
-        state.queue.push(Entry {
-            height,
-            sent_ms: now,
-            live: true,
-        });
+            .iter()
+            .position(|entry| !entry.live && entry.height == height)
+        {
+            Some(index) => {
+                state.queue[index] = Entry {
+                    height,
+                    sent_ms: now,
+                    live: true,
+                };
+            }
+            None => {
+                state.queue.push(Entry {
+                    height,
+                    sent_ms: now,
+                    live: true,
+                });
+            }
+        }
         if self.slot_of(height) == Slot::Wanted {
             self.set_slot(height, Slot::InFlight { reserved });
         }
@@ -2172,6 +2184,32 @@ mod tests {
         assert_eq!(dl.last_stop(), Stop::NoPeer);
         Ok(())
     }
+
+    #[test]
+    fn retried_height_keeps_its_sequence_position() -> Result<(), SimError> {
+        let mut dl = Download::new(Params::design(512 * MIB), 4);
+        let peer = dl.connect(Direction::Outbound, Service::Network, 4);
+        let start = dl.tick(0)?;
+        assert!(requested(&start, peer, 2) && requested(&start, peer, 3));
+        dl.frame(peer, Some(0), 1_000);
+        dl.frame(peer, Some(1), 1_000);
+        dl.tick(5_000)?;
+        assert!(matches!(dl.slot(2), Some(Slot::Wanted)));
+        let mut now = 5_000;
+        for _ in 0..60 {
+            dl.bytes(peer);
+            now += 1_000;
+            dl.tick(now)?;
+        }
+        let retry = dl.tick(now)?;
+        assert!(requested(&retry, peer, 2));
+        dl.frame(peer, Some(2), 1_000);
+        assert!(matches!(dl.slot(2), Some(Slot::Received { .. })));
+        assert!(matches!(dl.slot(3), Some(Slot::InFlight { .. })));
+        assert_eq!(dl.counters().sequence_releases, 0);
+        Ok(())
+    }
+
     #[test]
     fn faster_measured_peer_takes_the_next_heights() -> Result<(), SimError> {
         let mut params = Params::design(512 * MIB);
