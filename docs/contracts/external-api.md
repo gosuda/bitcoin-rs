@@ -546,7 +546,7 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
   5. The block value totals and the coinbase amount (`bad-cb-amount`).
 - In one rule, the first failing transaction names the reason.
 - Core checks these rules transaction by transaction. Thus a block that fails more than one of these rules can have a different reason than in Core. The order does not change which blocks are valid.
-- Proof: `several_failing_spend_checks_report_one_fixed_first_failure` in `crates/chain/src/connect.rs` checks this order on the direct, proposal, window, and assume-valid paths.
+- Proof: the direct, proposal, window, and assume-valid paths check this order, with the Core transaction-by-transaction comparison gap noted above. The tagged test and the generated evidence index carry the executable reference.
 - A body without a coinbase holding a 64-byte witness-stripped transaction is a mutated body, not an invalid header, and still projects `bad-cb-missing`.
 - A signet block failing BIP325 solution is `bad-signet-blksig`, checked at commit after block rules and not by proposal mode.
 - Storage, UTXO, durable-head, and internal-verifier failures propagate as `MiningControlError::Failed`, never as BIP22 rejection (same for `generateblock` prevalidation).
