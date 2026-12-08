@@ -8,7 +8,7 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window, `WindowWorkspace::build_flush_delta` produces the valid-prefix `WindowDelta`, which `stage_prefix` merges into the dirty coin records of `CoinStore`; the final epoch delta is built at commit.
 
-An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when its staged-image charge is refused, when it is 600 seconds old, after a non-fatal block failure, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs` and `EpochState` in `crates/chain/src/window.rs`). `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when its staged-image charge is refused, when it is 600 seconds old, after a non-fatal block failure, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs` and `EpochState` in `crates/chain/src/window.rs`). A fatal block failure abandons the epoch and closes the chain for recovery. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
@@ -20,7 +20,7 @@ receipt.commit_id backfilled into every ConnectOutcome, then tips published per 
 
 Each block in the group must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `connect_window` path in `crates/chain/src/lib.rs` and log `apply_block: profile` in `crates/chain/src/connect.rs`. `PublishMode::Now` is propose-only: publication rejects it and names `connect_window` instead.
 
 ## Per-block checks and their order
 
