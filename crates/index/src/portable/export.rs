@@ -254,9 +254,14 @@ impl TxLookupArtifactBuilder {
             .staged
             .into_inner()
             .map_err(|error| io_error(path, error.into_error()))?;
-        external_sort(&mut staged, TX_LOOKUP_KEY_LEN, &self.scratch, path, &|| {
-            false
-        })?;
+        external_sort(
+            &mut staged,
+            TX_LOOKUP_KEY_LEN,
+            &self.scratch,
+            path,
+            &|| false,
+            SORT_RUN_BYTES,
+        )?;
         let file = create_new_file(path)?;
         let mut out = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
         out.write_all(&[0_u8; HEADER_LEN]).map_err(failed)?;
@@ -497,19 +502,20 @@ fn external_sort(
     spill: &Path,
     path: &Path,
     cancelled: &dyn Fn() -> bool,
+    run_bytes: usize,
 ) -> Result<(), IndexBundleError> {
     let failed = move |error: io::Error| io_error(path, error);
     if cancelled() {
         return Err(IndexBundleError::Cancelled);
     }
     file.seek(SeekFrom::Start(0)).map_err(failed)?;
-    let mut runs: Vec<File> = Vec::new();
+    let mut runs: Vec<tempfile::TempPath> = Vec::new();
     let mut at_end = false;
     let mut read = 0_u64;
     while !at_end {
         let mut chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut chunk_bytes = 0_usize;
-        while chunk_bytes < SORT_RUN_BYTES {
+        while chunk_bytes < run_bytes {
             match read_framed(file, key_len).map_err(failed)? {
                 None => {
                     at_end = true;
@@ -535,7 +541,8 @@ fn external_sort(
             return Err(IndexBundleError::Cancelled);
         }
         chunk.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut run = tempfile::tempfile_in(spill).map_err(|error| io_error(spill, error))?;
+        let mut run =
+            tempfile::NamedTempFile::new_in(spill).map_err(|error| io_error(spill, error))?;
         let mut written = 0_u64;
         for (key, payload) in &chunk {
             written = written.saturating_add(1);
@@ -544,27 +551,34 @@ fn external_sort(
             }
             write_framed(&mut run, key, payload).map_err(failed)?;
         }
-        run.seek(SeekFrom::Start(0)).map_err(failed)?;
-        runs.push(run);
+        runs.push(run.into_temp_path());
     }
     while runs.len() > 1 {
-        let mut merged: Vec<File> = Vec::with_capacity(runs.len().div_ceil(SORT_MERGE_FAN_IN));
-        for group in runs.chunks_mut(SORT_MERGE_FAN_IN) {
+        let mut merged: Vec<tempfile::TempPath> =
+            Vec::with_capacity(runs.len().div_ceil(SORT_MERGE_FAN_IN));
+        for group in runs.chunks(SORT_MERGE_FAN_IN) {
             if cancelled() {
                 return Err(IndexBundleError::Cancelled);
             }
-            let mut out = tempfile::tempfile_in(spill).map_err(|error| io_error(spill, error))?;
-            merge_runs(group, &mut out, key_len, path, cancelled)?;
-            out.seek(SeekFrom::Start(0)).map_err(failed)?;
-            merged.push(out);
+            let mut inputs: Vec<File> = Vec::with_capacity(group.len());
+            for run in group {
+                inputs.push(File::open(run).map_err(failed)?);
+            }
+            let out =
+                tempfile::NamedTempFile::new_in(spill).map_err(|error| io_error(spill, error))?;
+            let (mut out_file, out_path) = out.into_parts();
+            merge_runs(&mut inputs, &mut out_file, key_len, path, cancelled)?;
+            drop(out_file);
+            drop(inputs);
+            merged.push(out_path);
         }
         runs = merged;
     }
     file.seek(SeekFrom::Start(0)).map_err(failed)?;
     file.set_len(0).map_err(failed)?;
-    if let Some(mut run) = runs.pop() {
-        run.seek(SeekFrom::Start(0)).map_err(failed)?;
-        copy_sort_run(&mut run, &mut *file, path, cancelled)?;
+    if let Some(run) = runs.pop() {
+        let mut first = File::open(&run).map_err(failed)?;
+        copy_sort_run(&mut first, &mut *file, path, cancelled)?;
     }
     file.seek(SeekFrom::Start(0)).map_err(failed)?;
     Ok(())
@@ -713,6 +727,7 @@ impl RowExporter<'_> {
             &spill,
             self.path,
             cancelled,
+            SORT_RUN_BYTES,
         )?;
         let mut resolved = self.resolve(&mut staged, rows, cancelled)?;
         external_sort(
@@ -721,6 +736,7 @@ impl RowExporter<'_> {
             &spill,
             self.path,
             cancelled,
+            SORT_RUN_BYTES,
         )?;
         self.emit(&mut resolved, rows, out, cancelled)
     }
@@ -1266,10 +1282,74 @@ mod tests {
         let path = Path::new("cancel-sort");
         let polls = AtomicUsize::new(0);
         let cancelled = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
-        let result = external_sort(&mut file, 8, &tempfile::env::temp_dir(), path, &cancelled);
+        let result = external_sort(
+            &mut file,
+            8,
+            &tempfile::env::temp_dir(),
+            path,
+            &cancelled,
+            SORT_RUN_BYTES,
+        );
         assert!(
             matches!(result, Err(IndexBundleError::Cancelled)),
             "a cancelled sort must abort instead of running to completion"
+        );
+        Ok(())
+    }
+
+    // IDX-13
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_sort_bounds_open_spill_files_across_merge_passes() -> TestResult {
+        let spill = tempfile::tempdir()?;
+        let spill_dir = spill.path().to_path_buf();
+        let records = 6_000_u64;
+        let mut expected = Vec::new();
+        let mut file = tempfile::tempfile()?;
+        for index in 0..records {
+            let key = (records - index).to_be_bytes().to_vec();
+            let payload = index.to_le_bytes().to_vec();
+            write_framed(&mut file, &key, &payload)?;
+            expected.push((key, payload));
+        }
+        expected.sort_by(|left, right| left.0.cmp(&right.0));
+        file.seek(SeekFrom::Start(0))?;
+        let peak = Cell::new(0_usize);
+        let observe = || {
+            let mut open = 0_usize;
+            if let Ok(entries) = fs::read_dir("/proc/self/fd") {
+                for entry in entries.flatten() {
+                    if fs::read_link(entry.path())
+                        .is_ok_and(|target| target.starts_with(&spill_dir))
+                    {
+                        open += 1;
+                    }
+                }
+            }
+            peak.set(peak.get().max(open));
+            false
+        };
+        external_sort(
+            &mut file,
+            8,
+            spill.path(),
+            Path::new("bounded-sort"),
+            &observe,
+            64,
+        )?;
+        assert!(
+            peak.get() <= SORT_MERGE_FAN_IN + 1,
+            "a merge pass holds at most one fan-in of runs plus its output, saw {}",
+            peak.get()
+        );
+        file.seek(SeekFrom::Start(0))?;
+        let mut sorted = Vec::new();
+        while let Some(pair) = read_framed(&mut file, 8)? {
+            sorted.push(pair);
+        }
+        assert_eq!(
+            sorted, expected,
+            "the bounded merge keeps the standard-library order"
         );
         Ok(())
     }
