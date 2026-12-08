@@ -651,7 +651,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - `ScriptHistory` content gets structural, digest and base checks only. Its correctness is part of the operator trust.
 - The import writes the snapshot provenance mark: the manifest SHA-256 in the `UtxoMeta` row `00 50` of the index namespace. Only `reset_offline` (`rebuild-index`) removes it. A snapshot export with indexes stops while the mark exists (`RCV-16`).
 - `TxLookup` and `ScriptHistory` attach as two sealed generations over the same heights. A rollback retires each generation that covers the disconnected block (`REO-04`). Thus a reorg that disconnects the anchor block removes the attached rows, and the worker builds the indexes again from genesis.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up`, `independent_exports_agree_and_full_mode_revalidates_an_import`, `crates/index/src/portable/export.rs::tx_lookup_artifact_orders_records_by_the_documented_key`, `crates/index/tests.rs::reset_offline_clears_the_snapshot_provenance` and `crates/index/src/index/tail_writes.rs::rollback_retires_every_generation_that_covers_the_disconnected_block`.
+- Proof: Tagged `IDX-13` tests cover import, attachment, provenance, and rollback; imported `ScriptHistory` correctness remains operator-owned.
 
 ### Compact-filter data and serving
 

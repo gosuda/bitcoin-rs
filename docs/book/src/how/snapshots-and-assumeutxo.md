@@ -22,7 +22,7 @@ The pinned corpus this flow expects is a release-custody artifact owned by the r
 
 A trusted state snapshot lets you start a node with a full UTXO set and full indexes without replaying history. You trust whoever made the snapshot. Initial block download stays the way to check everything yourself.
 
-The tool is `bitcoin-rs-storage-convert`. The node itself has no snapshot code and no download code. You assemble a new data directory offline, then start the node on it as usual.
+The tool is `bitcoin-rs-storage-convert`. The node itself has no trusted-state snapshot import code and no snapshot download code. You assemble a new data directory offline, then start the node on it as usual.
 
 ### What a snapshot holds
 
@@ -58,7 +58,7 @@ bitcoin-rs-storage-convert snapshot-import --network regtest \
 
 - `--to` must not exist. The tool builds the data directory in a hidden folder next to it and renames it into place only when everything passed.
 - The tool checks the manifest digest against your `--trust-manifest-sha256` value. This release has no built-in digests, so the flag is required. Do not compute the value from the files you downloaded; that checks nothing.
-- The tool then checks every chunk, the header chain, the UTXO commitments, every block body against its header, every undo record against its block, and the transaction count of the blocks against the manifest. It builds the transaction index from the restored blocks. Any failure stops the import and removes the hidden folder. The JSON error line names the failed check.
+- The tool then checks every chunk, the header chain, the UTXO commitments, every block body against its header, every undo record against its block, and the transaction count of the blocks against the manifest. When the snapshot includes index coverage, it builds and attaches the transaction index from the restored blocks; a UTXO-only snapshot attaches no indexes. Any failure stops the import and removes the hidden folder. The JSON error line names the failed check.
 - If the tool is killed, delete any `.<name>.staging-*` folder next to `--to` and run it again.
 
 ### First start
@@ -110,7 +110,7 @@ Start the node on the new directory. It opens the imported checkpoint and catche
 Limits:
 
 - Only full-mode releases exist. There is no assumevalid mode that skips scripts.
-- The tool holds all block files and chunks in memory. The mainnet range at height 150,000 needs about 1.8 GiB.
+- The tool holds all block files and chunks in memory. The mainnet range at height 150,000 holds about 1.8 GiB of inputs, and total process memory runs higher. Provision memory above that number.
 - The tool does not read obfuscated Bitcoin Core block files.
 
 The clauses are `RCV-20` and `RCV-21`.

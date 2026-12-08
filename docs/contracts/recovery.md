@@ -383,7 +383,7 @@ The crash and error points produce exactly these results:
 - The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
 - The export writes the `ScriptHistory` artifact. It writes no `TxLookup` artifact, because the import builds that index from the block bodies.
 - The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_export_refuses_an_unattested_head_and_an_existing_output`, `snapshot_round_trip_matches_an_ordinary_node_and_catches_up` (block files and checkpoint generations of the source stay the same), `independent_exports_agree_and_full_mode_revalidates_an_import` (the provenance mark stops an export with indexes until `rebuild-index`), `utxo_only_snapshot_equals_the_core_reference_dump` and `crates/storage/src/utxo/core_snapshot.rs::engine_snapshot_writer_emits_byte_identical_core200_snapshot`.
+- Proof: Tagged `RCV-16` tests cover export refusal, source immutability, Core byte identity of the UTXO artifact, and manifest-last publication.
 
 ### `RCV-17`: Trusted state snapshot verification
 
@@ -398,7 +398,7 @@ The crash and error points produce exactly these results:
 - Each chunk MUST exist with the length that its position gives. The import MUST verify the SHA-256 digest of each chunk and of each artifact when it reads them.
 - The headers MUST connect from genesis with valid proof of work and MUST end at the anchor hash with the anchor chainwork.
 - The UTXO artifact MUST give the `hash_serialized_3`, the coin count and the MuHash of the manifest.
-- Each restored block MUST have the header of its height, a correct Merkle root and a correct witness commitment. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
+- Each restored block MUST have the header of its height and a correct Merkle root; a SegWit-active block with witness data MUST also have a correct witness commitment. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
 - Each undo record MUST decode for its block hash. Its restored coin count MUST be equal to the number of inputs that spend coins from earlier blocks.
 - These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.
