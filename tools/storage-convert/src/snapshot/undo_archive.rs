@@ -284,7 +284,10 @@ mod tests {
             anchor_hash_le: [7; 32],
         };
         let path = Path::new("undo.dat");
-        let mut clean = header.encode().map(|bytes| bytes.to_vec()).unwrap_or_default();
+        let mut clean = header
+            .encode()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
         let _ = write_record(&mut clean, u32::MAX, &[7; 32], b"last");
         let mut reader = UndoArchiveReader::open(&clean[..], path, header)?;
         assert!(reader.next_record()?.is_some());
