@@ -25,9 +25,6 @@ test-seam = []
 # argument layout (crate-root `probes.d`, module `trace`). Off by default:
 # nothing is prepared or emitted unless a consumer raises a probe semaphore.
 usdt = ["dep:usdt", "dep:tracing"]
-# Compiles the post-quantum signature verifiers that the regtest-only
-# bip360-p2mr-pqsig rule profile needs (VerifyFlags::P2MR_PQSIG). Off by default:
-# a build without it refuses that profile at startup.
 p2mr-pqsig = ["dep:ml-dsa", "dep:slh-dsa", "dep:fn-dsa-vrfy"]
 
 [dependencies]
@@ -77,7 +74,6 @@ path = "sdt_notes_tests.rs"
 name = "primitives_witness_heap_amplification"
 path = "primitives_witness_heap_amplification_tests.rs"
 
-# Measures peak RSS, a process-wide counter, so it keeps its own executable.
 [[bench]]
 name = "pq_block_validation"
 path = "pq_block_validation_bench.rs"
