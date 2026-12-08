@@ -26,7 +26,9 @@ from ibd_bench import (  # noqa: E402
     _binary_temp_mount,
     _mount_identity,
     _probe_binary_identity,
+    _require_terminal_tip,
     _run_binary_p2p_arm,
+    _seed_boundary,
     build_version_payload,
     compare_reports,
     double_sha256,
@@ -49,7 +51,7 @@ sys.stdout.flush()
 class Rpc(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
-        body = json.dumps({"result": {"blocks": 0}, "error": None}).encode()
+        body = json.dumps({"result": {"blocks": 0, "bestblockhash": TIP}, "error": None}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -531,6 +533,69 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         disabled = {"capabilities": [{"id": "txindex", "enabled": False, "state": "Disabled"}]}
         self.assertFalse(indexes_ready(disabled, {}, 10))
 
+    def test_seed_must_be_the_certified_parent_of_the_first_block(self) -> None:
+        parent = double_sha256(b"parent")
+        header = b"\x01\x00\x00\x00" + parent + b"\x11" * 44
+        block_hash = double_sha256(header)
+        corpus = ArchiveCorpus(
+            network="regtest",
+            magic=bytes.fromhex("fabfb5da"),
+            genesis_hash_le=block_hash,
+            blocks_by_hash_le={block_hash: header + b"\x00"},
+            ordered_hashes_le=[block_hash],
+            headers_by_height={100: header},
+            ordered_hashes_by_height={100: block_hash},
+            heights_by_hash_le={block_hash: 100},
+            start_height=100,
+            stop_height=100,
+            stop_hash_hex=block_hash[::-1].hex(),
+            total_payload_bytes=len(header) + 1,
+            total_txs=0,
+        )
+
+        def seed(root: Path, height: int, tip: bytes) -> Path:
+            root.mkdir()
+            (root / "offline-full-validation-provenance.json").write_text(
+                json.dumps({
+                    "schema": "offline-full-validation-provenance-v1",
+                    "height": height,
+                    "tip_hash": tip[::-1].hex(),
+                }),
+                encoding="utf-8",
+            )
+            return root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(
+                _seed_boundary(seed(root / "good", 99, parent), corpus),
+                {"height": 99, "hash": parent[::-1].hex()},
+            )
+            for name, height, tip in (
+                ("wrong-hash", 99, double_sha256(b"other")),
+                ("already-complete", 100, block_hash),
+                ("behind", 98, parent),
+            ):
+                with self.subTest(seed=name), self.assertRaises(ContractError):
+                    _seed_boundary(seed(root / name, height, tip), corpus)
+            (root / "unprovenanced").mkdir()
+            with self.assertRaises(ContractError):
+                _seed_boundary(root / "unprovenanced", corpus)
+            with self.assertRaises(ContractError):
+                _seed_boundary(None, corpus)
+
+    def test_terminal_tip_must_match_the_corpus_stop_block(self) -> None:
+        corpus = ArchiveCorpus(
+            network="regtest", magic=b"", genesis_hash_le=b"", blocks_by_hash_le={},
+            ordered_hashes_le=[], headers_by_height={}, ordered_hashes_by_height={},
+            heights_by_hash_le={}, start_height=0, stop_height=5, stop_hash_hex="ab" * 32,
+            total_payload_bytes=0, total_txs=0,
+        )
+        _require_terminal_tip(5, "AB" * 32, corpus, "arm")
+        for height, tip_hash in ((5, "cd" * 32), (6, "ab" * 32), (4, "ab" * 32), (5, None)):
+            with self.subTest(height=height, tip_hash=tip_hash), self.assertRaises(ContractError):
+                _require_terminal_tip(height, tip_hash, corpus, "arm")
+
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
         genesis_hash = double_sha256(genesis)
@@ -551,7 +616,9 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         )
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp) / "chatty-node"
-            node.write_text(f"#!{sys.executable}\n" + _CHATTY_NODE, encoding="utf-8")
+            node.write_text(
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n" + _CHATTY_NODE, encoding="utf-8"
+            )
             node.chmod(0o700)
             run = _run_binary_p2p_arm(
                 node,

@@ -834,6 +834,7 @@ def _run_binary_p2p_arm(
                         blocks = int(info.get("blocks", -1))
                         if tip_wall_ns is None and blocks >= corpus.stop_height:
                             tip_wall_ns = time.monotonic_ns() - started_ns
+                            _require_terminal_tip(blocks, info.get("bestblockhash"), corpus, "p2p loopback")
                             if not indexes_enabled:
                                 index_ready_wall_ns = tip_wall_ns
                                 break
@@ -846,6 +847,8 @@ def _run_binary_p2p_arm(
                             if has_expected_keys and indexes_ready(caps, idx_info, corpus.stop_height):
                                 index_ready_wall_ns = time.monotonic_ns() - started_ns
                                 break
+                    except ContractError:
+                        raise
                     except Exception:
                         pass
                     time.sleep(0.05)
@@ -936,6 +939,44 @@ def _binary_temp_mount(path: Path, allow_volatile: bool) -> dict[str, str] | Non
     return mount
 
 
+def _seed_boundary(seed_dir: Path | None, corpus: ArchiveCorpus) -> dict[str, Any] | None:
+    if corpus.start_height == 0:
+        if seed_dir is not None:
+            raise ContractError("a genesis-rooted corpus must not use --seed-datadir")
+        return None
+    if seed_dir is None:
+        raise ContractError(
+            f"non-genesis corpus (start_height={corpus.start_height}) requires --seed-datadir"
+        )
+    record_path = seed_dir / "offline-full-validation-provenance.json"
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ContractError(f"seed has no readable full-validation provenance: {record_path}") from error
+    if not isinstance(record, dict) or record.get("schema") != "offline-full-validation-provenance-v1":
+        raise ContractError("seed provenance has an unknown schema")
+    height = record.get("height")
+    tip_hash = record.get("tip_hash")
+    if type(height) is not int or not isinstance(tip_hash, str):
+        raise ContractError("seed provenance lacks height or tip_hash")
+    if height != corpus.start_height - 1:
+        raise ContractError(
+            f"seed tip height {height} is not the corpus predecessor {corpus.start_height - 1}"
+        )
+    parent = corpus.headers_by_height[corpus.start_height][4:36][::-1].hex()
+    if tip_hash.lower() != parent:
+        raise ContractError(f"seed tip {tip_hash} is not the parent {parent} of the first corpus block")
+    return {"height": height, "hash": parent}
+
+
+def _require_terminal_tip(height: Any, tip_hash: Any, corpus: ArchiveCorpus, arm: str) -> None:
+    if height != corpus.stop_height or not isinstance(tip_hash, str) or tip_hash.lower() != corpus.stop_hash_hex:
+        raise ContractError(
+            f"{arm} ended at height {height!r} hash {tip_hash!r}, "
+            f"expected {corpus.stop_height} {corpus.stop_hash_hex}"
+        )
+
+
 def _probe_binary_identity(
     cmd: list[str], binary_sha256: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -983,10 +1024,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     corpus = load_core_framed_corpus(archive, manifest)
 
     seed_dir = Path(args.seed_datadir).resolve() if args.seed_datadir else None
-    if corpus.start_height > 0 and seed_dir is None:
-        raise ContractError(
-            f"non-genesis corpus (start_height={corpus.start_height}) requires --seed-datadir"
-        )
+    seed_tip = _seed_boundary(seed_dir, corpus)
     temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
     mount = _binary_temp_mount(temp_root, args.allow_volatile_tmp)
     binary_identities: dict[str, dict[str, Any]] = {}
@@ -1021,6 +1059,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "stop_hash": corpus.stop_hash_hex,
         "seed_blocks": seed_blocks_count,
         "seed_datadir_sha256": seed_datadir_sha256,
+        "seed_tip": seed_tip,
         "measured_blocks": measured_blocks,
         "committed_txs": corpus.total_txs,
         "committed_block_bytes": corpus.total_payload_bytes,
@@ -1104,6 +1143,9 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                         f"offline_import failed (rc={proc.returncode}): {_read_log_tail(stderr_log)}"
                     )
                 certified = json.loads(state_path.read_text(encoding="utf-8"))
+                _require_terminal_tip(
+                    certified.get("height"), certified.get("bestblock"), corpus, "offline import"
+                )
                 storage_bytes = sum(
                     p.stat().st_size for p in data_dir.rglob("*") if p.is_file()
                 )

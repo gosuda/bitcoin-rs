@@ -93,7 +93,7 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
   --output target/benchmarks/binary-run.json
 ```
 
-For an archive starting at height N, pass `--seed-datadir` with a directory certified by offline import at N−1. The first archive block must extend that certified tip. Keep the seed free of auxiliary indexes for offline replay.
+For an archive starting at height N, pass `--seed-datadir` with a directory certified by offline import at N−1. The first archive block must extend that certified tip: `run-binary` refuses a seed whose full-validation provenance is not exactly that predecessor, and refuses any arm whose final tip is not the manifest stop height and hash. Keep the seed free of auxiliary indexes for offline replay.
 
 Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
 
