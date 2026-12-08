@@ -94,7 +94,6 @@ bitcoin-rs-wire = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-p2p = { workspace = true, features = ["test-seam"] }
 tempfile.workspace = true
 proptest.workspace = true
-# Signs the ML-DSA-44 spend in the bip360-p2mr-pqsig experiment tests.
 ml-dsa.workspace = true
 # Own integration tests are separate crates, so they opt into the same
 # explicit seam used by the subsystem crates below.
