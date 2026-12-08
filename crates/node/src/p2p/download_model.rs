@@ -719,7 +719,7 @@ impl Download {
         if !state.connected || held > allowed {
             return false;
         }
-        if held > state.held {
+        if held != state.held {
             state.held_stuck_ms = 0;
         }
         state.held = held;
@@ -1913,6 +1913,24 @@ mod tests {
         dl.tick(60_000)?;
         assert!(matches!(dl.slot(0), Some(Slot::Received { .. })));
         assert_eq!(dl.counters().requests, requests);
+        Ok(())
+    }
+
+    #[test]
+    fn draining_receive_buffer_resets_the_stuck_timer() -> Result<(), SimError> {
+        let params = Params::design(512 * MIB);
+        let (mut dl, peers) = model(params, 2, 1);
+        let floor = params.receive_floor;
+        dl.tick(0)?;
+        assert!(dl.receive_partial(peers[0], floor + 100));
+        dl.bytes(peers[0]);
+        assert!(!disconnected(&dl.tick(4_000)?, peers[0], Reason::ReceiveHold));
+        assert!(dl.receive_partial(peers[0], floor + 50));
+        dl.bytes(peers[0]);
+        assert!(!disconnected(&dl.tick(8_000)?, peers[0], Reason::ReceiveHold));
+        assert!(dl.connected(peers[0]));
+        dl.bytes(peers[0]);
+        assert!(disconnected(&dl.tick(13_000)?, peers[0], Reason::ReceiveHold));
         Ok(())
     }
 
