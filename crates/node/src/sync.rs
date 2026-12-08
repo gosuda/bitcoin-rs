@@ -321,7 +321,9 @@ impl NodeSyncChain {
             start = end;
         }
         match epoch.close() {
-            Ok(committed) => self.settle(payloads, settled, &committed).map_err(EpochStop::from),
+            Ok(committed) => self
+                .settle(payloads, settled, &committed)
+                .map_err(EpochStop::from),
             Err(error) => Err(self.settle_failure(payloads, settled, error)),
         }
     }

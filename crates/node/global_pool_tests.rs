@@ -66,7 +66,11 @@ fn offline_import_bounds_the_global_rayon_pool_before_certification() {
         let raw = payload.bytes();
         let mut framed = Vec::with_capacity(8 + raw.len());
         framed.extend_from_slice(&magic);
-        framed.extend_from_slice(&u32::try_from(raw.len()).expect("payload fits").to_le_bytes());
+        framed.extend_from_slice(
+            &u32::try_from(raw.len())
+                .expect("payload fits")
+                .to_le_bytes(),
+        );
         framed.extend_from_slice(raw);
         entries.push(format!(
             "{{\"height\":{index},\"hash\":\"{hash}\",\"offset\":{offset},\"payload_length\":{len}}}",
