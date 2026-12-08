@@ -715,7 +715,8 @@ mod tests {
         let mut writer = ChunkWriter::new(0);
         writer.push(0, &undo);
         let path = Path::new("round-trip.bin");
-        let chunk = Chunk::parse(writer.encode().expect("chunk encodes"), path).expect("chunk parses");
+        let chunk =
+            Chunk::parse(writer.encode().expect("chunk encodes"), path).expect("chunk parses");
         assert_eq!(chunk.block_undo(0).expect("undo"), undo);
 
         let mut record = Vec::new();

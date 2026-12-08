@@ -200,7 +200,9 @@ pub(crate) enum BootstrapError {
     Overwrite { height: u32 },
     #[error("BIP30: block {height} repeats txid {txid} while an earlier output is unspent")]
     Bip30 { height: u32, txid: String },
-    #[error("chunk starting at height {first_height} marks unspent output {index} beyond its {outputs} outputs")]
+    #[error(
+        "chunk starting at height {first_height} marks unspent output {index} beyond its {outputs} outputs"
+    )]
     UnspentBeyondChunk {
         first_height: u32,
         index: u64,

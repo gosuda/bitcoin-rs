@@ -1,5 +1,5 @@
-use bitcoin::hashes::{Hash, HashEngine, sha256};
 use crate::snapshot::BootstrapError;
+use bitcoin::hashes::{Hash, HashEngine, sha256};
 use bitcoin_rs_consensus::primitives::OutPoint;
 
 use super::artifact::HintCoin;
@@ -67,8 +67,7 @@ impl Salt {
 
     pub(crate) fn from_os() -> Result<Self, BootstrapError> {
         let mut secret = [0_u8; 32];
-        getrandom::fill(&mut secret)
-            .map_err(|error| BootstrapError::Entropy(error.to_string()))?;
+        getrandom::fill(&mut secret).map_err(|error| BootstrapError::Entropy(error.to_string()))?;
         Ok(Self::new(secret))
     }
 
