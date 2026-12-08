@@ -24,7 +24,7 @@ use super::aggregate::{Aggregate, Salt};
 use super::artifact::{Artifacts, HintCoin};
 use crate::snapshot::BootstrapError;
 
-const PRIME_STRIDE: usize = 4_294_967_291;
+const PRIME_STRIDE: u64 = 4_294_967_291;
 
 const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
     0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
@@ -127,15 +127,12 @@ impl Tally {
 }
 
 struct TxUndoView<'a> {
-    prevouts: &'a [(OutPoint, TxOut)],
+    prevouts: HashMap<&'a OutPoint, &'a TxOut>,
 }
 
 impl UtxoView for TxUndoView<'_> {
     fn lookup(&self, outpoint: &OutPoint) -> Option<TxOut> {
-        self.prevouts
-            .iter()
-            .find(|(candidate, _)| candidate == outpoint)
-            .map(|(_, txout)| txout.clone())
+        self.prevouts.get(outpoint).map(|txout| (*txout).clone())
     }
 }
 
@@ -167,9 +164,18 @@ pub(crate) fn validate(
         network,
     };
     let chunks = artifacts.chunk_count();
+    let count = u64::try_from(blocks).unwrap_or(u64::MAX);
     let tally = (0..blocks)
         .into_par_iter()
-        .map(|index| index.wrapping_mul(PRIME_STRIDE) % blocks)
+        .map(|index| {
+            usize::try_from(
+                u64::try_from(index)
+                    .unwrap_or(u64::MAX)
+                    .wrapping_mul(PRIME_STRIDE)
+                    % count,
+            )
+            .unwrap_or(usize::MAX)
+        })
         .try_fold(
             || Tally::new(chunks),
             |mut tally, height| {
@@ -457,9 +463,11 @@ fn check_block(
             }
             prevouts.push((outpoint, coin.txout.clone()));
         }
-        let view = TxUndoView {
-            prevouts: &prevouts,
-        };
+        let mut indexed: HashMap<&OutPoint, &TxOut> = HashMap::with_capacity(prevouts.len());
+        for (outpoint, txout) in &prevouts {
+            indexed.entry(outpoint).or_insert(txout);
+        }
+        let view = TxUndoView { prevouts: indexed };
         verify_transaction(
             tx,
             &view,

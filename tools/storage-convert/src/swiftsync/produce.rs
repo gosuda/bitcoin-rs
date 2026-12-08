@@ -80,7 +80,7 @@ pub(crate) fn produce(
     std::fs::create_dir(out).map_err(BootstrapError::io(out))?;
     for (index, writer) in writers.iter().enumerate() {
         let path = out.join(artifact::chunk_file(index));
-        std::fs::write(&path, writer.encode()).map_err(BootstrapError::io(path))?;
+        std::fs::write(&path, writer.encode()?).map_err(BootstrapError::io(path))?;
     }
     let manifest = artifact::seal(
         out,

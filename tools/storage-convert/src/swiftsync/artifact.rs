@@ -90,14 +90,19 @@ impl ChunkWriter {
         self.unspent.push(local_index);
     }
 
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
         let total: u64 = self.counts.iter().map(|count| u64::from(*count)).sum();
         let mut bits = vec![0_u8; usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)];
         for index in &self.unspent {
             let (byte, mask) = position(*index);
-            if let Some(value) = bits.get_mut(byte) {
-                *value |= mask;
-            }
+            let Some(value) = bits.get_mut(byte) else {
+                return Err(BootstrapError::UnspentBeyondChunk {
+                    first_height: self.first_height,
+                    index: *index,
+                    outputs: total,
+                });
+            };
+            *value |= mask;
         }
         let mut out = Vec::with_capacity(
             self.records
@@ -115,7 +120,7 @@ impl ChunkWriter {
         }
         out.extend_from_slice(&bits);
         out.extend_from_slice(&self.records);
-        out
+        Ok(out)
     }
 }
 
@@ -342,6 +347,10 @@ impl Artifacts {
         &self.manifest
     }
 
+    pub(crate) fn blocks(&self) -> usize {
+        usize::try_from(self.manifest.blocks).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
@@ -351,6 +360,9 @@ impl Artifacts {
     }
 
     pub(crate) fn chunk(&self, height: usize) -> Option<(&Chunk, usize)> {
+        if height >= self.blocks() {
+            return None;
+        }
         let index = self.chunk_index(height);
         let local = height - index * usize::try_from(self.manifest.chunk_blocks).ok()?;
         Some((self.chunks.get(index)?, local))

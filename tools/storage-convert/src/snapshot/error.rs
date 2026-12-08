@@ -196,8 +196,14 @@ pub(crate) enum BootstrapError {
     Overwrite { height: u32 },
     #[error("BIP30: block {height} repeats txid {txid} while an earlier output is unspent")]
     Bip30 { height: u32, txid: String },
+    #[error("chunk starting at height {first_height} marks unspent output {index} beyond its {outputs} outputs")]
+    UnspentBeyondChunk {
+        first_height: u32,
+        index: u64,
+        outputs: u64,
+    },
     #[error(
-        "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so the manifest is wrong and a refetch cannot fix it"
+        "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so a refetch cannot fix it"
     )]
     AggregateUnbalanced { added: u64, removed: u64 },
     #[error("block {height} carries {carried} undo coins but has {resolved} inputs")]
@@ -295,6 +301,7 @@ impl BootstrapError {
             Self::SpendOrder { .. } => "spend_order",
             Self::Overwrite { .. } => "overwrite",
             Self::Bip30 { .. } => "bip30",
+            Self::UnspentBeyondChunk { .. } => "unspent_beyond_chunk",
             Self::AggregateUnbalanced { .. } => "aggregate_unbalanced",
             Self::UndoLength { .. } => "undo_length",
             Self::UnknownPrevout { .. } => "unknown_prevout",

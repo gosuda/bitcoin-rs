@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,10 +67,18 @@ def main():
             name, height, digest, block = line.split(" ")
             if hashlib.sha256(bytes.fromhex(block)).hexdigest() != digest:
                 raise SystemExit(f"variant {name} bytes do not match its digest")
-            replaced = cli("getblockhash", height)[1]
-            cli("invalidateblock", replaced)
+            code, replaced = cli("getblockhash", height)
+            if code != 0:
+                raise SystemExit(f"variant {name}: getblockhash {height} failed: {replaced}")
+            code, _ = cli("invalidateblock", replaced)
+            if code != 0:
+                raise SystemExit(f"variant {name}: invalidateblock {replaced} failed")
             code, result = cli("-stdin", "submitblock", stdin=block + "\n")
-            cli("reconsiderblock", replaced)
+            if code != 0:
+                raise SystemExit(f"variant {name}: submitblock failed: {result}")
+            code, _ = cli("reconsiderblock", replaced)
+            if code != 0:
+                raise SystemExit(f"variant {name}: reconsiderblock {replaced} failed")
             if cli("getbestblockhash")[1] != tip_hash:
                 raise SystemExit(f"tip did not return after variant {name}")
             lines.append(f"variant {name} {height} {digest} {result or 'accepted'}")
@@ -77,6 +86,7 @@ def main():
     finally:
         cli("stop")
         node.wait(timeout=60)
+        shutil.rmtree(datadir, ignore_errors=True)
 
 
 if __name__ == "__main__":

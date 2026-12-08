@@ -692,7 +692,7 @@ mod tests {
                 }
             }
         }
-        std::fs::write(path, writer.encode()).expect("chunk writes");
+        std::fs::write(path, writer.encode().expect("chunk encodes")).expect("chunk writes");
     }
 
     #[test]
@@ -715,7 +715,7 @@ mod tests {
         let mut writer = ChunkWriter::new(0);
         writer.push(0, &undo);
         let path = Path::new("round-trip.bin");
-        let chunk = Chunk::parse(writer.encode(), path).expect("chunk parses");
+        let chunk = Chunk::parse(writer.encode().expect("chunk encodes"), path).expect("chunk parses");
         assert_eq!(chunk.block_undo(0).expect("undo"), undo);
 
         let mut record = Vec::new();
@@ -728,7 +728,7 @@ mod tests {
         record.extend_from_slice(&0_u32.to_le_bytes());
         let mut empty = ChunkWriter::new(0);
         empty.push(0, &BlockUndo::default());
-        let mut bytes = empty.encode();
+        let mut bytes = empty.encode().expect("chunk encodes");
         bytes.truncate(bytes.len() - 12);
         bytes.extend_from_slice(&u32::try_from(record.len()).expect("len").to_le_bytes());
         bytes.extend_from_slice(&record);
@@ -755,7 +755,7 @@ mod tests {
                 }
             }
         }
-        std::fs::write(path, writer.encode()).expect("chunk writes");
+        std::fs::write(path, writer.encode().expect("chunk encodes")).expect("chunk writes");
     }
 
     fn reseal(dir: &Path) -> artifact::Digest {
