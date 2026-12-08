@@ -930,7 +930,9 @@ impl Download {
         (0..self.peers.len())
             .map(PeerId)
             .filter(|other| {
-                self.serves(*other, height) && self.spare(*other, height) && !self.pinned(*other, height)
+                self.serves(*other, height)
+                    && self.spare(*other, height)
+                    && !self.pinned(*other, height)
             })
             .all(|other| self.memoed(other, height))
     }
