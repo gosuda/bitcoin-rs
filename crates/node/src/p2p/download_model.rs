@@ -2383,30 +2383,25 @@ mod tests {
     }
 
     #[test]
-    fn retired_ghost_requests_do_not_consume_peer_depth() -> Result<(), SimError> {
-        let mut params = Params::design(512 * MIB);
-        params.depth = 2;
-        params.single_peer_depth = 2;
-        let (mut dl, peers) = model(params, 3, 2);
-        let (head_owner, other) = (peers[0], peers[1]);
+    fn mutually_ghosted_heights_retry_after_the_memo_lapses() -> Result<(), SimError> {
+        let (mut dl, peers) = model(Params::design(512 * MIB), 3, 2);
         let start = dl.tick(0)?;
-        assert!(requested(&start, head_owner, 0));
-        assert!(requested(&start, other, 1));
-        assert!(requested(&start, head_owner, 2));
+        assert!(requested(&start, peers[0], 0));
+        assert!(requested(&start, peers[1], 1));
+        assert!(requested(&start, peers[0], 2));
+        assert_eq!(dl.frame(peers[0], Some(0), 1_000), FrameOutcome::Admitted);
         let mut now = 0;
-        while dl.counters().idle_releases == 0 && now < 60_000 {
+        while dl.counters().idle_releases < 2 && now < 60_000 {
             now += 100;
             dl.tick(now)?;
         }
-        assert_eq!(dl.counters().idle_releases, 1);
-        assert!(!dl.connected(head_owner));
-        assert!(dl.connected(other));
-        assert_eq!(dl.live_requests(other), 1);
-        assert_eq!(dl.frame(other, Some(0), 1_000), FrameOutcome::Admitted);
-        dl.take(1)?;
-        // The released request occupies depth only while its refusal memo is
-        // live. Once the memo lapses the ghost no longer blocks a retry.
-        assert!(requested(&dl.tick(now + 61_000)?, other, 1));
+        assert_eq!(dl.counters().idle_releases, 2);
+        assert_eq!(dl.live_requests(peers[0]), 1);
+        assert_eq!(dl.live_requests(peers[1]), 1);
+        // Both heights below the received head are ghosted on both peers.
+        // The ghosts pin their heights only while their refusal memos are
+        // live; once a memo lapses the height becomes retryable again.
+        assert!(requested(&dl.tick(66_000)?, peers[1], 1));
         Ok(())
     }
 }
