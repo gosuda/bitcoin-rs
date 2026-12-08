@@ -1842,6 +1842,43 @@ fn a_repeated_non_coinbase_transaction_core_rejects_is_rejected_in_both_modes() 
 }
 
 #[test]
+fn a_repeat_whose_earlier_outputs_are_all_spent_validates_in_both_modes() {
+    let fixture = short_fixture();
+    let repeat = short::repeat_spend();
+    let spend = short::transaction(
+        vec![(bitcoin::OutPoint::new(repeat.compute_txid(), 0), Vec::new())],
+        vec![(48 * short::COIN, bitcoin::ScriptBuf::from_bytes(vec![0x51]))],
+    );
+    let mut blocks = fixture.blocks[..103].to_vec();
+    for height in 103..=short::TIP {
+        let txdata = if height == 103 {
+            vec![short::coinbase(height), spend.clone()]
+        } else if height == short::TIP {
+            vec![short::coinbase(height), repeat.clone()]
+        } else {
+            fixture.blocks[usize::try_from(height).expect("height")]
+                .txdata
+                .clone()
+        };
+        let next = short::mine(blocks.last().expect("parent"), height, txdata);
+        blocks.push(next);
+    }
+    for mode in [Mode::Full, Mode::AssumeValid] {
+        match certify(&blocks, mode, 50) {
+            Ok(report) => assert_eq!(
+                report.coinbase_duplicates, 1,
+                "{mode:?}: the repeated coinbase is still detected, then excused"
+            ),
+            Err(error) => {
+                panic!(
+                    "{mode:?}: BIP30 permits the repeat once no coin with its txid remains: {error:?}"
+                )
+            }
+        }
+    }
+}
+
+#[test]
 fn p2sh_sigops_over_the_block_limit_core_rejects_are_rejected_in_both_modes() {
     let verdicts = parse_verdicts(SHORT_VERDICTS);
     let (_, height, _, core) = verdicts
@@ -2572,7 +2609,7 @@ mod short {
     };
 
     pub const TIP: u32 = 202;
-    const COIN: u64 = 100_000_000;
+    pub const COIN: u64 = 100_000_000;
 
     pub struct Fixture {
         pub blocks: Vec<Block>,
@@ -2581,6 +2618,14 @@ mod short {
 
     fn op_true() -> ScriptBuf {
         ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    pub fn repeat_spend() -> Transaction {
+        let repeated = coinbase(1);
+        transaction(
+            vec![(OutPoint::new(repeated.compute_txid(), 0), Vec::new())],
+            vec![(49 * COIN, op_true())],
+        )
     }
 
     pub fn coinbase(height: u32) -> Transaction {
@@ -2659,13 +2704,9 @@ mod short {
         );
         mine(parent, TIP + 1, vec![coinbase(TIP + 1), spend])
     }
-
     pub fn build() -> Fixture {
         let repeated = coinbase(1);
-        let repeat_spend = transaction(
-            vec![(OutPoint::new(repeated.compute_txid(), 0), Vec::new())],
-            vec![(49 * COIN, op_true())],
-        );
+        let repeat_spend = repeat_spend();
         let redeem = sigop_redeem();
         let funding = transaction(
             vec![(OutPoint::new(coinbase(10).compute_txid(), 0), Vec::new())],

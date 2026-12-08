@@ -359,11 +359,12 @@ hinted-spent outputs and the undo coins are the same multiset. Then BIP30
 coinbase: a repeated non-coinbase transaction spends only outpoints that exist
 twice, and the earliest such transaction spends two copies of one repeated
 coinbase output. The validator records the spender txid of every coinbase
-spend and refuses the chain when two copies of one repeated coinbase output
-have the same spender (`RepeatedTransaction`). Core rejects such a chain unless
-every output of the earlier copy was spent before the repeat; the validator
-refuses that rare case too, so it can reject a chain that Core accepts, never
-the reverse. With no repeated non-coinbase transaction, only coinbase
+spend. When two copies of one repeated coinbase output have the same spender
+(`RepeatedTransaction`), the validator replays the chain between the two
+spends from the archive: it accepts the repeat when every spendable output of
+the earlier occurrence is spent before the repeat, which is the Core rule
+(`check_bip30_and_bip34` refuses only a txid that still has coins). Otherwise
+it refuses the chain. With no repeated non-coinbase transaction, only coinbase
 outpoints repeat, and each repeat is checked exactly: every spendable output
 of the earlier copy is spent below the repeat height or, at the two exception
 blocks only, overwritten.

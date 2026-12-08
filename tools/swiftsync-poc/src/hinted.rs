@@ -23,7 +23,7 @@ use crate::archive::Archive;
 use crate::artifact::{Artifacts, HintCoin, Mode};
 use crate::error::Error;
 use crate::produce::{
-    block_height, decode_header, is_unspendable, median_time_pasts, needs_lock_time,
+    block_height, decode_block, decode_header, is_unspendable, median_time_pasts, needs_lock_time,
 };
 
 const PRIME_STRIDE: u64 = 4_294_967_291;
@@ -663,9 +663,13 @@ fn spend_order(height: u32, outpoint: &OutPoint) -> Error {
 /// BIP30 (`validation.cpp:2406-2479`). A repeated txid starts at a repeated
 /// coinbase: a repeated non-coinbase transaction spends only outpoints that
 /// exist twice, and the earliest one spends two copies of one repeated
-/// coinbase output. So a repeated (outpoint, spender) pair among coinbase spends
-/// is the only way a non-coinbase txid repeats; it is refused. Without it, only
-/// coinbase outpoints repeat, and the pair check below is exact for them.
+/// coinbase output. A repeated (outpoint, spender) pair among coinbase spends
+/// is how a non-coinbase txid repeats, so each such pair is refused unless the
+/// two spends take different copies of the repeated output and every
+/// spendable output of the earlier occurrence is spent before the repeat.
+/// That is the Core rule (`check_bip30_and_bip34` refuses only a txid that
+/// still has coins). Without a repeated pair, only coinbase outpoints repeat,
+/// and the pair check below is exact for them.
 fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
     let mut coinbases: Vec<&CoinbaseRecord> = tally.coinbases.iter().collect();
     coinbases.sort_unstable_by_key(|record| (record.txid, record.height));
@@ -690,15 +694,21 @@ fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
         let outpoint = spend.outpoint;
         (outpoint.txid, outpoint.vout, spend.spender, spend.at)
     });
-    if let Some(pair) = repeated
-        .windows(2)
-        .find(|pair| pair[0].outpoint == pair[1].outpoint && pair[0].spender == pair[1].spender)
-    {
+    for pair in repeated.windows(2) {
+        if pair[0].outpoint != pair[1].outpoint || pair[0].spender != pair[1].spender {
+            continue;
+        }
+        if pair[0].created != pair[1].created
+            && spent_before_repeat(context, pair[0].spender, pair[0].at, pair[1].at)?
+        {
+            continue;
+        }
         return Err(Error::RepeatedTransaction {
             height: pair[1].at,
             txid: pair[1].spender.to_string(),
         });
     }
+
     let spends: HashMap<(OutPoint, u32), u32> = repeated
         .iter()
         .map(|spend| ((spend.outpoint, spend.created), spend.at))
@@ -732,4 +742,61 @@ fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
         }
     }
     Ok(pairs.len())
+}
+/// The Core side of a repeated non-coinbase transaction: every spendable
+/// output of the occurrence at `first` is spent before the repeat at `repeat`.
+/// The chain between the two spends is replayed from the archive, so forged
+/// hint bits cannot excuse a repeat. Spends after the first occurrence in its
+/// own block and spends before the repeat in its own block both precede it.
+fn spent_before_repeat(
+    context: &Context<'_>,
+    spender: Txid,
+    first: u32,
+    repeat: u32,
+) -> Result<bool, Error> {
+    let first_block = decode_block(
+        context.archive,
+        usize::try_from(first).unwrap_or(usize::MAX),
+    )?;
+    let first_tx = first_block
+        .txs
+        .iter()
+        .find(|tx| !tx.is_coinbase() && tx.txid() == spender);
+    let Some(first_tx) = first_tx else {
+        return Ok(true);
+    };
+    let mut outstanding: Vec<OutPoint> = first_tx
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, txout)| !is_unspendable(&txout.script_pubkey))
+        .map(|(vout, _)| OutPoint::new(spender, u32::try_from(vout).unwrap_or(u32::MAX)))
+        .collect();
+    if outstanding.is_empty() {
+        return Ok(true);
+    }
+    let mut past_first = false;
+    for height in first..=repeat {
+        let block = decode_block(
+            context.archive,
+            usize::try_from(height).unwrap_or(usize::MAX),
+        )?;
+        for tx in &block.txs {
+            let is_occurrence = !tx.is_coinbase() && tx.txid() == spender;
+            if height == first && !past_first {
+                past_first = is_occurrence;
+                continue;
+            }
+            if height == repeat && is_occurrence {
+                break;
+            }
+            for input in &tx.inputs {
+                outstanding.retain(|outpoint| *outpoint != input.previous_output);
+            }
+            if outstanding.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(outstanding.is_empty())
 }
