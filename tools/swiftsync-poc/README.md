@@ -389,12 +389,14 @@ amounts, fees, maturity, BIP68 and BIP30 keep their full checks.
 
 ### Trust
 
-Hints and undo cannot make an invalid chain pass. A wrong bit, a wrong undo
-value, script, height or coinbase flag, a missing or extra spend, and a forged
-overwrite each leave a non-zero residual sum or fail a per-block check. A
-corrupt or missing chunk is named by its digest before validation starts. If
-every chunk matches the pinned manifest and the residual sum is not zero, the
-manifest itself is wrong. A refetch cannot fix that, and the error says so.
+Hints and undo cannot make an invalid chain pass, except for one assumevalid
+carve-out: with scripts skipped, an invalid script passes by design once the
+tip is pinned. A wrong bit, a wrong undo value, script, height or coinbase
+flag, a missing or extra spend, and a forged overwrite each leave a non-zero
+residual sum or fail a per-block check. A corrupt or missing chunk is reported
+by index before validation starts. If every chunk matches the pinned manifest
+and the residual sum is not zero, the manifest itself is wrong. A refetch
+cannot fix that, and the error says so.
 
 ### C150 result
 
