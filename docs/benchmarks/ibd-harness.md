@@ -9,6 +9,8 @@ Runs matched in-process replay workload variants (`local-no-index`, `local-index
 
 > Note: `scheduler-replay` injects decoded `InboundBlock` messages into `BlockSync` channels to exercise scheduler/stager/apply behavior. For full wire P2P loopback against `bitcoin-rs`, use `ibd_bench.py run-binary`.
 
+Archive replay answers requests for the headers in the archive. Synthetic replay can add a regtest header suffix. Set `--arm control` or `--arm candidate` with `--mode window-attribution` to label all scenarios in that run.
+
 ### Fast deterministic smoke check (CI)
 
 ```bash
@@ -76,7 +78,7 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run \
 
 ```bash
 cargo build --locked --release -p bitcoin-rs
-python3 tools/benchmark-campaign/ibd_bench.py run-binary \
+TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
   --binary target/release/bitcoin-rs \
   --archive /path/to/corpus.dat \
   --manifest /path/to/corpus.manifest.json \
@@ -85,6 +87,10 @@ python3 tools/benchmark-campaign/ibd_bench.py run-binary \
   --runs 3 \
   --output target/benchmarks/binary-run.json
 ```
+
+For an archive starting at height N, pass `--seed-datadir` with a directory certified by offline import at N−1. The first archive block must extend that certified tip. Keep the seed free of auxiliary indexes for offline replay.
+
+Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs.
 
 ### Compare two revisions
 
@@ -95,6 +101,8 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --json-out target/benchmarks/compare.json \
   --markdown-out target/benchmarks/compare.md
 ```
+
+Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. The binary runner accepts externally built executables and cannot attest their feature set, allocator, or resolved configuration. Compare these reports with `--allow-unmatched` for diagnostic use. Reports from older harnesses that omit these identities also require that option.
 
 ### Prepare and verify Core-framed corpora
 

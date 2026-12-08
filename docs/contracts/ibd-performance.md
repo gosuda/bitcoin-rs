@@ -38,7 +38,7 @@ Existing authoritative owners remain unchanged:
   5. Toolchain and build profile (`debug` vs `release`).
   6. Hardware, OS, and mount identity.
 - Samples missing a corpus or identity field are inadmissible (`crates/node/benches/evidence.rs::Sample`).
-- Revision-to-revision comparisons MUST refuse mismatched mode sets, build profiles, backend, cache budget, index configuration, validation mode/engine, or corpus/starting-state pairs unless explicitly marked diagnostic-unmatched (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
+- Revision-to-revision comparisons MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report these differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 - Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` (`test-crates node-wire`) and `tools/benchmark-campaign/test_ibd_bench.py` (`lint`).
 

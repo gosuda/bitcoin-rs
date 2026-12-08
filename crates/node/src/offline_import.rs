@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use bitcoin_rs_consensus::primitives::Hash256;
 use bytes::Bytes;
 use sha2::Digest as _;
 
@@ -162,6 +163,8 @@ pub enum OfflineImportError {
     AppliedTipHeightMismatch,
     #[error("applied tip hash does not match the manifest entry")]
     AppliedTipHashMismatch,
+    #[error("first archive block at height {height} does not extend the certified applied tip")]
+    ArchiveStartParentMismatch { height: u32 },
     #[error("applied tip overflow")]
     AppliedTipOverflow,
     #[error("tip height does not fit")]
@@ -398,13 +401,14 @@ pub fn run_offline_import(
     let data_dir = config.data_dir.clone();
     let expected_magic = config.network.magic();
     let node = crate::state::NodeState::open(config, None)?;
-    let skip = determine_resume_skip(&manifest_doc, &node.chainstate(), &data_dir)?;
+    let (skip, starting_parent) = determine_resume(&manifest_doc, &node.chainstate(), &data_dir)?;
     import_corpus_archive(
         CorpusImportTask {
             corpus,
             manifest: &manifest_doc,
             expected_magic,
             skip,
+            starting_parent,
         },
         &node,
     )?;
@@ -438,16 +442,20 @@ fn validate_offline_import_config_and_manifest(
     Ok(manifest_doc)
 }
 
-fn determine_resume_skip(
+fn determine_resume(
     manifest_doc: &Manifest,
     chainstate: &bitcoin_rs_chain::Chainstate,
     data_dir: &Path,
-) -> Result<usize, OfflineImportError> {
+) -> Result<(usize, Option<Hash256>), OfflineImportError> {
     let already = chainstate.applied_tip_snapshot();
     let skip = match already.as_ref() {
         None => 0usize,
         Some(tip) => {
             let height = tip.height;
+            if manifest_doc.start_height.checked_sub(1) == Some(height) {
+                require_full_validation_provenance(data_dir, tip)?;
+                return Ok((0, Some(tip.hash)));
+            }
             let entry_index = block_index_for_height(manifest_doc.start_height, height)?;
             let entry = manifest_doc
                 .blocks
@@ -470,7 +478,7 @@ fn determine_resume_skip(
             }
         }
     };
-    Ok(skip)
+    Ok((skip, None))
 }
 
 #[derive(Clone, Copy)]
@@ -479,6 +487,7 @@ struct CorpusImportTask<'a> {
     manifest: &'a Manifest,
     expected_magic: [u8; 4],
     skip: usize,
+    starting_parent: Option<Hash256>,
 }
 
 fn import_corpus_archive(
@@ -504,6 +513,14 @@ fn import_corpus_archive(
                     height: entry.height,
                     decode_error,
                 })?;
+        if index == 0
+            && let Some(parent) = task.starting_parent
+            && Hash256::from(payload.header().prev_blockhash) != parent
+        {
+            return Err(OfflineImportError::ArchiveStartParentMismatch {
+                height: entry.height,
+            });
+        }
         if !payload
             .block_hash()
             .to_string()
@@ -1344,22 +1361,28 @@ mod tests {
         assert!(refuse_stale_persisted_indexes(stray.path()).is_err());
     }
 
-    struct TwoBlockArchive {
+    struct ArchiveFixture {
         blocks: Vec<bitcoin_rs_consensus::primitives::Block>,
         corpus: Vec<u8>,
         manifest: Vec<u8>,
         stop_hash: String,
     }
 
-    fn two_block_archive() -> TwoBlockArchive {
-        use sha2::Digest as _;
+    fn two_block_archive() -> ArchiveFixture {
         let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
         let child = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
             genesis.block_hash(),
             1,
         )
         .expect("mine child");
-        let blocks = vec![genesis, child];
+        archive_fixture(vec![genesis, child], 0)
+    }
+
+    fn archive_fixture(
+        blocks: Vec<bitcoin_rs_consensus::primitives::Block>,
+        start_height: u32,
+    ) -> ArchiveFixture {
+        use sha2::Digest as _;
         let magic = bitcoin_rs_consensus::primitives::Network::Regtest.magic();
         let mut corpus = Vec::new();
         let mut entries = Vec::new();
@@ -1377,7 +1400,7 @@ mod tests {
             framed.extend_from_slice(raw);
             entries.push(format!(
                 r#"{{"height":{index},"hash":"{hash}","offset":{offset},"payload_length":{len}}}"#,
-                index = u32::try_from(index).expect("index fits"),
+                index = start_height + u32::try_from(index).expect("index fits"),
                 hash = block.block_hash(),
                 len = raw.len()
             ));
@@ -1387,13 +1410,18 @@ mod tests {
         let mut hasher = sha2::Sha256::new();
         hasher.update(&corpus);
         let manifest = format!(
-            r#"{{"schema":"core-framed-archive-manifest-v1","network":"regtest","network_magic":"fabfb5da","start_height":0,"stop_height":1,"archive_sha256":"{digest}","archive_bytes":{bytes},"blocks":[{blocks}]}}"#,
+            r#"{{"schema":"core-framed-archive-manifest-v1","network":"regtest","network_magic":"fabfb5da","start_height":{start_height},"stop_height":{stop_height},"archive_sha256":"{digest}","archive_bytes":{bytes},"blocks":[{blocks}]}}"#,
+            stop_height = start_height + u32::try_from(blocks.len() - 1).expect("length fits"),
             digest = bitcoin_rs_consensus::primitives::hex::hex_encode(&hasher.finalize()),
             bytes = corpus.len(),
             blocks = entries.join(",")
         );
-        let stop_hash = blocks[1].block_hash().to_string();
-        TwoBlockArchive {
+        let stop_hash = blocks
+            .last()
+            .expect("archive not empty")
+            .block_hash()
+            .to_string();
+        ArchiveFixture {
             blocks,
             corpus,
             manifest: manifest.into_bytes(),
@@ -1412,7 +1440,7 @@ mod tests {
 
     fn write_archive_fixture(
         dir: &std::path::Path,
-        archive: &TwoBlockArchive,
+        archive: &ArchiveFixture,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
         let corpus = dir.join("corpus.bin");
         let manifest = dir.join("manifest.json");
@@ -1475,6 +1503,51 @@ mod tests {
             text.contains(&archive.stop_hash),
             "resume still certifies the archive tip"
         );
+    }
+
+    #[test]
+    fn offline_import_binds_a_suffix_to_the_certified_predecessor() {
+        use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node");
+        let seed = two_block_archive();
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &seed);
+        let seed_state = dir.path().join("seed-state.json");
+        run_offline_import(
+            offline_import_config(&data_dir),
+            &corpus,
+            &manifest,
+            &seed_state,
+        )
+        .expect("certify seed at height 1");
+
+        let state = dir.path().join("suffix-state.json");
+        let wrong =
+            mined_regtest_child_at(seed.blocks[0].block_hash(), 2).expect("mine wrong child");
+        let (corpus, manifest) =
+            write_archive_fixture(dir.path(), &archive_fixture(vec![wrong], 2));
+        assert!(matches!(
+            run_offline_import(offline_import_config(&data_dir), &corpus, &manifest, &state),
+            Err(OfflineImportError::ArchiveStartParentMismatch { height: 2 })
+        ));
+        assert!(!state.exists());
+        assert_eq!(
+            read_full_validation_provenance(&data_dir)
+                .expect("seed provenance")
+                .height,
+            1
+        );
+
+        let child =
+            mined_regtest_child_at(seed.blocks[1].block_hash(), 2).expect("mine next block");
+        let suffix = archive_fixture(vec![child], 2);
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &suffix);
+        run_offline_import(offline_import_config(&data_dir), &corpus, &manifest, &state)
+            .expect("import suffix");
+        let record = read_full_validation_provenance(&data_dir).expect("suffix provenance");
+        assert_eq!(record.height, 2);
+        assert_eq!(record.tip_hash, suffix.stop_hash);
     }
 
     #[test]

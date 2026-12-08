@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -205,6 +206,9 @@ def load_core_framed_corpus(archive_path: Path, manifest_path: Path) -> ArchiveC
                 raise ContractError(
                     f"non-contiguous manifest height at index {idx}: expected {expected_height}, got {height}"
                 )
+            archive_offset = entry.get("offset")
+            if type(archive_offset) is not int or archive_offset != f.tell():
+                raise ContractError(f"missing or unpacked archive offset at height {height}")
             hdr = f.read(8)
             if len(hdr) != 8 or hdr[:4] != magic:
                 raise ContractError(f"bad archive record header at height {height}")
@@ -738,6 +742,7 @@ def _run_binary_p2p_arm(
     engine: str | None,
     seed_datadir: Path | None,
     timeout_s: float,
+    temp_root: Path | None = None,
 ) -> dict[str, Any]:
     if corpus.start_height > 0 and seed_datadir is None:
         raise ContractError(
@@ -752,7 +757,7 @@ def _run_binary_p2p_arm(
     rpc_user = "ibdbench"
     rpc_pass = "ibdbenchpass"
 
-    with tempfile.TemporaryDirectory(prefix="ibd-p2p-bin-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ibd-p2p-bin-", dir=temp_root) as tmp:
         data_dir = Path(tmp) / "node"
         stdout_log = Path(tmp) / "node.stdout.log"
         stderr_log = Path(tmp) / "node.stderr.log"
@@ -892,6 +897,37 @@ def _rate_per_sec(count: int, wall_ns: int | None) -> float | None:
     return count / (wall_ns / 1e9)
 
 
+def _mount_identity(path: Path, mounts: str) -> dict[str, str]:
+    def unescape(field: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+
+    best: dict[str, str] | None = None
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        device, point, fstype, options = map(unescape, fields[:4])
+        if path.is_relative_to(Path(point)) and (
+            best is None or len(point) >= len(best["mount_point"])
+        ):
+            best = {"device": device, "mount_point": point, "fstype": fstype, "options": options}
+    if best is None:
+        raise ContractError(f"no mount holds {path}")
+    return best
+
+
+def _binary_temp_mount(path: Path, allow_volatile: bool) -> dict[str, str] | None:
+    try:
+        mount = _mount_identity(path, Path("/proc/self/mounts").read_text(encoding="utf-8"))
+    except (OSError, ContractError) as error:
+        if not allow_volatile:
+            raise ContractError(f"cannot verify temporary storage for {path}: {error}") from error
+        return None
+    if mount["fstype"] in {"tmpfs", "ramfs"} and not allow_volatile:
+        raise ContractError(f"{path} is on {mount['fstype']}: set TMPDIR to a disk-backed directory")
+    return mount
+
+
 def _run_binary_command(args: argparse.Namespace) -> int:
     binary = Path(args.binary).resolve()
     archive = Path(args.archive).resolve()
@@ -907,6 +943,8 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         raise ContractError(
             f"non-genesis corpus (start_height={corpus.start_height}) requires --seed-datadir"
         )
+    temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    mount = _binary_temp_mount(temp_root, args.allow_volatile_tmp)
     seed_datadir_sha256 = _dir_tree_sha256(seed_dir) if seed_dir is not None else None
     measured_blocks = len(corpus.ordered_hashes_le) - (1 if corpus.start_height == 0 else 0)
     seed_blocks_count = corpus.start_height if corpus.start_height > 0 else 0
@@ -958,7 +996,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     for run_idx in range(args.runs):
         # 1) Offline full validation (indexes disabled)
         if not args.skip_offline:
-            with tempfile.TemporaryDirectory(prefix="ibd-offline-bin-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="ibd-offline-bin-", dir=temp_root) as tmp:
                 data_dir = Path(tmp) / "node"
                 stdout_log = Path(tmp) / "offline.stdout.log"
                 stderr_log = Path(tmp) / "offline.stderr.log"
@@ -1022,6 +1060,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
             engine=args.engine,
             seed_datadir=seed_dir,
             timeout_s=args.timeout_s,
+            temp_root=temp_root,
         )
         p2p_run["run"] = run_idx + 1
         assert isinstance(p2p_run["tip_wall_ns"], int)
@@ -1085,7 +1124,14 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "binary_sha256": binary_sha256,
         "backend": args.backend,
         "dbcache_mb": args.dbcache,
-        "toolchain": {"profile": args.profile, "engine": engine_label},
+        "toolchain": {
+            "profile": args.profile,
+            "engine": engine_label,
+            "os": platform.system().lower(),
+            "os_release": platform.release(),
+            "arch": platform.machine(),
+        },
+        "mount": mount,
         "corpus": corpus_meta,
         "workloads": workloads,
     }
@@ -1109,7 +1155,9 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
     meta = {
         "backend": inner.get("backend"),
         "dbcache_mb": inner.get("dbcache_mb"),
-        "profile": toolchain.get("profile"),
+        "delivery": inner.get("delivery"),
+        "toolchain": toolchain,
+        "mount": inner.get("mount") if isinstance(inner.get("mount"), dict) else {},
         "revision": doc.get("revision"),
         "top_corpus": top_corpus,
     }
@@ -1146,11 +1194,26 @@ def compare_reports(
             raise ContractError(msg)
         mismatches.append(msg)
 
-    for key in ("backend", "dbcache_mb", "profile"):
-        b_val = base_meta.get(key)
-        c_val = cand_meta.get(key)
-        if b_val != c_val:
-            _record_mismatch(f"unmatched {key}: baseline={b_val!r} vs candidate={c_val!r}")
+    def _match(label: str, baseline: Any, candidate: Any, *, required: bool = False) -> None:
+        if required and any(
+            not isinstance(value, str) or value.strip() in {"", "unknown"}
+            for value in (baseline, candidate)
+        ):
+            _record_mismatch(f"missing {label}: baseline={baseline!r} vs candidate={candidate!r}")
+        elif baseline != candidate:
+            _record_mismatch(f"unmatched {label}: baseline={baseline!r} vs candidate={candidate!r}")
+
+    for key in ("backend", "dbcache_mb", "delivery"):
+        _match(key, base_meta.get(key), cand_meta.get(key))
+
+    for key in ("profile", "rustc_version", "features", "allocator", "os", "os_release", "arch"):
+        _match(f"toolchain.{key}", base_meta["toolchain"].get(key),
+               cand_meta["toolchain"].get(key), required=True)
+    for key in ("fstype", "device", "mount_point", "options"):
+        _match(f"mount.{key}", base_meta["mount"].get(key),
+               cand_meta["mount"].get(key), required=True)
+    if any(meta["mount"].get("fstype") in {"tmpfs", "ramfs"} for meta in (base_meta, cand_meta)):
+        _record_mismatch("volatile storage is diagnostic only")
 
     if set(base_modes.keys()) != set(cand_modes.keys()):
         _record_mismatch(
@@ -1167,6 +1230,19 @@ def compare_reports(
         cand_w = cand_modes.get(mode)
         if cand_w is None:
             continue
+
+        base_identity = base_w.get("identity") or {}
+        cand_identity = cand_w.get("identity") or {}
+        for key in ("config_sha256", "hardware", "durability"):
+            bv = base_identity.get(key) if isinstance(base_identity, dict) else None
+            cv = cand_identity.get(key) if isinstance(cand_identity, dict) else None
+            if key == "config_sha256":
+                bv = bv if isinstance(bv, str) and re.fullmatch(r"[0-9a-f]{64}", bv) else None
+                cv = cv if isinstance(cv, str) and re.fullmatch(r"[0-9a-f]{64}", cv) else None
+            elif key == "hardware":
+                bv = None if isinstance(bv, str) and bv.startswith("unknown-cpu") else bv
+                cv = None if isinstance(cv, str) and cv.startswith("unknown-cpu") else cv
+            _match(f"identity.{key} for {mode}", bv, cv, required=True)
 
         base_corpus = base_w.get("corpus") if isinstance(base_w.get("corpus"), dict) else base_meta["top_corpus"]
         cand_corpus = cand_w.get("corpus") if isinstance(cand_w.get("corpus"), dict) else cand_meta["top_corpus"]
@@ -1286,6 +1362,7 @@ def _prepare_corpus_command(args: argparse.Namespace) -> int:
     blocks_meta: list[dict[str, Any]] = []
     out_chunks: list[bytes] = []
     offset = 0
+    archive_offset = 0
     height = args.start_height
     while offset < len(raw):
         if args.input_format == "core-framed":
@@ -1313,9 +1390,11 @@ def _prepare_corpus_command(args: argparse.Namespace) -> int:
             {
                 "height": height,
                 "hash": block_hash_hex,
+                "offset": archive_offset,
                 "payload_length": length,
             }
         )
+        archive_offset += 8 + length
         height += 1
 
     if not blocks_meta:
@@ -1421,6 +1500,9 @@ def build_parser() -> argparse.ArgumentParser:
     bin_p.add_argument("--profile", default="release")
     bin_p.add_argument("--runs", type=int, default=3)
     bin_p.add_argument("--timeout-s", type=float, default=300.0)
+    bin_p.add_argument(
+        "--allow-volatile-tmp", action="store_true", help="allow unverified or volatile storage for diagnostics"
+    )
     bin_p.add_argument("--arm", default="candidate")
     bin_p.add_argument("--output", required=True)
     bin_p.set_defaults(func=_run_binary_command)

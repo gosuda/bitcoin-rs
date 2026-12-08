@@ -18,6 +18,7 @@ pub(crate) struct TempDirMount {
     pub(crate) device: String,
     pub(crate) mount_point: String,
     pub(crate) fstype: String,
+    pub(crate) options: String,
 }
 
 /// Decode octal escape sequences used by `/proc/self/mounts` (e.g. `\040` for space).
@@ -48,18 +49,22 @@ pub(crate) fn classify_mount_for_path(
     temp_dir: &Path,
     mounts: &str,
 ) -> Result<TempDirMount, TempDirMountError> {
-    let (device, mount_point, fstype) = mounts
+    let (device, mount_point, fstype, options) = mounts
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             let device = fields.next()?;
             let mount_point = decode_proc_mount_escapes(fields.next()?);
             let fstype = fields.next()?;
-            temp_dir
-                .starts_with(Path::new(&mount_point))
-                .then_some((device, mount_point, fstype))
+            let options = fields.next()?;
+            temp_dir.starts_with(Path::new(&mount_point)).then_some((
+                device,
+                mount_point,
+                fstype,
+                options,
+            ))
         })
-        .max_by_key(|(_, mount_point, _)| mount_point.len())
+        .max_by_key(|(_, mount_point, _, _)| mount_point.len())
         .ok_or_else(|| TempDirMountError::NoMount(temp_dir.display().to_string()))?;
     if matches!(fstype, "tmpfs" | "ramfs") {
         return Err(TempDirMountError::Volatile {
@@ -72,6 +77,7 @@ pub(crate) fn classify_mount_for_path(
         device: device.to_owned(),
         mount_point,
         fstype: fstype.to_owned(),
+        options: options.to_owned(),
     })
 }
 

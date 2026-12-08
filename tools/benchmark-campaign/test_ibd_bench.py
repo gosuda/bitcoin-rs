@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +23,8 @@ from ibd_bench import (  # noqa: E402
     ArchiveCorpus,
     DeterministicCorpusPeerServer,
     MSG_WITNESS_BLOCK,
+    _binary_temp_mount,
+    _mount_identity,
     _run_binary_p2p_arm,
     build_version_payload,
     compare_reports,
@@ -74,9 +77,17 @@ def _sample_report(
             "schema": "ibd-harness-result-v1",
             "backend": backend,
             "dbcache_mb": dbcache_mb,
+            "toolchain": {
+                "profile": "release", "features": "test-seam", "allocator": "system",
+                "rustc_version": "rustc 1.99.0", "os": "linux", "os_release": "6.8", "arch": "x86_64",
+            },
+            "mount": {"device": "/dev/sda", "mount_point": "/", "fstype": "ext4", "options": "rw"},
             "workloads": [
                 {
                     "mode": "local-indexed",
+                    "identity": {
+                        "config_sha256": "12" * 32, "hardware": "CPU x8", "durability": "atomic-batch",
+                    },
                     "corpus": {"id": corpus_id},
                     "summary": {
                         "tip_wall_ns": {"n": 3, "p50": tip_p50, "p95": tip_p50, "p99": tip_p50, "max": tip_p50},
@@ -156,6 +167,46 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertTrue(diag_doc["mismatches"])
         self.assertIn("WARNING: diagnostic unmatched comparison", diag_md)
 
+    def test_compare_reports_requires_matching_environment_and_build_identity(self) -> None:
+        paths = (
+            (("toolchain", "features"), "test-seam,zmq"),
+            (("toolchain", "allocator"), "mimalloc"),
+            (("toolchain", "os_release"), "6.9"),
+            (("mount", "options"), "rw,noatime"),
+            (("workloads", 0, "identity", "hardware"), "CPU x16"),
+            (("workloads", 0, "identity", "config_sha256"), "ab" * 32),
+        )
+        for path, value in paths:
+            with self.subTest(path=path):
+                candidate = _sample_report()
+                current = candidate["harness_result"]
+                for part in path[:-1]:
+                    current = current[part]
+                current[path[-1]] = value
+                with self.assertRaisesRegex(ContractError, str(path[-1])):
+                    compare_reports(_sample_report(), candidate)
+
+        old = _sample_report()
+        del old["harness_result"]["toolchain"]["features"]
+        with self.assertRaisesRegex(ContractError, "missing toolchain.features"):
+            compare_reports(old, old)
+        result, _ = compare_reports(old, old, allow_unmatched=True)
+        self.assertTrue(result["diagnostic_unmatched"])
+
+    def test_binary_rejects_volatile_mounts_unless_explicitly_allowed(self) -> None:
+        path = Path("/mnt/Ram Disk/bench")
+        mounts = "/dev/sda / ext4 rw 0 0\ntmp /mnt/Ram\\040Disk tmpfs rw 0 0\n"
+        mount = _mount_identity(path, mounts)
+        self.assertEqual(mount["mount_point"], "/mnt/Ram Disk")
+        self.assertEqual(mount["fstype"], "tmpfs")
+        for fstype in ("tmpfs", "ramfs"):
+            with patch("ibd_bench._mount_identity", return_value={**mount, "fstype": fstype}), patch(
+                "ibd_bench.Path.read_text", return_value=mounts
+            ):
+                with self.assertRaisesRegex(ContractError, fstype):
+                    _binary_temp_mount(path, False)
+                self.assertEqual(_binary_temp_mount(path, True)["fstype"], fstype)
+
     def test_nongenesis_corpus_and_peer_server(self) -> None:
         magic = bytes.fromhex("fabfb5da")
         anchor_hash = double_sha256(b"anchor" * 14)
@@ -192,10 +243,16 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 ]
             )
             self.assertEqual(rc, 0)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual([entry["offset"] for entry in doc["blocks"]], [0, 8 + len(block100)])
             self.assertEqual(ibd_main(["verify-corpus", "--archive", str(archive), "--manifest", str(manifest)]), 0)
             corpus = load_core_framed_corpus(archive, manifest)
             self.assertEqual(corpus.start_height, 100)
             self.assertEqual(corpus.stop_height, 101)
+            doc["blocks"][1]["offset"] += 1
+            manifest.write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaisesRegex(ContractError, "archive offset"):
+                load_core_framed_corpus(archive, manifest)
 
         server = DeterministicCorpusPeerServer(corpus)
         server.start()
@@ -302,8 +359,8 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         "network": "regtest",
                         "network_magic": magic.hex(),
                         "blocks": [
-                            {"height": 0, "payload_length": len(block0)},
-                            {"height": 1, "payload_length": len(block1)},
+                            {"height": 0, "offset": 0, "payload_length": len(block0)},
+                            {"height": 1, "offset": len(rec0), "payload_length": len(block1)},
                         ],
                     }
                 ),

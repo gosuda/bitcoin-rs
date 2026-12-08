@@ -30,7 +30,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hashes::Hash as _;
-use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::secp256k1::{All, Message as SecpMessage, Secp256k1, SecretKey};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{
@@ -1809,23 +1808,20 @@ fn install_synthetic_peers(
     rxs
 }
 
-fn drain_getdata_requests(rxs: &[Receiver<QueuedFrame>]) -> usize {
-    let mut requested = 0_usize;
-    for rx in rxs {
-        while let Ok(frame) = rx.try_recv() {
-            if let Message::GetData(items) = frame.into_message() {
-                requested = requested.saturating_add(
-                    items
-                        .into_iter()
-                        .filter(|item| {
-                            matches!(item, Inventory::WitnessBlock(_) | Inventory::Block(_))
-                        })
-                        .count(),
-                );
-            }
-        }
-    }
-    requested
+fn drain_getdata_requests(
+    rxs: &[Receiver<QueuedFrame>],
+    mut on_request: impl FnMut(Hash256),
+) -> usize {
+    rxs.iter()
+        .flat_map(Receiver::try_iter)
+        .filter_map(|frame| match frame.into_message() {
+            Message::GetData(items) => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|item| bitcoin_rs_p2p::inv::inventory_block_hash(&item))
+        .inspect(|hash| on_request(*hash))
+        .count()
 }
 
 fn seed_starting_state(state: &NodeState, corpus: &CorpusData) {
@@ -2017,12 +2013,18 @@ fn run_single_unit(
         .last()
         .map_or(corpus.genesis.header.time, |h| h.time);
     let mut all_headers = measured_headers;
-    if matches!(kind, UnitKind::SchedulerReplay) {
+    let extra_headers =
+        if matches!(kind, UnitKind::SchedulerReplay) && corpus.archive_sha256.is_none() {
+            SYNC_PROXY_HEADER_EXTRA
+        } else {
+            0
+        };
+    if extra_headers != 0 {
         let mut prev_hash = all_headers
             .last()
             .map_or_else(|| corpus.genesis.block_hash(), Header::compute_hash);
         let mut t = extra_header_time;
-        for _ in 0..SYNC_PROXY_HEADER_EXTRA {
+        for _ in 0..extra_headers {
             t = t.saturating_add(1);
             let mut h = Header {
                 version: 4,
@@ -2058,7 +2060,7 @@ fn run_single_unit(
         u32::try_from(corpus.seed_blocks.len() + corpus.measured_blocks.len()).unwrap();
 
     let peer_rxs = if matches!(kind, UnitKind::SchedulerReplay) {
-        let best_h = i32::try_from(target_height + SYNC_PROXY_HEADER_EXTRA).unwrap();
+        let best_h = i32::try_from(target_height + extra_headers).unwrap();
         install_synthetic_peers(&state.peer_table(), args.peers.max(1), best_h)
     } else {
         Vec::new()
@@ -2087,7 +2089,13 @@ fn run_single_unit(
             let sync = state.sync();
             let inbound_tx = state.inbound_blocks_sender();
             sync.tick();
-            requested_blocks += drain_getdata_requests(&peer_rxs);
+            let archive_replay = corpus.archive_sha256.is_some();
+            let mut requests = Vec::new();
+            requested_blocks += drain_getdata_requests(&peer_rxs, |hash| {
+                if archive_replay {
+                    requests.push(hash);
+                }
+            });
 
             let ordered_blocks: Vec<Block> = match args.delivery {
                 DeliveryOrder::InOrder => corpus.measured_blocks.clone(),
@@ -2100,15 +2108,24 @@ fn run_single_unit(
                     v
                 }
             };
-            for chunk in ordered_blocks.chunks(64) {
-                for block in chunk {
-                    inbound_tx
-                        .send(InboundBlock::from_local(block.clone()))
-                        .unwrap_or_else(|e| panic!("send inbound block failed: {e}"));
+            let archive_order: std::collections::HashMap<_, _> = if archive_replay {
+                ordered_blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| (Hash256::from(block.block_hash()), index))
+                    .collect()
+            } else {
+                for chunk in ordered_blocks.chunks(64) {
+                    for block in chunk {
+                        inbound_tx
+                            .send(InboundBlock::from_local(block.clone()))
+                            .unwrap_or_else(|e| panic!("send inbound block failed: {e}"));
+                    }
+                    sync.tick();
+                    requested_blocks += drain_getdata_requests(&peer_rxs, |_| {});
                 }
-                sync.tick();
-                requested_blocks += drain_getdata_requests(&peer_rxs);
-            }
+                std::collections::HashMap::new()
+            };
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             loop {
                 if let Some(tip) = state.chainstate().applied_tip_snapshot()
@@ -2128,8 +2145,28 @@ fn run_single_unit(
                         "scheduler-replay stalled after 120s at applied_tip={cur:?} (target_height={target_height})"
                     );
                 }
-                sync.tick();
-                requested_blocks += drain_getdata_requests(&peer_rxs);
+                let mut pending: Vec<_> = requests
+                    .drain(..)
+                    .filter_map(|hash| archive_order.get(&hash).copied())
+                    .collect();
+                pending.sort_unstable();
+                pending.dedup();
+                for chunk in pending.chunks(64) {
+                    for &index in chunk {
+                        inbound_tx
+                            .send(InboundBlock::from_local(ordered_blocks[index].clone()))
+                            .unwrap_or_else(|e| panic!("send requested archive block failed: {e}"));
+                    }
+                    sync.tick();
+                }
+                if pending.is_empty() {
+                    sync.tick();
+                }
+                requested_blocks += drain_getdata_requests(&peer_rxs, |hash| {
+                    if archive_replay {
+                        requests.push(hash);
+                    }
+                });
                 std::thread::yield_now();
             }
         }
@@ -2522,6 +2559,9 @@ fn toolchain_identity() -> sonic_rs::Value {
         "engine": std::env::var("BITCOIN_RS_VALIDATION_ENGINE").unwrap_or_else(|_| "native".into()),
         "source_commit": source_commit(),
         "os": std::env::consts::OS,
+        "os_release": std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|version| version.trim().to_owned()),
         "arch": std::env::consts::ARCH,
     })
 }
@@ -2586,12 +2626,10 @@ fn main() {
             ));
         }
         BenchMode::WindowAttribution => {
+            let arm = WindowArm::parse(&args.arm)
+                .unwrap_or_else(|| panic!("invalid window attribution arm {:?}", args.arm));
             for scenario in WINDOW_SCENARIOS {
-                workloads.push(run_window_attribution(
-                    WindowArm::Candidate,
-                    scenario,
-                    &args,
-                ));
+                workloads.push(run_window_attribution(arm, scenario, &args));
             }
         }
         BenchMode::All => {
@@ -2605,6 +2643,16 @@ fn main() {
         }
     }
 
+    let mount = disk_backed_tmpdir::require_disk_backed_temp_dir()
+        .ok()
+        .map(|mount| {
+            json!({
+                "device": mount.device,
+                "mount_point": mount.mount_point,
+                "fstype": mount.fstype,
+                "options": mount.options,
+            })
+        });
     let report = json!({
         "schema": HARNESS_SCHEMA,
         "arm": args.arm,
@@ -2613,6 +2661,7 @@ fn main() {
         "backend": args.backend.as_str(),
         "dbcache_mb": args.dbcache_mb,
         "toolchain": toolchain_identity(),
+        "mount": mount,
         "workloads": workloads,
     });
 
