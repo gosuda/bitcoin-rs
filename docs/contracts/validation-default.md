@@ -173,3 +173,4 @@
 - The header version floors, the BIP34 coinbase height, and the script flags MUST apply from these heights.
 - The node has no `-testactivationheight` option. A regtest chain that needs other heights is not supported.
 - Evidence MUST compare live regtest verdicts with the pinned Core 31.1 `bitcoind`.
+- Proof: `softfork_activations_match_core_chainparams` and `taproot_activation_height_matches_core_oracle` in `crates/consensus/src/primitives/network.rs` check each activation boundary. `deployment_info_historical_rpc_rest_and_native_deviations` in `e2e/tests/deployment_info.rs` compares live regtest verdicts with Core 31.1 `bitcoind`.
