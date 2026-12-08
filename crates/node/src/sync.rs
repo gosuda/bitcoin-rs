@@ -325,6 +325,7 @@ impl NodeSyncChain {
         Ok(settled)
     }
 
+    #[expect(clippy::result_large_err)]
     fn open_live_epoch(&self) -> Result<LiveEpoch, WindowCommitError> {
         let epoch = self
             .handles
@@ -340,6 +341,7 @@ impl NodeSyncChain {
         })
     }
 
+    #[expect(clippy::result_large_err)]
     fn settle_call(
         &self,
         stopped: Result<usize, EpochStop>,
@@ -1933,16 +1935,13 @@ mod tests {
             Ok((handles, blocks))
         }
 
-        pub(super) fn regtest_chainstate(
-            depth: u32,
-        ) -> Result<
-            (
-                Arc<bitcoin_rs_chain::Chainstate>,
-                Vec<Block>,
-                Arc<MemoryKvStore>,
-            ),
-            TestError,
-        > {
+        pub(super) type RegtestChainstate = (
+            Arc<bitcoin_rs_chain::Chainstate>,
+            Vec<Block>,
+            Arc<MemoryKvStore>,
+        );
+
+        pub(super) fn regtest_chainstate(depth: u32) -> Result<RegtestChainstate, TestError> {
             use bitcoin_rs_chain::{Chainstate, ChainstateParts, ValidationMode};
 
             let genesis = Network::Regtest.genesis_block();
@@ -2246,15 +2245,16 @@ mod tests {
             }
             let payloads = self.payloads.lock().clone();
             let window: Vec<&BlockImage> = payloads.iter().collect();
-            let closed = adapter.connect_window(&window).and_then(|durable| {
-                adapter
+            let closed = match adapter.connect_window(&window) {
+                Ok(durable) => adapter
                     .close_epoch(&window[durable..])
                     .map(|()| window.len())
                     .map_err(|mut error| {
                         error.applied += durable;
                         error
-                    })
-            });
+                    }),
+                Err(error) => Err(error),
+            };
             let observed = match closed {
                 Ok(applied) => ObservedWindow::Committed { applied },
                 Err(WindowCommitError {

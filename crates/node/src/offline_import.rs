@@ -618,12 +618,13 @@ fn connect_batch(
     batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
 ) -> Result<(), OfflineImportError> {
     let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
-    let closed = chain.connect_window(&epoch).and_then(|durable| {
-        chain.close_epoch(&epoch[durable..]).map_err(|mut error| {
+    let closed = match chain.connect_window(&epoch) {
+        Ok(durable) => chain.close_epoch(&epoch[durable..]).map_err(|mut error| {
             error.applied += durable;
             error
-        })
-    });
+        }),
+        Err(error) => Err(error),
+    };
     if let Err(error) = closed {
         let source = Box::new(error.source);
         return Err(match epoch.get(error.applied) {
