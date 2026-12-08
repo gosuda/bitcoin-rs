@@ -215,21 +215,23 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    fn staged_tree(parent: &Path) -> (PathBuf, PathBuf) {
+    fn staged_tree(parent: &Path) -> Result<(PathBuf, PathBuf), BootstrapError> {
         let staging = parent.join(".out.staging-1-1");
-        std::fs::create_dir(&staging).expect("staging");
+        std::fs::create_dir(&staging).map_err(BootstrapError::io(&staging))?;
         let chunks = staging.join("chunks");
-        std::fs::create_dir(&chunks).expect("chunks");
-        std::fs::write(chunks.join("utxo.dat.0000"), b"chunk").expect("chunk");
-        std::fs::write(staging.join("manifest.json"), b"{}").expect("manifest");
-        (staging, chunks)
+        std::fs::create_dir(&chunks).map_err(BootstrapError::io(&chunks))?;
+        let chunk_file = chunks.join("utxo.dat.0000");
+        std::fs::write(&chunk_file, b"chunk").map_err(BootstrapError::io(&chunk_file))?;
+        let manifest = staging.join("manifest.json");
+        std::fs::write(&manifest, b"{}").map_err(BootstrapError::io(&manifest))?;
+        Ok((staging, chunks))
     }
 
     // RCV-17
     #[test]
-    fn publishing_syncs_the_staging_tree_before_the_rename() {
-        let parent = tempfile::tempdir().expect("tempdir");
-        let (staging, chunks) = staged_tree(parent.path());
+    fn publishing_syncs_the_staging_tree_before_the_rename() -> Result<(), BootstrapError> {
+        let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
+        let (staging, chunks) = staged_tree(parent.path())?;
         let synced = RefCell::new(Vec::new());
         publish_staging_with_sync(
             StagingGuard::new(staging.clone()),
@@ -239,8 +241,7 @@ mod tests {
                 synced.borrow_mut().push(path.to_path_buf());
                 Ok(())
             },
-        )
-        .expect("publish");
+        )?;
         assert_eq!(
             synced.borrow().as_slice(),
             &[staging, chunks, parent.path().to_path_buf()],
@@ -250,13 +251,15 @@ mod tests {
             parent.path().join("out").is_dir(),
             "the rename still publishes the synced tree"
         );
+        Ok(())
     }
 
     // RCV-17
     #[test]
-    fn a_child_directory_sync_failure_stops_the_publish_before_the_rename() {
-        let parent = tempfile::tempdir().expect("tempdir");
-        let (staging, chunks) = staged_tree(parent.path());
+    fn a_child_directory_sync_failure_stops_the_publish_before_the_rename()
+    -> Result<(), BootstrapError> {
+        let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
+        let (staging, chunks) = staged_tree(parent.path())?;
         let result =
             publish_staging_with_sync(StagingGuard::new(staging), parent.path(), "out", |path| {
                 if path == chunks.as_path() {
@@ -275,5 +278,6 @@ mod tests {
             !parent.path().join("out").exists(),
             "no rename follows a failed tree sync"
         );
+        Ok(())
     }
 }
