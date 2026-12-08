@@ -138,7 +138,9 @@ impl Peer {
     }
 
     fn released(&self, height: u32) -> bool {
-        self.queue.iter().any(|entry| !entry.live && entry.height == height)
+        self.queue
+            .iter()
+            .any(|entry| !entry.live && entry.height == height)
     }
 }
 
