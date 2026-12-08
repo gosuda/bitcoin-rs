@@ -1,8 +1,3 @@
-//! Executable reference model of the target block download scheduler.
-//!
-//! The model is sans-IO. Callers feed peer frames, peer answers, apply
-//! outcomes and time, and read back the requests and disconnects it decides.
-
 #[cfg(kani)]
 mod proofs;
 
