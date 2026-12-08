@@ -373,10 +373,13 @@ block-solution rules that the validator does not check.
 
 ### What assumevalid mode gives up
 
-`assumevalid` mode is for a range whose tip the release pins as the
-assumevalid block: pinning the manifest pins its tip. It keeps every rule above
-except one: scripts are not run. This is what Core skips below its
-assumevalid block. The block sigop cost, which Core still checks there
+`assumevalid` mode is for a range whose tip the release pins: pinning the
+manifest pins its tip. It keeps every rule above except one: scripts are not
+run. This matches the scripts Core skips below its assumevalid block, but
+without Core trust enforcement: the C150 manifest ends at height 150,000,
+far below the mainnet anchor at 938,343, and the validator checks neither
+an anchor block nor minimum chain work. The block sigop cost, which Core
+still checks there
 (`bad-blk-sigops`), stays: the undo carries the P2SH and witness-program
 scripts it reads, and the aggregate binds them.
 
