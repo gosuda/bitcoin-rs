@@ -65,6 +65,9 @@ fn index_frames(
             .and_then(|end| bytes.get(offset..end))
             .ok_or_else(|| bad(offset))?;
         if header[..4] == [0; 4] {
+            if header[4..] != [0; 4] {
+                return Err(bad(offset));
+            }
             return Ok(());
         }
         if header[..4] != network.magic() {
@@ -86,4 +89,32 @@ fn index_frames(
         offset = end;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RCV-20
+    #[test]
+    fn zero_magic_with_a_nonzero_length_is_a_frame_error() {
+        let path = Path::new("blk00000.dat");
+        let network = Network::Regtest;
+        let mut frames = HashMap::new();
+        let mut bad = vec![0_u8; 4];
+        bad.extend_from_slice(&80_u32.to_le_bytes());
+        bad.extend(vec![0_u8; 80]);
+        assert!(matches!(
+            index_frames(&bad, 0, path, network, &mut frames),
+            Err(BootstrapError::BlockFrame { .. })
+        ));
+        let mut padding = vec![0_u8; FRAME_HEADER_LEN];
+        padding.extend(vec![0_u8; 16]);
+        assert!(index_frames(&padding, 0, path, network, &mut frames).is_ok());
+        let mut good = Vec::from(network.magic());
+        good.extend_from_slice(&80_u32.to_le_bytes());
+        good.extend(vec![0_u8; 80]);
+        assert!(index_frames(&good, 1, path, network, &mut frames).is_ok());
+        assert_eq!(frames.len(), 1);
+    }
 }
