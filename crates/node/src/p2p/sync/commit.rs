@@ -179,7 +179,7 @@ impl BlockSync {
         }
     }
 
-    pub(crate) fn close_epoch_now(&self, reason: &'static str) {
+    pub fn close_epoch_now(&self, reason: &'static str) {
         self.close_open_epoch(&mut self.open_epoch.lock(), reason);
     }
 
