@@ -137,15 +137,12 @@ impl Tally {
 }
 
 struct TxUndoView<'a> {
-    prevouts: &'a [(OutPoint, TxOut)],
+    prevouts: HashMap<&'a OutPoint, &'a TxOut>,
 }
 
 impl UtxoView for TxUndoView<'_> {
     fn lookup(&self, outpoint: &OutPoint) -> Option<TxOut> {
-        self.prevouts
-            .iter()
-            .find(|(candidate, _)| candidate == outpoint)
-            .map(|(_, txout)| txout.clone())
+        self.prevouts.get(outpoint).map(|txout| (*txout).clone())
     }
 }
 
@@ -547,9 +544,11 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
             }
             prevouts.push((outpoint, coin.txout.clone()));
         }
-        let view = TxUndoView {
-            prevouts: &prevouts,
-        };
+        let mut indexed: HashMap<&OutPoint, &TxOut> = HashMap::with_capacity(prevouts.len());
+        for (outpoint, txout) in &prevouts {
+            indexed.entry(outpoint).or_insert(txout);
+        }
+        let view = TxUndoView { prevouts: indexed };
         match mode {
             Mode::Full => verify_transaction(
                 tx,

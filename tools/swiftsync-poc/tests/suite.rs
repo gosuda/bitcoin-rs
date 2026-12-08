@@ -1611,6 +1611,82 @@ fn the_short_chain_is_the_one_core_judged_and_certifies_its_muhash() {
     }
 }
 
+#[test]
+fn a_consolidation_with_twenty_thousand_inputs_validates() {
+    let inputs = 20_000_u32;
+    let source = short::coinbase(1);
+    let funded = source.output[0].value.to_sat();
+    let each = 100_000_u64;
+    assert!(
+        u64::from(inputs) * each < funded,
+        "the funding coin covers every consolidation input"
+    );
+    let funding = short::transaction(
+        vec![(bitcoin::OutPoint::new(source.compute_txid(), 0), Vec::new())],
+        (0..inputs)
+            .map(|_| (each, bitcoin::ScriptBuf::from_bytes(vec![0x51])))
+            .collect(),
+    );
+    let funding_txid = funding.compute_txid();
+    let spend = short::transaction(
+        (0..inputs)
+            .map(|vout| (bitcoin::OutPoint::new(funding_txid, vout), Vec::new()))
+            .collect(),
+        vec![(
+            u64::from(inputs) * each - 1_000,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        )],
+    );
+    let mut blocks = vec![bitcoin::blockdata::constants::genesis_block(
+        bitcoin::Network::Regtest,
+    )];
+    for height in 1..=101_u32 {
+        let coin = if height == 1 {
+            source.clone()
+        } else {
+            short::coinbase(height)
+        };
+        let next = short::mine(blocks.last().expect("parent"), height, vec![coin]);
+        blocks.push(next);
+    }
+    let funding_block = short::mine(
+        blocks.last().expect("parent"),
+        102,
+        vec![short::coinbase(102), funding],
+    );
+    blocks.push(funding_block);
+    let spend_block = short::mine(
+        blocks.last().expect("parent"),
+        103,
+        vec![short::coinbase(103), spend],
+    );
+    blocks.push(spend_block);
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(&blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    let produced = produce::produce(&archive, Network::Regtest, Mode::Full, 50, &out)
+        .expect("artifacts produce");
+    let artifacts = Artifacts::load(&out, &[produced.manifest]).expect("artifacts load");
+    let report = hinted::validate(
+        &archive,
+        &artifacts,
+        Salt::new([7; 32]),
+        Network::Regtest,
+        Order::Stride,
+    )
+    .expect("the consolidation validates");
+    assert_eq!(
+        produced.stats.muhash.finalize_hash(),
+        report.stats.muhash.finalize_hash(),
+        "the producer coin set is the validator coin set"
+    );
+    assert_eq!(
+        report.inputs,
+        u64::from(inputs) + 1,
+        "every consolidation input resolves"
+    );
+}
+
 fn set_unspent(out: &std::path::Path, chunk_blocks: u32, height: u32, offset: u64) {
     let path = out.join(artifact::chunk_file(
         usize::try_from(height / chunk_blocks).expect("chunk"),
@@ -2427,7 +2503,7 @@ mod short {
         ScriptBuf::from_bytes(vec![0x51])
     }
 
-    fn coinbase(height: u32) -> Transaction {
+    pub fn coinbase(height: u32) -> Transaction {
         let mut script_sig = vec![0x04];
         script_sig.extend_from_slice(&height.to_le_bytes());
         transaction(
@@ -2440,7 +2516,7 @@ mod short {
         (50 * COIN) >> (height / 150)
     }
 
-    fn transaction(
+    pub fn transaction(
         inputs: Vec<(OutPoint, Vec<u8>)>,
         outputs: Vec<(u64, ScriptBuf)>,
     ) -> Transaction {
