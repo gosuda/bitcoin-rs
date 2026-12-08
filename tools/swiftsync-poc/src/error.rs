@@ -178,7 +178,7 @@ pub enum Error {
     )]
     Bip30 { height: u32, txid: String },
     #[error(
-        "BIP30: block {height} repeats non-coinbase transaction {txid}; the validator follows BIP30 through repeated coinbases only and refuses the chain (Core 31.1 accepts it only if every output of the earlier copy was spent before the repeat)"
+        "BIP30: block {height} repeats transaction {txid} while an earlier occurrence keeps an unspent output"
     )]
     RepeatedTransaction { height: u32, txid: String },
     #[error(

@@ -1878,6 +1878,224 @@ fn a_repeat_whose_earlier_outputs_are_all_spent_validates_in_both_modes() {
     }
 }
 
+/// Naive reference for the Core coins rule that `check_bip30_and_bip34` enforces:
+/// a repeat fails exactly when an earlier occurrence below the repeat height
+/// keeps a spendable output that no earlier block spends.
+fn oracle_bip30(blocks: &[bitcoin::Block]) -> Option<(u32, String)> {
+    struct Occurrence {
+        height: u32,
+        index: usize,
+        txid: bitcoin::Txid,
+        inputs: Vec<bitcoin::OutPoint>,
+        spendable: Vec<u32>,
+    }
+    let mut occurrences = Vec::new();
+    for (height, block) in blocks.iter().enumerate().skip(1) {
+        let height = u32::try_from(height).expect("height fits");
+        for (index, tx) in block.txdata.iter().enumerate() {
+            let spendable = tx
+                .output
+                .iter()
+                .enumerate()
+                .filter(|(_, txout)| !txout.script_pubkey.is_op_return())
+                .map(|(vout, _)| u32::try_from(vout).expect("vout fits"))
+                .collect();
+            occurrences.push(Occurrence {
+                height,
+                index,
+                txid: tx.compute_txid(),
+                inputs: tx
+                    .input
+                    .iter()
+                    .filter(|_| !tx.is_coinbase())
+                    .map(|input| input.previous_output)
+                    .collect(),
+                spendable,
+            });
+        }
+    }
+    for (position, current) in occurrences.iter().enumerate() {
+        let mut excused = true;
+        let mut seen = false;
+        for first in occurrences[..position]
+            .iter()
+            .filter(|other| other.txid == current.txid && other.height < current.height)
+        {
+            seen = true;
+            for vout in &first.spendable {
+                let spent = occurrences.iter().any(|spend| {
+                    let after_first = spend.height > first.height
+                        || (spend.height == first.height && spend.index > first.index);
+                    after_first
+                        && spend.height < current.height
+                        && spend.inputs.iter().any(|out| out.txid == current.txid && out.vout == *vout)
+                });
+                if !spent {
+                    excused = false;
+                    break;
+                }
+            }
+            if !excused {
+                break;
+            }
+        }
+        if seen && !excused {
+            return Some((current.height, current.txid.to_string()));
+        }
+    }
+    None
+}
+
+fn forged_validate(
+    blocks: &[bitcoin::Block],
+    mode: Mode,
+    clear_overwrite: Option<u32>,
+    marks: &[(u32, u64)],
+) -> Result<hinted::Report, Error> {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let archive = regtest_archive(blocks, directory.path());
+    let out = directory.path().join("artifacts");
+    produce::produce(&archive, Network::Regtest, mode, 50, &out).expect("artifacts produce");
+    if clear_overwrite.is_some() || !marks.is_empty() {
+        rewrite_chunk(&out.join(artifact::chunk_file(4)), &mut |height: u32, undo: &mut BlockUndo| {
+            if Some(height) == clear_overwrite {
+                undo.overwritten.clear();
+            }
+        });
+        for (height, offset) in marks {
+            set_unspent(&out, 50, *height, *offset);
+        }
+    }
+    validate_pinned(&archive, &out, reseal(&out))
+}
+
+fn descendant_repeat_chain(
+    fixture: &short::Fixture,
+    first: bitcoin::Transaction,
+    child: bitcoin::Transaction,
+) -> Vec<bitcoin::Block> {
+    let mut descendant = fixture.blocks[..103].to_vec();
+    for height in 103..202_u32 {
+        let txdata = if height == 103 {
+            vec![short::coinbase(height), child.clone()]
+        } else {
+            fixture.blocks[usize::try_from(height).expect("height")]
+                .txdata
+                .clone()
+        };
+        descendant.push(short::mine(
+            descendant.last().expect("parent"),
+            height,
+            txdata,
+        ));
+    }
+    descendant.push(short::mine(
+        descendant.last().expect("parent"),
+        202,
+        vec![short::coinbase(202), first],
+    ));
+    descendant.push(short::mine(
+        descendant.last().expect("parent"),
+        203,
+        vec![short::coinbase(203), child],
+    ));
+    descendant
+}
+
+fn same_block_spend_chain(
+    fixture: &short::Fixture,
+    first: bitcoin::Transaction,
+    child: bitcoin::Transaction,
+) -> Vec<bitcoin::Block> {
+    let mut chain = fixture.blocks[..202].to_vec();
+    chain.push(short::mine(
+        chain.last().expect("parent"),
+        short::TIP,
+        vec![short::coinbase(short::TIP), child, first],
+    ));
+    chain
+}
+
+#[test]
+fn bip30_repeats_follow_the_core_coins_rule_in_both_modes() {
+    let fixture = short_fixture();
+    let first_spend = short::repeat_spend();
+    let first_txid = first_spend.compute_txid();
+    let child = short::transaction(
+        vec![(bitcoin::OutPoint::new(first_txid, 0), Vec::new())],
+        vec![(48 * short::COIN, bitcoin::ScriptBuf::from_bytes(vec![0x51]))],
+    );
+    let child_txid = child.compute_txid();
+    let descendant = descendant_repeat_chain(fixture, first_spend.clone(), child.clone());
+    let same_block_spend = same_block_spend_chain(fixture, first_spend, child);
+    struct Bip30Row {
+        name: &'static str,
+        blocks: Vec<bitcoin::Block>,
+        expected: Option<(u32, String)>,
+        clear_overwrite: Option<u32>,
+        marks: Vec<(u32, u64)>,
+        duplicates: Option<usize>,
+    }
+    let rows = vec![
+        Bip30Row {
+            name: "the fixture chain carries one excused coinbase copy",
+            blocks: fixture.blocks.clone(),
+            expected: None,
+            clear_overwrite: None,
+            marks: Vec::new(),
+            duplicates: Some(1),
+        },
+        Bip30Row {
+            name: "a repeat with an unspent first copy fails",
+            blocks: short_variant("bip30-repeated-transaction"),
+            expected: Some((short::TIP, first_txid.to_string())),
+            clear_overwrite: Some(short::TIP),
+            marks: vec![(101, 1)],
+            duplicates: None,
+        },
+        Bip30Row {
+            name: "a repeat of a descendant with an unspent first copy fails",
+            blocks: descendant,
+            expected: Some((203, child_txid.to_string())),
+            clear_overwrite: Some(203),
+            marks: vec![(103, 1)],
+            duplicates: None,
+        },
+        Bip30Row {
+            name: "a spend before the repeat inside its block does not excuse it",
+            blocks: same_block_spend,
+            expected: Some((short::TIP, first_txid.to_string())),
+            clear_overwrite: None,
+            marks: Vec::new(),
+            duplicates: None,
+        },
+    ];
+    for row in &rows {
+        assert_eq!(
+            oracle_bip30(&row.blocks),
+            row.expected,
+            "{}: the naive reference pins the row",
+            row.name
+        );
+        for mode in [Mode::Full, Mode::AssumeValid] {
+            let result = forged_validate(&row.blocks, mode, row.clear_overwrite, &row.marks);
+            match (&row.expected, &result) {
+                (None, Ok(report)) => assert_eq!(
+                    report.coinbase_duplicates,
+                    row.duplicates.expect("excused row counts its coinbase copy"),
+                    "{mode:?} {}: the excused copy is still detected",
+                    row.name
+                ),
+                (Some((height, txid)), Err(Error::RepeatedTransaction { height: at, txid: id })) => {
+                    assert_eq!(at, height, "{mode:?} {}: the repeat height", row.name);
+                    assert_eq!(id, txid, "{mode:?} {}: the repeat txid", row.name);
+                }
+                _ => panic!("{mode:?} {}: {result:?} diverges from {:?}", row.name, row.expected),
+            }
+        }
+    }
+}
+
 #[test]
 fn p2sh_sigops_over_the_block_limit_core_rejects_are_rejected_in_both_modes() {
     let verdicts = parse_verdicts(SHORT_VERDICTS);

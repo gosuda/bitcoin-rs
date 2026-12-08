@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin_rs_consensus::bip30::is_bip30_exception;
 use bitcoin_rs_consensus::bip34::check_bip34;
@@ -66,12 +66,6 @@ struct Context<'a> {
     network: Network,
 }
 
-struct CoinbaseRecord {
-    txid: Txid,
-    height: u32,
-    spendable: Vec<u32>,
-}
-
 struct Tally {
     residuals: Vec<Aggregate>,
     stats: CoinStats,
@@ -81,16 +75,6 @@ struct Tally {
     aggregate_added: u64,
     aggregate_removed: u64,
     lock_times: u64,
-    coinbases: Vec<CoinbaseRecord>,
-    coinbase_spends: Vec<CoinbaseSpend>,
-    overwrites: Vec<(OutPoint, u32, u32)>,
-}
-
-struct CoinbaseSpend {
-    outpoint: OutPoint,
-    created: u32,
-    at: u32,
-    spender: Txid,
 }
 
 impl Tally {
@@ -104,9 +88,6 @@ impl Tally {
             aggregate_added: 0,
             aggregate_removed: 0,
             lock_times: 0,
-            coinbases: Vec::new(),
-            coinbase_spends: Vec::new(),
-            overwrites: Vec::new(),
         }
     }
 
@@ -129,9 +110,6 @@ impl Tally {
             .aggregate_removed
             .saturating_add(other.aggregate_removed);
         self.lock_times = self.lock_times.saturating_add(other.lock_times);
-        self.coinbases.extend(other.coinbases);
-        self.coinbase_spends.extend(other.coinbase_spends);
-        self.overwrites.extend(other.overwrites);
         self
     }
 }
@@ -209,7 +187,7 @@ pub fn validate(
             removed: tally.aggregate_removed,
         });
     }
-    let coinbase_duplicates = check_bip30(&context, &tally)?;
+    let coinbase_duplicates = check_bip30(&context)?;
     let mut stats = tally.stats;
     stats.height = block_height(blocks.saturating_sub(1));
     stats.tx_count = tally.transactions;
@@ -543,14 +521,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
             let outpoint = input.previous_output;
             residual.subtract(&context.salt.element(&outpoint, coin));
             tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
-            if coin.coinbase {
-                tally.coinbase_spends.push(CoinbaseSpend {
-                    outpoint,
-                    created: coin.height,
-                    at: block_number,
-                    spender: *txid,
-                });
-            }
             prevouts.push((outpoint, coin.txout.clone()));
         }
         let mut indexed: HashMap<&OutPoint, &TxOut> = HashMap::with_capacity(prevouts.len());
@@ -584,7 +554,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
             let input_value: u64 = prevouts.iter().map(|(_, txout)| txout.value.to_sat()).sum();
             fees = fees.saturating_add(input_value.saturating_sub(output_value));
         }
-        let mut spendable = Vec::new();
         for (vout, txout) in tx.outputs.iter().enumerate() {
             let index = output_index;
             output_index = output_index.saturating_add(1);
@@ -599,7 +568,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 }
                 continue;
             }
-            spendable.push(vout);
             let outpoint = OutPoint::new(*txid, vout);
             if unspent {
                 tally
@@ -614,13 +582,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
                 residual.add(&context.salt.element(&outpoint, &coin));
                 tally.aggregate_added = tally.aggregate_added.saturating_add(1);
             }
-        }
-        if coinbase {
-            tally.coinbases.push(CoinbaseRecord {
-                txid: *txid,
-                height: block_number,
-                spendable,
-            });
         }
     }
     if sigops > MAX_BLOCK_SIGOPS_COST {
@@ -646,9 +607,6 @@ fn check_block(context: &Context<'_>, height: usize, tally: &mut Tally) -> Resul
         }
         residual.subtract(&context.salt.element(outpoint, coin));
         tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
-        tally
-            .overwrites
-            .push((*outpoint, coin.height, block_number));
     }
     Ok(())
 }
@@ -660,143 +618,77 @@ fn spend_order(height: u32, outpoint: &OutPoint) -> Error {
     }
 }
 
-/// BIP30 (`validation.cpp:2406-2479`). A repeated txid starts at a repeated
-/// coinbase: a repeated non-coinbase transaction spends only outpoints that
-/// exist twice, and the earliest one spends two copies of one repeated
-/// coinbase output. A repeated (outpoint, spender) pair among coinbase spends
-/// is how a non-coinbase txid repeats, so each such pair is refused unless the
-/// two spends take different copies of the repeated output and every
-/// spendable output of the earlier occurrence is spent before the repeat.
-/// That is the Core rule (`check_bip30_and_bip34` refuses only a txid that
-/// still has coins). Without a repeated pair, only coinbase outpoints repeat,
-/// and the pair check below is exact for them.
-fn check_bip30(context: &Context<'_>, tally: &Tally) -> Result<usize, Error> {
-    let mut coinbases: Vec<&CoinbaseRecord> = tally.coinbases.iter().collect();
-    coinbases.sort_unstable_by_key(|record| (record.txid, record.height));
-    let pairs: Vec<(&CoinbaseRecord, &CoinbaseRecord)> = coinbases
-        .windows(2)
-        .filter(|pair| pair[0].txid == pair[1].txid)
-        .map(|pair| (pair[0], pair[1]))
-        .collect();
-    if pairs.is_empty() {
-        return Ok(0);
-    }
-    let mut repeated: Vec<&CoinbaseSpend> = tally
-        .coinbase_spends
-        .iter()
-        .filter(|spend| {
-            pairs
-                .iter()
-                .any(|(earlier, _)| earlier.txid == spend.outpoint.txid)
-        })
-        .collect();
-    repeated.sort_unstable_by_key(|spend| {
-        let outpoint = spend.outpoint;
-        (outpoint.txid, outpoint.vout, spend.spender, spend.at)
-    });
-    for pair in repeated.windows(2) {
-        if pair[0].outpoint != pair[1].outpoint || pair[0].spender != pair[1].spender {
+/// BIP30 (`validation.cpp:2406-2479`): a transaction fails when its txid keeps
+/// a spendable unspent output from an earlier block. The archive replays once,
+/// in chain order, with one position per block, so forged hints cannot excuse
+/// a repeat and each block decodes a single time. The check reads the coins
+/// before the repeat block, so a spend inside the repeat block never excuses
+/// it. The two exception blocks overwrite instead of failing.
+fn check_bip30(context: &Context<'_>) -> Result<usize, Error> {
+    let mut unspent: HashMap<Txid, HashMap<u32, u32>> = HashMap::new();
+    let mut seen: HashSet<Txid> = HashSet::new();
+    let mut coinbase_duplicates = 0_usize;
+    for index in 0..context.archive.len() {
+        let height = block_height(index);
+        let block = decode_block(context.archive, index)?;
+        if height == 0 {
             continue;
         }
-        if pair[0].created != pair[1].created
-            && spent_before_repeat(context, pair[0].spender, pair[0].at, pair[1].at)?
-        {
-            continue;
-        }
-        return Err(Error::RepeatedTransaction {
-            height: pair[1].at,
-            txid: pair[1].spender.to_string(),
-        });
-    }
-
-    let spends: HashMap<(OutPoint, u32), u32> = repeated
-        .iter()
-        .map(|spend| ((spend.outpoint, spend.created), spend.at))
-        .collect();
-    let overwrites: HashMap<(OutPoint, u32), u32> = tally
-        .overwrites
-        .iter()
-        .map(|(outpoint, created, at)| ((*outpoint, *created), *at))
-        .collect();
-    for (earlier, later) in &pairs {
-        let later_index = usize::try_from(later.height).unwrap_or(usize::MAX);
-        let exception = context
-            .headers
-            .get(later_index)
-            .is_some_and(|(_, hash)| is_bip30_exception(later.height, *hash));
-        for vout in &earlier.spendable {
-            let key = (OutPoint::new(earlier.txid, *vout), earlier.height);
-            let spent_before = spends.get(&key).is_some_and(|at| *at < later.height);
-            let overwritten = overwrites.get(&key) == Some(&later.height);
-            let allowed = if exception {
-                spent_before != overwritten
-            } else {
-                spent_before && !overwritten
-            };
-            if !allowed {
-                return Err(Error::Bip30 {
-                    height: later.height,
-                    txid: later.txid.to_string(),
+        let exception = is_bip30_exception(height, context.headers[index].1);
+        for tx in &block.txs {
+            let txid = tx.txid();
+            if !exception && unspent.contains_key(&txid) {
+                if tx.is_coinbase() {
+                    return Err(Error::Bip30 {
+                        height,
+                        txid: txid.to_string(),
+                    });
+                }
+                return Err(Error::RepeatedTransaction {
+                    height,
+                    txid: txid.to_string(),
                 });
             }
         }
-    }
-    Ok(pairs.len())
-}
-/// The Core side of a repeated non-coinbase transaction: every spendable
-/// output of the occurrence at `first` is spent before the repeat at `repeat`.
-/// The chain between the two spends is replayed from the archive, so forged
-/// hint bits cannot excuse a repeat. Spends after the first occurrence in its
-/// own block and spends before the repeat in its own block both precede it.
-fn spent_before_repeat(
-    context: &Context<'_>,
-    spender: Txid,
-    first: u32,
-    repeat: u32,
-) -> Result<bool, Error> {
-    let first_block = decode_block(
-        context.archive,
-        usize::try_from(first).unwrap_or(usize::MAX),
-    )?;
-    let first_tx = first_block
-        .txs
-        .iter()
-        .find(|tx| !tx.is_coinbase() && tx.txid() == spender);
-    let Some(first_tx) = first_tx else {
-        return Ok(true);
-    };
-    let mut outstanding: Vec<OutPoint> = first_tx
-        .outputs
-        .iter()
-        .enumerate()
-        .filter(|(_, txout)| !is_unspendable(&txout.script_pubkey))
-        .map(|(vout, _)| OutPoint::new(spender, u32::try_from(vout).unwrap_or(u32::MAX)))
-        .collect();
-    if outstanding.is_empty() {
-        return Ok(true);
-    }
-    let mut past_first = false;
-    for height in first..=repeat {
-        let block = decode_block(
-            context.archive,
-            usize::try_from(height).unwrap_or(usize::MAX),
-        )?;
+        let mut cleared: HashSet<Txid> = HashSet::new();
+        let mut applied: HashSet<Txid> = HashSet::new();
         for tx in &block.txs {
-            let is_occurrence = !tx.is_coinbase() && tx.txid() == spender;
-            if height == first && !past_first {
-                past_first = is_occurrence;
-                continue;
+            let txid = tx.txid();
+            if !tx.is_coinbase() {
+                for input in &tx.inputs {
+                    let previous = input.previous_output;
+                    let prev_txid = previous.txid;
+                    let prev_vout = previous.vout;
+                    let empty = if let Some(outputs) = unspent.get_mut(&prev_txid) {
+                        outputs.remove(&prev_vout);
+                        outputs.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        unspent.remove(&prev_txid);
+                    }
+                }
             }
-            if height == repeat && is_occurrence {
-                break;
+            if tx.is_coinbase() && !seen.insert(txid) {
+                coinbase_duplicates = coinbase_duplicates.saturating_add(1);
             }
-            for input in &tx.inputs {
-                outstanding.retain(|outpoint| *outpoint != input.previous_output);
+            if !applied.insert(txid) || (exception && cleared.insert(txid)) {
+                unspent.remove(&txid);
             }
-            if outstanding.is_empty() {
-                return Ok(true);
+            for (vout, txout) in tx.outputs.iter().enumerate() {
+                if is_unspendable(&txout.script_pubkey) {
+                    continue;
+                }
+                let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+                unspent
+                    .entry(txid)
+                    .or_default()
+                    .entry(vout)
+                    .and_modify(|count| *count = count.saturating_add(1))
+                    .or_insert(1);
             }
         }
     }
-    Ok(outstanding.is_empty())
+    Ok(coinbase_duplicates)
 }

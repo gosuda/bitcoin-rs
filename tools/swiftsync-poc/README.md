@@ -355,19 +355,13 @@ references are to Bitcoin Core 31.1.
 
 After all blocks, the chunk residuals must sum to zero. That holds when the
 hinted-spent outputs and the undo coins are the same multiset. Then BIP30
-(`validation.cpp:2406-2479`). A repeated txid must start at a repeated
-coinbase: a repeated non-coinbase transaction spends only outpoints that exist
-twice, and the earliest such transaction spends two copies of one repeated
-coinbase output. The validator records the spender txid of every coinbase
-spend. When two copies of one repeated coinbase output have the same spender
-(`RepeatedTransaction`), the validator replays the chain between the two
-spends from the archive: it accepts the repeat when every spendable output of
-the earlier occurrence is spent before the repeat, which is the Core rule
-(`check_bip30_and_bip34` refuses only a txid that still has coins). Otherwise
-it refuses the chain. With no repeated non-coinbase transaction, only coinbase
-outpoints repeat, and each repeat is checked exactly: every spendable output
-of the earlier copy is spent below the repeat height or, at the two exception
-blocks only, overwritten.
+(`validation.cpp:2406-2479`). The validator replays the chain from the archive
+in chain order and tracks the spendable unspent outputs of each txid. A
+transaction fails when its txid keeps an unspent output from an earlier block.
+The check reads the coins before the repeat block, so a spend inside the
+repeat block never excuses the repeat. The two exception blocks overwrite
+instead of failing. Each block decodes one time. That is the Core rule
+(`check_bip30_and_bip34` refuses only a txid that still has coins).
 
 Supported networks: mainnet and regtest. Testnets and signet have difficulty or
 block-solution rules that the validator does not check.
