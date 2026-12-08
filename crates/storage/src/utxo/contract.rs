@@ -109,7 +109,7 @@ impl UndoBatch {
         let scripts: usize = self
             .restores
             .iter()
-            .map(|restore| restore.txout.script_pubkey.as_slice().len())
+            .map(|restore| restore.txout.script_pubkey.retained_heap_bytes())
             .sum();
         self.restores
             .capacity()
@@ -975,6 +975,37 @@ mod tests {
         undo.restore(UtxoAdd::new(FUNDED, coin(900), false, 1));
         undo
     }
+    // BUD-07
+    #[test]
+    fn undo_heap_bytes_charges_retained_script_capacity() {
+        let mut raw = Vec::with_capacity(128);
+        raw.extend_from_slice(&[0x51, 0x87]);
+        let mut undo = UndoBatch::empty();
+        undo.restore(UtxoAdd::new(
+            FUNDED,
+            TxOut {
+                value: Amount::from_sat(900),
+                script_pubkey: Script::from_bytes(raw),
+            },
+            false,
+            1,
+        ));
+        let restore = &undo.restores()[0];
+        assert_eq!(restore.txout.script_pubkey.as_bytes().len(), 2);
+        assert_eq!(restore.txout.script_pubkey.retained_heap_bytes(), 128);
+        let expected = undo
+            .restores
+            .capacity()
+            .saturating_mul(size_of::<UtxoAdd>())
+            .saturating_add(
+                undo.removes
+                    .capacity()
+                    .saturating_mul(size_of::<OutPoint>()),
+            )
+            .saturating_add(128);
+        assert_eq!(undo.heap_bytes(), expected);
+    }
+
     #[test]
     fn persisted_record_survives_reopening_the_store() -> TestResult {
         use std::sync::Arc;
