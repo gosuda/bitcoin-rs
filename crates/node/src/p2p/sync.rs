@@ -7538,6 +7538,66 @@ mod tests {
         }
 
         #[test]
+        fn pruned_owner_duplicate_clears_the_notfound_record() -> TestResult {
+            let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(4)?;
+            let owner = test_addr(9373, 0)?;
+            let owner_rx = connect_peer(&peers, synthetic_peer(owner, 100));
+            let owner_source = current_source(&peers, owner);
+            sync.tick();
+            assert_eq!(
+                witness_block_inventory(next_getdata(&owner_rx)?)?,
+                blocks.iter().map(Block::block_hash).collect::<Vec<_>>()
+            );
+            let racer = test_addr(9374, 0)?;
+            let _racer_rx = connect_peer(&peers, synthetic_peer(racer, 100));
+            let racer_source = current_source(&peers, racer);
+            let stale_hash = Hash256::from(blocks[0].block_hash());
+            let notfound = [Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
+                *stale_hash.as_byte_array(),
+            ))];
+            assert!(sync.block_not_found(owner_source, &notfound));
+            assert!(
+                sync.scheduler.lock().body_unavailable.refuses(
+                    owner_source,
+                    stale_hash,
+                    Instant::now()
+                )
+            );
+            sync.tick();
+            let mut first = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            first.source = Some(racer_source);
+            blocks_tx.send(first)?;
+            sync.tick();
+            assert_eq!(
+                applied_tip
+                    .load_full()
+                    .ok_or_else(|| std::io::Error::other("apply did not publish tip"))?
+                    .height,
+                1
+            );
+            assert!(
+                sync.scheduler.lock().body_unavailable.refuses(
+                    owner_source,
+                    stale_hash,
+                    Instant::now()
+                )
+            );
+            let mut late = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            late.source = Some(owner_source);
+            blocks_tx.send(late)?;
+            sync.tick();
+            assert!(
+                !sync.scheduler.lock().body_unavailable.refuses(
+                    owner_source,
+                    stale_hash,
+                    Instant::now()
+                ),
+                "a pruned duplicate carries the real body, so it ends the notfound demotion"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn received_only_state_uses_scan_path_without_duplicate_request() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(3)?;
             let (_, blocks) = mined_chain(3, 0)?;
