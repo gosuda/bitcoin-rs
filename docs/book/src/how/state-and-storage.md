@@ -35,11 +35,11 @@ A connect commits in this order:
 3. The applied header tip advances and the window workspace builds the block's coin effects (`WindowWorkspace`, `WindowDelta`).
 4. Block files are synced.
 5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, the coin statistics row, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
-6. The batch receipt returns. Only then does `CoinStore::install_committed` update the byte-bounded `CoinCache` and the coin statistics listener, and chainstate publishes the tip.
+6. The durable batch succeeds. `CoinStore::install_committed` then updates the byte-bounded `CoinCache` and the coin statistics listener; the batch receipt returns afterward, and chainstate publishes the tip.
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch; its undo and dirty coin bytes count toward the staged-image budget, while its retained body, undo, and dirty coin bytes count toward `EPOCH_MAX_BYTES`; it commits as one head commit when that charge is refused, its retained bytes reach `EPOCH_MAX_BYTES`, its age reaches `EPOCH_MAX_AGE`, a non-fatal block failure occurs, or its owner ends it; the ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
+Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch; its undo and dirty coin bytes count toward the staged-image budget, while its retained body, undo, and dirty coin bytes count toward `EPOCH_MAX_BYTES`; it commits as one head commit when that charge is refused, its retained bytes reach `EPOCH_MAX_BYTES`, its age reaches `EPOCH_MAX_AGE`, a non-fatal block failure occurs, or its owner ends it; fatal storage or state errors abandon the epoch and close admission for recovery. The ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
 
 ## Undo and the atomic batch
 

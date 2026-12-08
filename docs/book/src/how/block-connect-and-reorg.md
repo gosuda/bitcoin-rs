@@ -21,7 +21,7 @@ receipt.commit_id backfilled into every ConnectOutcome, then tips published per 
 
 Each block in the group must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, route through `connect_window` and log `apply_block: profile` during per-block validation; `PublishMode::Now` is proposal-only.
 
 ## Per-block checks and their order
 
@@ -105,5 +105,5 @@ Bitcoin Core flushes coins and connects blocks inside `CoinsViews`/`ApplyChainSt
 
 ## Limits
 
-- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest; RPC-driven applies take the `PublishMode::Now` path. It fires under p2p window commits only.
+- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest; RPC-driven applies route through `connect_window`, not the proposal-only `PublishMode::Now` path. It fires when an epoch commit closes.
 - `BodyMutated` handling inside reorg connects (poisoning a body whose witness mutated mid-switch) is exercised by fault-injection tests, not by a live network run.
