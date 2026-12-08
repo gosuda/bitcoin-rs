@@ -880,7 +880,7 @@ impl Download {
         state.connected && state.service == Service::Network && height < state.best
     }
 
-    fn depth(&self, peer: PeerId) -> usize {
+    fn depth(&self, peer: PeerId, height: u32) -> usize {
         let state = &self.peers[peer.0];
         if state
             .strike_until_ms
@@ -891,7 +891,7 @@ impl Download {
         let serving = (0..self.peers.len())
             .filter(|index| {
                 let other = &self.peers[*index];
-                other.connected && other.service == Service::Network
+                other.connected && other.service == Service::Network && height < other.best
             })
             .count();
         if serving == 1 {
@@ -901,8 +901,8 @@ impl Download {
         }
     }
 
-    fn spare(&self, peer: PeerId) -> bool {
-        self.occupied(peer) < self.depth(peer)
+    fn spare(&self, peer: PeerId, height: u32) -> bool {
+        self.occupied(peer) < self.depth(peer, height)
     }
 
     fn occupied(&self, peer: PeerId) -> usize {
@@ -921,7 +921,7 @@ impl Download {
     }
 
     fn eligible(&self, peer: PeerId, height: u32) -> bool {
-        if !self.serves(peer, height) || !self.spare(peer) || self.pinned(peer, height) {
+        if !self.serves(peer, height) || !self.spare(peer, height) || self.pinned(peer, height) {
             return false;
         }
         if !self.memoed(peer, height) {
@@ -930,7 +930,7 @@ impl Download {
         (0..self.peers.len())
             .map(PeerId)
             .filter(|other| {
-                self.serves(*other, height) && self.spare(*other) && !self.pinned(*other, height)
+                self.serves(*other, height) && self.spare(*other, height) && !self.pinned(*other, height)
             })
             .all(|other| self.memoed(other, height))
     }
@@ -1087,7 +1087,7 @@ impl Download {
             && matches!(stop, Stop::Credit | Stop::Horizon)
             && (0..self.peers.len())
                 .map(PeerId)
-                .any(|peer| self.serves(peer, self.front) && self.spare(peer))
+                .any(|peer| self.serves(peer, self.front) && self.spare(peer, self.front))
     }
 
     pub(crate) fn tail(&self) -> bool {
@@ -2161,7 +2161,17 @@ mod tests {
         Ok(())
     }
 
-
+    #[test]
+    fn unusable_peer_does_not_shrink_the_single_peer_depth() -> Result<(), SimError> {
+        let mut dl = Download::new(Params::design(512 * MIB), 1000);
+        let useful = dl.connect(Direction::Outbound, Service::Network, 1000);
+        let stale = dl.connect(Direction::Outbound, Service::Network, 0);
+        let actions = dl.tick(0)?;
+        assert_eq!(asked_of(&actions, useful).len(), 256);
+        assert!(asked_of(&actions, stale).is_empty());
+        assert_eq!(dl.last_stop(), Stop::NoPeer);
+        Ok(())
+    }
     #[test]
     fn faster_measured_peer_takes_the_next_heights() -> Result<(), SimError> {
         let mut params = Params::design(512 * MIB);
