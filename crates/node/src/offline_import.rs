@@ -412,6 +412,7 @@ pub fn run_offline_import(
             skip,
         },
         &node,
+        node.sync().chain.as_ref(),
     )?;
     verify_and_certify(&node, &data_dir, &manifest_doc, state)?;
     Ok(())
@@ -489,17 +490,27 @@ struct CorpusImportTask<'a> {
 fn import_corpus_archive(
     task: CorpusImportTask<'_>,
     node: &crate::state::NodeState,
+    chain: &dyn crate::p2p::sync::chain::SyncChain,
 ) -> Result<(), OfflineImportError> {
-    let sync = node.sync();
     let epoch_bytes = usize::try_from(node.staged_image_headroom())
         .unwrap_or(usize::MAX)
         .min(bitcoin_rs_chain::EpochLimits::ceilings().max_bytes);
+    let ceiling = u64::try_from(epoch_bytes).unwrap_or(u64::MAX);
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
     let mut payloads: Vec<bitcoin_rs_consensus::primitives::BlockImage> = Vec::new();
     let mut buffered = 0_usize;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
+        if !payloads.is_empty() {
+            let room = node.staged_image_headroom().min(ceiling);
+            let admitted = u64::try_from(buffered).unwrap_or(u64::MAX);
+            let coming = u64::try_from(entry.payload_length).unwrap_or(u64::MAX);
+            if admitted.saturating_add(coming) > room {
+                connect_batch(chain, &mut payloads)?;
+                buffered = 0;
+            }
+        }
         let record = read_record(&mut stream, task.expected_magic, entry)?;
         check_payload_against_entry(entry, &record.payload)?;
         hasher.update(record.header);
@@ -518,12 +529,12 @@ fn import_corpus_archive(
         buffered = buffered.saturating_add(payload.bytes().len());
         payloads.push(payload);
         if buffered >= epoch_bytes {
-            connect_batch(sync.chain.as_ref(), &mut payloads)?;
+            connect_batch(chain, &mut payloads)?;
             buffered = 0;
         }
     }
     if !payloads.is_empty() {
-        connect_batch(sync.chain.as_ref(), &mut payloads)?;
+        connect_batch(chain, &mut payloads)?;
     }
     let trailing = {
         let mut one = [0u8; 1];
@@ -1891,6 +1902,128 @@ mod tests {
                 .map(|tip| (tip.height, tip.hash)),
             Some((2, blocks[2].block_hash().0)),
             "every block of the window is durable"
+        );
+    }
+
+    struct RecordingChain {
+        inner: std::sync::Arc<dyn crate::p2p::sync::chain::SyncChain>,
+        batches: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl crate::p2p::sync::chain::SyncChain for RecordingChain {
+        fn network(&self) -> bitcoin_rs_consensus::primitives::Network {
+            self.inner.network()
+        }
+
+        fn block_tree(
+            &self,
+        ) -> parking_lot::RwLockReadGuard<'_, bitcoin_rs_chain::chain::BlockTree> {
+            self.inner.block_tree()
+        }
+
+        fn chain_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.inner.chain_tip()
+        }
+
+        fn applied_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.inner.applied_tip()
+        }
+
+        fn bootstrap_genesis(&self) {
+            self.inner.bootstrap_genesis();
+        }
+
+        fn admit_headers(
+            &self,
+            headers: &[bitcoin_rs_consensus::primitives::Header],
+        ) -> crate::p2p::sync::chain::HeaderAdmission {
+            self.inner.admit_headers(headers)
+        }
+
+        fn check_body_binding(
+            &self,
+            block: &bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<(), crate::p2p::sync::chain::SyncChainError> {
+            self.inner.check_body_binding(block)
+        }
+
+        fn commit_window(
+            &self,
+            payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+        ) -> Result<usize, crate::p2p::sync::chain::WindowCommitError> {
+            self.batches
+                .lock()
+                .expect("record batch")
+                .push(payloads.iter().map(|image| image.bytes().len()).sum());
+            self.inner.commit_window(payloads)
+        }
+
+        fn switch_to_branch(
+            &self,
+            target: bitcoin_rs_chain::chain::NodeId,
+            staged_body: &mut dyn FnMut(
+                bitcoin_rs_consensus::primitives::Hash256,
+            )
+                -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
+            connected_body: &mut dyn FnMut(bitcoin_rs_consensus::primitives::Hash256),
+        ) -> Result<(), crate::p2p::sync::chain::ReorgError> {
+            self.inner
+                .switch_to_branch(target, staged_body, connected_body)
+        }
+    }
+
+    #[test]
+    fn offline_import_buffer_stays_within_live_free_budget() {
+        let blocks = regtest_chain(7, None);
+        let sizes: Vec<usize> = blocks
+            .iter()
+            .cloned()
+            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+            .map(|image| image.bytes().len())
+            .collect();
+        let kept = sizes[0] + sizes[1] + sizes[2] - 1;
+        assert!(
+            sizes.iter().all(|&size| size < kept),
+            "every block fits the kept headroom, got {sizes:?}"
+        );
+        let archive = block_archive(blocks);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let manifest_doc = read_manifest(&manifest).expect("parse manifest");
+        let node =
+            crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
+                .expect("open node");
+        let ledger: std::sync::Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = node.budget();
+        let held = bitcoin_rs_storage::budget::ChargeHandle::new(
+            ledger,
+            bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
+        );
+        let kept_u64 = u64::try_from(kept).unwrap_or(u64::MAX);
+        held.charge(node.staged_image_headroom().saturating_sub(kept_u64))
+            .expect("reserve all but the kept headroom");
+        let chain = RecordingChain {
+            inner: std::sync::Arc::clone(&node.sync().chain),
+            batches: std::sync::Mutex::new(Vec::new()),
+        };
+        import_corpus_archive(
+            CorpusImportTask {
+                corpus: &corpus,
+                manifest: &manifest_doc,
+                expected_magic: bitcoin_rs_consensus::primitives::Network::Regtest.magic(),
+                skip: 0,
+            },
+            &node,
+            &chain,
+        )
+        .expect("import succeeds");
+        let batches = chain.batches.lock().expect("read batches");
+        assert!(
+            !batches.is_empty(),
+            "the import hands at least one batch to the chain"
+        );
+        assert!(
+            batches.iter().all(|&bytes| bytes <= kept),
+            "every batch fits the kept headroom {kept}, got {batches:?}"
         );
     }
 }

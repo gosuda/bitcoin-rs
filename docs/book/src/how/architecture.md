@@ -57,7 +57,7 @@ Inside chainstate, each block is applied with `PublishMode::Epoch`:
 1. Consensus gates run before any write.
 2. The block body is appended; the undo record is retained for the epoch commit.
 3. The staged header tip advances and the window workspace accumulates the block's coin effects. Neither the published applied tip nor the engine coins advance here.
-4. At the end of each window, the workspace builds the final `WindowDelta` of the valid prefix and merges it into the dirty coin records of `CoinStore`.
+4. At the end of each window, the workspace stages the valid prefix's coin effects into the epoch's dirty records; the final `WindowDelta` is built when the epoch flushes.
 5. When the epoch closes, the appended bodies are synced. One durable-head batch then commits through `CommitAuthority::commit_prefix`: undo rows, body locator rows, the script attestation, the dirty coin records as puts and deletes in the engine `Coins` keyspace, the coin statistics row, and the new head, with a compare-and-set on the previous head. Before the batch is written, the committing thread reads the committed rows of the dirty keys, and the worker pool hashes the coin statistics change from those rows to the dirty records. After the batch succeeds, the dirty records become clean coin-cache records and the coin statistics listener adds the statistics change of the epoch before the receipt returns.
 6. `publish_applied` stores the applied tip and advances the event sequence.
 

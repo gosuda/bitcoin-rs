@@ -154,7 +154,8 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- The epoch byte limit is a post-window close threshold. The `StagedImages` charge is the refusal boundary (`BUD-06`): a refused charge closes the epoch and retries the window.
+- A permanent validation failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`). A fatal storage or state error abandons the open epoch and closes admission.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
 - Proof: `crates/node/src/mining/coordinator.rs` (receipt install, mismatch fallback, waiter release).
