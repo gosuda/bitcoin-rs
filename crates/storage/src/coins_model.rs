@@ -299,7 +299,7 @@ impl Node {
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<Batch, ModelError> {
-        self.close_epoch();
+        let mut batch = self.close_epoch();
         let undo = self
             .durable_undo
             .pop()
@@ -308,7 +308,12 @@ impl Node {
             self.view.write(key, prior, Write::Connect);
         }
         self.tip -= 1;
-        Ok(self.close_epoch())
+        for (row, undo_row) in batch.iter_mut().zip(self.close_epoch()) {
+            if undo_row.is_some() {
+                *row = undo_row;
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -636,16 +641,25 @@ mod tests {
         );
         assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(first))]);
         assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
             node.connect(&[Op::Bip30Overwrite {
                 key: 0,
                 record: duplicate
             }]),
             Ok(())
         );
-        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(duplicate))]);
-        assert_eq!(node.disconnect().map(rows), Ok(vec![(0, Row::Delete)]));
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Delete), (1, Row::Put(first))])
+        );
         assert_eq!(node.view.read(0), None);
-        assert_eq!(node.view.engine, [None; KEYS]);
+        assert_eq!(node.view.engine, [None, Some(first), None]);
     }
 
     #[test]
