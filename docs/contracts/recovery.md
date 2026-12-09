@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One epoch or one disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`), and the script attestation row. Coins, coin statistics and the head commit together.
+- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row. Coins and the head commit together. Coin statistics join that batch when the preceding condition holds.
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -93,7 +93,7 @@ The apply owner collects fully verified windows into one epoch:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
-   - A block fails (`WIN-08`).
+   - A non-fatal block failure commits the valid prefix (`WIN-08`).
    - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
@@ -103,10 +103,10 @@ The apply owner collects fully verified windows into one epoch:
    - Body locator records.
    - Block-file maximum-height rows.
    - The dirty coin records of the epoch, as puts and deletes in the engine `coins` keyspace (`ColumnFamily::Coins = 11`).
-   - The coin statistics row (`RCV-19`), when the batch writes a new durable head.
+   - The coin statistics row (`RCV-19`), when the coin store tracks coin statistics and the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
-5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote a new durable head, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
+5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote the coin statistics row, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
 6. Publish the committed chain head and coin view (applied epoch), one block at a time in commit order.
 7. Feed the committed chain update into the mempool canonical lifecycle, update the fee estimator, and reconcile projections using committed facts.
 8. Dispatch notifications and relay in the declared observable order outside all domain locks.
@@ -154,7 +154,8 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a non-fatal failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
 - Proof: `crates/node/src/mining/coordinator.rs` (receipt install, mismatch fallback, waiter release).
@@ -349,7 +350,7 @@ The crash and error points produce exactly these results:
 - The result is equal to a publication at the captured tip, followed by the applies and disconnects that ran after the capture.
 - A publication that can retire a disconnect marker keeps the fence until it completes.
 - A publication that captured no disconnect marker does not change a marker that a later disconnect arms.
-- Proof: the tests in `crates/chain/src/checkpoint/publisher.rs` that cite this clause stop the publication during the engine-image digest. They prove that apply continues during the digest, that a captured marker keeps the fence until retirement, that a marker that a disconnect arms after the capture stays, and that recovery closure waits for the admitted publication. No test bounds the time that the capture holds the fence.
+- Proof: the tagged RCV-14 publisher tests stop publication during the engine-image digest. They prove that apply continues during the digest, that a captured marker keeps the fence until retirement, that a marker armed after the capture stays, and that recovery closure waits for admitted publication. Gap: no test bounds the time that the capture holds the fence.
 - Recovery closure takes only the publication mutex, so it can run while its caller holds an apply permit. A publication admitted first completes before closure; closure that wins first refuses later publication.
 - Recovery closure triggers its latch and wakes waiters under the publication mutex. It releases that mutex before it runs cancellation hooks. A hook can call recovery closure again without a lock cycle.
 - Proof: `crates/chain/src/lib.rs::recovery_closure_waits_for_admitted_checkpoint_and_refuses_later_publication` (paused body sync), `checkpoint_refuses_a_closed_for_recovery_chainstate` (closure first), and `crates/chain/src/lib.rs::recovery_closure_does_not_upgrade_an_apply_permit` (lock order) and `recovery_closure_hooks_can_reenter_after_publication_unlocks` (cancellation hooks). The interleaving proof does not inject marker-retirement faults.

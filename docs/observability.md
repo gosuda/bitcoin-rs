@@ -238,9 +238,11 @@ before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
 `spend_checks_us` times one walk over the transactions of the block. This walk
 does the sigop, coinbase maturity, and BIP68 checks. When the block skips script
-verification, the walk also does the input and value checks of each transaction.
-Thus, for such a block, `node.apply_block.script_verify_seconds` and the
-`script_verify_us` field do not include the input and value checks.
+verification, the same walk also does the non-script input checks, including
+each non-coinbase transaction's input/output balance check. Thus, for such a
+block, `node.apply_block.script_verify_seconds` and the `script_verify_us`
+field exclude those walk checks. The coinbase value check is separate:
+`check_coinbase_value` runs later, untimed, after `build_block_changes_checked`.
 
 ## Evidence and checks
 

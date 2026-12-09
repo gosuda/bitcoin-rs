@@ -8,20 +8,20 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window the final `WindowDelta` merges into the dirty coin records of `CoinStore`.
 
-An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when it is 600 seconds old, when a block fails, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+An epoch commits when its retained block+undo+dirty-coin bytes reach the epoch byte limit, when a staged-image charge for undo+dirty records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
-dirty coin records vs committed rows  --global pool-->  coin statistics change
-undo rows + body locator rows + attestation + dirty coin records + coin statistics row + head
-  --commit_prefix--> durable batch, then clean coin-cache records and the statistics change into the listener, then receipt
+dirty coin records vs committed rows  --global pool (tracked store writing a new head)-->  coin statistics change
+undo rows + body locator rows + attestation + dirty coin records + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then clean coin-cache records and, for a batch that wrote that row, the statistics change into the listener, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
-Each block in the group must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
+Each block in the epoch must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close in `crates/chain/src/lib.rs`; `PublishMode::Now` is rejected in `Publication::run`, while per-block `apply_block: profile` logging remains in `crates/chain/src/connect.rs`.
 
 ## Per-block checks and their order
 
@@ -105,5 +105,5 @@ Bitcoin Core flushes coins and connects blocks inside `CoinsViews`/`ApplyChainSt
 
 ## Limits
 
-- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest; RPC-driven applies take the `PublishMode::Now` path. It fires under p2p window commits only.
+- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest. RPC-driven single-block applies route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close, so it can fire on that path too, not only under p2p window commits.
 - `BodyMutated` handling inside reorg connects (poisoning a body whose witness mutated mid-switch) is exercised by fault-injection tests, not by a live network run.
