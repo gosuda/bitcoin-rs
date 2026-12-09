@@ -27,6 +27,11 @@ const OUTPUT_DECODE_BYTES: usize =
 const WITNESS_ITEM_DECODE_BYTES: usize =
     core::mem::size_of::<WitnessItemLayout>() + core::mem::size_of::<u32>();
 const SCRIPT_BYTE_DECODE_BYTES: usize = 1;
+const TX_LAYOUT_BYTES_PER_WIRE_BYTE: usize = larger(
+    core::mem::size_of::<InputLayout>().div_ceil(MIN_INPUT_LEN),
+    core::mem::size_of::<OutputLayout>().div_ceil(MIN_OUTPUT_LEN),
+);
+const LOCK_TIME_BYTES: usize = core::mem::size_of::<u32>();
 
 const fn larger(left: usize, right: usize) -> usize {
     if left > right { left } else { right }
@@ -89,6 +94,8 @@ mod tests {
             let raw = crate::primitives::consensus_bytes(&block);
             let parsed = ParsedBlock::parse_exact(&raw)?;
             let decoded = parsed.materialize();
+            assert!(parsed.scratch_heap_bytes() <= ParsedBlock::parse_heap_bound(&raw)?);
+            assert!(decoded.retained_heap_bytes() <= parsed.materialized_heap_bound());
             let heap = raw.len() + decoded.retained_heap_bytes() + parsed.scratch_heap_bytes();
             assert!(heap <= decode_reservation(raw.len()), "{heap}");
             assert_eq!(crate::primitives::consensus_bytes(&decoded), raw);
@@ -154,6 +161,10 @@ fn count_capacity(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
+fn image_before_reserved_transactions(image: &[u8], transactions: u64) -> &[u8] {
+    &image[..image.len() - count_capacity(transactions) * MIN_TX_LEN]
+}
+
 fn widening(len: usize) -> u64 {
     u64::try_from(len).unwrap_or_else(|_| unreachable!("usize length fits u64"))
 }
@@ -194,8 +205,15 @@ impl ImageCursor<'_> {
         Ok((value, span))
     }
 
-    fn require_count(&self, count: u64, min_item_len: usize) -> Result<(), DecodeError> {
-        let min_needed = widening(min_item_len).saturating_mul(count);
+    fn require_count(
+        &self,
+        count: u64,
+        min_item_len: usize,
+        reserved_trailer: usize,
+    ) -> Result<(), DecodeError> {
+        let min_needed = widening(min_item_len)
+            .saturating_mul(count)
+            .saturating_add(widening(reserved_trailer));
         let remaining = self.remaining();
         if min_needed > remaining {
             return Err(DecodeError::EndOfData {
@@ -431,7 +449,11 @@ impl TxLayout {
                 return Err(DecodeError::InvalidSegwitFlag { got: flag });
             }
         }
-        cur.require_count(input_count_value, MIN_INPUT_LEN)?;
+        cur.require_count(
+            input_count_value,
+            MIN_INPUT_LEN,
+            LOCK_TIME_BYTES + usize::from(output_count_override.is_none()),
+        )?;
 
         let in_count = count_capacity(input_count_value);
         let mut inputs = Vec::with_capacity(in_count);
@@ -454,7 +476,7 @@ impl TxLayout {
             Some(pair) => pair,
             None => cur.read_compact()?,
         };
-        cur.require_count(output_count_value, MIN_OUTPUT_LEN)?;
+        cur.require_count(output_count_value, MIN_OUTPUT_LEN, LOCK_TIME_BYTES)?;
         let out_count = count_capacity(output_count_value);
         let mut outputs = Vec::with_capacity(out_count);
         for _ in 0..output_count_value {
@@ -470,7 +492,7 @@ impl TxLayout {
         if segwit {
             for input in &mut inputs {
                 let (item_count, _count_span) = cur.read_compact()?;
-                cur.require_count(item_count, MIN_WITNESS_ITEM_LEN)?;
+                cur.require_count(item_count, MIN_WITNESS_ITEM_LEN, LOCK_TIME_BYTES)?;
                 let region_start = cur.pos;
                 let items_cap = if record_witness_spans {
                     count_capacity(item_count)
@@ -672,14 +694,15 @@ impl BlockLayout {
         let start_pos = cur.pos;
         let header = cur.take(widening(Header::LEN))?;
         let (tx_count_value, tx_count) = cur.read_compact()?;
-        cur.require_count(tx_count_value, MIN_TX_LEN)?;
+        cur.require_count(tx_count_value, MIN_TX_LEN, 0)?;
 
         let count = count_capacity(tx_count_value);
         let mut txs = Vec::with_capacity(count);
         let mut identities = Vec::with_capacity(count);
 
-        for _ in 0..tx_count_value {
-            let (tx, identity) = TxLayout::parse_at(image, &mut cur.pos)?;
+        for remaining in (0..tx_count_value).rev() {
+            let tx_image = image_before_reserved_transactions(image, remaining);
+            let (tx, identity) = TxLayout::parse_at(tx_image, &mut cur.pos)?;
             txs.push(tx);
             identities.push(identity);
         }
@@ -717,6 +740,11 @@ impl<'a> ParsedTransaction<'a> {
             .unwrap_or_else(|_| unreachable!("cursor stays within its image"));
         *reader = &image[consumed..];
         Ok(parsed)
+    }
+
+    #[must_use]
+    pub const fn parse_heap_bound(wire_bytes: usize) -> usize {
+        wire_bytes.saturating_mul(TX_LAYOUT_BYTES_PER_WIRE_BYTE)
     }
 
     pub fn parse_exact(bytes: &'a [u8]) -> Result<Self, DecodeError> {
@@ -870,6 +898,26 @@ impl<'a> ParsedTransaction<'a> {
         ]
     }
 
+    #[must_use]
+    pub fn materialized_heap_bound(&self) -> usize {
+        let inputs = self.layout.inputs.iter().fold(0_usize, |bytes, input| {
+            bytes
+                .saturating_add(core::mem::size_of::<TxIn>())
+                .saturating_add(widen(input.script_sig.len()))
+                .saturating_add(widen(input.witness.len()))
+                .saturating_add(
+                    input
+                        .witness_item_count()
+                        .saturating_mul(core::mem::size_of::<u32>()),
+                )
+        });
+        self.layout.outputs.iter().fold(inputs, |bytes, output| {
+            bytes
+                .saturating_add(core::mem::size_of::<TxOut>())
+                .saturating_add(widen(output.script_pubkey.len()))
+        })
+    }
+
     fn materialize_witness(&self, input: usize) -> Witness {
         let items = self
             .layout
@@ -974,6 +1022,23 @@ impl<'a> ParsedBlock<'a> {
         Ok(parsed)
     }
 
+    pub fn parse_heap_bound(bytes: &[u8]) -> Result<usize, DecodeError> {
+        let mut cur = ImageCursor {
+            image: bytes,
+            pos: 0,
+        };
+        cur.take(widening(Header::LEN))?;
+        let (count, _) = cur.read_compact()?;
+        cur.require_count(count, MIN_TX_LEN, 0)?;
+        let tx_slots = count_capacity(count).saturating_mul(
+            core::mem::size_of::<ParsedTransaction<'_>>() + core::mem::size_of::<ByteSpan>(),
+        );
+        let nested_wire = usize::try_from(cur.remaining())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(count_capacity(count).saturating_mul(MIN_TX_LEN));
+        Ok(tx_slots.saturating_add(ParsedTransaction::parse_heap_bound(nested_wire)))
+    }
+
     pub fn parse_exact(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         #[cfg(any(test, feature = "test-seam"))]
         PARSE_EXACT_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -997,14 +1062,15 @@ impl<'a> ParsedBlock<'a> {
         let start_pos = cur.pos;
         let header_span = cur.take(widening(Header::LEN))?;
         let (tx_count_value, tx_count_span) = cur.read_compact()?;
-        cur.require_count(tx_count_value, MIN_TX_LEN)?;
+        cur.require_count(tx_count_value, MIN_TX_LEN, 0)?;
 
         let count = count_capacity(tx_count_value);
         let mut tx_spans = Vec::with_capacity(count);
         let mut txs = Vec::with_capacity(count);
 
-        for _ in 0..tx_count_value {
-            let (tx, _) = TxLayout::parse_at_internal(image, &mut cur.pos, false)?;
+        for remaining in (0..tx_count_value).rev() {
+            let tx_image = image_before_reserved_transactions(image, remaining);
+            let (tx, _) = TxLayout::parse_at_internal(tx_image, &mut cur.pos, false)?;
             tx_spans.push(tx.span);
             txs.push(ParsedTransaction {
                 bytes: image,
@@ -1083,6 +1149,14 @@ impl<'a> ParsedBlock<'a> {
                     .map(ParsedTransaction::scratch_heap_bytes)
                     .fold(0_usize, usize::saturating_add),
             )
+    }
+
+    #[must_use]
+    pub fn materialized_heap_bound(&self) -> usize {
+        let slots = self.txs.len().saturating_mul(core::mem::size_of::<Tx>());
+        self.txs.iter().fold(slots, |bytes, tx| {
+            bytes.saturating_add(tx.materialized_heap_bound())
+        })
     }
 
     #[must_use]
