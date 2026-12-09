@@ -20,7 +20,7 @@ receipt.commit_id backfilled into every ConnectOutcome, then tips published per 
 
 Each block in the group must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+In `crates/chain/src/window.rs`, a successful epoch commit logs the debug message `durable_head: epoch commit blocks=<count> sync_us=<microseconds> commit_us=<microseconds>` and increments `node.durable_head.epoch_commits`. Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
 
 ## Per-block checks and their order
 
