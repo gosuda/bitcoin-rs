@@ -67,6 +67,7 @@ pub(super) fn outranks(current: SyncPeer, candidate: SyncPeer) -> bool {
     candidate.best_known_height > current.best_known_height
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum BodyRequestMode {
     Ordinary,
     SoftBlockedFallback,
@@ -573,6 +574,7 @@ impl BlockSync {
 
 #[cfg(test)]
 mod tests {
+    use super::BodyRequestMode;
     use super::body_request_peers;
     use super::is_peer_fault;
     use crate::p2p::download_window::FanoutCandidate;
@@ -605,10 +607,11 @@ mod tests {
 
     #[test]
     fn multi_peer_body_scan_skips_soft_blocked_until_all_soft() {
-        let (mixed, _) = body_request_peers(&[
+        let (mixed, mixed_mode) = body_request_peers(&[
             healthy_body_candidate(9001, 10),
             soft_body_candidate(9002, 20),
         ]);
+        assert_eq!(mixed_mode, BodyRequestMode::Ordinary);
         assert_eq!(mixed.len(), 1);
         assert_eq!(mixed[0].best_known_height, 10);
         assert_eq!(
@@ -619,9 +622,10 @@ mod tests {
             )))),
         );
 
-        let (all_soft, _) =
+        let (all_soft, all_soft_mode) =
             body_request_peers(&[soft_body_candidate(9001, 10), soft_body_candidate(9002, 20)]);
         assert_eq!(all_soft.len(), 2);
+        assert_eq!(all_soft_mode, BodyRequestMode::SoftBlockedFallback);
     }
 
     #[test]
