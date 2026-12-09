@@ -164,15 +164,19 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
-fn decode_row(row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-    row.map(|bytes| {
-        UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-            StorageError::IncompatibleData(format!(
-                "coin row is not a valid UTXO record: {error:?}"
-            ))
-        })
-    })
-    .transpose()
+fn decode_row(txid: Hash256, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    let Some(bytes) = row else {
+        return Ok(None);
+    };
+    let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
+        StorageError::IncompatibleData(format!("coin row is not a valid UTXO record: {error:?}"))
+    })?;
+    if record.txid() != txid {
+        return Err(StorageError::IncompatibleData(
+            "coin row txid does not match its key".to_owned(),
+        ));
+    }
+    Ok(Some(record))
 }
 
 fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
@@ -317,11 +321,12 @@ impl CoinStore {
                 } else {
                     self.get_committed(key)?
                 };
+                let txid = Hash256::from_le_bytes(key.as_bytes());
                 record_stats_change(
                     &mut stats,
-                    Hash256::from_le_bytes(key.as_bytes()),
-                    decode_row(before.as_ref())?.as_ref(),
-                    decode_row(record.as_ref())?.as_ref(),
+                    txid,
+                    decode_row(txid, before.as_ref())?.as_ref(),
+                    decode_row(txid, record.as_ref())?.as_ref(),
                 );
                 Ok(stats)
             })
