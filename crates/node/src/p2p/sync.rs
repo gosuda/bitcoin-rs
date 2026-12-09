@@ -2098,6 +2098,7 @@ mod tests {
     #[test]
     fn requested_bodies_reach_tip_despite_stall_jitter_and_session_churn() -> TestResult {
         const HEIGHT: u32 = 24;
+        const HANDOVER_FRONT_INDEX: usize = 1;
         for served_before_stall in [0, 1] {
             let (sync, peers, tip, blocks, inbound) = sync_with_mined_chain(HEIGHT)?;
             let budget = super::SyncBudget {
@@ -2124,7 +2125,10 @@ mod tests {
 
             sync.tick();
             let first = witness_block_inventory(next_getdata(&slow_rx)?)?;
-            assert!(first.len() > served_before_stall);
+            assert_eq!(
+                first.get(HANDOVER_FRONT_INDEX),
+                Some(&blocks[HANDOVER_FRONT_INDEX].block_hash())
+            );
             for (hash, block) in first.iter().zip(&blocks).take(served_before_stall) {
                 assert_eq!(*hash, block.block_hash());
                 send(current_source(&peers, slow), block)?;
@@ -2151,7 +2155,6 @@ mod tests {
                 send(current_source(&peers, steady), &blocks[0])?;
                 sync.tick();
                 assert_eq!(tip.load_full().map(|t| t.height), Some(1));
-                recovered_front = true;
                 assert!(peers.disconnect_source(current_source(&peers, slow)));
             } else {
                 sync.scheduler
@@ -2191,14 +2194,14 @@ mod tests {
                 }
                 for (_, source, index) in queued.extract_if(.., |(due, _, _)| *due <= tick) {
                     send(source, &blocks[index])?;
-                    recovered_front |= index == served_before_stall;
+                    recovered_front |= index == HANDOVER_FRONT_INDEX && peers.is_current(source);
                 }
             }
-            assert_eq!(churn_count, 2);
             assert!(
                 recovered_front,
-                "a responsive peer must serve the abandoned frontier"
+                "a live peer session must answer the retried request for the abandoned frontier"
             );
+            assert_eq!(churn_count, 2);
             assert_eq!(
                 tip.load_full().map(|t| (t.height, t.hash)),
                 Some((
