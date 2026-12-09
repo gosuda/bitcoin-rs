@@ -215,14 +215,14 @@ impl Reconstruction {
     }
 
     pub(crate) fn discard_pending(&mut self, hash: BlockHash, now: Instant) -> bool {
-        let was_live = self
-            .pending
-            .remove(&hash)
-            .is_some_and(|pending| now < pending.deadline);
+        let pending = self.pending.remove(&hash);
+        if pending.is_some() {
+            self.recent.retain(|(seen, _)| *seen != hash);
+        }
         if self.pending.is_empty() {
             self.memory_credit = None;
         }
-        was_live
+        pending.is_some_and(|pending| now < pending.deadline)
     }
 
     pub fn prune(&mut self, now: Instant) {
@@ -729,6 +729,10 @@ mod tests {
                 reconstruction.receive_cmpctblock(&cmpct, COMPACT_BLOCK_VERSION, &hints, start),
                 Outcome::RequestMissing(_)
             ));
+            assert!(matches!(
+                reconstruction.receive_cmpctblock(&cmpct, COMPACT_BLOCK_VERSION, &hints, start),
+                Outcome::Idle
+            ));
             reconstruction.memory_credit = Some(memory.try_reserve(capacity)?);
             assert!(!reconstruction.discard_pending(BlockHash::default(), discarded_at));
             assert_eq!(reconstruction.pending_len(), 1);
@@ -737,6 +741,41 @@ mod tests {
             assert_eq!(reconstruction.pending_len(), 0);
             drop(memory.try_reserve(capacity)?);
             assert!(!reconstruction.discard_pending(hash, discarded_at));
+
+            let outcome = reconstruction.receive_cmpctblock(
+                &cmpct,
+                COMPACT_BLOCK_VERSION,
+                &hints,
+                discarded_at,
+            );
+            let Outcome::RequestMissing(request) = outcome else {
+                panic!("expected retry to request missing transactions, got {outcome:?}");
+            };
+            assert_eq!(request.txs_request.indexes, vec![1]);
+
+            let txn = BlockTxn {
+                transactions: BlockTransactions {
+                    block_hash: request.txs_request.block_hash,
+                    transactions: vec![registry_tx(&native.txs[1])],
+                },
+            };
+            let outcome = reconstruction.receive_blocktxn(&txn, discarded_at);
+            let Outcome::Complete(image) = outcome else {
+                panic!("expected retry blocktxn to complete, got {outcome:?}");
+            };
+            let block = image.materialize();
+            assert_eq!(block.txs, native.txs);
+            assert_eq!(block.block_hash(), hash);
+            assert!(!reconstruction.discard_pending(hash, discarded_at));
+            assert!(matches!(
+                reconstruction.receive_cmpctblock(
+                    &cmpct,
+                    COMPACT_BLOCK_VERSION,
+                    &hints,
+                    discarded_at
+                ),
+                Outcome::Idle
+            ));
         }
         Ok(())
     }
