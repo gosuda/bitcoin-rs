@@ -848,26 +848,26 @@ fn prefetch_coins(handles: &Chainstate, payloads: &[&BlockImage], window_txids: 
     const MAX_KEYS: usize = 4096;
     const COPY_BYTES: usize = 1024 * 1024;
     const MAX_IN_FLIGHT_KEYS: usize = 128;
-    const NATIVE_BLOCK_HEADROOM: usize = MAX_IN_FLIGHT_KEYS * 64 * 1024;
-    const SCRATCH_BYTES: usize = COPY_BYTES
+    const ADMISSION_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
+    const ADMISSION_BYTES: usize = COPY_BYTES
         + MAX_KEYS * size_of::<CoinKey>()
         + MAX_IN_FLIGHT_KEYS * 256
-        + NATIVE_BLOCK_HEADROOM;
+        + ADMISSION_HEADROOM_BYTES;
 
     let lanes = handles.prevout_prefetch_lanes.min(4);
     if payloads.len() < 2 || lanes == 0 || handles.coins.cache().budget_bytes() == 0 {
         return;
     }
-    let scratch_bytes = u64::try_from(SCRATCH_BYTES).unwrap_or(u64::MAX);
+    let admission_bytes = u64::try_from(ADMISSION_BYTES).unwrap_or(u64::MAX);
     if handles
         .prevout_charge
         .as_ref()
-        .is_some_and(|charge| charge.available() < scratch_bytes.saturating_mul(2))
+        .is_some_and(|charge| charge.available() < admission_bytes.saturating_mul(2))
     {
         return;
     }
     let mut scratch = WindowPrevouts::new(handles.prevout_charge.clone());
-    if !scratch.admit(scratch_bytes) {
+    if !scratch.admit(admission_bytes) {
         return;
     }
     let mut keys = Vec::with_capacity(MAX_KEYS);

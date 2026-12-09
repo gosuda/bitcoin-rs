@@ -398,17 +398,14 @@ impl KvStore for RocksDbStore {
         };
         let mut options = ReadOptions::default();
         options.fill_cache(false);
-        options.set_value_size_soft_limit(u64::try_from(remaining).unwrap_or(u64::MAX));
-        let sorted = keys.windows(2).all(|pair| pair[0] <= pair[1]);
-        let pinned =
-            self.db
-                .batched_multi_get_cf_opt(handle, keys.iter().copied(), sorted, &options);
         let mut records = Vec::with_capacity(keys.len());
-        for result in pinned {
-            let Ok(value) = result else { break };
+        for &key in keys {
+            let Ok(value) = self.db.get_pinned_cf_opt(handle, key, &options) else {
+                break;
+            };
             let copied = value
-                .filter(|slice| slice.len() <= remaining)
-                .map(|slice| Bytes::copy_from_slice(&slice));
+                .and_then(|value| crate::error::copy_bounded(&value, remaining).ok())
+                .map(Bytes::from);
             remaining -= copied.as_ref().map_or(0, Bytes::len);
             records.push(copied);
             if remaining == 0 {
