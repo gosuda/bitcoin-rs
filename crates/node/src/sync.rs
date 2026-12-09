@@ -18,6 +18,8 @@ struct NodeSyncChain {
     budget: Arc<crate::budget::NodeBudget>,
     epoch: parking_lot::Mutex<Option<LiveEpoch>>,
     connected: arc_swap::ArcSwapOption<bitcoin_rs_chain::chain::TipSnapshot>,
+    #[cfg(test)]
+    assert_epoch_exclusion_before_settlement: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct LiveEpoch {
@@ -49,6 +51,8 @@ impl NodeSyncChain {
             budget,
             epoch: parking_lot::Mutex::new(None),
             connected: arc_swap::ArcSwapOption::empty(),
+            #[cfg(test)]
+            assert_epoch_exclusion_before_settlement: None,
         }
     }
 }
@@ -237,9 +241,12 @@ impl SyncChain for NodeSyncChain {
         match stopped {
             Ok(durable) if !live.epoch.is_empty() => Ok(durable),
             stopped => {
-                let mempool_change = slot.take().and_then(|live| live.mempool_change);
+                let mempool_change = live.mempool_change.take();
+                let live = slot.take();
                 drop(slot);
-                self.settle_call(stopped, mempool_change)
+                let result = self.settle_call(stopped, mempool_change);
+                drop(live);
+                result
             }
         }
     }
@@ -255,9 +262,10 @@ impl SyncChain for NodeSyncChain {
         };
         self.connected.store(None);
         let mempool_change = live.mempool_change.take();
-        drop(live);
         drop(slot);
-        self.settle_call(stopped, mempool_change).map(drop)
+        let result = self.settle_call(stopped, mempool_change).map(drop);
+        drop(live);
+        result
     }
 
     fn epoch_contended(&self) -> bool {
@@ -347,6 +355,10 @@ impl NodeSyncChain {
         stopped: Result<usize, EpochStop>,
         mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
     ) -> Result<usize, WindowCommitError> {
+        #[cfg(test)]
+        if let Some(assert_exclusion) = &self.assert_epoch_exclusion_before_settlement {
+            assert_exclusion();
+        }
         match stopped {
             Ok(durable) => settle_window_success(&self.handles, mempool_change, durable)
                 .map_err(window_commit_error),
@@ -2585,10 +2597,12 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use bitcoin_rs_consensus::primitives::{Block, Hash256};
+        use bitcoin_rs_consensus::primitives::{Block, BlockImage, Hash256};
         use crossbeam_channel::{Sender, bounded};
 
+        use super::super::NodeSyncChain;
         use super::fatal_halt::{live_sync, regtest_chainstate};
+        use super::{SyncChain, sync_unit_test_budget};
         use crate::event_loop::EventLoop;
         use crate::test_support::TestError;
 
@@ -2606,6 +2620,163 @@ mod tests {
 
         fn applied_height(handles: &bitcoin_rs_chain::Chainstate) -> Option<u32> {
             handles.applied_tip_snapshot().map(|tip| tip.height)
+        }
+
+        fn assert_epoch_exclusion_during_settlement(
+            settle: impl FnOnce(&NodeSyncChain, &BlockImage) -> Result<(), TestError>,
+        ) -> Result<(), TestError> {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            use bitcoin_rs_chain::chain::{
+                BlockTree, NodeStatus, TransitionDomain, regtest_fixture,
+            };
+            use bitcoin_rs_chain::{Chainstate, ChainstateParts, ValidationMode};
+            use bitcoin_rs_consensus::ValidationEngine;
+            use bitcoin_rs_consensus::primitives::Network;
+            use bitcoin_rs_mempool::{Mempool, MempoolGateway, MempoolLimits};
+            use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+            use bitcoin_rs_storage::pruning::{HistoryAccess, RetentionBudget};
+            use bitcoin_rs_storage::utxo::UtxoSet;
+            use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
+            use bitcoin_rs_storage::{
+                CoinStore, CommitAuthority, KvDurableHeadStore, KvStore, KvUndoStore,
+                MandatoryRetention, RetentionRegistry,
+            };
+            use parking_lot::RwLock;
+
+            let genesis = Network::Regtest.genesis_block();
+            let child = regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1)?;
+            let mut tree = BlockTree::new();
+            let parent = tree.insert_node(None, genesis.header, NodeStatus::HeaderValid)?;
+            tree.insert_node(Some(parent), child.header, NodeStatus::HeaderValid)?;
+            let transition = TransitionDomain::new().authority();
+            let store = Arc::new(MemoryKvStore::default());
+            let undo_store = Arc::new(KvUndoStore::new(Arc::clone(&store)));
+            let durable_head = Arc::new(KvDurableHeadStore::new(Arc::clone(&store)));
+            let store: Arc<dyn KvStore> = store;
+            let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+            let commit_authority = Arc::new(CommitAuthority::new(store, Arc::clone(&coins)));
+            let retention = Arc::new(RetentionRegistry::new());
+            let handles = Arc::new(Chainstate::from_parts(ChainstateParts {
+                network: Network::Regtest,
+                block_tree: tree,
+                restored_applied_tip: None,
+                utxo: Arc::new(UtxoSet::new()),
+                coin_stats: Arc::new(CoinStatsListener::new(CoinStats::default())),
+                chain_events: Arc::new(bitcoin_rs_chain::events::ChainEventPublisher::detached(0)),
+                block_body_store: None,
+                undo_store,
+                durable_head,
+                coins,
+                commit_authority,
+                chain_transition: transition.clone(),
+                assume_valid_height: 0,
+                validation_mode: ValidationMode::AssumeValid,
+                validation_engine: ValidationEngine::Native,
+                script_cache: None,
+                capture_rawtx: false,
+                capture_block_bytes: false,
+                retention: MandatoryRetention::new(Arc::clone(&retention)),
+                history: HistoryAccess::new(retention, RetentionBudget::from_blocks(288)),
+            }));
+            handles.apply_block(&BlockImage::from_local(genesis))?;
+            let gateway = Arc::new(MempoolGateway::new(
+                Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
+                None,
+                ValidationEngine::Native,
+                None,
+            ));
+            let followers = crate::chain_effects::ChainFollowers::new(
+                Arc::new(RwLock::new(bitcoin_rs_index::block_log::BlockLog::new())),
+                Arc::new(crate::NoOpZmqPublisher),
+                None,
+                None,
+                Arc::new(crate::mining::MiningGenerationSignal::new()),
+                Some(Arc::clone(&gateway)),
+            );
+            let payload = BlockImage::from_local(child);
+            let committed_tip = Hash256::from(payload.block_hash());
+            let follower_epoch = followers.epoch();
+            let competing_transition = transition.clone();
+            let fenced_gateway = Arc::clone(&gateway);
+            let settlement_seen = Arc::new(AtomicBool::new(false));
+            let settled = Arc::clone(&settlement_seen);
+            let mut adapter = NodeSyncChain::new(handles, followers, sync_unit_test_budget());
+            adapter.assert_epoch_exclusion_before_settlement = Some(Box::new(move || {
+                assert_eq!(
+                    follower_epoch.current().map(|epoch| epoch.tip.hash),
+                    Some(committed_tip),
+                    "the committed child has reached the followers"
+                );
+                assert_eq!(fenced_gateway.stable_generation(), None);
+                assert!(
+                    competing_transition.try_lock_for(Duration::ZERO).is_none(),
+                    "chain mutation acquired its reservation before mempool settlement"
+                );
+                settled.store(true, Ordering::Relaxed);
+            }));
+
+            let durable = adapter
+                .connect_window(&[&payload])
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert_eq!(durable, 0, "the child must first remain in the open epoch");
+            settle(&adapter, &payload)?;
+
+            assert!(
+                settlement_seen.load(Ordering::Relaxed),
+                "settlement did not run"
+            );
+            assert!(gateway.stable_generation().is_some());
+            assert!(
+                transition.try_lock_for(Duration::ZERO).is_some(),
+                "settlement must release the chain reservation"
+            );
+            Ok(())
+        }
+
+        // ARCH-07, EVT-02, MPL-04, SYNC-03
+        #[test]
+        fn explicit_epoch_close_excludes_chain_mutation_until_mempool_settlement()
+        -> Result<(), TestError> {
+            assert_epoch_exclusion_during_settlement(|adapter, held| {
+                adapter
+                    .close_epoch(&[held])
+                    .map_err(|error| TestError::message(error.to_string()))
+            })
+        }
+
+        // ARCH-07, EVT-02, MPL-04, SYNC-03
+        #[test]
+        fn stopped_connect_window_excludes_chain_mutation_until_mempool_settlement()
+        -> Result<(), TestError> {
+            use bitcoin_rs_chain::ApplyError;
+            use bitcoin_rs_chain::chain::regtest_fixture;
+
+            use crate::p2p::sync::chain::{SyncChainError, WindowApplyDisposition};
+
+            assert_epoch_exclusion_during_settlement(|adapter, held| {
+                let header = held.header();
+                let sibling = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
+                    header.prev_blockhash,
+                    header.time + 1,
+                    1,
+                )?);
+                let error = adapter.connect_window(&[held, &sibling]).err().ok_or(
+                    TestError::UnexpectedSuccess("connected a sibling of the held block"),
+                )?;
+                assert_eq!(error.applied, 1, "the held prefix must settle");
+                assert_eq!(error.disposition, WindowApplyDisposition::Operational);
+                assert!(
+                    matches!(
+                        &error.source,
+                        SyncChainError::Apply(ApplyError::PrevHashMismatch { tip, prev })
+                            if *tip == Hash256::from(held.block_hash())
+                                && *prev == Hash256::from(header.prev_blockhash)
+                    ),
+                    "the valid sibling cannot extend the held tip: {error:?}"
+                );
+                Ok(())
+            })
         }
 
         // SYNC-02, SYNC-03, RCV-02
