@@ -442,13 +442,14 @@ impl BlockSync {
         let plan = frontier.plan();
 
         if !frontier.usable_peers.is_empty() {
-            let selection = self.sync_peer_selection(&frontier, now);
+            let (selection, body_mode) = self.sync_peer_selection(&frontier, now);
             let mut sent_getdata = false;
             if plan.schedule_bodies {
+                let retry_ranked = matches!(body_mode, peers::BodyRequestMode::SoftBlockedFallback);
                 let request_peer_count = selection.request_peers.len();
                 for (peer_idx, peer) in selection.request_peers.iter().enumerate() {
                     let peer_best_height = u32::try_from(peer.best_known_height).unwrap_or(0);
-                    let request_outcome = if peer_idx + 1 == request_peer_count {
+                    let request_outcome = if retry_ranked || peer_idx + 1 == request_peer_count {
                         self.send_getdata_for_pending_blocks_allowing_retry(
                             peer.source,
                             peer_best_height,
@@ -462,7 +463,9 @@ impl BlockSync {
                         )
                     };
                     sent_getdata |= request_outcome.sent;
-                    if request_outcome.sent && !request_outcome.has_request_capacity {
+                    if request_outcome.sent
+                        && (retry_ranked || !request_outcome.has_request_capacity)
+                    {
                         break;
                     }
                 }
@@ -678,6 +681,7 @@ impl std::fmt::Display for NoProgressReason {
 #[cfg(test)]
 mod tests {
     use super::test_support::{ScriptedBranchSwitch, TestChain, mined_chain, synced_ibd_latch};
+    use crate::sync::default_sync_budget;
     use crate::test_support::{TestError, TestResult};
     use bitcoin_rs_p2p::PeerRemote;
     use bitcoin_rs_p2p::test_support::{
@@ -3372,17 +3376,18 @@ mod tests {
             usable_peers: vec![usable_peer],
         };
 
-        let historical = sync.sync_peer_selection(
+        let (historical, _) = sync.sync_peer_selection(
             &frontier(14, historical_hash, usable.clone()),
             Instant::now(),
         );
         assert!(historical.request_peers.is_empty());
-        let no_service_selection = sync.sync_peer_selection(
+        let (no_service_selection, _) = sync.sync_peer_selection(
             &frontier(15, recent_hash, no_service_usable),
             Instant::now(),
         );
         assert!(no_service_selection.request_peers.is_empty());
-        let recent = sync.sync_peer_selection(&frontier(15, recent_hash, usable), Instant::now());
+        let (recent, _) =
+            sync.sync_peer_selection(&frontier(15, recent_hash, usable), Instant::now());
         assert_eq!(recent.request_peers.len(), 1);
         assert_eq!(recent.request_peers[0].source, limited);
 
@@ -3405,6 +3410,44 @@ mod tests {
             )]
         );
         assert!(no_service_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    // P2P-05
+    #[test]
+    fn cold_front_hedge_prefers_unstruck_equal_advertiser_after_cooldown() -> TestResult {
+        let (sync, peers, _tree, _applied, expected) = sync_with_header_chain(2)?;
+        let budget = default_sync_budget(Network::Regtest);
+        install_budget(&sync, budget);
+        let owner_addr = test_addr(18_901, 0)?;
+        let struck_addr = test_addr(18_901, 1)?;
+        let clean_addr = test_addr(18_901, 2)?;
+        let owner_rx = connect_peer(&peers, synthetic_peer(owner_addr, 100));
+        let struck_rx = connect_peer(&peers, synthetic_peer(struck_addr, 100));
+        let clean_rx = connect_peer(&peers, synthetic_peer(clean_addr, 100));
+        let owner = current_source(&peers, owner_addr);
+        let struck = current_source(&peers, struck_addr);
+        let clean = current_source(&peers, clean_addr);
+        let struck_at = Instant::now();
+        let checked_at = struck_at + budget.staller_cooldown;
+        {
+            let mut scheduler = sync.scheduler.lock();
+            scheduler.window.mark_peer_unresponsive(struck, struck_at);
+            scheduler
+                .window
+                .credit_delivery_from(expected[1].0, struck, None, checked_at);
+        }
+
+        assert_eq!(
+            sync.send_cold_front_hedge(owner, expected[0].0, 1, checked_at),
+            Some(clean)
+        );
+        assert_eq!(
+            witness_block_inventory(next_getdata(&clean_rx)?)?,
+            expected[..1]
+        );
+        assert_no_getdata(&struck_rx)?;
+        assert_no_getdata(&owner_rx)?;
         Ok(())
     }
 
@@ -4609,6 +4652,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04, SYNC-06
         #[test]
         fn warm_stalled_front_hedges_to_alternate_and_demotes_slow_owner() -> TestResult {
             let budget = super::super::SyncBudget {
@@ -4655,7 +4699,10 @@ mod tests {
             }
 
             sync.tick();
-            std::thread::sleep(Duration::from_millis(120));
+            sync.scheduler
+                .lock()
+                .window
+                .backdate_stall_for_test(budget.stall_timeout_initial);
             sync.tick();
 
             assert!(
@@ -4695,11 +4742,19 @@ mod tests {
                     .window
                     .peer_in_staller_cooldown(slow_source, checked_at)
             );
-            assert!(
+            assert_eq!(
+                scheduler
+                    .window
+                    .peer_priority_key(slow_source, checked_at)
+                    .0,
+                1
+            );
+            assert_eq!(
                 scheduler
                     .window
                     .peer_priority_key(winner_source, checked_at)
-                    < scheduler.window.peer_priority_key(slow_source, checked_at)
+                    .0,
+                0
             );
             Ok(())
         }
@@ -6385,6 +6440,63 @@ mod tests {
             Ok(())
         }
 
+        // P2P-05, SYNC-04, SYNC-06
+        #[test]
+        fn tick_retries_with_best_ranked_peer_when_all_selected_peers_expired() -> TestResult {
+            let (sync, peers, _tree, _applied, expected) = sync_with_header_chain(3)?;
+            let pending_timeout = Duration::from_secs(30);
+            let budget = super::super::SyncBudget {
+                max_pending_blocks: 2,
+                getdata_batch_limit: 1,
+                ..default_sync_budget(Network::Regtest)
+            }
+            .with_pending_timeout_override(pending_timeout);
+            install_budget(&sync, budget);
+            let struck_addr = test_addr(9504, 1)?;
+            let clean_addr = test_addr(9504, 2)?;
+            let struck_rx = connect_peer(&peers, synthetic_peer(struck_addr, 100));
+            let clean_rx = connect_peer(&peers, synthetic_peer(clean_addr, 100));
+            let struck = current_source(&peers, struck_addr);
+            let clean = current_source(&peers, clean_addr);
+            {
+                let mut scheduler = sync.scheduler.lock();
+                let now = Instant::now();
+                scheduler.window.mark_peer_unresponsive(
+                    struck,
+                    now.checked_sub(budget.staller_cooldown)
+                        .ok_or_else(|| std::io::Error::other("test instant underflow"))?,
+                );
+                scheduler
+                    .window
+                    .credit_delivery_from(expected[2].0, struck, None, now);
+            }
+
+            sync.tick();
+            assert_eq!(
+                witness_block_inventory(next_getdata(&clean_rx)?)?,
+                expected[..1]
+            );
+            assert_eq!(
+                witness_block_inventory(next_getdata(&struck_rx)?)?,
+                expected[1..2]
+            );
+            {
+                let mut scheduler = sync.scheduler.lock();
+                scheduler.window.backdate_stall_for_test(pending_timeout);
+                let now = Instant::now();
+                assert!(scheduler.window.peer_has_expired_pending(clean, now));
+                assert!(scheduler.window.peer_has_expired_pending(struck, now));
+            }
+
+            sync.tick();
+            assert_eq!(
+                witness_block_inventory(next_getdata(&clean_rx)?)?,
+                expected[..1]
+            );
+            assert_no_getdata(&struck_rx)?;
+            Ok(())
+        }
+
         #[test]
         fn tick_fans_out_getdata_across_eligible_peers() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) =
@@ -7223,7 +7335,7 @@ mod tests {
             chain_tip.store(Some(Arc::new(winning_tip)));
             let now = Instant::now();
             let frontier = sync.observe_frontier(test_frontier(&sync), now);
-            let selection = sync.sync_peer_selection(&frontier, now);
+            let (selection, _) = sync.sync_peer_selection(&frontier, now);
             let scheduler = sync.scheduler.lock();
             assert_eq!(
                 scheduler.window.pending_len(),

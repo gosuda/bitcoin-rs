@@ -5403,6 +5403,7 @@ mod tests {
         ));
     }
 
+    // SYNC-04
     #[test]
     fn stalled_seeded_front_hedges_and_demotes_slow_owner_when_alternate_wins() {
         let t0 = Instant::now();
@@ -5438,18 +5439,16 @@ mod tests {
             }
         );
         window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        let delivered_at = t0 + Duration::from_secs(10);
         assert_eq!(
-            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(10)),
+            window.observe_blocked(ctx, &stager, &tree, delivered_at),
             super::BlockedDecision::None
         );
 
-        let delivered_at = t0 + Duration::from_secs(3);
         window.mark_received_from(hash(0x01), 80, Some(fast), delivered_at);
         assert!(window.peer_in_staller_cooldown(slow, delivered_at));
-        assert!(
-            window.peer_priority_key(fast, delivered_at)
-                < window.peer_priority_key(slow, delivered_at)
-        );
+        assert_eq!(window.peer_priority_key(slow, delivered_at).0, 1);
+        assert_eq!(window.peer_priority_key(fast, delivered_at).0, 0);
         assert_eq!(
             window.preferred_peer(),
             None,
