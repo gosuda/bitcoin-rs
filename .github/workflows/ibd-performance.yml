@@ -5,10 +5,12 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - .github/workflows/ibd-performance.yml
-      - bin/bitcoin-rs/build.rs
-      - bin/bitcoin-rs/src/benchmark_identity.rs
-      - crates/node/benches/evidence.rs
-      - crates/node/benches/sync_pipeline.rs
+      - bin/bitcoin-rs/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - scripts/ci-setup.sh
       - docs/benchmarks/**
       - docs/contracts/ibd-performance.md
       - scripts/ci-ibd.sh
