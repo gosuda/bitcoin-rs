@@ -14,6 +14,16 @@ if (( $# == 0 || $# > 2 )) || { (( $# == 2 )) && [[ $1 != measure ]]; }; then
   exit 2
 fi
 
+if (( $# == 2 )); then
+  baseline_json="$2"
+  if [[ "$baseline_json" != /* ]]; then
+    baseline_json="$PWD/$baseline_json"
+  fi
+  if [[ ! -f "$baseline_json" || ! -r "$baseline_json" ]]; then
+    printf 'Baseline JSON is not a readable file: %s\n' "$2" >&2
+    exit 2
+  fi
+fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 python_bin=${PYTHON:-python3}
 output_dir=${IBD_OUTPUT_DIR:-target/benchmarks/ibd}
@@ -39,7 +49,7 @@ case "$1" in
       --seed-blocks 100 --blocks 64 --warmup 1 --runs 5 --dbcache 256 \
       --output "$output_dir/measure.json"
     if (( $# == 2 )); then
-      "${campaign[@]}" compare --baseline "$2" --candidate "$output_dir/measure.json" \
+      "${campaign[@]}" compare --baseline "$baseline_json" --candidate "$output_dir/measure.json" \
         --json-out "$output_dir/compare.json" --markdown-out "$output_dir/compare.md"
     fi
     ;;
