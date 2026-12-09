@@ -532,11 +532,12 @@ def _publish_payload(payload: bytes, output: Path) -> None:
 def publish_result(result: JsonObject, output: Path) -> None:
     """Atomically publish one result document.
 
-    Commit point is successful ``linkat(AT_EMPTY_PATH)``. Bytes are written
-    to an unnamed ``O_TMPFILE`` inode in a walked, trusted output directory,
-    flushed, and fsynced; only then is the inode named. The parent namespace
-    identity is re-established immediately before the link, and the
-    directory is fsynced after it.
+    The commit point is a successful ``linkat`` through ``/proc/self/fd``
+    with ``AT_SYMLINK_FOLLOW``. Bytes are written to an unnamed
+    ``O_TMPFILE`` inode in a walked, trusted output directory, flushed, and
+    fsynced before the link. The parent namespace identity is
+    re-established immediately before the link, and the directory is fsynced
+    after it.
 
     Crash before the link leaves the destination unchanged. Crash after the
     link surfaces ``EEXIST`` on a retry: the published bytes are the

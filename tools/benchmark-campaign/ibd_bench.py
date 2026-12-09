@@ -52,6 +52,10 @@ MSG_BLOCK = 2
 MSG_WITNESS_BLOCK = (1 << 30) | MSG_BLOCK
 
 
+class _ReadinessTimeout(TimeoutError):
+    pass
+
+
 def _p2p_command(name: str) -> bytes:
     encoded = name.encode("ascii")
     if len(encoded) > 12:
@@ -617,6 +621,8 @@ def _rpc_call(host: str, port: int, user: str, password: str, method: str) -> An
             },
         )
         resp = conn.getresponse()
+        if resp.status == http.client.UNAUTHORIZED:
+            raise PermissionError(f"RPC {method} authentication rejected")
         raw = resp.read()
         parsed = json.loads(raw.decode("utf-8"))
         if parsed.get("error"):
@@ -823,6 +829,7 @@ def _run_binary_p2p_arm(
                 started_ns = time.monotonic_ns()
                 proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f)
                 deadline = time.monotonic() + timeout_s
+                last_rpc_error: Exception | None = None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
                         err_f.flush()
@@ -849,14 +856,19 @@ def _run_binary_p2p_arm(
                                 break
                     except ContractError:
                         raise
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        last_rpc_error = error
                     time.sleep(0.05)
                 else:
                     err_f.flush()
-                    raise TimeoutError(
-                        f"timed out after {timeout_s}s waiting for height {corpus.stop_height}: {_read_log_tail(stderr_log)}"
+                    rpc_detail = (
+                        f"; last readiness RPC error: {type(last_rpc_error).__name__}"
+                        if last_rpc_error is not None
+                        else ""
                     )
+                    raise _ReadinessTimeout(
+                        f"timed out after {timeout_s}s waiting for height {corpus.stop_height}{rpc_detail}: {_read_log_tail(stderr_log)}"
+                    ) from last_rpc_error
 
                 try:
                     prom_metrics = _scrape_metrics("127.0.0.1", metrics_port)
@@ -1014,6 +1026,8 @@ def _probe_binary_identity(
 
 
 def _run_binary_command(args: argparse.Namespace) -> int:
+    if args.diagnostic_no_identity and args.profile is not None:
+        raise ContractError("--profile requires a benchmark identity probe")
     binary = Path(args.binary).resolve()
     archive = Path(args.archive).resolve()
     manifest = Path(args.manifest).resolve()
@@ -1241,7 +1255,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         "dbcache_mb": args.dbcache,
         "peers": 1,
         "toolchain": {
-            "profile": args.profile,
+            "profile": None,
             "engine": engine_label,
             "os": platform.system().lower(),
             "os_release": platform.release(),
@@ -1666,6 +1680,9 @@ def main(argv: list[str] | None = None) -> int:
     except ContractError as err:
         print(f"contract error: {err}", file=sys.stderr)
         return 2
+    except _ReadinessTimeout as err:
+        print(f"benchmark error: {err}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

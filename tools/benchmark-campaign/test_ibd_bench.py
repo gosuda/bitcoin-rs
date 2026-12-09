@@ -9,8 +9,10 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import call, patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -258,22 +260,37 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 kwargs["probe_identity"]([str(binary_path)])
                 return {"tip_wall_ns": 1_000_000_000, "index_ready_wall_ns": 1_000_000_000}
 
+            run_args = [
+                "run-binary", "--binary", str(binary), "--archive", str(archive),
+                "--manifest", str(manifest), "--skip-offline", "--runs", "1",
+            ]
             reports = []
             with (
                 patch("ibd_bench._binary_temp_mount", return_value={
                     "device": "/dev/sda", "mount_point": "/", "fstype": "ext4", "options": "rw",
                 }),
-                patch("ibd_bench._probe_binary_identity", return_value=(expected_identity, toolchain)),
+                patch(
+                    "ibd_bench._probe_binary_identity", return_value=(expected_identity, toolchain)
+                ) as probe,
                 patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
             ):
                 for arm in ("control", "candidate"):
                     report = root / f"{arm}.json"
-                    self.assertEqual(ibd_main([
-                        "run-binary", "--binary", str(binary), "--archive", str(archive),
-                        "--manifest", str(manifest), "--skip-offline", "--runs", "1",
-                        "--arm", arm, "--output", str(report),
-                    ]), 0)
+                    self.assertEqual(
+                        ibd_main([*run_args, "--arm", arm, "--output", str(report)]), 0
+                    )
                     reports.append(json.loads(report.read_text(encoding="utf-8")))
+                probe_call = call([str(binary.resolve())], expected_identity["binary_sha256"])
+                self.assertEqual(probe.call_args_list, [probe_call, probe_call])
+                unverified_report = root / "unverified-profile.json"
+                self.assertEqual(
+                    ibd_main([
+                        *run_args, "--diagnostic-no-identity", "--profile", "release",
+                        "--output", str(unverified_report),
+                    ]),
+                    2,
+                )
+                self.assertFalse(unverified_report.exists())
         workload = reports[0]["workloads"][0]
         self.assertEqual(workload["identity"], {
             **expected_identity,
@@ -513,17 +530,17 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertEqual(server.stats.blocks_served, 2)
         self.assertEqual(server.stats.duplicate_block_requests, 1)
 
-    def test_indexes_ready_gates_on_scriptindex_and_getindexinfo(self) -> None:
+    def test_indexes_ready_gates_on_aggregate_txindex_and_getindexinfo(self) -> None:
         ready = {
             "capabilities": [
-                {"id": "txindex", "enabled": True, "state": "Ready"},
-                {"id": "script_index", "enabled": True, "state": "Ready"},
+                {"id": "txindex", "compiled": True, "enabled": True, "state": "Ready"},
             ]
         }
         catching_up = {
             "capabilities": [
                 {
-                    "id": "script_index",
+                    "id": "txindex",
+                    "compiled": True,
                     "enabled": True,
                     "state": {"CatchingUp": {"processed_height": 5, "target_height": 10}},
                 }
@@ -533,7 +550,17 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertFalse(indexes_ready(catching_up, {}, 10))
         behind = {"txindex": {"synced": True, "best_block_height": 9}}
         self.assertFalse(indexes_ready(ready, behind, 10))
-        disabled = {"capabilities": [{"id": "txindex", "enabled": False, "state": "Disabled"}]}
+        self.assertTrue(
+            indexes_ready(ready, {"txindex": {"synced": True, "best_block_height": 10}}, 10)
+        )
+        self.assertFalse(
+            indexes_ready(ready, {"txindex": {"synced": False, "best_block_height": 10}}, 10)
+        )
+        disabled = {
+            "capabilities": [
+                {"id": "txindex", "compiled": True, "enabled": False, "state": "Disabled"}
+            ]
+        }
         self.assertFalse(indexes_ready(disabled, {}, 10))
 
     def test_seed_must_be_the_certified_parent_of_the_first_block(self) -> None:
@@ -598,6 +625,56 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         for height, tip_hash in ((5, "cd" * 32), (6, "ab" * 32), (4, "ab" * 32), (5, None)):
             with self.subTest(height=height, tip_hash=tip_hash), self.assertRaises(ContractError):
                 _require_terminal_tip(height, tip_hash, corpus, "arm")
+
+    def test_readiness_timeout_retains_latest_rpc_error_without_printing_payload(self) -> None:
+        corpus = ArchiveCorpus(
+            network="regtest", magic=b"", genesis_hash_le=b"", blocks_by_hash_le={},
+            ordered_hashes_le=[], headers_by_height={}, ordered_hashes_by_height={},
+            heights_by_hash_le={}, start_height=0, stop_height=5, stop_hash_hex="ab" * 32,
+            total_payload_bytes=0, total_txs=0,
+        )
+        rpc_error = RuntimeError("private RPC response detail")
+        with (
+            patch("ibd_bench.DeterministicCorpusPeerServer") as peer,
+            patch("ibd_bench._pick_free_port", return_value=18443),
+            patch("ibd_bench.subprocess.Popen") as popen,
+            patch(
+                "ibd_bench._rpc_call",
+                side_effect=[ConnectionRefusedError(), rpc_error],
+            ),
+            patch("ibd_bench.time") as clock,
+        ):
+            peer.return_value.address = ("127.0.0.1", 18444)
+            popen.return_value.poll.return_value = None
+            clock.monotonic.side_effect = [0.0, 0.0, 0.05, 0.1]
+            with self.assertRaises(TimeoutError) as timeout:
+                _run_binary_p2p_arm(
+                    Path("fixture-bitcoin-rs"),
+                    corpus,
+                    dbcache_mb=16,
+                    backend="rocksdb",
+                    txindex=False,
+                    scriptindex="off",
+                    blockfilterindex=False,
+                    engine=None,
+                    seed_datadir=None,
+                    timeout_s=0.1,
+                )
+        self.assertIs(timeout.exception.__cause__, rpc_error)
+
+        stderr = StringIO()
+        with patch(
+            "ibd_bench._run_binary_command", side_effect=timeout.exception
+        ), redirect_stderr(stderr):
+            self.assertEqual(
+                ibd_main([
+                    "run-binary", "--binary", "binary", "--archive", "archive",
+                    "--manifest", "manifest", "--output", "output",
+                ]),
+                1,
+            )
+        self.assertIn("RuntimeError", stderr.getvalue())
+        self.assertNotIn(str(rpc_error), stderr.getvalue())
 
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
