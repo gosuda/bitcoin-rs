@@ -200,6 +200,7 @@ impl BlockSync {
                 open.blocks.clear();
             }
             Err(error) => {
+                open.last_connect = Some(Instant::now());
                 log::warn!(
                     "block sync: the live epoch of {} blocks could not close yet: {}",
                     open.blocks.len(),

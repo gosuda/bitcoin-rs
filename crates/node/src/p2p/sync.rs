@@ -4867,6 +4867,66 @@ mod tests {
         use super::*;
 
         #[test]
+        fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
+            let (mut tree, blocks) = mined_chain(2, 0)?;
+            let chain_tip = tree.tip_handle();
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let mut chain = TestChain::new(
+                chain_tip,
+                Arc::clone(&applied_tip),
+                Arc::new(RwLock::new(tree)),
+            );
+            chain.defer_commit_until_close = true;
+            let chain = Arc::new(chain);
+            let chain_ref: Arc<dyn SyncChain> = chain.clone();
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let sync = BlockSync::new(
+                chain_ref,
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            chain.bootstrap_genesis();
+            let expected = [
+                Hash256::from(blocks[0].block_hash()),
+                Hash256::from(blocks[1].block_hash()),
+            ];
+            *chain.scripted_commit_failure.lock() =
+                Some((expected[0], WindowApplyDisposition::Operational));
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+            assert_eq!(sync.apply_buffered_blocks(None), (blocks.len(), 0));
+            sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
+            let refused_at = Instant::now();
+            assert!(
+                chain.scripted_commit_failure.lock().is_none(),
+                "the first idle close must reach the scripted refusal"
+            );
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(
+                sync.open_epoch
+                    .lock()
+                    .blocks
+                    .iter()
+                    .map(|block| block.hash)
+                    .collect::<Vec<_>>(),
+                expected,
+                "a refused close retains the same blocks in connect order"
+            );
+            sync.close_idle_epoch(refused_at + super::super::EPOCH_IDLE_CLOSE);
+            assert_eq!(
+                applied_tip.load_full().map(|tip| (tip.height, tip.hash)),
+                Some((2, expected[1])),
+                "the next due tick settles the retained epoch without new blocks"
+            );
+            assert!(sync.open_epoch.lock().blocks.is_empty());
+            Ok(())
+        }
+
+        #[test]
         fn fatal_settlement_halts_further_apply_attempts() -> TestResult {
             let (mut tree, blocks) = mined_chain(1, 0)?;
             let chain_tip = tree.tip_handle();
@@ -15823,6 +15883,7 @@ pub(crate) mod test_support {
         pub(super) chain_tip: Arc<ArcSwapOption<TipSnapshot>>,
         pub(super) applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
         pub(super) minimum_chain_work: ChainWork,
+        pub(super) defer_commit_until_close: bool,
         pub(super) scripted_commit_failure: Mutex<Option<(Hash256, WindowApplyDisposition)>>,
         pub(super) scripted_branch_switch: Mutex<Option<ScriptedBranchSwitch>>,
         pub(super) scripted_tip_update: Mutex<Option<(Arc<TipSnapshot>, Arc<TipSnapshot>)>>,
@@ -15842,6 +15903,7 @@ pub(crate) mod test_support {
                 chain_tip,
                 applied_tip,
                 minimum_chain_work: ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work()),
+                defer_commit_until_close: false,
                 scripted_commit_failure: Mutex::new(None),
                 scripted_branch_switch: Mutex::new(None),
                 scripted_tip_update: Mutex::new(None),
@@ -15882,6 +15944,88 @@ pub(crate) mod test_support {
         pub(crate) const fn with_minimum_chain_work(mut self, minimum: ChainWork) -> Self {
             self.minimum_chain_work = minimum;
             self
+        }
+
+        #[expect(clippy::result_large_err)]
+        fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            self.commit_calls.lock().push(payloads.len());
+            let mut tree = self.block_tree.write();
+            let mut applied = 0_usize;
+            for payload in payloads {
+                let hash = Hash256::from_le_bytes(payload.block_hash().as_bytes());
+                let scripted = *self.scripted_commit_failure.lock();
+                let failure = match scripted {
+                    Some((fail_hash, _)) if fail_hash == hash => {
+                        self.scripted_commit_failure.lock().take()
+                    }
+                    _ => None,
+                };
+                if let Some((_, disposition)) = failure {
+                    if disposition == WindowApplyDisposition::Fatal {
+                        self.closed_for_recovery
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return Err(WindowCommitError {
+                        applied,
+                        disposition,
+                        invalidated: Box::default(),
+                        source: std::io::Error::other("scripted commit failure").into(),
+                    });
+                }
+                let Some(node_id) = tree.lookup(hash) else {
+                    return Err(WindowCommitError {
+                        applied,
+                        disposition: WindowApplyDisposition::Operational,
+                        invalidated: Box::default(),
+                        source: std::io::Error::other("commit block not in tree").into(),
+                    });
+                };
+                if payload.tx_count() > 1
+                    && (1..payload.tx_count()).any(|index| {
+                        payload.tx(index).input_count() == 1
+                            && payload.tx(index).input_outpoint(0).txid == Txid::default()
+                            && payload.tx(index).input_outpoint(0).vout == u32::MAX
+                    })
+                {
+                    let invalidated = tree
+                        .invalidate_subtree(node_id)
+                        .map(|outcome| outcome.invalid.into_boxed_slice())
+                        .unwrap_or_default();
+                    return Err(WindowCommitError {
+                        applied,
+                        disposition: WindowApplyDisposition::Permanent,
+                        invalidated,
+                        source: std::io::Error::other("extra coinbase").into(),
+                    });
+                }
+                if payload.tx_count() > 0 {
+                    if let Err(source) = self.body_binding(&tree, payload) {
+                        return Err(WindowCommitError {
+                            applied,
+                            disposition: WindowApplyDisposition::BodyMutated,
+                            invalidated: Box::default(),
+                            source,
+                        });
+                    }
+                }
+                let Ok(node) = tree.node(node_id) else {
+                    return Err(WindowCommitError {
+                        applied,
+                        disposition: WindowApplyDisposition::Operational,
+                        invalidated: Box::default(),
+                        source: std::io::Error::other("commit node missing").into(),
+                    });
+                };
+                self.applied_tip.store(Some(Arc::new(TipSnapshot {
+                    tip_id: node_id,
+                    chain_tx_count: node.chain_tx_count,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    hash: node.hash,
+                })));
+                applied = applied.saturating_add(1);
+            }
+            Ok(applied)
         }
     }
 
@@ -15982,84 +16126,17 @@ pub(crate) mod test_support {
         }
 
         fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.commit_calls.lock().push(payloads.len());
-            let mut tree = self.block_tree.write();
-            let mut applied = 0_usize;
-            for payload in payloads {
-                let hash = Hash256::from_le_bytes(payload.block_hash().as_bytes());
-                let scripted = *self.scripted_commit_failure.lock();
-                let failure = match scripted {
-                    Some((fail_hash, _)) if fail_hash == hash => {
-                        self.scripted_commit_failure.lock().take()
-                    }
-                    _ => None,
-                };
-                if let Some((_, disposition)) = failure {
-                    if disposition == WindowApplyDisposition::Fatal {
-                        self.closed_for_recovery
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("scripted commit failure").into(),
-                    });
-                }
-                let Some(node_id) = tree.lookup(hash) else {
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Operational,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("commit block not in tree").into(),
-                    });
-                };
-                if payload.tx_count() > 1
-                    && (1..payload.tx_count()).any(|index| {
-                        payload.tx(index).input_count() == 1
-                            && payload.tx(index).input_outpoint(0).txid == Txid::default()
-                            && payload.tx(index).input_outpoint(0).vout == u32::MAX
-                    })
-                {
-                    let invalidated = tree
-                        .invalidate_subtree(node_id)
-                        .map(|outcome| outcome.invalid.into_boxed_slice())
-                        .unwrap_or_default();
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Permanent,
-                        invalidated,
-                        source: std::io::Error::other("extra coinbase").into(),
-                    });
-                }
-                if payload.tx_count() > 0 {
-                    if let Err(source) = self.body_binding(&tree, payload) {
-                        return Err(WindowCommitError {
-                            applied,
-                            disposition: WindowApplyDisposition::BodyMutated,
-                            invalidated: Box::default(),
-                            source,
-                        });
-                    }
-                }
-                let Ok(node) = tree.node(node_id) else {
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Operational,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("commit node missing").into(),
-                    });
-                };
-                self.applied_tip.store(Some(Arc::new(TipSnapshot {
-                    tip_id: node_id,
-                    chain_tx_count: node.chain_tx_count,
-                    height: node.height,
-                    chainwork: node.chainwork,
-                    hash: node.hash,
-                })));
-                applied = applied.saturating_add(1);
+            if self.defer_commit_until_close {
+                return Ok(0);
             }
-            Ok(applied)
+            self.commit_window(payloads)
+        }
+
+        fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
+            if self.defer_commit_until_close {
+                self.commit_window(payloads)?;
+            }
+            Ok(())
         }
 
         fn switch_to_branch(
