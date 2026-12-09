@@ -47,7 +47,7 @@ use bitcoin_rs_consensus::primitives::{
 };
 use bitcoin_rs_consensus::script::push_int;
 use bitcoin_rs_consensus::verify_block::compute_merkle_root;
-use bitcoin_rs_index::CapabilityState;
+use bitcoin_rs_index::{CapabilityState, IndexCapabilities, IndexCapability};
 use bitcoin_rs_node::metrics::{CorpusIdentity, EvidenceIdentity, Sha256Hex};
 use bitcoin_rs_node::state::NodeState;
 use bitcoin_rs_node::{NodeConfig, ScriptIndexMode};
@@ -62,7 +62,7 @@ use tempfile::TempDir;
 
 pub mod evidence;
 
-use evidence::disk_backed_tmpdir;
+use evidence::disk_backed_tmpdir::{TempDirMount, temp_dir_mount};
 use evidence::{Cell, Interval, IntervalKind, LEDGER_SCHEMA, Ledger, Quantiles, Sample};
 
 const WITNESS_COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
@@ -486,10 +486,6 @@ fn parse_cli(raw_args: &[String]) -> HarnessArgs {
     args
 }
 
-// ============================================================================
-// Global telemetry capture: tracing spans + existing metrics:: signals
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WindowSpanKind {
     TransitionHeld,
@@ -830,10 +826,6 @@ fn serde_map() -> BTreeMap<String, sonic_rs::Value> {
     BTreeMap::new()
 }
 
-// ============================================================================
-// OS resource counters (/proc/self/{stat,status,io}) & storage footprint
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default)]
 struct ProcIoSnapshot {
     read_bytes: u64,
@@ -908,11 +900,7 @@ fn ticks_to_ns(delta_ticks: u64) -> u64 {
 }
 
 fn mount_fstype_for_tempdir() -> String {
-    match disk_backed_tmpdir::require_disk_backed_temp_dir() {
-        Ok(mount) => mount.fstype,
-        Err(disk_backed_tmpdir::TempDirMountError::Volatile { fstype, .. }) => fstype,
-        Err(_) => "unknown".into(),
-    }
+    temp_dir_mount().map_or_else(|_| "unknown".into(), |mount| mount.fstype)
 }
 
 fn source_commit() -> String {
@@ -926,7 +914,7 @@ fn source_commit() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn rustc_version() -> String {
+fn rustc_version() -> Option<String> {
     std::process::Command::new("rustc")
         .arg("--version")
         .output()
@@ -934,7 +922,6 @@ fn rustc_version() -> String {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
 }
 
 fn compiled_features() -> String {
@@ -1001,10 +988,6 @@ fn dir_apparent_bytes(root: &Path) -> u64 {
     }
     total
 }
-
-// ============================================================================
-// Synthetic corpus & Core-framed archive loader
-// ============================================================================
 
 struct SigningKeys {
     secp: Secp256k1<All>,
@@ -1556,7 +1539,7 @@ enum RawCorpusManifest {
 struct RawManifestEntry {
     height: u32,
     payload_length: usize,
-    hash: String,
+    hash: Option<String>,
 }
 
 fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u32) -> CorpusData {
@@ -1675,13 +1658,14 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
             .unwrap_or_else(|e| panic!("read payload at height {}: {e}", entry.height));
         let block: Block = deserialize(&payload)
             .unwrap_or_else(|e| panic!("decode block at height {}: {e}", entry.height));
-        let actual_hash = format!("{}", block.block_hash());
-        assert_eq!(
-            actual_hash,
-            entry.hash.to_ascii_lowercase(),
-            "archive block hash mismatch at height {}",
-            entry.height
-        );
+        if let Some(expected) = &entry.hash {
+            let actual_hash = block.block_hash().to_string();
+            assert!(
+                actual_hash.eq_ignore_ascii_case(expected),
+                "archive block hash mismatch at height {}: expected {expected}, got {actual_hash}",
+                entry.height
+            );
+        }
         blocks.push(block);
     }
     assert_eq!(
@@ -1719,10 +1703,6 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
         measured_blocks,
     }
 }
-
-// ============================================================================
-// Node configuration, starting-state preparation & workload execution
-// ============================================================================
 
 fn bench_engine() -> ValidationEngine {
     let spelling =
@@ -1835,24 +1815,10 @@ fn apply_images_in_windows(state: &NodeState, images: &[BlockImage]) {
     }
 }
 
-fn wait_for_indexes_ready(
-    state: &NodeState,
-    target_height: u32,
-    txindex: bool,
-    script_index: ScriptIndexMode,
-    blockfilterindex: bool,
-) {
+fn wait_for_indexes_ready(state: &NodeState, target_height: u32, enabled: IndexCapabilities) {
     let status = state.derived_index_status();
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    // Coverage order matches `IndexCapability::ALL`:
-    // [0] TxLookup, [1] ScriptHistory, [2] ScriptLive, [3] CompactFilters.
-    // Note: `ScriptIndexMode::Full` enables TxLookup, ScriptHistory, and ScriptLive.
-    let required = [
-        txindex || script_index == ScriptIndexMode::Full,
-        script_index == ScriptIndexMode::Full,
-        script_index.is_enabled(),
-        blockfilterindex,
-    ];
+    let required = IndexCapability::ALL.map(|capability| enabled.contains(capability));
     loop {
         let cap = status.capability();
         if let CapabilityState::Failed { reason } = &cap.state {
@@ -1940,7 +1906,10 @@ fn run_single_unit(
     let txindex = args.txindex.unwrap_or(def_tx);
     let script_index = args.script_index.unwrap_or(def_script);
     let blockfilterindex = args.blockfilterindex.unwrap_or(def_filter);
-    let indexes_enabled = txindex || script_index.is_enabled() || blockfilterindex;
+    let index_capabilities = script_index
+        .enabled_capabilities(txindex)
+        .with_compact_filters(blockfilterindex);
+    let indexes_enabled = !index_capabilities.is_empty();
 
     let config = node_config_for(
         &data_dir,
@@ -1976,7 +1945,7 @@ fn run_single_unit(
             .start_index_workers()
             .unwrap_or_else(|e| panic!("start_index_workers failed: {e}"));
         let seed_height = u32::try_from(corpus.seed_blocks.len()).unwrap();
-        wait_for_indexes_ready(&state, seed_height, txindex, script_index, blockfilterindex);
+        wait_for_indexes_ready(&state, seed_height, index_capabilities);
     }
 
     let measured_headers: Vec<Header> = corpus.measured_blocks.iter().map(|b| b.header).collect();
@@ -2145,13 +2114,7 @@ fn run_single_unit(
 
     let tip_wall_ns = started.elapsed().as_nanos() as u64;
     if indexes_enabled {
-        wait_for_indexes_ready(
-            &state,
-            target_height,
-            txindex,
-            script_index,
-            blockfilterindex,
-        );
+        wait_for_indexes_ready(&state, target_height, index_capabilities);
     }
     let index_ready_wall_ns = started.elapsed().as_nanos() as u64;
     let metrics = GLOBAL_METRICS.snapshot();
@@ -2389,6 +2352,8 @@ fn run_window_attribution(
     } else {
         0
     };
+    let compiler_version = rustc_version()
+        .unwrap_or_else(|| panic!("cannot identify rustc for the window-attribution ledger"));
     let corpus = build_synthetic_corpus(profile, seed_blocks, scenario.body_blocks);
     let mut unit_args = args.clone();
     unit_args.warmup = args.warmup.max(1);
@@ -2462,9 +2427,12 @@ fn run_window_attribution(
                     assume_valid_height: u.assume_valid_height,
                     start_height: corpus.start_height,
                     stop_height: corpus.stop_height,
+                    stop_hash: corpus.stop_hash.clone(),
                     seed_blocks: u32::try_from(corpus.seed_blocks.len()).unwrap(),
                     dbcache_mb: u.dbcache_mb,
+                    rustc_version: compiler_version.clone(),
                     profile: build_profile.into(),
+                    os: std::env::consts::OS.into(),
                     mount_fstype: u.mount_fstype.clone(),
                     indexes_enabled: u.indexes_enabled,
                     index_ready_elapsed_ns: u.indexes_enabled.then_some(u.index_ready_wall_ns),
@@ -2522,7 +2490,7 @@ fn run_window_attribution(
 
 fn toolchain_identity() -> sonic_rs::Value {
     json!({
-        "rustc_version": rustc_version(),
+        "rustc_version": rustc_version().unwrap_or_else(|| "unknown".into()),
         "edition": "2024",
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "features": compiled_features(),
@@ -2544,8 +2512,10 @@ fn main() {
     let _ = tracing::subscriber::set_global_default(WindowSpanSubscriber);
     let _ = metrics::set_global_recorder(&GlobalMetricsRecorder);
 
+    let mut mount = temp_dir_mount();
     if args.mode != BenchMode::Smoke && !args.allow_volatile_tmp {
-        match disk_backed_tmpdir::require_disk_backed_temp_dir() {
+        mount = mount.and_then(TempDirMount::require_disk_backed);
+        match &mount {
             Ok(mount) => {
                 eprintln!(
                     "ibd-bench: TMPDIR {} on {} ({}) mounted at {}",
@@ -2573,8 +2543,8 @@ fn main() {
     };
 
     let mut workloads = Vec::new();
-    match args.mode {
-        BenchMode::Smoke => {
+    let peers = match args.mode {
+        BenchMode::Smoke | BenchMode::All => {
             workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
             workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
             workloads.push(summarize_workload(
@@ -2582,12 +2552,15 @@ fn main() {
                 &corpus,
                 &args,
             ));
+            Some(args.peers.max(1))
         }
         BenchMode::LocalNoIndex => {
             workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
+            None
         }
         BenchMode::LocalIndexed => {
             workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
+            None
         }
         BenchMode::SchedulerReplay => {
             workloads.push(summarize_workload(
@@ -2595,6 +2568,7 @@ fn main() {
                 &corpus,
                 &args,
             ));
+            Some(args.peers.max(1))
         }
         BenchMode::WindowAttribution => {
             let arm = WindowArm::parse(&args.arm)
@@ -2602,34 +2576,24 @@ fn main() {
             for scenario in WINDOW_SCENARIOS {
                 workloads.push(run_window_attribution(arm, scenario, &args));
             }
+            Some(args.peers.max(1))
         }
-        BenchMode::All => {
-            workloads.push(summarize_workload(UnitKind::LocalNoIndex, &corpus, &args));
-            workloads.push(summarize_workload(UnitKind::LocalIndexed, &corpus, &args));
-            workloads.push(summarize_workload(
-                UnitKind::SchedulerReplay,
-                &corpus,
-                &args,
-            ));
-        }
-    }
+    };
 
-    let mount = disk_backed_tmpdir::require_disk_backed_temp_dir()
-        .ok()
-        .map(|mount| {
-            json!({
-                "device": mount.device,
-                "mount_point": mount.mount_point,
-                "fstype": mount.fstype,
-                "options": mount.options,
-            })
-        });
+    let mount = mount.ok().map(|mount| {
+        json!({
+            "device": mount.device,
+            "mount_point": mount.mount_point,
+            "fstype": mount.fstype,
+            "options": mount.options,
+        })
+    });
     let report = json!({
         "schema": HARNESS_SCHEMA,
         "arm": args.arm,
         "mode": args.mode.label(),
         "delivery": args.delivery.label(),
-        "peers": args.peers.max(1),
+        "peers": peers,
         "backend": args.backend.as_str(),
         "dbcache_mb": args.dbcache_mb,
         "toolchain": toolchain_identity(),

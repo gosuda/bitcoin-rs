@@ -42,7 +42,9 @@ TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --
 
 ### Pinned Core-framed archive + prepared starting state
 
-To measure a modern mainnet interval or Core-framed corpus (`C150`, `Cmodern`, or a sliced interval), prepare or verify the Core-framed archive with `tools/benchmark-campaign/ibd_bench.py prepare-corpus` / `verify-corpus` and pass `--archive`, `--manifest`, and `--seed-blocks` (the prefix applied from genesis outside the timed interval to populate UTXO/chainstate):
+The in-process `sync_pipeline` harness requires a Core-framed archive that starts at genesis (height 0), such as `C150` or `Cmodern`. Prepare or verify the archive with the `prepare-corpus` or `verify-corpus` command of `tools/benchmark-campaign/ibd_bench.py`. Pass the archive and manifest to the harness. Use `--seed-blocks` to set how many blocks after genesis the harness applies before timing starts.
+
+For a sliced archive that starts above height 0, use the `run-binary` instructions below.
 
 ```bash
 TMPDIR=/var/tmp cargo bench --locked -p bitcoin-rs-node --no-default-features --features ibd-bench,zmq --bench sync_pipeline -- \
@@ -93,7 +95,7 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
   --output target/benchmarks/binary-run.json
 ```
 
-For an archive starting at height N, pass `--seed-datadir` with a directory certified by offline import at N−1. The first archive block must extend that certified tip: `run-binary` refuses a seed whose full-validation provenance is not exactly that predecessor, and refuses any arm whose final tip is not the manifest stop height and hash. Keep the seed free of auxiliary indexes for offline replay.
+For a sliced archive that starts at height `N > 0`, pass `--seed-datadir` with a directory certified by offline import at height `N - 1`. The certified tip must be the parent of the first archive block. Keep the seed free of auxiliary indexes for offline replay. For an archive that starts at genesis, omit `--seed-datadir`. Each arm must reach the stop height and hash in the manifest.
 
 Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
 

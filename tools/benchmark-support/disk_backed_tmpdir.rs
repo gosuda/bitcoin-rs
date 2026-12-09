@@ -21,7 +21,19 @@ pub(crate) struct TempDirMount {
     pub(crate) options: String,
 }
 
-/// Decode octal escape sequences used by `/proc/self/mounts` (e.g. `\040` for space).
+impl TempDirMount {
+    pub(crate) fn require_disk_backed(self) -> Result<Self, TempDirMountError> {
+        if matches!(self.fstype.as_str(), "tmpfs" | "ramfs") {
+            Err(TempDirMountError::Volatile {
+                path: self.temp_dir.display().to_string(),
+                fstype: self.fstype,
+            })
+        } else {
+            Ok(self)
+        }
+    }
+}
+
 fn decode_proc_mount_escapes(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -66,12 +78,6 @@ pub(crate) fn classify_mount_for_path(
         })
         .max_by_key(|(_, mount_point, _, _)| mount_point.len())
         .ok_or_else(|| TempDirMountError::NoMount(temp_dir.display().to_string()))?;
-    if matches!(fstype, "tmpfs" | "ramfs") {
-        return Err(TempDirMountError::Volatile {
-            path: temp_dir.display().to_string(),
-            fstype: fstype.to_owned(),
-        });
-    }
     Ok(TempDirMount {
         temp_dir: temp_dir.to_path_buf(),
         device: device.to_owned(),
@@ -81,7 +87,7 @@ pub(crate) fn classify_mount_for_path(
     })
 }
 
-pub(crate) fn require_disk_backed_temp_dir() -> Result<TempDirMount, TempDirMountError> {
+pub(crate) fn temp_dir_mount() -> Result<TempDirMount, TempDirMountError> {
     let temp_dir = std::env::temp_dir()
         .canonicalize()
         .map_err(TempDirMountError::Resolve)?;
@@ -92,15 +98,21 @@ pub(crate) fn require_disk_backed_temp_dir() -> Result<TempDirMount, TempDirMoun
 #[cfg(test)]
 mod tests {
     #[test]
-    fn decodes_octal_escaped_mount_points_before_prefix_match() {
+    fn decodes_octal_escaped_mount_points_before_prefix_match()
+    -> Result<(), super::TempDirMountError> {
         let mounts = "\
             /dev/nvme0n1p1 / ext4 rw 0 0\n\
             tmpfs /mnt/Ram\\040Disk tmpfs rw,nosuid 0 0\n";
-        let result =
-            super::classify_mount_for_path(std::path::Path::new("/mnt/Ram Disk/bench"), mounts);
+        let mount =
+            super::classify_mount_for_path(std::path::Path::new("/mnt/Ram Disk/bench"), mounts)?;
+        assert_eq!(mount.device, "tmpfs");
+        assert_eq!(mount.fstype, "tmpfs");
+        assert_eq!(mount.mount_point, "/mnt/Ram Disk");
+        assert_eq!(mount.options, "rw,nosuid");
         assert!(matches!(
-            result,
+            mount.require_disk_backed(),
             Err(super::TempDirMountError::Volatile { fstype, .. }) if fstype == "tmpfs"
         ));
+        Ok(())
     }
 }

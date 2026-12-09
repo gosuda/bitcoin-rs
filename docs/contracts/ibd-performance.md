@@ -31,13 +31,14 @@ Existing authoritative owners remain unchanged:
 ### `IBD-02`: Six-identity sample custody and comparability
 
 - Every recorded benchmark sample MUST carry six identities:
-  1. Binary SHA-256 and source commit (`crates/node/src/metrics.rs`, `tools/benchmark-campaign/evidence.py`).
+  1. Binary SHA-256 and source commit.
   2. Resolved `NodeConfig` digest, feature set, allocator, and validation mode (`assume_valid_height`, `validation.mode`, `validation.engine`).
   3. Corpus identity (`CorpusIdentity`), height range, starting-state seed height, and stop hash.
   4. Storage backend, durability mode, and cache budget (`dbcache_mb`).
   5. Toolchain and build profile (`debug` vs `release`).
   6. Hardware, OS, and mount identity.
-- Samples missing a corpus or identity field are inadmissible (`crates/node/benches/evidence.rs::Sample`).
+- Samples missing a corpus or required identity field MUST be refused. The Rust ledger requires the fields declared by `crates/node/benches/evidence.rs::Sample`. `Sample::check` rejects a missing corpus, blank sample identity strings, and an unknown compiler version. It does not validate every nested identity value.
+- The in-process harness obtains its compiler version from `rustc --version` at run time. This value does not prove the compiler used to build the executable. The binary campaign uses a separate build-identity probe.
 - Revision-to-revision comparisons MUST refuse duplicate workload modes. They MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report identity differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 - Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
@@ -46,8 +47,9 @@ Existing authoritative owners remain unchanged:
 
 - Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
 - Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
-- Benchmark tooling MUST stay outside production runtime ownership. The binary identity probe is available only with the opt-in `ibd-bench` feature and exits after configuration resolution. The probe MUST finish before timing starts (`docs/contracts/storage-footprint.md`).
-- Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`scripts/ci-ibd.sh check`).
+- Benchmark tooling MUST stay outside production runtime ownership. The binary provides the identity probe only with the `ibd-bench` feature (`bin/bitcoin-rs/src/benchmark_identity.rs::print`). After configuration resolution, the probe exits without starting the node or offline import (`bin/bitcoin-rs/src/main.rs::main`).
+- When `run-binary` uses the identity probe, it MUST wait for the probe to finish before it starts the timer for that run.
+- Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`scripts/ci-ibd.sh check`). For probe timing, see `tools/benchmark-campaign/ibd_bench.py::_run_binary_command` and `tools/benchmark-campaign/ibd_bench.py::_run_binary_p2p_arm`. Both wait for the probe before they read the start time.
 
 ### `IBD-04`: Forbidden product-weakening probes
 
@@ -58,13 +60,14 @@ Existing authoritative owners remain unchanged:
 ### `IBD-05`: Tip, index readiness, and resource attribution
 
 - Every indexed IBD measurement MUST report **time to applied tip** separately from **time to fully ready enabled indexes** (`CapabilityState::Ready` across every enabled projection).
+- Index readiness is an elapsed-from-start milestone. Samples with an index readiness milestone MUST NOT be summed.
 - Block, transaction, and byte throughput MUST use the same measured range. This range excludes genesis.
 - Reports MUST capture useful committed throughput (blocks/s, transactions/s, block bytes/s), network bytes per unique accepted block, duplicate block deliveries and retries, peer disconnects, stage high-water occupancy, actual commit group block count, storage flushes and write bytes, process CPU time, peak RSS, and disk I/O where readable.
 - Proof: `crates/node/benches/evidence.rs::indexed_samples_require_both_tip_and_index_readiness` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-06`: Statistical repeatability and regression accountability
 
-- Average-only reporting is inadmissible; reports MUST compute exact order-statistic quantiles (`n`, `p50`, `p95`, `p99`, `max`) via `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py` and retain raw per-run samples beside summaries.
+- Reports MUST retain raw per-run samples beside their summaries. Each summary MUST give the sample count `n`, nearest-rank quantiles `p50`, `p95`, and `p99`, and the maximum `max`. For `n > 0`, sort the samples in ascending order. The quantile for fraction `p` is the value at one-based rank `ceil(p * n)`, where `0 < p <= 1`. Use `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py`.
 - Repeated runs MUST stay attached to their cells; samples MUST NOT be collapsed or silently dropped (`crates/node/benches/evidence.rs`).
 - Establish measured baselines and host noise ranges before choosing numerical regression thresholds. Do not fabricate throughput targets or absolute wall-clock guarantees.
 - Material hot-path regressions or deliberate resource/performance trade-offs require matched baseline-vs-candidate measurements and an explicit explanation in review evidence.

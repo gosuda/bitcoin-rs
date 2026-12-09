@@ -4,7 +4,7 @@ See the normative contract in [`../contracts/ibd-performance.md`](../contracts/i
 
 ## Required identities per sample
 
-Every benchmark sample records six identities enforced by `crates/node/benches/evidence.rs` and `tools/benchmark-campaign/evidence.py`:
+`IBD-02` requires the six identities below. The Rust ledger requires its sample-schema fields and checks their values in `Sample::check`. The binary campaign checks matching identities in `compare_reports`. `evidence.py` publishes and summarizes evidence; it does not enforce these identities.
 
 1. Artifact binary SHA-256 and source commit.
 2. Resolved `NodeConfig` digest, feature set, allocator, and validation mode.
@@ -12,6 +12,8 @@ Every benchmark sample records six identities enforced by `crates/node/benches/e
 4. Storage backend (`rocksdb`, `surrealkv`, `mdbx`), durability mode, and `dbcache_mb`.
 5. Rust toolchain and build profile (`release` for measured runs).
 6. Hardware model, core count, OS, and disk-backed filesystem mount (`tools/benchmark-support/disk_backed_tmpdir.rs`).
+
+The in-process harness records the output of `rustc --version` at run time. This identifies the available compiler, not the compiler that built the executable. Keep that limit separate from the binary campaign's build-identity probe.
 
 ## Reporting and comparison rules
 

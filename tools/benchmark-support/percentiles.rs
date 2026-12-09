@@ -16,7 +16,6 @@ pub struct Quantiles {
 }
 
 impl Quantiles {
-    /// Nearest-rank order-statistic quantiles matching `tools/benchmark-campaign/evidence.py::nearest_rank`.
     pub fn of(samples: &[u64]) -> Result<Self, PercentileError> {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();

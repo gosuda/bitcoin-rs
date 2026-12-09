@@ -44,6 +44,8 @@ pub enum EvidenceError {
     MissingIdentityField(&'static str),
     #[error("sample range stop_height ({stop_height}) precedes start_height ({start_height})")]
     InvalidRange { start_height: u32, stop_height: u32 },
+    #[error("sample validation mode {0:?} is not full or assume-valid")]
+    NonCanonicalValidationMode(String),
     #[error("full-validation sample cannot use nonzero assume_valid_height ({0})")]
     NonZeroAssumeValid(u32),
     #[error("indexed sample missing or inconsistent index_ready_elapsed_ns")]
@@ -52,6 +54,8 @@ pub enum EvidenceError {
     InvertedInterval(Interval),
     #[error("samples differ in path, owner, interval kind, or identity")]
     MismatchedTreatment,
+    #[error("index readiness is a milestone and cannot be summed")]
+    IndexReadinessNotAdditive,
     #[error("intervals {0:?} and {1:?} overlap; nested or concurrent work is not an addend")]
     OverlappingIntervals(Interval, Interval),
     #[error("summed measurement overflows u64")]
@@ -73,9 +77,12 @@ pub struct Sample {
     pub assume_valid_height: u32,
     pub start_height: u32,
     pub stop_height: u32,
+    pub stop_hash: String,
     pub seed_blocks: u32,
     pub dbcache_mb: u64,
+    pub rustc_version: String,
     pub profile: String,
+    pub os: String,
     pub mount_fstype: String,
     pub indexes_enabled: bool,
     pub index_ready_elapsed_ns: Option<u64>,
@@ -111,10 +118,14 @@ impl Sample {
             ("allocator", self.allocator.as_str()),
             ("validation_mode", self.validation_mode.as_str()),
             ("validation_engine", self.validation_engine.as_str()),
+            ("stop_hash", self.stop_hash.as_str()),
+            ("rustc_version", self.rustc_version.as_str()),
             ("profile", self.profile.as_str()),
+            ("os", self.os.as_str()),
             ("mount_fstype", self.mount_fstype.as_str()),
         ] {
-            if value.trim().is_empty() {
+            let value = value.trim();
+            if value.is_empty() || (name == "rustc_version" && value == "unknown") {
                 return Err(EvidenceError::MissingIdentityField(name));
             }
         }
@@ -124,8 +135,12 @@ impl Sample {
                 stop_height: self.stop_height,
             });
         }
-        if self.validation_mode == "full" && self.assume_valid_height != 0 {
-            return Err(EvidenceError::NonZeroAssumeValid(self.assume_valid_height));
+        match self.validation_mode.as_str() {
+            "full" if self.assume_valid_height != 0 => {
+                return Err(EvidenceError::NonZeroAssumeValid(self.assume_valid_height));
+            }
+            "full" | "assume-valid" => {}
+            mode => return Err(EvidenceError::NonCanonicalValidationMode(mode.to_owned())),
         }
         if self.indexes_enabled
             && !self
@@ -148,9 +163,12 @@ impl Sample {
             && self.assume_valid_height == other.assume_valid_height
             && self.start_height == other.start_height
             && self.stop_height == other.stop_height
+            && self.stop_hash == other.stop_hash
             && self.seed_blocks == other.seed_blocks
             && self.dbcache_mb == other.dbcache_mb
+            && self.rustc_version == other.rustc_version
             && self.profile == other.profile
+            && self.os == other.os
             && self.mount_fstype == other.mount_fstype
             && self.indexes_enabled == other.indexes_enabled
             && self.identity == other.identity
@@ -169,6 +187,9 @@ impl Sample {
                 other.interval,
             ));
         }
+        if self.index_ready_elapsed_ns.is_some() || other.index_ready_elapsed_ns.is_some() {
+            return Err(EvidenceError::IndexReadinessNotAdditive);
+        }
         Ok(Self {
             path: self.path.clone(),
             owner: self.owner.clone(),
@@ -180,16 +201,15 @@ impl Sample {
             assume_valid_height: self.assume_valid_height,
             start_height: self.start_height,
             stop_height: self.stop_height,
+            stop_hash: self.stop_hash.clone(),
             seed_blocks: self.seed_blocks,
             dbcache_mb: self.dbcache_mb,
+            rustc_version: self.rustc_version.clone(),
             profile: self.profile.clone(),
+            os: self.os.clone(),
             mount_fstype: self.mount_fstype.clone(),
             indexes_enabled: self.indexes_enabled,
-            index_ready_elapsed_ns: combine(
-                self.index_ready_elapsed_ns,
-                other.index_ready_elapsed_ns,
-                u64::checked_add,
-            )?,
+            index_ready_elapsed_ns: None,
             identity: self.identity.clone(),
             interval: Interval {
                 kind: self.interval.kind,
@@ -320,9 +340,12 @@ samples = []
             assume_valid_height: 0,
             start_height: 101,
             stop_height: 164,
+            stop_hash: "11".repeat(32),
             seed_blocks: 100,
             dbcache_mb: 256,
+            rustc_version: "rustc 1.99.0".into(),
             profile: "release".into(),
+            os: "linux".into(),
             mount_fstype: "ext4".into(),
             indexes_enabled: false,
             index_ready_elapsed_ns: None,
@@ -381,7 +404,10 @@ samples = []
             "allocator",
             "validation_mode",
             "validation_engine",
+            "stop_hash",
+            "rustc_version",
             "profile",
+            "os",
             "mount_fstype",
             "dbcache_mb",
         ] {
@@ -413,6 +439,34 @@ samples = []
             ledger.record(CELL, blank_commit),
             Err(EvidenceError::MissingIdentityField("source_commit"))
         );
+        for (field, incomplete) in [
+            (
+                "stop_hash",
+                Sample {
+                    stop_hash: " ".into(),
+                    ..sample(0, 10)
+                },
+            ),
+            (
+                "rustc_version",
+                Sample {
+                    rustc_version: "unknown".into(),
+                    ..sample(0, 10)
+                },
+            ),
+            (
+                "os",
+                Sample {
+                    os: String::new(),
+                    ..sample(0, 10)
+                },
+            ),
+        ] {
+            assert_eq!(
+                ledger.record(CELL, incomplete),
+                Err(EvidenceError::MissingIdentityField(field))
+            );
+        }
         let mut bad_range = sample(0, 10);
         bad_range.start_height = 200;
         bad_range.stop_height = 100;
@@ -485,6 +539,7 @@ samples = []
         assert_eq!(total.cpu_ns, Some(150));
         assert_eq!(total.rss_peak_bytes, Some(1 << 20));
         assert_eq!(total.interval.end_ns, 150);
+        assert_eq!(total.index_ready_elapsed_ns, None);
 
         let mut unmeasured_cpu = disjoint.clone();
         unmeasured_cpu.cpu_ns = None;
@@ -492,6 +547,22 @@ samples = []
             outer.sum(&unmeasured_cpu),
             Err(EvidenceError::MismatchedTreatment)
         );
+        for other in [
+            Sample {
+                stop_hash: "22".repeat(32),
+                ..disjoint.clone()
+            },
+            Sample {
+                rustc_version: "rustc 1.99.1".into(),
+                ..disjoint.clone()
+            },
+            Sample {
+                os: "freebsd".into(),
+                ..disjoint.clone()
+            },
+        ] {
+            assert_eq!(outer.sum(&other), Err(EvidenceError::MismatchedTreatment));
+        }
         let mut other_build = disjoint;
         other_build.identity.binary_sha256 = Sha256Hex([0x44; 32]);
         assert_eq!(
@@ -509,6 +580,15 @@ samples = []
             weakened.check(),
             Err(EvidenceError::NonZeroAssumeValid(800_000))
         );
+        for (mode, assume_valid_height) in [("FULL", 800_000), ("bogus", 0)] {
+            let mut noncanonical = sample(0, 10);
+            noncanonical.validation_mode = mode.into();
+            noncanonical.assume_valid_height = assume_valid_height;
+            assert_eq!(
+                noncanonical.check(),
+                Err(EvidenceError::NonCanonicalValidationMode(mode.into()))
+            );
+        }
     }
 
     // IBD-05
@@ -534,6 +614,13 @@ samples = []
         valid_indexed.indexes_enabled = true;
         valid_indexed.index_ready_elapsed_ns = Some(140);
         assert_eq!(valid_indexed.check(), Ok(()));
+        let mut next_indexed = sample(100, 150);
+        next_indexed.indexes_enabled = true;
+        next_indexed.index_ready_elapsed_ns = Some(200);
+        assert_eq!(
+            valid_indexed.sum(&next_indexed),
+            Err(EvidenceError::IndexReadinessNotAdditive)
+        );
     }
 
     // IBD-02, IBD-06
