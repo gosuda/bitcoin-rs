@@ -6886,10 +6886,35 @@ mod tests {
 
             const BLOCKS: u32 = 32;
             const EXTERNAL_PER_BLOCK: u32 = 48;
+            const CHILD_DIR_ENV: &str = "BITCOIN_RS_PREVOUT_COMPARISON_CHILD_DIR";
+
+            let (_, test_name) = concat!(module_path!(), "::rocksdb_window_prevout_comparison")
+                .split_once("::")
+                .ok_or(TestError::Missing("comparison test name"))?;
+            let child_args = ["--ignored", "--exact", test_name, "--nocapture"];
+            let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) else {
+                let dir = tempfile::tempdir()?;
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(child_args)
+                    .env(CHILD_DIR_ENV, dir.path())
+                    .status()?;
+                assert!(status.success(), "comparison child exited with {status}");
+                assert!(
+                    dir.path().join("completed").try_exists()?,
+                    "the comparison child did not complete"
+                );
+                return Ok(());
+            };
+            assert!(
+                std::env::args_os()
+                    .skip(1)
+                    .eq(child_args.map(std::ffi::OsString::from)),
+                "the comparison child must run alone"
+            );
+            let dir = std::path::PathBuf::from(child_dir);
 
             let measurements = PrefetchMeasurements::install();
-            let dir = tempfile::tempdir()?;
-            let seed = Arc::new(RocksDbStore::open(dir.path().join("seed"))?);
+            let seed = Arc::new(RocksDbStore::open(dir.join("seed"))?);
             let seed_chain =
                 handles_with_store(Network::Regtest, Arc::new(UtxoSet::new()), seed.clone());
             let genesis = Network::Regtest.genesis_block();
@@ -6925,9 +6950,8 @@ mod tests {
                     let modes = [0, 1, 2].map(|slot| ([0, 1, 4][(slot + repetition) % 3], 64));
                     let constrained = (repetition == 0 && !warm).then_some((4, 16));
                     for (lanes, budget_mib) in modes.into_iter().chain(constrained) {
-                        let path = dir
-                            .path()
-                            .join(format!("run-{repetition}-{warm}-{lanes}-{budget_mib}"));
+                        let path =
+                            dir.join(format!("run-{repetition}-{warm}-{lanes}-{budget_mib}"));
                         seed.checkpoint(&path)?;
                         let store = Arc::new(RocksDbStore::open(path)?);
                         let mut chain =
@@ -6952,15 +6976,15 @@ mod tests {
                         assert_eq!(*budget.current.lock(), 0);
                         let staged_peak = *budget.peak.lock();
                         let counts: [u64; 5] = std::array::from_fn(|i| after[i] - before[i]);
-                        let [batches, misses, hits, bytes, wait_ns] = counts;
+                        let [batches, backend_keys, hits, bytes, wait_ns] = counts;
                         if !warm {
                             assert!(batches > 0 && bytes > 0);
                             if lanes == 0 {
-                                baseline_cold_reads = Some((batches, misses, hits, bytes));
+                                baseline_cold_reads = Some((batches, backend_keys, hits, bytes));
                             }
                             if budget_mib == 16 {
                                 assert_eq!(
-                                    Some((batches, misses, hits, bytes)),
+                                    Some((batches, backend_keys, hits, bytes)),
                                     baseline_cold_reads
                                 );
                             }
@@ -6981,13 +7005,14 @@ mod tests {
                         );
                         assert_eq!(expected_coins.get_or_insert_with(|| coins.clone()), &coins);
                         eprintln!(
-                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} batches={batches} misses={misses} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
+                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} batches={batches} backend_keys={backend_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
                             keys.len(),
                             elapsed.as_micros()
                         );
                     }
                 }
             }
+            std::fs::write(dir.join("completed"), [])?;
             Ok(())
         }
 
