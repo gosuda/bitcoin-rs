@@ -1517,8 +1517,6 @@ impl Chainstate {
 #[derive(Debug)]
 struct DisconnectPlan {
     parent_tip: TipSnapshot,
-    #[expect(dead_code)]
-    parent_prev_hash: Hash256,
     undo: bitcoin_rs_storage::utxo::contract::UndoBatch,
     height: u32,
     tx_count_delta: u64,
