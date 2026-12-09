@@ -1,4 +1,4 @@
-﻿import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+﻿import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('echarts', async (importOriginal) => {
@@ -27,7 +27,7 @@ function mockCensusFetch(payload: unknown) {
     'fetch',
     vi.fn(async (url: string) =>
       url === '/mainnet/census.json'
-        ? { ok: true, text: async () => JSON.stringify(payload) }
+        ? { ok: true, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(payload) }
         : { ok: false },
     ),
   );
@@ -47,6 +47,10 @@ describe('Bitcoin Exposure Map UI', () => {
 
   it('shows only the loaded mainnet report without an external file upload control', async () => {
     await renderReport();
+    const main = screen.getByRole('main');
+    expect(
+      within(main).getByRole('heading', { name: 'Bitcoin Exposure Map' }),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText('Census dataset')).toHaveValue('live-mainnet-200');
     expect(screen.getByLabelText('Census dataset').querySelectorAll('option')).toHaveLength(1);
     expect(screen.queryByLabelText('Load exposure-census JSON file')).not.toBeInTheDocument();
@@ -64,19 +68,80 @@ describe('Bitcoin Exposure Map UI', () => {
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
   });
 
+  it('ignores a development HTML fallback as an absent census', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url === '/mainnet/census.json'
+          ? {
+              ok: true,
+              headers: { get: () => 'text/html' },
+              text: async () => '<!doctype html>',
+            }
+          : { ok: false },
+      ),
+    );
+    render(<App />);
+    const heading = await screen.findByRole('heading', { name: 'No mainnet report available' });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('main')).toContainElement(heading);
+  });
+
   it.each(['regtest', 'testnet'])('rejects %s census payloads', async (network) => {
     mockCensusFetch({ ...regtestReport, network });
     render(<App />);
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Only mainnet reports are supported.',
-    );
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Only mainnet reports are supported.');
+    expect(alert.querySelector('ul')).toBeNull();
     expect(screen.getByLabelText('Census dataset')).toBeDisabled();
   });
 
   it('rejects malformed census payloads with validation error', async () => {
     mockCensusFetch({ network: 'mainnet' });
     render(<App />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Rejected Census Report');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Rejected Census Report');
+    expect(alert.querySelectorAll('li').length).toBeGreaterThan(0);
+  });
+
+  it('ignores incomplete node status without rejecting the census', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/mainnet/census.json') {
+          return {
+            ok: true,
+            headers: { get: () => 'application/json' },
+            text: async () => JSON.stringify(mainnetReport),
+          };
+        }
+        if (url === '/api/node-status.json') {
+          return { ok: true, json: async () => ({ network: 'mainnet', blocks: 1 }) };
+        }
+        return { ok: false };
+      }),
+    );
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Bitcoin Exposure Map' });
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('resets a script filter absent from the loaded report', async () => {
+    window.history.replaceState(null, '', '/?type=bogus');
+    await renderReport();
+    await waitFor(() =>
+      expect(screen.getByLabelText('Filter by script type')).toHaveValue('ALL'),
+    );
+    expect(
+      screen.getByRole('img', { name: 'Interactive BIP 362 UTXO exposure treemap' }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows zero-valued canonical script types only on request', async () => {
+    await renderReport();
+    expect(screen.queryByRole('button', { name: 'P2SH' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Show zero-valued canonical script types'));
+    expect(screen.getByRole('button', { name: 'P2SH' })).toBeInTheDocument();
   });
 
   it('initializes the treemap after clearing an initially empty filter', async () => {
@@ -98,7 +163,7 @@ describe('Bitcoin Exposure Map UI', () => {
     expect(new URLSearchParams(window.location.search).get('metric')).toBe('outputs');
   });
 
-  it('renders unknown script types as text in every tooltip path', async () => {
+  it('renders unknown script types as text in the treemap tooltip', async () => {
     const payload = '<img src=x onerror="&#97;&#108;&#101;&#114;&#116;(1)">';
     mockCensusFetch({
       ...mainnetReport,
@@ -125,9 +190,71 @@ describe('Bitcoin Exposure Map UI', () => {
     }
   });
 
+  it('sets the filters from a treemap leaf click and clears them on a second click', async () => {
+    await renderReport();
+    await screen.findByRole('img', {
+      name: 'Interactive BIP 362 UTXO exposure treemap',
+    });
+    const chart = vi.mocked(echarts.init).mock.results[0].value;
+    const latestClickHandler = (): ((params: unknown) => void) => {
+      const calls = vi.mocked(chart.on).mock.calls as unknown as unknown[][];
+      const handler = calls.filter(([event]) => event === 'click').at(-1)?.[1];
+      if (typeof handler !== 'function') {
+        throw new Error('Expected the treemap to register a click handler');
+      }
+      return handler as (params: unknown) => void;
+    };
+
+    act(() => {
+      latestClickHandler()({ data: { scriptType: 'p2wsh', level: 'EXPOSED_ON_SPEND', source: 'none' } });
+    });
+    expect(screen.getByLabelText('Filter by exposure level')).toHaveValue('EXPOSED_ON_SPEND');
+    expect(screen.getByLabelText('Filter by script type')).toHaveValue('p2wsh');
+    expect(screen.getByLabelText('Filter by disclosure source')).toHaveValue('none');
+
+    act(() => {
+      latestClickHandler()({ data: { scriptType: 'p2wsh', level: 'EXPOSED_ON_SPEND', source: 'none' } });
+    });
+    expect(screen.getByLabelText('Filter by exposure level')).toHaveValue('ALL');
+    expect(screen.getByLabelText('Filter by script type')).toHaveValue('ALL');
+    expect(screen.getByLabelText('Filter by disclosure source')).toHaveValue('ALL');
+  });
+
+  it('keeps zero-sat rows visible in Tabular View', async () => {
+    const total = { outputs: mainnetReport.total.outputs + 1, sats: 0 };
+    mockCensusFetch({
+      ...mainnetReport,
+      total,
+      by_level: {
+        ...mainnetReport.by_level,
+        EXPOSED_ON_SPEND: {
+          ...mainnetReport.by_level.EXPOSED_ON_SPEND,
+          outputs: mainnetReport.by_level.EXPOSED_ON_SPEND.outputs + 1,
+          sats: 0,
+        },
+      },
+      snapshot: {
+        ...mainnetReport.snapshot,
+        total,
+      },
+      rows: [
+        ...mainnetReport.rows.map((row) => ({ ...row, sats: 0 })),
+        { ...mainnetReport.rows[0], outputs: 1, sats: 0 },
+      ],
+    });
+    await renderReport();
+    const panel = screen.getByRole('region', { name: 'Exposure Map' });
+    expect(within(panel).queryByRole('table')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tabular View' }));
+    const refreshedPanel = screen.getByRole('region', { name: 'Exposure Map' });
+    const table = within(refreshedPanel).getByRole('table');
+    expect(table.querySelectorAll('tbody tr')).toHaveLength(2);
+  });
+
   it('switches treemap, tabular view, and bar chart cleanly', async () => {
     await renderReport();
     fireEvent.click(screen.getByRole('button', { name: 'By UTXO Count' }));
+    expect(screen.getByRole('button', { name: 'By UTXO Count' })).toHaveClass('active');
     fireEvent.click(screen.getByRole('button', { name: 'Tabular View' }));
     expect(
       screen.queryByRole('img', { name: 'Interactive BIP 362 UTXO exposure treemap' }),

@@ -84,7 +84,7 @@ export function Hero({ report, usdPerBtc, onShare }: HeroProps) {
       </p>
       <ul className="hero-stats">
         <li>
-          <strong>{formatRatioPercent(atRest.sats, report.total.sats)}</strong> of all bitcoin
+          <strong>{formatRatioPercent(atRest.sats, report.total.sats)}</strong> of the UTXO set
         </li>
         {usdPerBtc !== null && (
           <li>

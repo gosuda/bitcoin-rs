@@ -9,7 +9,10 @@ import {
   parseInitialViewState,
   sumRows,
 } from '../lib/aggregate';
+import { CensusContractError } from '../lib/contract';
 import { buildBreakdownCsv } from '../lib/export';
+import { CANONICAL_SCRIPT_TYPES } from '../types/census';
+import type { CensusRow } from '../types/census';
 import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from './fixtures/sampleSchemaDemo';
 
 describe('exposure aggregation and regtest fixture reconciliation', () => {
@@ -47,7 +50,16 @@ describe('exposure aggregation and regtest fixture reconciliation', () => {
       (d) => d.id === 'sample-legacy-schema-demo',
     )!;
     const aggs = aggregateByScriptType(sample.report.rows, true);
-    expect(aggs.length).toBeGreaterThanOrEqual(9);
+    expect(aggs.length).toBe(CANONICAL_SCRIPT_TYPES.length);
+
+    const p2pkhOnlyRows: CensusRow[] = sample.report.rows.filter(
+      (row) => row.output_type === 'p2pkh',
+    );
+    const p2pkhOnlyWithZero = aggregateByScriptType(p2pkhOnlyRows, true);
+    expect(p2pkhOnlyWithZero.length).toBe(CANONICAL_SCRIPT_TYPES.length);
+    const p2pk = p2pkhOnlyWithZero.find((a) => a.scriptType === 'p2pk')!;
+    expect(p2pk.total).toEqual({ outputs: 0n, sats: 0n });
+    expect(aggregateByScriptType(p2pkhOnlyRows, false).length).toBe(1);
 
     const p2pkh = aggs.find((a) => a.scriptType === 'p2pkh')!;
     expect(p2pkh.historicalExposedAtRest.outputs).toBe(80n);
@@ -70,8 +82,43 @@ describe('exposure aggregation and regtest fixture reconciliation', () => {
 
     const csv = buildBreakdownCsv(sample.report);
     expect(csv).toContain(
-      'TOTAL,ALL,ALL,false,1000,100.00%,100000000000,1000.00000000,100.00%',
+      'TOTAL,ALL,ALL,ALL,1000,100.00%,100000000000,1000.00000000,100.00%',
     );
+  });
+
+  it('keeps zero-weight rows in independent branch totals across metrics', () => {
+    const rows: CensusRow[] = [
+      {
+        output_type: 'p2wsh',
+        level: 'EXPOSED_ON_SPEND',
+        source: 'none',
+        outputs: 1n,
+        sats: 100n,
+        p2mr_pre_activation: false,
+      },
+      {
+        output_type: 'p2wsh',
+        level: 'EXPOSED_ON_SPEND',
+        source: 'none',
+        outputs: 10n,
+        sats: 0n,
+        p2mr_pre_activation: false,
+      },
+    ];
+
+    const [satsBranch] = buildTreemapData(rows, 'sats');
+    expect(satsBranch.outputs).toBe(11n);
+    expect(satsBranch.sats).toBe(100n);
+    expect(satsBranch.value).toBe(100);
+    expect(satsBranch.children).toHaveLength(1);
+
+    const [outputsBranch] = buildTreemapData(rows, 'outputs');
+    expect(outputsBranch.value).toBe(11);
+    expect(outputsBranch.outputs).toBe(11n);
+    expect(outputsBranch.sats).toBe(100n);
+    expect(outputsBranch.children).toHaveLength(2);
+
+    expect(buildTreemapData([rows[1]], 'sats')).toEqual([]);
   });
 
   it('round-trips shareable URL state and optional live mainnet probe parsing', () => {
@@ -91,7 +138,7 @@ describe('exposure aggregation and regtest fixture reconciliation', () => {
       },
     });
 
-    expect(parseOptionalLiveMainnet('not-json')).toBeNull();
+    expect(() => parseOptionalLiveMainnet('not-json')).toThrow(CensusContractError);
     const ok = parseOptionalLiveMainnet(
       JSON.stringify({
         ...SYNTHETIC_LEGACY_SCHEMA_SAMPLE,
@@ -99,7 +146,32 @@ describe('exposure aggregation and regtest fixture reconciliation', () => {
         height: 965000,
       }),
     );
-    expect(ok?.provenanceKind).toBe('independent_mainnet');
     expect(ok?.id).toBe('live-mainnet-965000');
+    expect(ok?.report.network).toBe('mainnet');
+    expect(ok?.reproduceCommand).toContain('--blocks <block-export.hex>');
+
+    const withSnapshot = parseOptionalLiveMainnet(
+      JSON.stringify({
+        ...SYNTHETIC_LEGACY_SCHEMA_SAMPLE,
+        network: 'mainnet',
+        height: 965000,
+        history_complete: false,
+        snapshot: {
+          format: 'core-v2',
+          hash_serialized_3:
+            SYNTHETIC_LEGACY_SCHEMA_SAMPLE.hash_serialized_3,
+          total: SYNTHETIC_LEGACY_SCHEMA_SAMPLE.total,
+        },
+      }),
+    );
+    expect(withSnapshot?.reproduceCommand).toContain(
+      '--snapshot <snapshot-file>',
+    );
+    expect(withSnapshot?.reproduceCommand).toContain(
+      '--snapshot-format core-v2',
+    );
+    expect(withSnapshot?.reproduceCommand).toContain(
+      `--utxo-hash ${SYNTHETIC_LEGACY_SCHEMA_SAMPLE.hash_serialized_3}`,
+    );
   });
 });

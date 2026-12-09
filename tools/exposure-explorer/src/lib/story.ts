@@ -1,5 +1,4 @@
 import type { CensusReport, CensusRow, Totals } from '../types/census';
-import type { FilterState } from './aggregate';
 import { formatBtcWhole, formatInteger, formatRatioPercent } from './format';
 
 export const TILE_COUNT = 1000;
@@ -23,61 +22,53 @@ export interface ExposureSegment {
   color: string;
   atRest: boolean;
   total: Totals;
-  filter: FilterState;
 }
 
 const SEGMENT_META: Record<
   SegmentId,
-  { label: string; body: string; color: string; atRest: boolean; filter: FilterState }
+  { label: string; body: string; color: string; atRest: boolean }
 > = {
   p2pk: {
     label: 'Early P2PK coins',
     body: 'The first bitcoin outputs paid straight to a public key, with no hash in front of it. Satoshi-era block rewards still sit in this format.',
     color: '#c20f2c',
     atRest: true,
-    filter: { level: 'EXPOSED_AT_REST', scriptType: 'p2pk', source: 'ALL' },
   },
   reused: {
     label: 'Reused addresses',
     body: 'Spending from an address publishes its key for good. Whatever is still held there, and whatever arrives later, sits behind a known key.',
     color: '#ec3d54',
     atRest: true,
-    filter: { level: 'EXPOSED_AT_REST', scriptType: 'ALL', source: 'historical' },
   },
   taproot: {
     label: 'Taproot',
     body: 'Taproot outputs carry their key in the open by design. The newest format has the same exposure as the oldest.',
     color: '#f78a98',
     atRest: true,
-    filter: { level: 'EXPOSED_AT_REST', scriptType: 'p2tr', source: 'ALL' },
   },
   other_at_rest: {
     label: 'Other exposed scripts',
     body: 'Bare multisig and other scripts that write their public keys directly into the output.',
     color: '#fbc0c7',
     atRest: true,
-    filter: { level: 'EXPOSED_AT_REST', scriptType: 'ALL', source: 'direct' },
   },
   on_spend: {
     label: 'Hidden until spent',
     body: 'These keys are still behind a hash. They become public the moment the owner broadcasts a spend.',
     color: '#e9e5e0',
     atRest: false,
-    filter: { level: 'EXPOSED_ON_SPEND', scriptType: 'ALL', source: 'ALL' },
   },
   not_exposed: {
     label: 'Not exposed',
     body: 'Outputs whose security does not depend on a secp256k1 public key staying hidden.',
     color: '#a9d3c5',
     atRest: false,
-    filter: { level: 'NOT_EXPOSED', scriptType: 'ALL', source: 'ALL' },
   },
   undetermined: {
     label: 'Undetermined',
     body: 'Outputs the census could not classify, from missing spend history or an unrecognized key structure.',
     color: '#c3c7d0',
     atRest: false,
-    filter: { level: 'UNDETERMINED', scriptType: 'ALL', source: 'ALL' },
   },
 };
 
@@ -102,6 +93,10 @@ export function segmentOfRow(row: CensusRow): SegmentId {
     return 'taproot';
   }
   return 'other_at_rest';
+}
+
+export function rowsForSegment(rows: readonly CensusRow[], segmentId: SegmentId): CensusRow[] {
+  return rows.filter((row) => segmentOfRow(row) === segmentId);
 }
 
 export function buildExposureSegments(rows: readonly CensusRow[]): ExposureSegment[] {
@@ -160,7 +155,7 @@ export function buildShareText(report: CensusReport): string {
   const atRest = report.by_level.EXPOSED_AT_REST;
   return [
     `${formatBtcWhole(atRest.sats)} BTC sits behind public keys anyone can already read on-chain.`,
-    `That is ${formatRatioPercent(atRest.sats, report.total.sats)} of all bitcoin, counted at block ${formatInteger(BigInt(report.height))} with bitcoin-rs.`,
+    `That is ${formatRatioPercent(atRest.sats, report.total.sats)} of the UTXO set, counted at block ${formatInteger(BigInt(report.height))} with bitcoin-rs.`,
   ].join('\n');
 }
 

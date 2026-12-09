@@ -1,7 +1,6 @@
 import {
   CANONICAL_SCRIPT_TYPES,
   EXPOSURE_LEVELS,
-  type CensusReport,
   type CensusRow,
   type DisclosureSource,
   type ExposureLevel,
@@ -10,6 +9,7 @@ import {
   type Totals,
 } from '../types/census';
 import { LEVEL_LABELS, SOURCE_LABELS, formatScriptType } from './format';
+import { SEGMENT_IDS, type SegmentId } from './story';
 
 export interface FilterState {
   level: ExposureLevel | 'ALL';
@@ -152,11 +152,6 @@ export function buildTreemapData(
   const branches = new Map<ScriptType, TreemapBranch>();
 
   for (const row of rows) {
-    const numericWeight =
-      metric === 'sats' ? Number(row.sats) : Number(row.outputs);
-    if (numericWeight <= 0) {
-      continue;
-    }
     let branch = branches.get(row.output_type);
     if (!branch) {
       branch = {
@@ -171,6 +166,11 @@ export function buildTreemapData(
     }
     branch.outputs += row.outputs;
     branch.sats += row.sats;
+    const numericWeight =
+      metric === 'sats' ? Number(row.sats) : Number(row.outputs);
+    if (numericWeight <= 0) {
+      continue;
+    }
     branch.value += numericWeight;
     branch.children.push({
       name: `${formatScriptType(row.output_type)} · ${LEVEL_LABELS[row.level]} (${SOURCE_LABELS[row.source]})`,
@@ -184,13 +184,16 @@ export function buildTreemapData(
     });
   }
 
-  return Array.from(branches.values()).sort((a, b) => b.value - a.value);
+  return Array.from(branches.values())
+    .filter((branch) => branch.value > 0)
+    .sort((a, b) => b.value - a.value);
 }
 
 export function extractShareableSearchParams(
   datasetId: string,
   metric: MetricMode,
   filter: FilterState,
+  segmentId: SegmentId | null = null,
 ): string {
   const params = new URLSearchParams();
   params.set('dataset', datasetId);
@@ -204,6 +207,9 @@ export function extractShareableSearchParams(
   if (filter.source !== 'ALL') {
     params.set('source', filter.source);
   }
+  if (segmentId) {
+    params.set('segment', segmentId);
+  }
   return params.toString();
 }
 
@@ -211,9 +217,23 @@ export function parseInitialViewState(search: string): {
   datasetId?: string;
   metric: MetricMode;
   filter: FilterState;
+  segmentId?: SegmentId;
 } {
   const params = new URLSearchParams(search);
   const metric = params.get('metric') === 'outputs' ? 'outputs' : 'sats';
+  const rawSegment = params.get('segment');
+  const segmentId =
+    rawSegment && (SEGMENT_IDS as readonly string[]).includes(rawSegment)
+      ? (rawSegment as SegmentId)
+      : undefined;
+  if (segmentId) {
+    return {
+      datasetId: params.get('dataset') ?? undefined,
+      metric,
+      filter: { level: 'ALL', scriptType: 'ALL', source: 'ALL' },
+      segmentId,
+    };
+  }
   const rawLevel = params.get('level');
   const level =
     rawLevel && EXPOSURE_LEVELS.includes(rawLevel as ExposureLevel)
@@ -230,16 +250,4 @@ export function parseInitialViewState(search: string): {
     metric,
     filter: { level, scriptType, source },
   };
-}
-
-export function dominantLevel(report: CensusReport): ExposureLevel {
-  let best: ExposureLevel = 'UNDETERMINED';
-  let bestSats = -1n;
-  for (const level of EXPOSURE_LEVELS) {
-    if (report.by_level[level].sats > bestSats) {
-      bestSats = report.by_level[level].sats;
-      best = level;
-    }
-  }
-  return best;
 }

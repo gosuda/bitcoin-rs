@@ -23,6 +23,7 @@ import {
   formatScriptType,
 } from '../lib/format';
 import type { Totals } from '../types/census';
+import type { SegmentId } from '../lib/story';
 
 const MIN_HEADED_BRANCH_SHARE = 0.04;
 
@@ -32,6 +33,7 @@ interface ExposureTreemapProps {
   total: Totals;
   metric: MetricMode;
   filter: FilterState;
+  activeSegmentId?: SegmentId | null;
   onMetricChange: (metric: MetricMode) => void;
   onFilterChange: (next: FilterState) => void;
   onChartReady?: (chart: echarts.ECharts | null) => void;
@@ -43,6 +45,7 @@ export function ExposureTreemap({
   total,
   metric,
   filter,
+  activeSegmentId,
   onMetricChange,
   onFilterChange,
   onChartReady,
@@ -226,10 +229,20 @@ export function ExposureTreemap({
       if (!clickedType) {
         return;
       }
+      const clickedLevel = p.data?.level;
+      const clickedSource = p.data?.source;
       onFilterChange({
         scriptType: filter.scriptType === clickedType ? 'ALL' : clickedType,
-        level: p.data?.level && filter.level !== p.data.level ? p.data.level : filter.level,
-        source: p.data?.source && filter.source !== p.data.source ? p.data.source : filter.source,
+        level: clickedLevel
+          ? filter.level === clickedLevel
+            ? 'ALL'
+            : clickedLevel
+          : filter.level,
+        source: clickedSource
+          ? filter.source === clickedSource
+            ? 'ALL'
+            : clickedSource
+          : filter.source,
       });
     };
 
@@ -238,7 +251,10 @@ export function ExposureTreemap({
   }, [branches, filter, onFilterChange, tableView, total.outputs, total.sats]);
 
   const hasFilters =
-    filter.level !== 'ALL' || filter.scriptType !== 'ALL' || filter.source !== 'ALL';
+    activeSegmentId != null ||
+    filter.level !== 'ALL' ||
+    filter.scriptType !== 'ALL' ||
+    filter.source !== 'ALL';
 
   return (
     <section aria-labelledby="treemap-heading" className="panel">
@@ -351,12 +367,16 @@ export function ExposureTreemap({
         )}
       </div>
 
-      {rows.length === 0 || branches.length === 0 ? (
-        <div className="empty-state">
-          No UTXO rows match the active filters. Reset filters to view all classifications.
+      {rows.length === 0 || (!tableView && branches.length === 0) ? (
+        <div key="empty" className="empty-state">
+          {rows.length === 0
+            ? 'No UTXO rows match the active filters. Reset filters to view all classifications.'
+            : metric === 'sats'
+              ? 'Matching rows have zero positive BTC value. Switch to Tabular View to view the matching rows.'
+              : 'Matching rows have zero positive UTXO count. Switch to Tabular View to view the matching rows.'}
         </div>
       ) : tableView ? (
-        <div className="table-scroll">
+        <div key="table" className="table-scroll">
           <table className="data-table">
             <thead>
               <tr>
@@ -397,6 +417,7 @@ export function ExposureTreemap({
         </div>
       ) : (
         <div
+          key="chart"
           ref={containerRef}
           className="chart-box"
           role="img"

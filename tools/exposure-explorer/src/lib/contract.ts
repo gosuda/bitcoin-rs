@@ -34,14 +34,15 @@ function expectString(
   field: string,
   issues: string[],
   pattern?: RegExp,
+  path = field,
 ): string {
   const raw = obj[field];
   if (typeof raw !== 'string' || raw.trim().length === 0) {
-    issues.push(`Field "${field}" must be a non-empty string.`);
+    issues.push(`Field "${path}" must be a non-empty string.`);
     return '';
   }
   if (pattern && !pattern.test(raw)) {
-    issues.push(`Field "${field}" failed format check (${pattern.source}).`);
+    issues.push(`Field "${path}" failed format check (${pattern.source}).`);
   }
   return raw;
 }
@@ -119,9 +120,7 @@ function parseSnapshot(
     issues.push('Field "snapshot" must be an object when present.');
     return undefined;
   }
-  const format = expectString(raw, 'snapshot.format' in raw ? 'snapshot.format' : 'format', issues);
-  const actualFormat =
-    typeof raw.format === 'string' && raw.format.length > 0 ? raw.format : format;
+  const format = expectString(raw, 'format', issues, undefined, 'snapshot.format');
   const hash = expectString(raw, 'hash_serialized_3', issues, HEX64_RE);
   const total = parseTotals(raw.total, 'snapshot.total', issues);
   if (hash && reportCommitment && hash !== reportCommitment) {
@@ -135,7 +134,7 @@ function parseSnapshot(
     );
   }
   return {
-    format: actualFormat,
+    format,
     hash_serialized_3: hash,
     total,
   };
@@ -168,7 +167,7 @@ function parseLegacy(raw: unknown, issues: string[]): LegacyComparison | undefin
     return undefined;
   }
 
-  const by_output_type: Record<string, LegacyCounts> = {};
+  const by_output_type: Record<string, LegacyCounts> = Object.create(null);
   let legacyExposedSum = zeroTotals();
   for (const [scriptType, countsRaw] of Object.entries(raw.by_output_type)) {
     if (!isRecord(countsRaw)) {

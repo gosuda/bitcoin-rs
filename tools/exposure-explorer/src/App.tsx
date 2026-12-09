@@ -19,9 +19,9 @@ import {
   type FilterState,
 } from './lib/aggregate';
 import { BITCOIN_RS_LOGO_URL, BITCOIN_RS_REPO_URL, BITCOIN_RS_SITE_URL } from './lib/brand';
-import { CensusContractError, parseCensusJsonText } from './lib/contract';
+import { CensusContractError } from './lib/contract';
 import { formatBtcCompact, formatInteger } from './lib/format';
-import { buildExposureSegments } from './lib/story';
+import { buildExposureSegments, rowsForSegment, type SegmentId } from './lib/story';
 import type {
   DatasetDescriptor,
   ExposureLevel,
@@ -29,6 +29,73 @@ import type {
   NodeLiveStatus,
   ScriptType,
 } from './types/census';
+
+function readNodeLiveStatus(payload: unknown): NodeLiveStatus | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+
+  const record: Record<string, unknown> = payload as Record<string, unknown>;
+  const {
+    blocks,
+    headers,
+    size_on_disk,
+    verificationprogress,
+    initialblockdownload,
+    pruned,
+    bestblockhash,
+    fetched_at,
+    mediantime,
+  } = record;
+
+  const isSafeNonNegativeInteger = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  const isNonEmptyString = (value: unknown): value is string =>
+    typeof value === 'string' && value.length > 0;
+
+  if (
+    record.network !== 'mainnet' ||
+    !isSafeNonNegativeInteger(blocks) ||
+    !isSafeNonNegativeInteger(headers) ||
+    !isSafeNonNegativeInteger(size_on_disk)
+  ) {
+    return null;
+  }
+  if (
+    typeof verificationprogress !== 'number' ||
+    !Number.isFinite(verificationprogress) ||
+    verificationprogress < 0 ||
+    verificationprogress > 1
+  ) {
+    return null;
+  }
+  if (typeof initialblockdownload !== 'boolean' || typeof pruned !== 'boolean') {
+    return null;
+  }
+  if (!isNonEmptyString(bestblockhash) || !isNonEmptyString(fetched_at)) {
+    return null;
+  }
+  if (
+    mediantime !== undefined &&
+    (typeof mediantime !== 'number' || !Number.isFinite(mediantime))
+  ) {
+    return null;
+  }
+
+  const status: NodeLiveStatus = {
+    network: 'mainnet',
+    blocks,
+    headers,
+    size_on_disk,
+    verificationprogress,
+    initialblockdownload,
+    pruned,
+    bestblockhash,
+    fetched_at,
+    ...(typeof mediantime === 'number' ? { mediantime } : {}),
+  };
+  return status;
+}
 
 export default function App() {
   const initialView = useMemo(
@@ -43,6 +110,9 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [metric, setMetric] = useState<MetricMode>(initialView.metric);
   const [filter, setFilter] = useState<FilterState>(initialView.filter);
+  const [activeSegmentId, setActiveSegmentId] = useState<SegmentId | null>(
+    initialView.segmentId ?? null,
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadIssues, setLoadIssues] = useState<string[]>([]);
   const [liveStatus, setLiveStatus] = useState<NodeLiveStatus | null>(null);
@@ -56,8 +126,11 @@ export default function App() {
   );
 
   const filteredRows = useMemo(
-    () => filterRows(activeDataset?.report.rows ?? [], filter),
-    [activeDataset?.report.rows, filter],
+    () =>
+      activeSegmentId
+        ? rowsForSegment(activeDataset?.report.rows ?? [], activeSegmentId)
+        : filterRows(activeDataset?.report.rows ?? [], filter),
+    [activeDataset?.report.rows, activeSegmentId, filter],
   );
 
   const segments = useMemo(
@@ -81,10 +154,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const query = extractShareableSearchParams(selectedId, metric, filter);
+    const query = extractShareableSearchParams(selectedId, metric, filter, activeSegmentId);
     const nextUrl = `${window.location.pathname}?${query}`;
     window.history.replaceState(null, '', nextUrl);
-  }, [filter, metric, selectedId]);
+  }, [activeSegmentId, filter, metric, selectedId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -93,26 +166,24 @@ export default function App() {
       try {
         const res = await fetch('/api/node-status.json', { cache: 'no-store' });
         if (res.ok) {
-          const payload = (await res.json()) as NodeLiveStatus;
-          if (!cancelled && payload?.network === 'mainnet' && typeof payload.blocks === 'number') {
-            setLiveStatus(payload);
+          const payload = await (res.json() as Promise<unknown>);
+          const status = readNodeLiveStatus(payload);
+          if (!cancelled && status) {
+            setLiveStatus(status);
           }
         }
-      } catch {
-        // Static builds without a companion node status endpoint ignore this silently.
-      }
+      } catch {}
 
       try {
         const res = await fetch('/mainnet/census.json', { cache: 'no-store' });
-        if (res.ok) {
+        if (res.ok && res.headers.get('content-type')?.includes('json')) {
           const text = await res.text();
           if (text.trim().length > 0) {
-            const { report } = parseCensusJsonText(text);
-            if (report.network !== 'mainnet') {
+            const mainnetDataset = parseOptionalLiveMainnet(text);
+            if (!mainnetDataset) {
               throw new CensusContractError('Only mainnet reports are supported.');
             }
-            const mainnetDataset = parseOptionalLiveMainnet(text);
-            if (!cancelled && mainnetDataset) {
+            if (!cancelled) {
               setDatasets((prev) => {
                 const withoutOld = prev.filter((d) => d.id !== mainnetDataset.id);
                 return [mainnetDataset, ...withoutOld];
@@ -129,10 +200,7 @@ export default function App() {
         if (!cancelled) {
           if (err instanceof CensusContractError) {
             setLoadError(err.message);
-            setLoadIssues(err.issues);
-          } else if (err instanceof SyntaxError) {
-            setLoadError('Malformed census JSON.');
-            setLoadIssues([]);
+            setLoadIssues(err.issues.filter((issue) => issue !== err.message));
           }
         }
       }
@@ -143,10 +211,11 @@ export default function App() {
     });
     const timer = window.setInterval(() => {
       void fetch('/api/node-status.json', { cache: 'no-store' })
-        .then((r) => (r.ok ? (r.json() as Promise<NodeLiveStatus>) : null))
+        .then((r) => (r.ok ? (r.json() as Promise<unknown>) : null))
         .then((payload) => {
-          if (!cancelled && payload?.network === 'mainnet' && typeof payload.blocks === 'number') {
-            setLiveStatus(payload);
+          const status = readNodeLiveStatus(payload);
+          if (!cancelled && status) {
+            setLiveStatus(status);
           }
         })
         .catch(() => undefined);
@@ -158,7 +227,27 @@ export default function App() {
     };
   }, [initialView.datasetId]);
 
+  useEffect(() => {
+    const report = activeDataset?.report;
+    if (!report || filter.scriptType === 'ALL') {
+      return;
+    }
+    if (report.rows.some((row) => row.output_type === filter.scriptType)) {
+      return;
+    }
+    setActiveSegmentId(null);
+    setFilter((prev) =>
+      prev.scriptType === filter.scriptType ? { ...prev, scriptType: 'ALL' } : prev,
+    );
+  }, [activeDataset, filter.scriptType]);
+
+  const handleFilterChange = useCallback((next: FilterState) => {
+    setActiveSegmentId(null);
+    setFilter(next);
+  }, []);
+
   const handleToggleLevel = useCallback((level: ExposureLevel) => {
+    setActiveSegmentId(null);
     setFilter((prev) => ({
       ...prev,
       level: prev.level === level ? 'ALL' : level,
@@ -166,6 +255,7 @@ export default function App() {
   }, []);
 
   const handleSelectScriptType = useCallback((scriptType: ScriptType) => {
+    setActiveSegmentId(null);
     setFilter((prev) => ({
       ...prev,
       scriptType: prev.scriptType === scriptType ? 'ALL' : scriptType,
@@ -173,14 +263,16 @@ export default function App() {
   }, []);
 
   const handleSelectDataset = (datasetId: string) => {
+    setActiveSegmentId(null);
     setSelectedId(datasetId);
     setFilter({ level: 'ALL', scriptType: 'ALL', source: 'ALL' });
     setLoadError(null);
     setLoadIssues([]);
   };
 
-  const handleViewRows = useCallback((next: FilterState) => {
-    setFilter(next);
+  const handleViewRows = useCallback((segmentId: SegmentId) => {
+    setActiveSegmentId(segmentId);
+    setFilter({ level: 'ALL', scriptType: 'ALL', source: 'ALL' });
     document.getElementById('census')?.scrollIntoView({ behavior: 'smooth' });
   }, []);
 
@@ -191,7 +283,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <div className="stage">
+      <main className="stage">
         <header className="topbar">
           <a className="brand" href="./">
             <img src={BITCOIN_RS_LOGO_URL} alt="" width={32} height={32} />
@@ -255,10 +347,10 @@ export default function App() {
             </p>
           </section>
         )}
-      </div>
+      </main>
 
       {activeDataset && report && (
-        <main className="sheet">
+        <div className="sheet">
           <VerifyCard dataset={activeDataset} />
 
           <section id="census" className="census" aria-labelledby="census-title">
@@ -295,8 +387,9 @@ export default function App() {
               total={report.total}
               metric={metric}
               filter={filter}
+              activeSegmentId={activeSegmentId}
               onMetricChange={setMetric}
-              onFilterChange={setFilter}
+              onFilterChange={handleFilterChange}
               onChartReady={setTreemapChart}
             />
 
@@ -317,7 +410,7 @@ export default function App() {
               <ProvenanceFooter dataset={activeDataset} treemapChart={treemapChart} />
             </details>
           </section>
-        </main>
+        </div>
       )}
 
       <footer className="site-footer">

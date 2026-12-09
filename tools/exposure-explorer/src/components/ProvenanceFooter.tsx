@@ -14,6 +14,7 @@ interface ProvenanceFooterProps {
 
 export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProps) {
   const { report, rawJson, reproduceCommand } = dataset;
+  const sampleSuffix = dataset.provenanceKind === 'sample' ? '-sample' : '';
 
   const handleDownloadJson = () => {
     triggerDownload(
@@ -25,7 +26,7 @@ export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProp
 
   const handleDownloadCsv = () => {
     triggerDownload(
-      `exposure-breakdown-${report.network}-${report.height}.csv`,
+      `exposure-breakdown-${report.network}-${report.height}${sampleSuffix}.csv`,
       buildBreakdownCsv(report),
       'text/csv;charset=utf-8',
     );
@@ -41,7 +42,7 @@ export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProp
       backgroundColor: '#ffffff',
     });
     triggerDataUrlDownload(
-      `exposure-map-${report.network}-${report.height}.png`,
+      `exposure-map-${report.network}-${report.height}${sampleSuffix}.png`,
       url,
     );
   };
@@ -115,7 +116,7 @@ export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProp
           <dd className="mono">
             {report.snapshot
               ? `${report.snapshot.format} (${formatInteger(report.snapshot.total.outputs)} UTXOs, ${formatBtcExact(report.snapshot.total.sats)})`
-              : 'Replayed directly from block archive'}
+              : report.utxo_basis}
           </dd>
         </div>
         <div>

@@ -7,6 +7,20 @@ import {
 import { formatBtcExact, formatRatioPercent } from '../lib/format';
 import { SYNTHETIC_LEGACY_SCHEMA_SAMPLE } from './fixtures/sampleSchemaDemo';
 
+function contractIssuesForInvalidReport(invalidReport: unknown) {
+  try {
+    parseCensusReport(invalidReport);
+  } catch (error) {
+    if (error instanceof CensusContractError) {
+      return error.issues;
+    }
+    throw error;
+  }
+  throw new Error(
+    'Expected parseCensusReport to throw CensusContractError, but it succeeded',
+  );
+}
+
 function makeValidReport(overrides: Record<string, unknown> = {}) {
   return {
     schema_version: 'bip362-census.v1',
@@ -95,22 +109,50 @@ describe('census contract boundary', () => {
       ),
     ).toThrow(CensusContractError);
 
-    expect(() =>
-      parseCensusReport(
-        makeValidReport({
-          rows: [
-            {
-              output_type: 'p2wsh',
-              level: 'EXPOSED_ON_SPEND',
-              source: 'none',
-              p2mr_pre_activation: false,
-              outputs: 200,
-              sats: -1,
-            },
-          ],
-        }),
-      ),
-    ).toThrow(CensusContractError);
+    const issues = contractIssuesForInvalidReport(
+      makeValidReport({
+        rows: [
+          {
+            output_type: 'p2wsh',
+            level: 'EXPOSED_ON_SPEND',
+            source: 'none',
+            p2mr_pre_activation: false,
+            outputs: 200,
+            sats: -1,
+          },
+        ],
+      }),
+    );
+    expect(
+      issues.some((issue) => {
+        const text =
+          typeof issue === 'string' ? issue : JSON.stringify(issue);
+        return text.includes('rows[0].sats') && text.includes('non-negative');
+      }),
+    ).toBe(true);
+  });
+
+  it('reports snapshot.format for an empty snapshot format while accepting valid reports', () => {
+    const issues = contractIssuesForInvalidReport(
+      makeValidReport({
+        snapshot: {
+          format: '',
+          hash_serialized_3:
+            '17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a',
+          total: { outputs: 200, sats: 872_500_000_000 },
+        },
+      }),
+    );
+    expect(
+      issues.some((issue) => {
+        const text =
+          typeof issue === 'string' ? issue : JSON.stringify(issue);
+        return text.includes('snapshot.format');
+      }),
+    ).toBe(true);
+    expect(parseCensusReport(makeValidReport()).schema_version).toBe(
+      'bip362-census.v1',
+    );
   });
 
   it('rejects inconsistent legacy category sums', () => {

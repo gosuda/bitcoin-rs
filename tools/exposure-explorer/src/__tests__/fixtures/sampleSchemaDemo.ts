@@ -1,6 +1,3 @@
-// Synthetic sample dataset used solely to demonstrate optional `legacy` comparison
-// and multi-script-type schema handling when an independent mainnet run is not loaded.
-// All counts and satoshi values here are synthetic fixtures — NEVER mainnet measurements.
 export const SYNTHETIC_LEGACY_SCHEMA_SAMPLE = {
   network: 'signet',
   height: 0,

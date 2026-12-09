@@ -19,7 +19,7 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const pageUrl = `${window.location.origin}${window.location.pathname}`;
+  const pageUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
   const shareText = buildShareText(report);
   const postUrl = `https://x.com/intent/post?${new URLSearchParams({ text: shareText, url: pageUrl }).toString()}`;
   const fileName = `bitcoin-exposure-${report.height}.png`;
@@ -44,20 +44,24 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
       return;
     }
     let cancelled = false;
-    void renderShareCard({ report, segments, usdPerBtc, host: cardHost }).then(
-      (canvas) => {
+    void renderShareCard({ report, segments, usdPerBtc, host: cardHost })
+      .then((canvas) => {
         if (!cancelled) {
           setImageUrl(canvas.toDataURL('image/png'));
         }
-      },
-    );
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, [open, report, segments, usdPerBtc, cardHost]);
 
   const handleCopyLink = async () => {
-    await navigator.clipboard.writeText(pageUrl);
+    try {
+      await navigator.clipboard.writeText(pageUrl);
+    } catch {
+      return;
+    }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
@@ -90,6 +94,16 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
         </div>
         <div className="share-preview">
           {imageUrl && <img src={imageUrl} alt={shareText} width={1200} height={675} />}
+        </div>
+        <div className="share-link">
+          <label htmlFor="share-link-input">Share link</label>
+          <input
+            id="share-link-input"
+            type="text"
+            readOnly
+            value={pageUrl}
+            onFocus={(event) => event.currentTarget.select()}
+          />
         </div>
         <div className="share-actions">
           <a className="btn-ink" href={postUrl} target="_blank" rel="noreferrer">

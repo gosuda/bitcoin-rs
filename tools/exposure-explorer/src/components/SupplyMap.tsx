@@ -1,6 +1,5 @@
 import { memo, useMemo, useState, type CSSProperties } from 'react';
 import type { Totals } from '../types/census';
-import type { FilterState } from '../lib/aggregate';
 import { formatBtcWhole, formatInteger, formatRatioPercent } from '../lib/format';
 import {
   TILE_COUNT,
@@ -13,7 +12,7 @@ import {
 interface SupplyMapProps {
   segments: readonly ExposureSegment[];
   total: Totals;
-  onViewRows: (filter: FilterState) => void;
+  onViewRows: (segmentId: SegmentId) => void;
 }
 
 interface TileGridProps {
@@ -59,23 +58,24 @@ export function SupplyMap({ segments, total, onViewRows }: SupplyMapProps) {
   const [hovered, setHovered] = useState<SegmentId | null>(null);
   const [pinned, setPinned] = useState<SegmentId | null>(null);
   const tiled = useMemo(() => tileSegments(segments), [segments]);
+  const visibleSegments = segments.filter((segment) => segment.total.sats > 0n);
   const satsPerTile = total.sats / BigInt(TILE_COUNT);
-  const label = tiled
+  const label = visibleSegments
     .map(
-      ({ segment }) =>
-        `${segment.label}: ${formatRatioPercent(segment.total.sats, total.sats)} of all bitcoin`,
+      (segment) =>
+        `${segment.label}: ${formatRatioPercent(segment.total.sats, total.sats)} of the UTXO set`,
     )
     .join('. ');
 
   return (
     <section className="supply-map" aria-labelledby="map-title">
       <div className="map-head">
-        <h2 id="map-title">All bitcoin in {formatInteger(BigInt(TILE_COUNT))} tiles</h2>
+        <h2 id="map-title">The UTXO set in {formatInteger(BigInt(TILE_COUNT))} tiles</h2>
         <p className="mono">1 tile = 0.1% ≈ {formatBtcWhole(satsPerTile)} BTC</p>
       </div>
       <TileGrid tiled={tiled} active={hovered ?? pinned} label={label} />
       <ul className="ledger">
-        {tiled.map(({ segment }) => (
+        {visibleSegments.map((segment) => (
           <li
             key={segment.id}
             onMouseEnter={() => setHovered(segment.id)}
@@ -114,7 +114,9 @@ export function SupplyMap({ segments, total, onViewRows }: SupplyMapProps) {
               type="button"
               className="ledger-link"
               aria-label={`Show ${segment.label} rows in the census`}
-              onClick={() => onViewRows(segment.filter)}
+              onFocus={() => setHovered(segment.id)}
+              onBlur={() => setHovered(null)}
+              onClick={() => onViewRows(segment.id)}
             >
               <ArrowIcon />
             </button>

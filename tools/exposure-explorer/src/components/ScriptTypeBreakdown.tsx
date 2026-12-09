@@ -114,8 +114,8 @@ export function ScriptTypeBreakdown({
       xAxis: {
         type: 'value',
         name: metric === 'sats' ? 'BTC' : 'UTXOs',
-        nameTextStyle: { color: '#7b808b' },
-        axisLabel: { color: '#7b808b' },
+        nameTextStyle: { color: '#3b3e46' },
+        axisLabel: { color: '#3b3e46' },
         splitLine: { lineStyle: { color: '#ececee' } },
       },
       yAxis: {

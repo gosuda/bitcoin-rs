@@ -18,18 +18,18 @@ export const LEVEL_SHORT_CODES: Record<ExposureLevel, string> = {
 
 export const LEVEL_COLORS: Record<ExposureLevel, string> = {
   EXPOSED_AT_REST: '#dc2f45',
-  EXPOSED_ON_SPEND: '#e9e5e0',
-  NOT_EXPOSED: '#a9d3c5',
-  UNDETERMINED: '#c3c7d0',
+  EXPOSED_ON_SPEND: '#3b3e46',
+  NOT_EXPOSED: '#1f3d34',
+  UNDETERMINED: '#2c303a',
 };
 
 export const CHART_FONT_FAMILY = "'Geist Variable', system-ui, sans-serif";
 
 export const LEVEL_TEXT_COLORS: Record<ExposureLevel, string> = {
   EXPOSED_AT_REST: '#ffffff',
-  EXPOSED_ON_SPEND: '#3b3e46',
-  NOT_EXPOSED: '#1f3d34',
-  UNDETERMINED: '#2c303a',
+  EXPOSED_ON_SPEND: '#ffffff',
+  NOT_EXPOSED: '#ffffff',
+  UNDETERMINED: '#ffffff',
 };
 
 export const LEVEL_DESCRIPTIONS: Record<ExposureLevel, string> = {
@@ -62,7 +62,9 @@ export const SOURCE_LABELS: Record<DisclosureSource, string> = {
 };
 
 export function formatScriptType(scriptType: ScriptType): string {
-  return SCRIPT_TYPE_LABELS[scriptType] ?? scriptType.toUpperCase();
+  return Object.hasOwn(SCRIPT_TYPE_LABELS, scriptType)
+    ? SCRIPT_TYPE_LABELS[scriptType]
+    : scriptType.toUpperCase();
 }
 
 export function formatInteger(value: bigint): string {
@@ -85,14 +87,27 @@ export function formatBtcWhole(sats: bigint): string {
 
 export function formatUsdApprox(sats: bigint, usdPerBtc: number): string {
   const usd = (Number(sats) / 1e8) * usdPerBtc;
-  if (usd >= 1e12) {
-    return `$${(usd / 1e12).toFixed(2)} trillion`;
-  }
-  if (usd >= 1e9) {
-    return `$${(usd / 1e9).toFixed(usd >= 1e11 ? 0 : 1)} billion`;
-  }
-  if (usd >= 1e6) {
-    return `$${(usd / 1e6).toFixed(usd >= 1e8 ? 0 : 1)} million`;
+  const units = [
+    { divisor: 1e12, label: 'trillion' },
+    { divisor: 1e9, label: 'billion' },
+    { divisor: 1e6, label: 'million' },
+  ];
+  const decimalsFor = (label: string, scaled: number): number =>
+    label === 'trillion' ? 2 : scaled >= 100 ? 0 : 1;
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    if (usd < unit.divisor) {
+      continue;
+    }
+    const scaled = usd / unit.divisor;
+    const decimals = decimalsFor(unit.label, scaled);
+    if (i > 0 && Number(scaled.toFixed(decimals)) >= 1000) {
+      const largerUnit = units[i - 1];
+      const largerScaled = usd / largerUnit.divisor;
+      const largerDecimals = decimalsFor(largerUnit.label, largerScaled);
+      return `$${largerScaled.toFixed(largerDecimals)} ${largerUnit.label}`;
+    }
+    return `$${scaled.toFixed(decimals)} ${unit.label}`;
   }
   return `$${formatInteger(BigInt(Math.round(usd)))}`;
 }
@@ -116,7 +131,6 @@ export function formatRatioPercent(part: bigint, total: bigint): string {
   if (total <= 0n) {
     return '0.00%';
   }
-  // Fixed-point 0.01% basis points using integer arithmetic before display.
   const bps = (part * 10_000n + total / 2n) / total;
   const pctWhole = bps / 100n;
   const pctFrac = (bps % 100n).toString().padStart(2, '0');

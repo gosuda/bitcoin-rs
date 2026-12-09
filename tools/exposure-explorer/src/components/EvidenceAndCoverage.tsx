@@ -1,4 +1,5 @@
 import { EXPOSURE_LEVELS, type CensusReport } from '../types/census';
+import { sumRows } from '../lib/aggregate';
 import {
   LEVEL_COLORS,
   LEVEL_DESCRIPTIONS,
@@ -15,8 +16,9 @@ interface EvidenceAndCoverageProps {
 
 export function EvidenceAndCoverage({ report }: EvidenceAndCoverageProps) {
   const preActivationP2mrRows = report.rows.filter(
-    (r) => r.p2mr_pre_activation || r.output_type === 'p2mr',
+    (r) => r.p2mr_pre_activation,
   );
+  const preActivationP2mr = sumRows(preActivationP2mrRows);
   const undetermined = report.by_level.UNDETERMINED;
 
   return (
@@ -84,7 +86,7 @@ export function EvidenceAndCoverage({ report }: EvidenceAndCoverageProps) {
             <li>
               <strong>Pre-activation P2MR:</strong>{' '}
               {preActivationP2mrRows.length > 0
-                ? `${preActivationP2mrRows.length} row(s) flagged with pre-BIP-360 activation rules (witness v2 remains nonstandard/pre-activation unless revealed on-chain).`
+                ? `${formatInteger(preActivationP2mr.outputs)} UTXOs (${formatBtcExact(preActivationP2mr.sats)}) flagged with pre-BIP-360 activation rules (witness v2 remains nonstandard/pre-activation unless revealed on-chain).`
                 : 'Pre-BIP-360 activation rules apply on mainnet/testnets; no deployed output type qualifies for NOT_EXPOSED under BIP 362 v0.8.0.'}
             </li>
             <li>

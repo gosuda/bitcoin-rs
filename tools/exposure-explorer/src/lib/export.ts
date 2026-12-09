@@ -10,7 +10,10 @@ function formatBtcPlain(sats: bigint): string {
 }
 
 function csvCell(value: string | number | boolean | bigint): string {
-  const text = String(value);
+  let text = String(value);
+  if (/^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`;
+  }
   if (/[",\n\r]/.test(text)) {
     return `"${text.replace(/"/g, '""')}"`;
   }
@@ -69,12 +72,12 @@ export function buildBreakdownCsv(report: CensusReport): string {
       'TOTAL',
       'ALL',
       'ALL',
-      false,
+      'ALL',
       report.total.outputs,
-      '100.00%',
+      formatRatioPercent(report.total.outputs, report.total.outputs),
       report.total.sats,
       formatBtcPlain(report.total.sats),
-      '100.00%',
+      formatRatioPercent(report.total.sats, report.total.sats),
     ]
       .map(csvCell)
       .join(','),
@@ -96,7 +99,7 @@ export function triggerDownload(
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 export function triggerDataUrlDownload(filename: string, dataUrl: string): void {

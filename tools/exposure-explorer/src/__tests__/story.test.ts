@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { sumRows } from '../lib/aggregate';
 import { parseCensusReport } from '../lib/contract';
-import { TILE_COUNT, allocateTiles, buildExposureSegments, segmentOfRow } from '../lib/story';
+import {
+  TILE_COUNT,
+  allocateTiles,
+  buildExposureSegments,
+  rowsForSegment,
+  segmentOfRow,
+} from '../lib/story';
 import type { CensusRow } from '../types/census';
 import regtest102 from './fixtures/regtest-102-p2pk.json';
 import regtest200 from './fixtures/regtest-200-full.json';
@@ -50,6 +57,20 @@ describe('exposure segments', () => {
         );
     expect(sum(() => true)).toEqual(report.total);
     expect(sum((atRest) => atRest)).toEqual(report.by_level.EXPOSED_AT_REST);
+  });
+
+  it('drill-down sums each segment from the same rows by canonical precedence', () => {
+    const rows: CensusRow[] = [
+      row({ output_type: 'p2pk', source: 'direct', outputs: 1n, sats: 10n }),
+      row({ output_type: 'p2pk', source: 'historical', outputs: 2n, sats: 20n }),
+      row({ output_type: 'p2tr', source: 'direct', outputs: 4n, sats: 40n }),
+      row({ output_type: 'p2tr', source: 'historical', outputs: 8n, sats: 80n }),
+      row({ output_type: 'bare_multisig', source: 'direct', outputs: 16n, sats: 160n }),
+    ];
+    const segments = buildExposureSegments(rows);
+    for (const segment of segments) {
+      expect(sumRows(rowsForSegment(rows, segment.id))).toEqual(segment.total);
+    }
   });
 });
 
