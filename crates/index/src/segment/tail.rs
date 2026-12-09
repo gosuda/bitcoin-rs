@@ -17,7 +17,7 @@ pub(crate) const LOG_END: &[u8] = b"tail/log0";
 const LOG_HEADER_LEN: usize = 44;
 const LOG_CODE_STATS: u8 = 6;
 const LOG_CODE_HASH: u8 = 7;
-const HASH_OP_LEN: u64 = 33;
+const HASH_OP_LEN: usize = 1 + size_of::<[u8; 32]>();
 const STATS_OP_LEN: u64 = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,7 +259,9 @@ impl Recorder<'_> {
     fn hash_anchor(&mut self, hash: &[u8; 32]) {
         self.log.push(LOG_CODE_HASH);
         self.log.extend_from_slice(hash);
-        self.bytes = self.bytes.saturating_add(HASH_OP_LEN);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(HASH_OP_LEN).unwrap_or(u64::MAX));
     }
 }
 
@@ -280,30 +282,18 @@ pub(crate) fn log_height(key: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(rest.try_into().ok()?))
 }
 
-/// Keys of the `Hash`-only undo logs above `max_tail_height`, or of every
-/// `Hash`-only log when no tail-bound capability has a watermark. A tail-bound
-/// block logs its own rows, so no mutable tail owns these logs.
-pub(crate) fn orphan_script_live_log_keys(
-    snapshot: &dyn KvSnapshot,
-    max_tail_height: Option<u32>,
-) -> Result<Vec<Vec<u8>>, IndexError> {
-    let mut keys = Vec::new();
-    for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
-        let (key, value) = item?;
-        let Some(height) = log_height(&key) else {
-            continue;
-        };
-        if max_tail_height.is_some_and(|max_height| height <= max_height) {
-            continue;
-        }
-        let Some(ops) = value.get(LOG_HEADER_LEN..).and_then(parse_log) else {
-            continue;
-        };
-        if !ops.is_empty() && ops.iter().all(|op| matches!(op, LogOp::Hash { .. })) {
-            keys.push(key);
-        }
-    }
-    Ok(keys)
+pub(crate) fn is_hash_only_log(value: &[u8]) -> bool {
+    let Some(body) = value.get(LOG_HEADER_LEN..) else {
+        return false;
+    };
+    let (anchors, remainder) = body.as_chunks::<HASH_OP_LEN>();
+    let Some(first) = anchors.first() else {
+        return false;
+    };
+    first[0] == LOG_CODE_HASH
+        && remainder.is_empty()
+        && u64::try_from(body.len()).ok() == Some(read_u64_le(value, 36))
+        && anchors.iter().all(|anchor| anchor == first)
 }
 
 /// Upper bound on the tail bytes one block adds: row bytes plus its undo log
@@ -335,9 +325,7 @@ pub fn block_tail_bytes_bound(block: &CommittedBlock) -> u64 {
         format::encode_tx_ordinal_key(0, 0).len(),
         format::encode_tx_ordinal_value(&[0; 32], 0, 0, 0).len(),
     );
-    let mut total = u64::try_from(LOG_HEADER_LEN)
-        .unwrap_or(0)
-        .saturating_add(HASH_OP_LEN);
+    let mut total = u64::try_from(LOG_HEADER_LEN + HASH_OP_LEN).unwrap_or(u64::MAX);
     let mut elements = 0_usize;
     for tx in &block.txs {
         total = total.saturating_add(tx_rows);
@@ -1093,8 +1081,30 @@ pub fn next_gen_id(snapshot: &dyn KvSnapshot) -> Result<u64, IndexError> {
     Ok(stored_next.max(after_sealed))
 }
 
+pub(crate) fn validate_latest_log(snapshot: &dyn KvSnapshot) -> Result<(), IndexError> {
+    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? else {
+        return Ok(());
+    };
+    if let Some(height) = log_height(&key) {
+        latest_log_hash(height, &value)?;
+        return Ok(());
+    }
+
+    let mut latest = None;
+    for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
+        let (key, value) = item?;
+        if let Some(height) = log_height(&key) {
+            latest = Some((height, value));
+        }
+    }
+    if let Some((height, value)) = latest {
+        latest_log_hash(height, &value)?;
+    }
+    Ok(())
+}
+
 /// Rebuilds the tail state from generation-0 rows, the undo logs, and the
-/// sealed descriptors (`IndexWriter::open`).
+/// sealed descriptors.
 pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
     let sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
     let mut state = TailWriterState {
@@ -1161,16 +1171,7 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
 
     match last_log {
         Some((height, value)) => {
-            let mut log_hash = None;
-            if let Some(ops) = parse_log(value.get(LOG_HEADER_LEN..).unwrap_or(&[])) {
-                for op in ops {
-                    if let LogOp::Hash { hash } = op {
-                        log_hash = Some(hash);
-                    }
-                }
-            }
-            let hash = log_hash.ok_or(IndexError::CorruptTailLog { height })?;
-            state.at = Some((height, hash));
+            state.at = Some((height, latest_log_hash(height, &value)?));
         }
         None => {
             if let Some(newest) = newest_tail_sealed(snapshot)? {
@@ -1187,6 +1188,18 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
     }
     state.prev_filter_header = filter_chain_head(snapshot)?;
     Ok(state)
+}
+
+fn latest_log_hash(height: u32, value: &[u8]) -> Result<[u8; 32], IndexError> {
+    let ops = value.get(LOG_HEADER_LEN..).and_then(parse_log);
+    ops.into_iter()
+        .flatten()
+        .rev()
+        .find_map(|op| match op {
+            LogOp::Hash { hash } => Some(hash),
+            _ => None,
+        })
+        .ok_or(IndexError::CorruptTailLog { height })
 }
 
 fn read_u32_le(bytes: &[u8], at: usize) -> u32 {

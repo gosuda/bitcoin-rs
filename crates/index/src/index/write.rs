@@ -51,14 +51,11 @@ impl<S: KvStore> IndexWriter<S> {
         crate::segment::recover_segments(indexer.store.as_ref())?;
         crate::segment::import::clear_unpublished_segment_rows(indexer.store.as_ref())?;
         resume_capability_reset(indexer.store.as_ref(), generation, 0)?;
-        let tail = {
-            let snapshot = indexer.store.snapshot()?;
-            crate::segment::tail::load(snapshot.as_ref())?
-        };
+        crate::segment::tail::validate_latest_log(indexer.store.snapshot()?.as_ref())?;
         Ok(Self {
             indexer,
             generation,
-            tail: Some(tail),
+            tail: None,
             seal_scratch: None,
         })
     }

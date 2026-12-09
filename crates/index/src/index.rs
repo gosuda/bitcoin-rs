@@ -603,6 +603,17 @@ mod tail_gate_tests {
             filter_rows += 1;
         }
         assert_eq!(filter_rows, 0);
+        assert!(
+            snapshot
+                .iter_prefix(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    crate::segment::tail::LOG_PREFIX,
+                )?
+                .next()
+                .transpose()?
+                .is_none(),
+            "ScriptLive-only commits must not create undo logs before restart"
+        );
         drop(snapshot);
         drop(writer);
         let mut writer = IndexWriter::open(Arc::clone(&store), 2)?;
@@ -659,6 +670,10 @@ mod tail_gate_tests {
         let mut batch = store.new_batch();
         batch.put(bitcoin_rs_storage::ColumnFamily::IdxMeta, &key, &stripped);
         store.write_durable(batch)?;
+        assert!(matches!(
+            IndexWriter::open(Arc::clone(&store), 2),
+            Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
         let snapshot = store.snapshot()?;
         let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0);
         let Err(crate::IndexError::CorruptTailLog { height }) = result else {

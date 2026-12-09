@@ -1,4 +1,4 @@
-use super::capability::{IndexCapabilities, IndexCapability, IndexWatermark};
+use super::capability::{IndexCapabilities, IndexCapability, IndexWatermark, IndexWatermarks};
 use super::error::IndexError;
 use super::rows::IndexRowBytes;
 use super::write::IndexWriter;
@@ -6,13 +6,18 @@ use crate::segment::format::SCRIPT_STATS_VALUE_LEN;
 use crate::segment::tail::{self, PreparedTail, TailWriterState};
 use crate::segment::{self, SealedGen, sealed_generations};
 use bitcoin_rs_storage::{
-    BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore,
+    BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore, PrefixScanLimit,
 };
 use std::collections::BTreeMap;
 
 /// A stats row's undo-log entry carries its prior value: a length prefix and
 /// the fixed stats value.
 const STATS_PRIOR_LOG_BYTES: usize = 4 + SCRIPT_STATS_VALUE_LEN;
+
+const TAIL_RECOVERY_SCAN_LIMIT: PrefixScanLimit = PrefixScanLimit {
+    max_rows: 1_000,
+    max_bytes: 256 * 1024,
+};
 
 /// One rollback step's tail plan (`REO-04`, `REO-05`). The plan carries the
 /// group's sealed generations, so neither the rewind nor the descriptor write
@@ -219,38 +224,7 @@ impl<S: KvStore> IndexWriter<S> {
     }
 
     pub fn restore_tail_bounds(&mut self) -> Result<(), IndexError> {
-        let (fence, watermarks) = self.fenced_watermarks()?;
-        let max_tail_height = [
-            watermarks.tx_lookup,
-            watermarks.script_history,
-            watermarks.compact_filters,
-        ]
-        .into_iter()
-        .flatten()
-        .map(|watermark| watermark.height)
-        .max();
-        let orphan_keys = {
-            let snapshot = self.indexer.store.snapshot()?;
-            tail::orphan_script_live_log_keys(snapshot.as_ref(), max_tail_height)?
-        };
-        if !orphan_keys.is_empty() {
-            let mut batch = self.indexer.store.new_batch();
-            for key in &orphan_keys {
-                batch.delete(ColumnFamily::IdxMeta, key);
-            }
-            super::state::commit_ordinary(
-                self.indexer.store.as_ref(),
-                self.generation,
-                &fence,
-                batch,
-            )?;
-            self.tail = None;
-            tracing::warn!(
-                removed = orphan_keys.len(),
-                max_tail_height = ?max_tail_height,
-                "pruned orphan ScriptLive hash-only tail logs above tail watermark"
-            );
-        }
+        let watermarks = self.prune_orphan_script_live_logs()?;
         let state = self.tail_for(watermarks.tx_lookup)?;
         if !state.admits(0, 0) {
             let cut = state
@@ -260,6 +234,67 @@ impl<S: KvStore> IndexWriter<S> {
         }
         self.tail = None;
         Ok(())
+    }
+
+    fn prune_orphan_script_live_logs(&mut self) -> Result<IndexWatermarks, IndexError> {
+        let mut from = tail::LOG_PREFIX.to_vec();
+        let mut removed = 0_u64;
+        let watermarks = loop {
+            let (fence, watermarks) = self.fenced_watermarks()?;
+            let snapshot = self.indexer.store.snapshot()?;
+            let scan = snapshot.scan_prefix_from_bounded(
+                ColumnFamily::IdxMeta,
+                tail::LOG_PREFIX,
+                &from,
+                TAIL_RECOVERY_SCAN_LIMIT,
+            )?;
+            if !scan.complete {
+                let Some((last, _)) = scan.rows.last() else {
+                    return Err(bitcoin_rs_storage::StorageError::Backend(
+                        "tail recovery scan returned an empty incomplete result".to_owned(),
+                    )
+                    .into());
+                };
+                from.clone_from(last);
+                from.push(0);
+            }
+            if scan.rows.is_empty() {
+                break watermarks;
+            }
+            let owned = owned_tail_log_ranges(snapshot.as_ref(), watermarks)?;
+            drop(snapshot);
+
+            let mut batch = None;
+            for (key, value) in scan.rows {
+                let Some(height) = tail::log_height(&key) else {
+                    continue;
+                };
+                if !owned.iter().flatten().any(|range| range.contains(&height))
+                    && tail::is_hash_only_log(&value)
+                {
+                    batch
+                        .get_or_insert_with(|| self.indexer.store.new_batch())
+                        .delete(ColumnFamily::IdxMeta, &key);
+                    removed += 1;
+                }
+            }
+            if let Some(batch) = batch {
+                super::state::commit_ordinary(
+                    self.indexer.store.as_ref(),
+                    self.generation,
+                    &fence,
+                    batch,
+                )?;
+                self.tail = None;
+            }
+            if scan.complete {
+                break watermarks;
+            }
+        };
+        if removed > 0 {
+            log::warn!("pruned {removed} orphan ScriptLive hash-only tail logs");
+        }
+        Ok(watermarks)
     }
 
     pub(super) fn seal_through(
@@ -280,6 +315,35 @@ impl<S: KvStore> IndexWriter<S> {
     }
 }
 
+fn owned_tail_log_ranges(
+    snapshot: &dyn KvSnapshot,
+    watermarks: IndexWatermarks,
+) -> Result<[Option<std::ops::RangeInclusive<u32>>; 3], IndexError> {
+    let mut ranges = [None, None, None];
+    for (range, (capability, watermark)) in ranges.iter_mut().zip([
+        (IndexCapability::TxLookup, watermarks.tx_lookup),
+        (IndexCapability::ScriptHistory, watermarks.script_history),
+        (IndexCapability::CompactFilters, watermarks.compact_filters),
+    ]) {
+        let Some(watermark) = watermark else {
+            continue;
+        };
+        let descriptor = snapshot.get(ColumnFamily::IdxMeta, &segment::meta_gen_key(capability))?;
+        let first = descriptor
+            .as_deref()
+            .and_then(segment::IndexGeneration::decode_meta_value)
+            .filter(|descriptor| {
+                let tail = &descriptor.tail;
+                tail.tail_lo <= tail.tail_hi.saturating_add(1)
+                    && (tail.tail_hi > watermark.height
+                        || (tail.tail_hi == watermark.height && tail.tail_hash == watermark.hash))
+            })
+            .map_or(0, |descriptor| descriptor.tail.tail_lo);
+        *range = Some(first..=watermark.height);
+    }
+    Ok(ranges)
+}
+
 fn segment_capabilities(capabilities: IndexCapabilities) -> impl Iterator<Item = IndexCapability> {
     capabilities
         .iter()
@@ -294,6 +358,13 @@ pub(super) fn planned_tail_bytes(
     block: &CommittedBlock,
     prepared: &PreparedTail,
 ) -> Result<IndexRowBytes, IndexError> {
+    if prepared
+        .capabilities
+        .without(IndexCapability::ScriptLive)
+        .is_empty()
+    {
+        return Ok(IndexRowBytes::ZERO);
+    }
     let mut batch = BufferedWriteBatch::default();
     let mut state = TailWriterState::new();
     state.next_ordinal = u32::MAX;
@@ -1342,6 +1413,7 @@ mod rollback_retire_tests {
                     height,
                 },
             )?;
+            assert_eq!(prepared.family_bytes.tail_log, 0);
             live_batch
                 .try_push(prepared)
                 .map_err(|_| "ScriptLive batch must admit block")?;
@@ -1370,6 +1442,7 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    // PRJ-05
     #[test]
     fn restore_tail_bounds_prunes_orphan_hash_only_logs_above_tail_watermark()
     -> Result<(), crate::portable::TestError> {
@@ -1390,10 +1463,10 @@ mod rollback_retire_tests {
 
         let mut orphan_state = crate::segment::tail::TailWriterState::new();
         let mut orphan_batch = store.new_batch();
-        for height in [100_u32, 101_u32] {
+        for height in 100_u32..=1_100 {
             let orphan_block = super::CommittedBlock {
                 height,
-                hash: [u8::try_from(height).unwrap_or(0); 32],
+                hash: [0x5a; 32],
                 parent_hash: [0; 32],
                 header: [0; 80],
                 txs: Vec::new(),
@@ -1412,9 +1485,23 @@ mod rollback_retire_tests {
         }
         store.write_durable(orphan_batch)?;
 
+        let revision_key = super::super::state::ORDINARY_STATE_REVISION_KEY;
+        let before_revision = u64::from_le_bytes(
+            store
+                .get(ColumnFamily::UtxoMeta, revision_key)?
+                .ok_or("historical commits must publish a revision")?
+                .try_into()
+                .map_err(|_| "revision must have eight bytes")?,
+        );
         let mut reopened = IndexWriter::open(Arc::clone(&store), 2)?
             .with_seal_scratch(scratch.path().to_path_buf());
         reopened.restore_tail_bounds()?;
+        let expected_revision = (before_revision + 2).to_le_bytes();
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, revision_key)?.as_deref(),
+            Some(expected_revision.as_slice()),
+            "over 1,000 orphan logs require two fenced commits"
+        );
 
         assert!(
             store
@@ -1426,15 +1513,21 @@ mod rollback_retire_tests {
                 .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(1))?
                 .is_some()
         );
-        assert!(
-            store
-                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(100))?
-                .is_none()
-        );
-        assert!(
-            store
-                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(101))?
-                .is_none()
+        for height in 100..=1_100 {
+            assert!(
+                store
+                    .get(
+                        ColumnFamily::IdxMeta,
+                        &crate::segment::tail::log_key(height)
+                    )?
+                    .is_none()
+            );
+        }
+        reopened.restore_tail_bounds()?;
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, revision_key)?.as_deref(),
+            Some(expected_revision.as_slice()),
+            "a second restore must not write another batch"
         );
 
         commit_frontier_block(
@@ -1444,6 +1537,87 @@ mod rollback_retire_tests {
             &blocks[2],
             &coins,
         )?;
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn restore_tail_bounds_prunes_below_sealed_tail_without_removing_owned_hash_only_log()
+    -> Result<(), crate::portable::TestError> {
+        use super::{CommittedBlock, tail};
+
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(4);
+        for (height, block) in blocks.iter().take(3).enumerate() {
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::HISTORICAL,
+                u32::try_from(height)?,
+                block,
+                &coins,
+            )?;
+        }
+
+        let empty = CommittedBlock {
+            height: 3,
+            hash: *blocks[3].block_hash().as_bytes(),
+            parent_hash: *blocks[2].block_hash().as_bytes(),
+            header: [0; 80],
+            txs: Vec::new(),
+        };
+        let prepared = writer.prepare_block_from_facts(IndexCapabilities::HISTORICAL, empty)?;
+        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        batch
+            .try_push(prepared)
+            .map_err(|_| "empty block must fit")?;
+        let tip = writer.commit_forward(batch)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(&state, 1, IndexCapabilities::HISTORICAL)?;
+
+        let replay = CommittedBlock {
+            height: 0,
+            hash: *blocks[0].block_hash().as_bytes(),
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs: Vec::new(),
+        };
+        let prepared =
+            tail::PreparedTail::for_capabilities(&replay, IndexCapabilities::SCRIPT_LIVE);
+        let mut legacy = store.new_batch();
+        tail::append_prepared_tail_block(
+            &mut legacy,
+            &replay,
+            &prepared,
+            &mut tail::TailWriterState::new(),
+            None,
+        )?;
+        store.write_durable(legacy)?;
+        drop(writer);
+
+        let mut reopened = IndexWriter::open(Arc::clone(&store), 2)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        reopened.restore_tail_bounds()?;
+        let snapshot = store.snapshot()?;
+        assert!(
+            snapshot
+                .get(ColumnFamily::IdxMeta, &tail::log_key(0))?
+                .is_none()
+        );
+        let state = tail::load(snapshot.as_ref())?;
+        assert_eq!((state.tail_blocks(), state.at), (2, Some((3, tip.hash))));
+        assert_eq!(reopened.watermark()?, Some(tip));
+
+        let plan = tail::plan_prefix_cut(snapshot.as_ref(), 2)?;
+        assert_eq!(
+            (plan.first, plan.cut, plan.cut_hash),
+            (2, 2, *blocks[2].block_hash().as_bytes()),
+        );
         Ok(())
     }
 
