@@ -11,6 +11,10 @@ const DISCONNECT_STREAM_WINDOW: usize = 8;
 const CONNECT_STREAM_WINDOW: usize = DISCONNECT_STREAM_WINDOW;
 
 pub trait ReorgObserver {
+    fn begin(&mut self) -> Result<(), ApplyError> {
+        Ok(())
+    }
+
     fn disconnected(&mut self, outcome: &DisconnectOutcome);
 
     fn connected(&mut self, block: &BlockImage, outcome: &ConnectOutcome);
@@ -45,6 +49,9 @@ where
             .map(|()| InvalidationOutcome::default());
         }
     };
+    if let Err(source) = observer.begin() {
+        return Err(ReorgError::Unavailable(Box::new(source)));
+    }
     let mut invalidated = InvalidationOutcome::default();
     let outcome = (|| {
         let target = {
@@ -405,6 +412,9 @@ where
     S: FnMut(&mut O, core::result::Result<(), ReorgError>) -> core::result::Result<(), ReorgError>,
 {
     loop {
+        let predecessor = handles.durable_head.load().map_err(|source| {
+            ReorgError::Unavailable(Box::new(ApplyError::CoinStoreRead(source)))
+        })?;
         let plan = match current_reorg_plan(handles, target) {
             Ok(Some(plan)) => plan,
             Ok(None) => {
@@ -444,12 +454,18 @@ where
                 return settle_reorg_transition(transition, observer, Err(error), &mut settle);
             }
         };
-        if plan != authoritative {
+        let current = handles.durable_head.load().map_err(|source| {
+            ReorgError::Unavailable(Box::new(ApplyError::CoinStoreRead(source)))
+        })?;
+        if plan != authoritative || predecessor != current {
             drop(lock);
             continue;
         }
 
         let transition = lock.into_transition();
+        if let Err(source) = observer.begin() {
+            return Err(ReorgError::Unavailable(Box::new(source)));
+        }
         let (progress, outcome) = execute_streamed_plan(
             &transition,
             observer,

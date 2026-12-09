@@ -68,6 +68,11 @@ impl Node {
     }
 
     #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.state.readiness().is_ready()
+    }
+
+    #[must_use]
     pub fn sync_progress(&self) -> SyncProgress {
         self.context.chain.sync_progress()
     }

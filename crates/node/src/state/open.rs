@@ -207,7 +207,8 @@ impl NodeState {
         let epoch = initialize_data_dir(&config.data_dir)?;
 
         let cache_budget = bitcoin_rs_storage::clamp_dbcache_bytes(config.storage.dbcache_mb);
-        let cache_shares = if derived_index_capabilities(&config).is_empty() {
+        let index_enabled = !derived_index_capabilities(&config).is_empty();
+        let cache_shares = if !index_enabled {
             bitcoin_rs_storage::split_cache_budget_without_txindex(cache_budget)
         } else {
             bitcoin_rs_storage::split_cache_budget_with_txindex(cache_budget)
@@ -216,10 +217,40 @@ impl NodeState {
         let txindex_cache_bytes = cache_shares[1].bytes;
         let cache_allocation =
             bitcoin_rs_storage::split_chainstate_cache_budget(chainstate_cache_bytes);
-        let budget = Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
-            cache_allocation,
-            crate::lifecycle::worker_shares(),
-        ));
+        let mut caps = crate::budget::BudgetCaps::from_chainstate_cache_budget(cache_allocation);
+        caps.engine_cache = caps.engine_cache.saturating_add(txindex_cache_bytes);
+        if index_enabled {
+            caps.index_builder = caps
+                .index_builder
+                .max(bitcoin_rs_index::runtime::REPLAY_BUILD_CAPACITY_BYTES);
+        }
+        let workers = u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX);
+        let budget = Arc::new(crate::budget::NodeBudget::new(caps, workers));
+        let shared_rocksdb =
+            if config.storage.backend == bitcoin_rs_storage::StorageBackend::RocksDb {
+                Some(Arc::new(bitcoin_rs_storage::RocksDbResources::new(
+                    caps.engine_cache,
+                    bitcoin_rs_storage::budget::ChargeHandle::new(
+                        budget.clone(),
+                        bitcoin_rs_storage::budget::BudgetOwner::EngineCache,
+                    ),
+                )?))
+            } else {
+                None
+            };
+        let engine_cache = crate::storage_backend::EngineCache {
+            bytes: Some(cache_allocation.engine_bytes),
+            shared: shared_rocksdb,
+            #[cfg(feature = "surrealkv")]
+            surreal_charge: (config.storage.backend
+                == bitcoin_rs_storage::StorageBackend::SurrealKv)
+                .then(|| {
+                    bitcoin_rs_storage::budget::ChargeHandle::new(
+                        budget.clone(),
+                        bitcoin_rs_storage::budget::BudgetOwner::EngineCache,
+                    )
+                }),
+        };
         let window_limits_source: bitcoin_rs_chain::WindowLimitsSource = {
             let budget = Arc::clone(&budget);
             Arc::new(move || budget.window_limits())
@@ -229,11 +260,9 @@ impl NodeState {
             cache_allocation,
             &data_dir_guard,
             Arc::clone(&budget),
+            engine_cache.clone(),
         )?;
         budget.set_mdbx(storage.kind() == bitcoin_rs_storage::StorageBackend::Mdbx.as_str());
-        let engine_cache_probe = storage.engine_cache_probe();
-        budget.set_engine_cache_source(Some(Box::new(move || engine_cache_probe())));
-        budget.sample_engine_cache();
         let undo_store = storage.undo_store();
         let durable_head = storage.durable_head();
 
@@ -411,9 +440,13 @@ impl NodeState {
             budget.clone(),
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
         ));
+        chainstate.set_validation_cpu(budget.cpu());
         let derived_index_open_spec = build_derived_index_open_spec(
             &config,
-            txindex_cache_bytes,
+            crate::storage_backend::EngineCache {
+                bytes: Some(txindex_cache_bytes),
+                ..engine_cache
+            },
             epoch,
             &data_dir_guard,
             &budget,
@@ -713,15 +746,17 @@ impl NodeState {
                 .map_err(NodeOpenError::GatewayObserverLeg)?;
         }
         let ibd = chainstate.ibd_latch();
-        let sync = Arc::new(crate::sync::block_sync(crate::sync::BlockSyncInputs {
-            handles: Arc::clone(&chainstate),
-            followers: followers.clone(),
-            peer_table: Arc::clone(&peer_table),
+        let sync = Arc::new(crate::p2p::BlockSync::new(
+            Arc::new(crate::sync::SyncEndpoint::new(
+                Arc::clone(&chainstate),
+                followers.clone(),
+                Arc::clone(&budget),
+            )),
+            Arc::clone(&peer_table),
             inbound_headers_rx,
             inbound_blocks_rx,
-            ibd: Arc::clone(&ibd),
-            budget: Arc::clone(&budget),
-        }));
+            Arc::clone(&ibd),
+        ));
         let staged_cap = usize::try_from(budget.caps().image_ingress_cap()).unwrap_or(usize::MAX);
         let sync_budget = if config.p2p.fast_sync {
             fast_sync_budget(config.network).with_byte_ceiling(staged_cap)
@@ -735,6 +770,11 @@ impl NodeState {
         let block_memory = Arc::new(bitcoin_rs_p2p::inbound::block_memory::BlockMemory::new(
             ingress_ledger,
         ));
+        let mining_block_memory = Arc::new(
+            bitcoin_rs_p2p::inbound::block_memory::BlockMemory::new(Arc::new(
+                crate::budget::BudgetedIngressLedger::for_execution(Arc::clone(&budget)),
+            )),
+        );
         budget.add_reclaimer(
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
             sync.staged_image_reclaimer(&budget),
@@ -742,7 +782,7 @@ impl NodeState {
         let prune_service = if config.storage.prune_target_mb > 0 {
             Some(storage.deferred.prune_service(
                 Arc::clone(&block_files),
-                chainstate.prune_authority(),
+                Arc::clone(&chainstate),
                 Arc::clone(&durable_tip_height),
                 storage.retention(),
             )?)
@@ -759,6 +799,7 @@ impl NodeState {
         );
         let snapshots = Arc::new(crate::snapshot::SnapshotControl::new(
             Arc::clone(&chainstate),
+            transition.stable_read(),
             config.data_dir.clone(),
             config.network,
         ));
@@ -790,8 +831,46 @@ impl NodeState {
             shutdown,
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
+            mining_block_memory,
             #[cfg(any(test, feature = "test-seam"))]
             budget,
         })
+    }
+}
+
+#[cfg(all(test, feature = "surrealkv"))]
+mod tests {
+    use super::*;
+    use bitcoin_rs_storage::budget::{BudgetError, BudgetOwner};
+
+    #[test]
+    fn surrealkv_startup_cache_receipt_outlives_node_while_the_engine_is_owned()
+    -> crate::test_support::TestResult {
+        let directory = tempfile::tempdir()?;
+        let mut config = NodeConfig::default_for_network(crate::Network::Regtest);
+        config.data_dir = directory.path().join("node");
+        config.storage.backend = bitcoin_rs_storage::StorageBackend::SurrealKv;
+        config.storage.dbcache_mb = 16;
+
+        let state = NodeState::open(config, None)?;
+        let budget = state.budget();
+        let engine = Arc::clone(state.storage.commit_authority().store());
+        let expected = bitcoin_rs_storage::split_chainstate_cache_budget(
+            bitcoin_rs_storage::clamp_dbcache_bytes(16),
+        )
+        .engine_bytes;
+        assert_eq!(budget.caps().engine_cache, expected);
+        assert_eq!(engine.engine_cache_bytes(), expected);
+        assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), expected);
+        assert_eq!(
+            budget.reserve(BudgetOwner::EngineCache, 1),
+            Err(BudgetError::BudgetExhausted)
+        );
+
+        drop(state);
+        assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), expected);
+        drop(engine);
+        assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), 0);
+        Ok(())
     }
 }

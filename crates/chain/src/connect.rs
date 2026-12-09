@@ -1921,6 +1921,14 @@ use std::sync::Arc;
 pub(super) struct ApplyScope<'a> {
     pub provenance: BlockProvenance,
     pub staged: Option<&'a super::workspace::WindowWorkspace>,
+    pub proposal: Option<ProposalView<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProposalView<'a> {
+    pub(super) coins: &'a dyn bitcoin_rs_storage::KvSnapshot,
+    pub(super) tip: &'a Option<Arc<TipSnapshot>>,
+    pub(super) scripts_verified: bool,
 }
 
 pub(super) fn apply_committed_block_admitted<'b>(
@@ -1960,14 +1968,18 @@ fn application_predecessor(
     prev_hash: Hash256,
     publication: &PublishMode<'_>,
 ) -> core::result::Result<(Option<Arc<TipSnapshot>>, u32), ApplyError> {
-    match publication {
-        PublishMode::Grouped(group) => match group.predecessor(prev_hash)? {
-            Some((tip, height)) => Ok((Some(tip), height)),
-            None => applied_predecessor(handles, block_hash, prev_hash),
-        },
-        PublishMode::Now | PublishMode::Replay { .. } => {
-            applied_predecessor(handles, block_hash, prev_hash)
-        }
+    let staged = match publication {
+        PublishMode::Grouped(group) => group.predecessor(prev_hash)?,
+        PublishMode::Now | PublishMode::Replay { .. } => None,
+    };
+    match staged {
+        Some((tip, height)) => Ok((Some(tip), height)),
+        None => block_predecessor(
+            handles.network,
+            handles.applied_tip.load_full(),
+            block_hash,
+            prev_hash,
+        ),
     }
 }
 
@@ -2059,6 +2071,7 @@ fn validation_contexts(
 
 struct ChainstateUtxoSource<'a> {
     handles: &'a Chainstate,
+    snapshot: Option<&'a dyn bitcoin_rs_storage::KvSnapshot>,
     read_failure: core::cell::RefCell<Option<ApplyError>>,
 }
 
@@ -2066,6 +2079,7 @@ impl<'a> ChainstateUtxoSource<'a> {
     fn new(handles: &'a Chainstate) -> Self {
         Self {
             handles,
+            snapshot: None,
             read_failure: core::cell::RefCell::new(None),
         }
     }
@@ -2099,7 +2113,13 @@ impl bitcoin_rs_storage::utxo::contract::OutputSource for ChainstateUtxoSource<'
         &self,
         outpoints: &[bitcoin_rs_consensus::primitives::OutPoint],
     ) -> Vec<Option<bitcoin_rs_storage::utxo::UtxoCoin>> {
-        match resolve_coin_entries(&self.handles.coins, outpoints) {
+        let result = match self.snapshot {
+            Some(snapshot) => bitcoin_rs_storage::utxo::contract::resolve_snapshot_coin_entries(
+                snapshot, outpoints,
+            ),
+            None => resolve_coin_entries(&self.handles.coins, outpoints),
+        };
+        match result {
             Ok(entries) => entries,
             Err(CoinEntryError::Read(source)) => {
                 self.note_failure(ApplyError::CoinStoreRead(source));
@@ -2118,6 +2138,7 @@ fn prepare_block<'b>(
     payload: &'b BlockImage,
     proven: Option<ProvenApply<'b>>,
     context: &BlockValidationContext,
+    proposal: Option<ProposalView<'_>>,
 ) -> core::result::Result<(PreparedApply<'b>, bool), ApplyError> {
     match proven {
         Some(ProvenApply::Proven(proof)) if &proof.context == context => Ok((proof.prepared, true)),
@@ -2125,7 +2146,8 @@ fn prepare_block<'b>(
         Some(ProvenApply::Unproven(prepared)) => Ok((prepared, false)),
         Some(ProvenApply::Proven(proof)) => Ok((proof.prepared, false)),
         None => {
-            let source = ChainstateUtxoSource::new(handles);
+            let mut source = ChainstateUtxoSource::new(handles);
+            source.snapshot = proposal.map(|view| view.coins);
             let prepared = prepare_apply(
                 payload,
                 &source,
@@ -2220,7 +2242,7 @@ struct ScriptVerification<'a, 'b> {
     tx_plan: &'a BlockTxPlan,
     resolved: &'a Arc<ResolvedUtxoView>,
     context: &'a BlockValidationContext,
-    provenance: BlockProvenance,
+    scripts_verified: bool,
     script_source: &'a bitcoin_rs_consensus::kernel::BlockScriptSource,
     transactions_proven: bool,
     intent: ApplyIntent,
@@ -2246,7 +2268,7 @@ impl ScriptVerification<'_, '_> {
                 self.tx_plan,
                 Arc::clone(self.resolved),
                 self.context,
-                self.provenance,
+                self.scripts_verified,
                 self.script_source,
                 script_cache,
             )
@@ -2424,7 +2446,6 @@ struct PersistedPayload {
     tip: TipSnapshot,
     block_bytes: bytes::Bytes,
     block_connected_dur: std::time::Duration,
-    coin_stats_height_delta: i64,
 }
 
 fn persist_payload(
@@ -2469,14 +2490,11 @@ fn persist_payload(
     timings.block_tree_insert = block_tree_insert_dur;
 
     let block_connected_dur = input.total_started.elapsed();
-    let coin_stats_height_delta =
-        i64::from(input.height) - i64::from(input.handles.coin_stats.snapshot().height);
     Ok(PersistedPayload {
         undo_record,
         tip,
         block_bytes,
         block_connected_dur,
-        coin_stats_height_delta,
     })
 }
 
@@ -2484,7 +2502,7 @@ fn finish_block_outcome(
     input: BlockOutcomeInputs<'_, '_>,
     persisted: PersistedPayload,
     timings: &mut ApplyTimings,
-) -> (ConnectOutcome, UndoRecord, i64) {
+) -> (ConnectOutcome, UndoRecord) {
     let handles = input.handles;
     debug_assert!(
         handles
@@ -2546,11 +2564,7 @@ fn finish_block_outcome(
         raw_txs,
         committed_facts: None,
     };
-    (
-        outcome,
-        persisted.undo_record,
-        persisted.coin_stats_height_delta,
-    )
+    (outcome, persisted.undo_record)
 }
 
 struct Publication<'a, 'p, 'b> {
@@ -2564,8 +2578,6 @@ struct Publication<'a, 'p, 'b> {
     undo_record: UndoRecord,
     attestation: Option<ScriptAttestation>,
     prev_hash: Hash256,
-    #[expect(dead_code)]
-    coin_stats_height_delta: i64,
 }
 
 impl Publication<'_, '_, '_> {
@@ -2580,7 +2592,6 @@ impl Publication<'_, '_, '_> {
             undo_record,
             attestation,
             prev_hash,
-            coin_stats_height_delta: _,
         } = self;
         match publication {
             PublishMode::Now => {
@@ -2904,7 +2915,18 @@ impl BlockValidation<'_, '_, '_> {
             tx_plan: &tx_plan,
             resolved: &resolved,
             context: self.context,
-            provenance: self.scope.provenance,
+            scripts_verified: !tx_plan.only_coinbase
+                && !self.transactions_proven
+                && self.scope.proposal.map_or_else(
+                    || {
+                        self.handles.scripts_verified_upstream(
+                            self.scope.provenance,
+                            self.context.height,
+                            self.context.hash,
+                        )
+                    },
+                    |view| view.scripts_verified,
+                ),
             script_source: &script_source,
             transactions_proven: self.transactions_proven,
             intent: self.intent,
@@ -2994,8 +3016,7 @@ fn commit_application(
         total_started,
     };
     let persisted = persist_payload(&persist_input, timings)?;
-    let (outcome, undo_record, coin_stats_height_delta) =
-        finish_block_outcome(persist_input, persisted, timings);
+    let (outcome, undo_record) = finish_block_outcome(persist_input, persisted, timings);
     Publication {
         handles,
         image: payload,
@@ -3006,7 +3027,6 @@ fn commit_application(
         undo_record,
         attestation,
         prev_hash,
-        coin_stats_height_delta,
     }
     .run()
 }
@@ -3023,7 +3043,10 @@ pub(super) fn apply_block_admitted<'b>(
     let total_started = quanta::Instant::now();
     let block_hash = payload.block_hash().0;
     let prev_hash = header.prev_blockhash.0;
-    let (prior, height) = application_predecessor(handles, block_hash, prev_hash, &publication)?;
+    let (prior, height) = match scope.proposal {
+        Some(view) => block_predecessor(handles.network, view.tip.clone(), block_hash, prev_hash)?,
+        None => application_predecessor(handles, block_hash, prev_hash, &publication)?,
+    };
     check_self_pow(handles, &header, block_hash, height, intent)?;
     if !matches!(publication, PublishMode::Replay { .. }) {
         check_contextual_header(handles, &header, height, prior.as_deref(), block_hash)?;
@@ -3034,7 +3057,8 @@ pub(super) fn apply_block_admitted<'b>(
         softfork,
         median_time_past,
     } = validation_contexts(handles, &header, height, block_hash, prior.as_deref());
-    let (prepared, transactions_proven) = prepare_block(handles, payload, proven, &validation)?;
+    let (prepared, transactions_proven) =
+        prepare_block(handles, payload, proven, &validation, scope.proposal)?;
     let mut timings = ApplyTimings::default();
     let (txids, tx_plan, resolved, attestation) = BlockValidation {
         handles,
@@ -3348,11 +3372,14 @@ fn check_bip30_and_bip34(
                 Some(present) => present,
                 None => {
                     let key = bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes());
-                    handles
-                        .coins
-                        .get(&key)
-                        .map_err(ApplyError::CoinStoreRead)?
-                        .is_some()
+                    match scope.proposal {
+                        Some(view) => view
+                            .coins
+                            .get(bitcoin_rs_storage::ColumnFamily::Coins, key.as_bytes())
+                            .map(|row| row.is_some()),
+                        None => handles.coins.get(&key).map(|row| row.is_some()),
+                    }
+                    .map_err(ApplyError::CoinStoreRead)?
                 }
             };
             if present {
@@ -3436,12 +3463,12 @@ fn validate_contextual_block_header(
     .map_err(ApplyError::Chain)
 }
 
-fn applied_predecessor(
-    handles: &Chainstate,
-    block_hash: bitcoin_rs_consensus::primitives::Hash256,
-    prev_hash: bitcoin_rs_consensus::primitives::Hash256,
+fn block_predecessor(
+    network: bitcoin_rs_consensus::primitives::Network,
+    prior: Option<Arc<TipSnapshot>>,
+    block_hash: Hash256,
+    prev_hash: Hash256,
 ) -> core::result::Result<(Option<Arc<TipSnapshot>>, u32), ApplyError> {
-    let prior = handles.applied_tip.load_full();
     let height = if let Some(tip) = prior.as_deref() {
         if tip.hash != prev_hash {
             return Err(ApplyError::PrevHashMismatch {
@@ -3453,7 +3480,7 @@ fn applied_predecessor(
             .checked_add(1)
             .ok_or(ApplyError::HeightOverflow(tip.height))?
     } else {
-        if block_hash != handles.network.genesis_block_hash() {
+        if block_hash != network.genesis_block_hash() {
             return Err(ApplyError::Chain(crate::chain::ChainError::MissingParent {
                 prev_hash,
             }));

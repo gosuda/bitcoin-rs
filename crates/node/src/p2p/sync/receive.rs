@@ -1,6 +1,5 @@
 use super::BlockSync;
 use super::chain::HeaderAdmission;
-use super::chain::SyncChainError;
 use super::peers::is_peer_fault;
 use crate::p2p::block_stager::StagedBlock;
 use crate::p2p::download_window::AnsweredRequest;
@@ -10,6 +9,7 @@ use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
 use bitcoin_rs_chain::chain::NodeId;
 use bitcoin_rs_chain::chain::TipSnapshot;
+use bitcoin_rs_consensus::ConsensusError;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::primitives::Header;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
@@ -436,7 +436,7 @@ impl BlockSync {
         &self,
         blocks: &[InboundBlock],
         admission_plan: &[BodyAdmission],
-    ) -> Vec<Result<(), SyncChainError>> {
+    ) -> Vec<Result<(), ConsensusError>> {
         blocks
             .iter()
             .zip(admission_plan)
@@ -454,7 +454,7 @@ impl BlockSync {
         &self,
         blocks: &mut Vec<InboundBlock>,
         admission_plan: Vec<BodyAdmission>,
-        binding_results: Vec<Result<(), SyncChainError>>,
+        binding_results: Vec<Result<(), ConsensusError>>,
         next_expected_hash: Option<Hash256>,
         now: Instant,
     ) -> (Vec<StagedDelivery>, Vec<RejectDeliveryItem>) {

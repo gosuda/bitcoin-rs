@@ -3,11 +3,12 @@ use super::ChunkAction;
 use super::DerivedIndexWorkerError;
 use super::ForwardLeg;
 use super::IDENTITY_CHUNK_BLOCKS;
-use super::POSITION_PREFETCH_BLOCKS;
 use super::PREPARE_CHUNK_BLOCKS;
 use super::PREPARE_CHUNK_BYTES;
 use super::PendingForward;
 use super::ReconcileAction;
+use super::UndoBounds;
+use super::UndoScripts;
 use super::Worker;
 use crate::IndexCapabilities;
 use crate::IndexCapability;
@@ -18,30 +19,302 @@ use crate::IndexWriteFence;
 use crate::NoSpentScripts;
 use crate::PreparedBatch;
 use crate::PreparedBlock;
+use crate::index::{BuildCredit, PreparedFacts, QueuedFacts};
+use crate::segment::format;
 use bitcoin_rs_chain::chain::TipSnapshot;
-use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::StorageError;
+use bitcoin_rs_consensus::{
+    MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_WEIGHT, MAX_SCRIPT_SIZE,
+    bip30::is_bip30_exception,
+    primitives::{BlockImage, Hash256, encode, layout::decode_reservation, varint},
+};
 use bitcoin_rs_storage::block_body::BlockBodyReader;
+use bitcoin_rs_storage::budget::BackgroundCpuPermit;
 use bitcoin_rs_storage::pruning::{HistoryLease, HistoryUnavailable};
+use bitcoin_rs_storage::utxo::contract::decode_undo_record_bounded;
+use bitcoin_rs_storage::{BoundedReadError, Bytes, CommittedBlock, StorageError};
+use parking_lot::Mutex;
 use rayon::prelude::*;
+use std::collections::VecDeque;
+use std::mem::size_of;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Instant;
+
+const FACTS_BUFFER_BYTES: u64 = 64 << 20;
+const MANAGED_LAYOUT_BYTES_PER_ELEMENT: usize = 4
+    * (size_of::<bitcoin_rs_storage::committed_facts::TxFacts>()
+        + size_of::<bitcoin_rs_storage::SpentPrevout>()
+        + size_of::<bitcoin_rs_storage::CreatedOutput>()
+        + size_of::<bitcoin_rs_storage::utxo::contract::UtxoAdd>()
+        + size_of::<(bitcoin_rs_consensus::primitives::OutPoint, super::UndoCoin)>()
+        + size_of::<bitcoin_rs_consensus::primitives::OutPoint>()
+        + size_of::<(Vec<Option<[u8; 32]>>, Vec<Option<[u8; 32]>>)>()
+        + size_of::<Option<[u8; 32]>>()
+        + size_of::<([u8; 32], u32)>()
+        + size_of::<(u32, format::ScriptStats)>()
+        + size_of::<(u32, u32)>()
+        + size_of::<(Vec<u8>, u64)>()
+        + size_of::<(usize, usize)>());
+
+const fn row_write_bytes(key: usize, value: usize) -> usize {
+    4 * (size_of::<bitcoin_rs_storage::BatchOp>() + key + value + size_of::<(u32, u32, u32)>())
+}
+
+const LIVE_MUTATION_BYTES: usize = row_write_bytes(
+    crate::types::SCRIPT_LIVE_ROW_SIZE,
+    size_of::<crate::types::ScriptLiveCoin>(),
+);
+const _: () = assert!(usize::BITS <= u64::BITS);
+#[expect(
+    clippy::as_conversions,
+    reason = "usize::MAX widens exactly to u64 because usize has at most 64 bits"
+)]
+const _: () = assert!(MAX_BLOCK_SERIALIZED_SIZE <= usize::MAX as u64);
+#[expect(
+    clippy::as_conversions,
+    reason = "usize byte counts widen exactly to u64"
+)]
+const ROW_BUILD_BYTES_PER_ELEMENT: u64 = (crate::index::PROJECTION_LAYOUT_BYTES_PER_ELEMENT
+    + MANAGED_LAYOUT_BYTES_PER_ELEMENT
+    + row_write_bytes(format::TX_DIR_KEY_LEN, format::TX_DIR_VALUE_LEN)
+    + row_write_bytes(format::TX_ORDINAL_KEY_LEN, format::TX_ORDINAL_VALUE_LEN)
+    + row_write_bytes(format::SPEND_DIR_KEY_LEN, format::SPEND_DIR_VALUE_LEN)
+    + row_write_bytes(format::SCRIPT_DICT_KEY_LEN, format::SCRIPT_DICT_VALUE_LEN)
+    + row_write_bytes(format::SCRIPT_POST_KEY_LEN, 1 + size_of::<u32>() + 2)
+    + row_write_bytes(format::SCRIPT_STATS_KEY_LEN, format::SCRIPT_STATS_VALUE_LEN)
+    + 2 * LIVE_MUTATION_BYTES) as u64;
+const UNDO_PREFIX_BYTES: u64 = 37;
+const UNDO_COIN_FIXED_BYTES: u64 = 52;
+#[expect(
+    clippy::as_conversions,
+    reason = "MAX_SCRIPT_SIZE is a usize byte count and widens exactly to u64"
+)]
+const UNDO_COIN_BYTES: u64 = UNDO_COIN_FIXED_BYTES + MAX_SCRIPT_SIZE as u64;
+const MAX_UNDO_INPUTS: u64 = MAX_BLOCK_WEIGHT / (4 * 41);
+pub(super) const MAX_UNDO_BYTES: u64 = UNDO_PREFIX_BYTES + MAX_UNDO_INPUTS * UNDO_COIN_BYTES;
+
+const INPUT_BUILD_BYTES_PER_WEIGHT: u64 =
+    (ROW_BUILD_BYTES_PER_ELEMENT + 3 * UNDO_COIN_BYTES).div_ceil(4 * 41);
+const TX_BUILD_BYTES_PER_WEIGHT: u64 = ROW_BUILD_BYTES_PER_ELEMENT.div_ceil(4 * 10);
+const OUTPUT_BUILD_BYTES_PER_WEIGHT: u64 =
+    (ROW_BUILD_BYTES_PER_ELEMENT + 3 * UNDO_COIN_FIXED_BYTES).div_ceil(4 * 9);
+const ROW_BYTES_PER_WEIGHT: u64 = if INPUT_BUILD_BYTES_PER_WEIGHT > OUTPUT_BUILD_BYTES_PER_WEIGHT {
+    INPUT_BUILD_BYTES_PER_WEIGHT
+} else {
+    OUTPUT_BUILD_BYTES_PER_WEIGHT
+};
+const BUILD_BYTES_PER_WEIGHT: u64 = if ROW_BYTES_PER_WEIGHT > TX_BUILD_BYTES_PER_WEIGHT {
+    ROW_BYTES_PER_WEIGHT
+} else {
+    TX_BUILD_BYTES_PER_WEIGHT
+};
+
+/// IndexBuilder capacity needed to prepare and commit one admitted block without a preceding batch.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "MAX_BLOCK_SERIALIZED_SIZE fits usize and the reservation widens exactly to u64"
+)]
+pub const REPLAY_BUILD_CAPACITY_BYTES: u64 = decode_reservation(MAX_BLOCK_SERIALIZED_SIZE as usize)
+    as u64
+    + 6 * MAX_BLOCK_SERIALIZED_SIZE
+    + MAX_BLOCK_WEIGHT * BUILD_BYTES_PER_WEIGHT
+    + 3 * UNDO_PREFIX_BYTES
+    + ROW_BUILD_BYTES_PER_ELEMENT;
+
+fn facts_build_bytes(block: &CommittedBlock) -> u64 {
+    let mut elements = u64::try_from(block.txs.len()).unwrap_or(u64::MAX);
+    let mut scripts = 0_u64;
+    for tx in &block.txs {
+        elements = elements.saturating_add(
+            u64::try_from(tx.inputs.len().saturating_add(tx.outputs.len())).unwrap_or(u64::MAX),
+        );
+        for script in tx
+            .inputs
+            .iter()
+            .map(|input| &input.script)
+            .chain(tx.outputs.iter().map(|output| &output.script))
+        {
+            scripts = scripts.saturating_add(u64::try_from(script.len()).unwrap_or(u64::MAX));
+        }
+    }
+    row_build_bytes(elements).saturating_add(scripts)
+}
+
+fn row_build_bytes(elements: u64) -> u64 {
+    ROW_BUILD_BYTES_PER_ELEMENT.saturating_mul(elements.saturating_add(1))
+}
+
+struct ReplayWork {
+    identity: BlockIdentity,
+    body: Result<BlockImage, IndexError>,
+    undo: Result<Option<Vec<u8>>, DerivedIndexWorkerError>,
+    credit: BuildCredit,
+    prepared_bytes: u64,
+    undo_bounds: UndoBounds,
+}
+
+enum ReplaySlot {
+    Work(ReplayWork),
+    Outcome(AnchoredPreparation, UndoBounds),
+    Empty,
+}
+
+fn replay_shape(
+    body: &Result<BlockImage, IndexError>,
+    height: u32,
+    hash: Hash256,
+) -> Result<(u64, u64, u64, usize), DerivedIndexWorkerError> {
+    let Ok(image) = body else {
+        return Ok((
+            0,
+            0,
+            MAX_UNDO_BYTES,
+            usize::try_from(MAX_UNDO_INPUTS).unwrap_or(usize::MAX),
+        ));
+    };
+    let txs = u64::try_from(image.tx_count()).unwrap_or(u64::MAX);
+    let mut elements = txs;
+    let mut max_restores = 0_usize;
+    let mut undo_bytes = UNDO_PREFIX_BYTES;
+    let mut base = 80 + varint::encoded_len(txs);
+    let replaces_coinbase = is_bip30_exception(height, hash);
+    for tx in (0..image.tx_count()).map(|i| image.tx(i)) {
+        base = base.saturating_add(tx.base_size());
+        let count = tx.input_count().saturating_add(tx.output_count());
+        elements = elements.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if tx.is_coinbase() {
+            if replaces_coinbase {
+                max_restores = max_restores.saturating_add(tx.output_count());
+                for index in 0..tx.output_count() {
+                    let script = u64::try_from(tx.output_script(index).len()).unwrap_or(u64::MAX);
+                    undo_bytes =
+                        undo_bytes.saturating_add(UNDO_COIN_FIXED_BYTES.saturating_add(script));
+                }
+            }
+        } else {
+            max_restores = max_restores.saturating_add(tx.input_count());
+            undo_bytes = undo_bytes.saturating_add(
+                u64::try_from(tx.input_count())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(UNDO_COIN_BYTES),
+            );
+        }
+    }
+    let weight = u64::try_from(base.saturating_mul(3).saturating_add(image.bytes().len()))
+        .unwrap_or(u64::MAX);
+    if weight > MAX_BLOCK_WEIGHT {
+        return Err(DerivedIndexWorkerError::Storage(
+            StorageError::CorruptBlockFrame("replay body exceeds consensus weight limit"),
+        ));
+    }
+    let layout = u64::try_from(image.retained_heap_bytes()).unwrap_or(u64::MAX);
+    Ok((layout, elements, undo_bytes, max_restores))
+}
+
+fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> AnchoredPreparation {
+    let identity = work.identity;
+    let anchor = match work.undo? {
+        Some(bytes) => {
+            let hash = Hash256::from_le_bytes(&identity.hash);
+            Some(
+                UndoScripts::from_undo_bytes_bounded(&bytes, hash, work.undo_bounds.max_restores)
+                    .map_err(|_| DerivedIndexWorkerError::UndoUnavailable {
+                    height: identity.height,
+                    hash,
+                })?,
+            )
+        }
+        None => None,
+    };
+    let prepared = work.body.and_then(|image| {
+        let spent: &dyn crate::SpentCoins = match &anchor {
+            Some(anchor) => anchor,
+            None => &NoSpentScripts,
+        };
+        PreparedBlock::from_image(capabilities, identity.height, identity.hash, &image, spent)
+    });
+    drop(anchor);
+    Ok(prepared.map(|mut result| {
+        work.credit.resize(work.prepared_bytes);
+        result.build_credit = Some(work.credit);
+        result
+    }))
+}
+
+#[derive(Default)]
+pub(super) struct FactsBuffer {
+    groups: VecDeque<Arc<QueuedFacts>>,
+    next: usize,
+    bytes: u64,
+}
+
+impl FactsBuffer {
+    fn push(&mut self, group: QueuedFacts) {
+        let bytes = self.bytes.saturating_add(group.bytes());
+        if bytes <= FACTS_BUFFER_BYTES
+            && self.groups.len() < PREPARE_CHUNK_BLOCKS
+            && !group.facts.blocks.is_empty()
+        {
+            self.bytes = bytes;
+            self.groups.push_back(Arc::new(group));
+        }
+    }
+
+    fn advance(&mut self) {
+        if let Some(group) = self.groups.front() {
+            self.next += 1;
+            if self.next == group.facts.blocks.len() {
+                self.bytes -= group.bytes();
+                self.groups.pop_front();
+                self.next = 0;
+            }
+        }
+    }
+
+    fn matching(&mut self, identities: &[BlockIdentity]) -> Option<PreparedFacts> {
+        let identity = identities.first()?;
+        while let Some(group) = self.groups.front() {
+            let block = &group.facts.blocks[self.next];
+            if block.height > identity.height {
+                let offset = usize::try_from(block.height - identity.height).unwrap_or(usize::MAX);
+                if let Some(expected) = identities.get(offset)
+                    && (expected.hash != block.hash || expected.parent_hash != block.parent_hash)
+                {
+                    self.advance();
+                    continue;
+                }
+                return None;
+            }
+            if block.height == identity.height
+                && block.hash == identity.hash
+                && block.parent_hash == identity.parent_hash
+                && block.header[4..36] == identity.parent_hash
+                && encode::double_sha256(&block.header).to_le_bytes() == identity.hash
+            {
+                return Some(PreparedFacts::Queued {
+                    owner: Arc::clone(group),
+                    index: self.next,
+                });
+            }
+            self.advance();
+        }
+        None
+    }
+
+    fn next_offset(&self, height: u32) -> Option<usize> {
+        let block = self.groups.front()?.facts.blocks.get(self.next)?;
+        usize::try_from(block.height.checked_sub(height)?).ok()
+    }
+}
 
 type AnchoredPreparation = Result<Result<PreparedBlock, IndexError>, DerivedIndexWorkerError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrefixStop {
     Complete,
+    Resource,
     MissingBody,
-}
-
-impl PrefixStop {
-    fn action(self) -> Option<ChunkAction> {
-        match self {
-            Self::Complete => None,
-            Self::MissingBody => Some(ChunkAction::MissingBody),
-        }
-    }
 }
 
 impl Worker {
@@ -116,29 +389,30 @@ impl Worker {
             .saturating_add(IDENTITY_CHUNK_BLOCKS - 1)
             .min(target.height);
         let identities = self.collect_target_chain(target, start_height, chunk_end)?;
+        let root = state
+            .batch
+            .watermark()
+            .or(state.durable)
+            .map_or([0; 32], |mark| mark.hash);
+        if identities
+            .first()
+            .is_none_or(|identity| identity.parent_hash != root)
+        {
+            return Ok(ForwardLeg::Settled(ReconcileAction::Stalled));
+        }
         if self.runtime.should_stop() {
             return Ok(ForwardLeg::Settled(ReconcileAction::Stalled));
         }
-        let Some(body_store) = self.body_store.as_ref() else {
-            return Err(DerivedIndexWorkerError::NoBodyStore);
-        };
-        let mut body_reader = body_store
-            .reader()
-            .map_err(DerivedIndexWorkerError::Storage)?;
-        let scope = PrefetchScope {
-            capabilities,
-            pass_history,
-        };
-        let (state, pass_history) = match self.process_prefetch_chunks(
+        let mut body_reader = None;
+        if let Some(action) = self.process_prefetch_chunks(
             &identities,
             &mut body_reader,
-            state,
+            &mut state,
             pending,
-            scope,
+            &pass_history,
         )? {
-            PrefetchOutcome::Leg(leg) => return Ok(leg),
-            PrefetchOutcome::Finished(state, history) => (*state, history),
-        };
+            return Ok(action);
+        }
 
         let action = self.finish_catch_up(state, chunk_end, target, &pass_history, pending)?;
         Ok(ForwardLeg::Settled(action))
@@ -152,24 +426,50 @@ impl Worker {
         state: &mut PendingForward,
         pending: &mut Option<PendingForward>,
     ) -> Result<ControlFlow<ForwardLeg, HistoryLease>, DerivedIndexWorkerError> {
-        if capabilities.contains(IndexCapability::ScriptLive) {
-            let mut grant_state = LiveGrantState { state, pending };
-            self.grant_live_history(start_height, capabilities, target, &mut grant_state)
-        } else {
-            self.grant_non_live_history(start_height, capabilities, target, state, pending)
-        }
+        let action = match self.history.request_history(start_height) {
+            Ok(lease) => return Ok(ControlFlow::Continue(lease)),
+            Err(HistoryUnavailable::Pruned { below }) => {
+                tracing::warn!(
+                    below,
+                    start_height,
+                    "derived index needs history the pruning authority deleted"
+                );
+                *pending = None;
+                if capabilities.contains(IndexCapability::CompactFilters) {
+                    self.runtime.fail_compact_filters(
+                        &DerivedIndexWorkerError::HistoryUnavailable(HistoryUnavailable::Pruned {
+                            below,
+                        }),
+                    );
+                    ReconcileAction::Progressed
+                } else if capabilities.contains(IndexCapability::ScriptLive) {
+                    self.runtime
+                        .fail_script_live(&DerivedIndexWorkerError::ScriptLiveHistoryPruned);
+                    ReconcileAction::Stalled
+                } else {
+                    self.rebuild_from_pruned(capabilities, below, target)?
+                }
+            }
+            Err(error) => {
+                if !state.batch.is_empty() {
+                    *pending = Some(state.take(self.batch_limits));
+                }
+                tracing::debug!(%error, "derived index history grant deferred");
+                ReconcileAction::Stalled
+            }
+        };
+        Ok(ControlFlow::Break(ForwardLeg::Settled(action)))
     }
 
-    pub(super) fn prepare_and_admit_chunk(
-        &self,
+    fn prepare_and_admit_chunk<'a>(
+        &'a self,
         identities: &mut &[BlockIdentity],
-        body_reader: &mut Box<dyn BlockBodyReader + '_>,
-        capabilities: IndexCapabilities,
+        body_reader: &mut Option<Box<dyn BlockBodyReader + 'a>>,
         state: &mut PendingForward,
         history: &HistoryLease,
         pending: &mut Option<PendingForward>,
     ) -> Result<ChunkAction, DerivedIndexWorkerError> {
-        if self.runtime.should_stop() {
+        if self.runtime.should_stop() || self.shutdown.is_triggered() {
             return Ok(ChunkAction::Stalled);
         }
         if history.floor().is_none() {
@@ -179,65 +479,83 @@ impl Worker {
             return Ok(ChunkAction::Stalled);
         }
 
+        let capabilities = state.capabilities;
         if !self.has_facts_gap() {
-            if let Some(prepared) = self.try_prepare_from_facts(identities, capabilities)? {
-                let loaded = prepared.len();
-                let sub_chunk = &identities[..loaded];
-                if self.runtime.should_stop() {
-                    return Ok(ChunkAction::Stalled);
-                }
-                let (admitted, action) =
-                    self.admit_prepared(prepared, sub_chunk, state, history)?;
-                let mut guard = self.buffered_facts.lock();
-                for identity in &sub_chunk[..admitted] {
-                    if let Some(block) = guard.remove(&(identity.hash, identity.height)) {
-                        if let Some(charge) = &self.facts_charge {
-                            charge.release(block.size_bytes());
-                        }
-                    }
-                }
-                drop(guard);
-                if let Some(action) = action {
-                    return Ok(action);
-                }
-                *identities = &identities[loaded..];
+            if self.facts_rx.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                let Some(permit) = self.cpu_slot() else {
+                    return self.stop_for_build_credit(state, history);
+                };
+                self.drain_facts_into_buffer();
+                drop(permit);
+            }
+            let action = self.admit_facts_prefix(identities, state, history)?;
+            if let Some(action) = action {
+                return Ok(action);
+            }
+            if identities.is_empty() {
                 return Ok(ChunkAction::Continue);
             }
         }
+        let mut request_count = PREPARE_CHUNK_BLOCKS.min(identities.len());
+        if !self.has_facts_gap()
+            && let Some(first) = identities.first()
+            && let Some(offset) = self.buffered_facts.lock().next_offset(first.height)
+        {
+            request_count = request_count.min(offset.max(1));
+        }
 
-        let (bodies, stop) = self
-            .load_body_prefix(body_reader.as_mut(), identities)
+        if body_reader.is_none() {
+            let store = self
+                .body_store
+                .as_ref()
+                .ok_or(DerivedIndexWorkerError::NoBodyStore)?;
+            *body_reader = Some(store.reader().map_err(DerivedIndexWorkerError::Storage)?);
+        }
+        let Some(reader) = body_reader.as_mut() else {
+            return Err(DerivedIndexWorkerError::NoBodyStore);
+        };
+        let replay = &identities[..request_count];
+        let requests: Vec<_> = replay
+            .iter()
+            .map(|identity| (identity.height, Hash256::from_le_bytes(&identity.hash)))
+            .collect();
+        reader
+            .prefetch_positions_bounded(&requests)
             .map_err(DerivedIndexWorkerError::Storage)?;
-        if self.runtime.should_stop() {
+        let (bodies, stop) = self.load_body_prefix(reader.as_mut(), replay, state)?;
+        if self.runtime.should_stop() || self.shutdown.is_triggered() {
             return Ok(ChunkAction::Stalled);
         }
-        if bodies.is_empty()
-            && let Some(action) = stop.action()
-        {
-            return Ok(action);
+        if bodies.is_empty() {
+            return match stop {
+                PrefixStop::Resource => self.stop_for_build_credit(state, history),
+                PrefixStop::MissingBody => Ok(ChunkAction::MissingBody),
+                PrefixStop::Complete => Ok(ChunkAction::Stalled),
+            };
         }
         let loaded = bodies.len();
-        let sub_chunk = &identities[..loaded];
-
-        let prepared =
-            match self.prepare_subchunk(sub_chunk, &bodies, capabilities, state, pending)? {
-                ControlFlow::Break(action) => return Ok(action),
-                ControlFlow::Continue(prepared) => prepared,
-            };
-
-        if self.runtime.should_stop() {
+        let prepared = match self.prepare_subchunk(bodies, capabilities, state, pending)? {
+            ControlFlow::Break(action) => return Ok(action),
+            ControlFlow::Continue(prepared) => prepared,
+        };
+        if self.runtime.should_stop() || self.shutdown.is_triggered() {
             return Ok(ChunkAction::Stalled);
         }
-
-        let (admitted, action) = self.admit_prepared(prepared, sub_chunk, state, history)?;
+        let count = prepared.len();
+        let (admitted, action) =
+            self.admit_prepared(prepared, &identities[..count], state, history)?;
         *identities = &identities[admitted..];
         if let Some(action) = action {
             return Ok(action);
         }
-        if let Some(action) = stop.action() {
-            return Ok(action);
+        if count < loaded {
+            return self.stop_for_build_credit(state, history);
         }
-        Ok(ChunkAction::Continue)
+        match stop {
+            PrefixStop::Complete => Ok(ChunkAction::Continue),
+            PrefixStop::MissingBody => Ok(ChunkAction::MissingBody),
+            PrefixStop::Resource => self.stop_for_build_credit(state, history),
+        }
     }
 
     pub(super) fn finish_catch_up(
@@ -340,123 +658,324 @@ impl Worker {
 
     pub(super) fn clear_buffered_facts(&self) {
         if let Some(rx) = &self.facts_rx {
-            while let Ok(facts) = rx.try_recv() {
-                if let Some(charge) = &self.facts_charge {
-                    charge.release(facts.size_bytes());
-                }
+            for facts in rx.try_iter().take(rx.len()) {
+                drop(QueuedFacts::new(facts, self.facts_charge.clone()));
             }
         }
-        let mut guard = self.buffered_facts.lock();
-        if let Some(charge) = &self.facts_charge {
-            let retained: u64 = guard.values().map(|block| block.size_bytes()).sum();
-            charge.release(retained);
-        }
-        guard.clear();
+        *self.buffered_facts.lock() = FactsBuffer::default();
     }
 
-    fn charge_and_retain_facts_block(
-        &self,
-        guard: &mut hashbrown::HashMap<([u8; 32], u32), bitcoin_rs_storage::CommittedBlock>,
-        block: bitcoin_rs_storage::CommittedBlock,
-    ) {
-        if let Some(charge) = &self.facts_charge {
-            if charge.charge(block.size_bytes()).is_err() {
-                return;
-            }
-        }
-        if let Some(previous) = guard.insert((block.hash, block.height), block) {
-            if let Some(charge) = &self.facts_charge {
-                charge.release(previous.size_bytes());
-            }
-        }
-    }
-
-    fn drain_facts_into_buffer(&self) {
+    pub(super) fn drain_facts_into_buffer(&self) {
         if let Some(rx) = &self.facts_rx {
-            while let Ok(facts) = rx.try_recv() {
-                if let Some(charge) = &self.facts_charge {
-                    charge.release(facts.size_bytes());
-                }
-                let mut guard = self.buffered_facts.lock();
-                for block in &facts.blocks {
-                    self.charge_and_retain_facts_block(&mut guard, block.clone());
-                }
+            let mut buffer = self.buffered_facts.lock();
+            for facts in rx.try_iter().take(rx.len()) {
+                buffer.push(QueuedFacts::new(facts, self.facts_charge.clone()));
             }
         }
     }
 
-    pub(super) fn try_prepare_from_facts(
+    fn admit_facts_prefix(
         &self,
-        identities: &[BlockIdentity],
-        capabilities: IndexCapabilities,
-    ) -> Result<Option<Vec<Result<PreparedBlock, IndexError>>>, DerivedIndexWorkerError> {
-        if self.facts_rx.is_none() {
-            return Ok(None);
-        }
-        self.drain_facts_into_buffer();
-        if let Some(floor) = identities.first().map(|identity| identity.height) {
-            let mut guard = self.buffered_facts.lock();
-            let mut evicted = 0_u64;
-            guard.retain(|_, block| {
-                if block.height >= floor {
-                    true
-                } else {
-                    evicted += block.size_bytes();
-                    false
-                }
-            });
-            if let Some(charge) = &self.facts_charge {
-                charge.release(evicted);
+        identities: &mut &[BlockIdentity],
+        state: &mut PendingForward,
+        history: &HistoryLease,
+    ) -> Result<Option<ChunkAction>, DerivedIndexWorkerError> {
+        while let Some(identity) = identities.first() {
+            if self.runtime.should_stop() {
+                return Ok(Some(ChunkAction::Stalled));
             }
-        }
-        let guard = self.buffered_facts.lock();
-        if guard.is_empty() {
-            return Ok(None);
-        }
-        let mut count = 0;
-        for identity in identities {
-            if guard.contains_key(&(identity.hash, identity.height)) {
-                count += 1;
-            } else {
+            if self.has_facts_gap()
+                || (state.capabilities.contains(IndexCapability::ScriptLive)
+                    && is_bip30_exception(identity.height, Hash256::from_le_bytes(&identity.hash)))
+            {
                 break;
             }
-        }
-        if count == 0 {
-            return Ok(None);
-        }
-        drop(guard);
-        let guard = self.buffered_facts.lock();
-        let mut prepared = Vec::with_capacity(count);
-        for identity in &identities[..count] {
-            if let Some(block) = guard.get(&(identity.hash, identity.height)).cloned() {
-                prepared.push(self.writer.prepare_block_from_facts(capabilities, block));
+            let Some(facts) = self.buffered_facts.lock().matching(identities) else {
+                break;
+            };
+            let Some(permit) = self.cpu_slot() else {
+                return self.stop_for_build_credit(state, history).map(Some);
+            };
+            let bytes = facts_build_bytes(&facts).saturating_add(facts.uncharged_owner_bytes());
+            let Some(credit) = self.admit_build_credit(state, bytes) else {
+                drop(permit);
+                return self.stop_for_build_credit(state, history).map(Some);
+            };
+            #[cfg(any(test, feature = "test-seam"))]
+            self.runtime
+                .fixture_index_work(super::FixtureIndexWork::FactsProjecting(identity.height));
+            let mut prepared = PreparedBlock::from_facts(state.capabilities, facts)
+                .map_err(DerivedIndexWorkerError::Index)?;
+            drop(permit);
+            prepared.build_credit = Some(credit);
+            if state.batch.try_push(prepared).is_err() {
+                return self.admit_filled_batch(state, history).map(Some);
+            }
+            self.buffered_facts.lock().advance();
+            *identities = &identities[1..];
+            if state.batch.is_full() {
+                return self.admit_filled_batch(state, history).map(Some);
             }
         }
-        Ok(Some(prepared))
+        Ok(None)
+    }
+
+    fn cpu_slot(&self) -> Option<Option<BackgroundCpuPermit>> {
+        match &self.cpu {
+            Some(cpu) => cpu.try_acquire_background().map(Some),
+            None => Some(None),
+        }
+    }
+
+    fn admit_build_credit(&self, state: &PendingForward, bytes: u64) -> Option<BuildCredit> {
+        if state.batch.build_bytes().saturating_add(bytes) > REPLAY_BUILD_CAPACITY_BYTES {
+            return None;
+        }
+        BuildCredit::acquire(self.build_charge.as_ref(), bytes)
+    }
+
+    fn stop_for_build_credit(
+        &self,
+        state: &mut PendingForward,
+        history: &HistoryLease,
+    ) -> Result<ChunkAction, DerivedIndexWorkerError> {
+        if state.batch.is_empty() {
+            Ok(ChunkAction::Stalled)
+        } else {
+            self.admit_filled_batch(state, history)
+        }
     }
 
     fn load_body_prefix(
         &self,
         reader: &mut dyn BlockBodyReader,
         identities: &[BlockIdentity],
-    ) -> Result<(Vec<Vec<u8>>, PrefixStop), StorageError> {
-        let mut bodies = Vec::new();
-        let mut loaded_bytes = 0_usize;
+        state: &PendingForward,
+    ) -> Result<(Vec<ReplaySlot>, PrefixStop), DerivedIndexWorkerError> {
+        let mut slots = Vec::new();
+        let mut retained = state.batch.build_bytes();
+        let needs_undo = state.capabilities.contains(IndexCapability::ScriptHistory)
+            || state.capabilities.contains(IndexCapability::ScriptLive)
+            || state.capabilities.contains(IndexCapability::CompactFilters);
         for identity in identities.iter().take(PREPARE_CHUNK_BLOCKS) {
             if self.runtime.should_stop() {
                 break;
             }
-            let hash = Hash256::from_le_bytes(&identity.hash);
-            let Some(body) = reader.load_block_body(identity.height, hash)? else {
-                return Ok((bodies, PrefixStop::MissingBody));
+            let work = match self.load_replay_work(reader, *identity, needs_undo, retained)? {
+                ControlFlow::Break(stop) => return Ok((slots, stop)),
+                ControlFlow::Continue(work) => work,
             };
-            loaded_bytes = loaded_bytes.saturating_add(body.len());
-            bodies.push(body);
-            if loaded_bytes >= PREPARE_CHUNK_BYTES {
+            retained = retained.saturating_add(work.credit.bytes);
+            slots.push(ReplaySlot::Work(work));
+            if retained.saturating_sub(state.batch.build_bytes())
+                >= u64::try_from(PREPARE_CHUNK_BYTES).unwrap_or(u64::MAX)
+            {
                 break;
             }
         }
-        Ok((bodies, PrefixStop::Complete))
+        Ok((slots, PrefixStop::Complete))
+    }
+
+    fn load_replay_work(
+        &self,
+        reader: &mut dyn BlockBodyReader,
+        identity: BlockIdentity,
+        needs_undo: bool,
+        retained: u64,
+    ) -> Result<ControlFlow<PrefixStop, ReplayWork>, DerivedIndexWorkerError> {
+        let ceiling = REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained);
+        let Some(mut credit) =
+            BuildCredit::acquire(self.build_charge.as_ref(), MAX_BLOCK_SERIALIZED_SIZE)
+                .filter(|credit| credit.bytes <= ceiling)
+        else {
+            return Ok(ControlFlow::Break(PrefixStop::Resource));
+        };
+        let hash = Hash256::from_le_bytes(&identity.hash);
+        let Some(raw) = reader
+            .load_block_body_bounded(
+                identity.height,
+                hash,
+                usize::try_from(MAX_BLOCK_SERIALIZED_SIZE).unwrap_or(usize::MAX),
+            )
+            .map_err(|error| {
+                DerivedIndexWorkerError::Storage(StorageError::backend(error.to_string()))
+            })?
+        else {
+            return Ok(ControlFlow::Break(PrefixStop::MissingBody));
+        };
+        let raw_bytes = u64::try_from(raw.capacity()).unwrap_or(u64::MAX);
+        if raw_bytes > MAX_BLOCK_SERIALIZED_SIZE {
+            return Err(DerivedIndexWorkerError::Storage(
+                StorageError::CorruptBlockFrame("replay body exceeds consensus serialized limit"),
+            ));
+        }
+        let decode = u64::try_from(decode_reservation(raw.capacity())).unwrap_or(u64::MAX);
+        if decode > ceiling || !credit.resize(decode) {
+            return Ok(ControlFlow::Break(PrefixStop::Resource));
+        }
+        let Some(permit) = self.cpu_slot() else {
+            return Ok(ControlFlow::Break(PrefixStop::Resource));
+        };
+        let body = BlockImage::from_raw(Bytes::from(raw)).map_err(IndexError::BlockParse);
+        let (layout, elements, undo_limit, max_restores) =
+            replay_shape(&body, identity.height, hash)?;
+        drop(permit);
+        let base = raw_bytes
+            .saturating_add(layout)
+            .saturating_add(row_build_bytes(elements))
+            .saturating_add(raw_bytes.saturating_mul(3));
+        let undo_limit = if needs_undo { undo_limit } else { 0 };
+        let allowance = base.saturating_add(undo_limit);
+        if allowance > ceiling || !credit.resize(allowance) {
+            return Ok(ControlFlow::Break(PrefixStop::Resource));
+        }
+        let undo = if needs_undo {
+            self.load_replay_undo(identity.height, hash, undo_limit)
+        } else {
+            Ok(None)
+        };
+        let undo_bytes = undo
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(0, |bytes| {
+                u64::try_from(bytes.capacity()).unwrap_or(u64::MAX)
+            });
+        let peak = base.saturating_add(undo_bytes.saturating_mul(3));
+        if peak > ceiling || !credit.resize(peak) {
+            return Ok(ControlFlow::Break(PrefixStop::Resource));
+        }
+        let prepared_bytes = row_build_bytes(elements)
+            .saturating_add(raw_bytes.saturating_mul(2))
+            .saturating_add(undo_bytes);
+        Ok(ControlFlow::Continue(ReplayWork {
+            identity,
+            body,
+            undo,
+            credit,
+            prepared_bytes,
+            undo_bounds: UndoBounds {
+                max_bytes: undo_limit,
+                max_restores,
+            },
+        }))
+    }
+
+    pub(super) fn load_replay_undo(
+        &self,
+        height: u32,
+        hash: Hash256,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, DerivedIndexWorkerError> {
+        if height == 0 {
+            return Ok(None);
+        }
+        let store = self
+            .body_store
+            .as_ref()
+            .ok_or(DerivedIndexWorkerError::NoBodyStore)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let loaded = store.undo_record_bounded(height, hash, limit);
+        match loaded {
+            Ok(Some(bytes)) if bytes.len() <= limit => Ok(Some(bytes)),
+            Ok(_) | Err(BoundedReadError::Limit { .. }) => {
+                Err(DerivedIndexWorkerError::UndoUnavailable { height, hash })
+            }
+            Err(error) => Err(DerivedIndexWorkerError::Storage(StorageError::backend(
+                error.to_string(),
+            ))),
+        }
+    }
+
+    pub(super) fn retry_undo_gap(
+        &self,
+        target: Option<&TipSnapshot>,
+        pending: Option<&PendingForward>,
+    ) -> Result<ControlFlow<()>, DerivedIndexWorkerError> {
+        let gaps = *self.runtime.undo_gaps.read();
+        let mut outcome = ControlFlow::Continue(());
+        for (slot, gap) in gaps.iter().enumerate() {
+            let Some(gap) = gap else {
+                continue;
+            };
+            if gaps[..slot]
+                .iter()
+                .any(|earlier| earlier.as_ref() == Some(gap))
+            {
+                continue;
+            }
+            if self
+                .retry_recorded_undo_gap(gap, target, pending)?
+                .is_break()
+            {
+                outcome = ControlFlow::Break(());
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn retry_recorded_undo_gap(
+        &self,
+        gap: &super::UndoGap,
+        target: Option<&TipSnapshot>,
+        pending: Option<&PendingForward>,
+    ) -> Result<ControlFlow<()>, DerivedIndexWorkerError> {
+        let on_target = match target {
+            Some(target) if gap.height <= target.height => {
+                let tree = self.block_tree.read();
+                let missing = || DerivedIndexWorkerError::MissingTargetChain { height: gap.height };
+                let id = tree
+                    .node_at_height_from(target.tip_id, gap.height)
+                    .ok_or_else(missing)?;
+                tree.node(id).map_err(|_| missing())?.hash == gap.hash
+            }
+            _ => false,
+        };
+        if !on_target {
+            self.runtime.clear_undo_gap(gap);
+            return Ok(ControlFlow::Continue(()));
+        }
+        let store = self
+            .body_store
+            .as_ref()
+            .ok_or(DerivedIndexWorkerError::NoBodyStore)?;
+        let size = match store.undo_record_bounded(gap.height, gap.hash, 0) {
+            Err(BoundedReadError::Limit { size, .. }) => size,
+            Ok(_) => return Ok(ControlFlow::Continue(())),
+            Err(error) => return Err(StorageError::backend(error).into()),
+        };
+        let max_bytes = gap.bounds.max_bytes;
+        if !u64::try_from(size).is_ok_and(|size| (UNDO_PREFIX_BYTES..=max_bytes).contains(&size)) {
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        let restores = u64::try_from(gap.bounds.max_restores).unwrap_or(u64::MAX);
+        let reservation = max_bytes
+            .saturating_mul(2)
+            .saturating_add(row_build_bytes(restores));
+        let retained = pending.map_or(0, |state| state.batch.build_bytes());
+        if reservation > REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let Some(_credit) = BuildCredit::acquire(self.build_charge.as_ref(), reservation) else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let bytes = match self.load_replay_undo(gap.height, gap.hash, max_bytes) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(DerivedIndexWorkerError::UndoUnavailable { .. }) => {
+                return Ok(ControlFlow::Continue(()));
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(permit) = self.cpu_slot() else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let valid = decode_undo_record_bounded(&bytes, gap.hash, gap.bounds.max_restores).is_ok();
+        drop(permit);
+        if valid {
+            self.runtime.clear_undo_gap(gap);
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     pub(super) fn wait_quiet_period(&self) -> bool {
@@ -518,173 +1037,43 @@ pub(super) enum BatchWait {
     Deadline,
     Stopped,
 }
-struct PrefetchScope {
-    capabilities: IndexCapabilities,
-    pass_history: HistoryLease,
-}
-
-enum PrefetchOutcome {
-    Leg(ForwardLeg),
-    Finished(Box<PendingForward>, HistoryLease),
-}
-
-struct LiveGrantState<'a, 'b> {
-    state: &'a mut PendingForward,
-    pending: &'b mut Option<PendingForward>,
-}
 
 impl Worker {
-    fn process_prefetch_chunks(
-        &self,
-        identities: &[BlockIdentity],
-        body_reader: &mut Box<dyn BlockBodyReader + '_>,
-        mut state: PendingForward,
-        pending: &mut Option<PendingForward>,
-        scope: PrefetchScope,
-    ) -> Result<PrefetchOutcome, DerivedIndexWorkerError> {
-        let mut requests = Vec::with_capacity(POSITION_PREFETCH_BLOCKS);
-        for chunk in identities.chunks(POSITION_PREFETCH_BLOCKS) {
-            if self.runtime.should_stop() {
-                return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                    ReconcileAction::Stalled,
-                )));
-            }
-            requests.clear();
-            requests.extend(
-                chunk
-                    .iter()
-                    .map(|identity| (identity.height, Hash256::from_le_bytes(&identity.hash))),
-            );
-            body_reader
-                .prefetch_positions(&requests)
-                .map_err(DerivedIndexWorkerError::Storage)?;
-
-            let mut remaining = chunk;
-            while !remaining.is_empty() {
-                match self.prepare_and_admit_chunk(
-                    &mut remaining,
-                    body_reader,
-                    scope.capabilities,
-                    &mut state,
-                    &scope.pass_history,
-                    pending,
-                )? {
-                    ChunkAction::Continue => {}
-                    ChunkAction::Stalled => {
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                            ReconcileAction::Stalled,
-                        )));
-                    }
-                    ChunkAction::Progressed => {
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                            ReconcileAction::Progressed,
-                        )));
-                    }
-                    ChunkAction::MissingBody if state.batch.is_empty() => {
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::BodyAbsent));
-                    }
-                    ChunkAction::MissingBody => {
-                        *pending = Some(state);
-                        return Ok(PrefetchOutcome::Leg(ForwardLeg::Settled(
-                            ReconcileAction::Buffered,
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(PrefetchOutcome::Finished(
-            Box::new(state),
-            scope.pass_history,
-        ))
-    }
-
-    fn grant_non_live_history(
-        &self,
-        start_height: u32,
-        capabilities: IndexCapabilities,
-        target: &TipSnapshot,
+    fn process_prefetch_chunks<'a>(
+        &'a self,
+        mut identities: &[BlockIdentity],
+        body_reader: &mut Option<Box<dyn BlockBodyReader + 'a>>,
         state: &mut PendingForward,
         pending: &mut Option<PendingForward>,
-    ) -> Result<ControlFlow<ForwardLeg, HistoryLease>, DerivedIndexWorkerError> {
-        let action = match self.history.request_history(start_height) {
-            Ok(lease) => return Ok(ControlFlow::Continue(lease)),
-            Err(HistoryUnavailable::Pruned { below }) => {
-                tracing::warn!(
-                    below,
-                    start_height,
-                    "derived index needs history the pruning authority deleted"
-                );
-                *pending = None;
-                if capabilities.contains(IndexCapability::CompactFilters) {
-                    self.runtime.fail_compact_filters(
-                        &DerivedIndexWorkerError::HistoryUnavailable(HistoryUnavailable::Pruned {
-                            below,
-                        }),
-                    );
-                    ReconcileAction::Progressed
-                } else {
-                    self.rebuild_from_pruned(capabilities, below, target)?
+        history: &HistoryLease,
+    ) -> Result<Option<ForwardLeg>, DerivedIndexWorkerError> {
+        while !identities.is_empty() {
+            let action = match self.prepare_and_admit_chunk(
+                &mut identities,
+                body_reader,
+                state,
+                history,
+                pending,
+            )? {
+                ChunkAction::Continue => continue,
+                ChunkAction::Stalled => ReconcileAction::Stalled,
+                ChunkAction::Progressed => ReconcileAction::Progressed,
+                ChunkAction::MissingBody if state.batch.is_empty() => {
+                    return Ok(Some(ForwardLeg::BodyAbsent));
                 }
-            }
-            Err(error) => {
-                if !state.batch.is_empty() {
+                ChunkAction::MissingBody => {
                     *pending = Some(state.take(self.batch_limits));
+                    ReconcileAction::Buffered
                 }
-                tracing::debug!(%error, "derived index history grant deferred");
-                ReconcileAction::Stalled
-            }
-        };
-        Ok(ControlFlow::Break(ForwardLeg::Settled(action)))
-    }
-
-    fn grant_live_history(
-        &self,
-        start_height: u32,
-        capabilities: IndexCapabilities,
-        target: &TipSnapshot,
-        s: &mut LiveGrantState<'_, '_>,
-    ) -> Result<ControlFlow<ForwardLeg, HistoryLease>, DerivedIndexWorkerError> {
-        let action = match self.history.request_history(start_height) {
-            Ok(lease) => {
-                return Ok(ControlFlow::Continue(lease));
-            }
-            Err(HistoryUnavailable::Pruned { below }) => {
-                tracing::warn!(
-                    below,
-                    start_height,
-                    "derived index needs history the pruning authority deleted"
-                );
-                *s.pending = None;
-                if capabilities.contains(IndexCapability::CompactFilters) {
-                    self.runtime.fail_compact_filters(
-                        &DerivedIndexWorkerError::HistoryUnavailable(HistoryUnavailable::Pruned {
-                            below,
-                        }),
-                    );
-                    ReconcileAction::Progressed
-                } else if capabilities.contains(IndexCapability::ScriptLive) {
-                    self.runtime
-                        .fail_script_live(&DerivedIndexWorkerError::ScriptLiveHistoryPruned);
-                    ReconcileAction::Stalled
-                } else {
-                    self.rebuild_from_pruned(capabilities, below, target)?
-                }
-            }
-            Err(error) => {
-                if !s.state.batch.is_empty() {
-                    *s.pending = Some(s.state.take(self.batch_limits));
-                }
-                tracing::debug!(%error, "derived index history grant deferred");
-                ReconcileAction::Stalled
-            }
-        };
-        Ok(ControlFlow::Break(ForwardLeg::Settled(action)))
+            };
+            return Ok(Some(ForwardLeg::Settled(action)));
+        }
+        Ok(None)
     }
 
     fn prepare_subchunk(
         &self,
-        sub_chunk: &[BlockIdentity],
-        bodies: &[Vec<u8>],
+        mut slots: Vec<ReplaySlot>,
         capabilities: IndexCapabilities,
         state: &mut PendingForward,
         pending: &mut Option<PendingForward>,
@@ -692,54 +1081,81 @@ impl Worker {
         ControlFlow<ChunkAction, Vec<Result<PreparedBlock, IndexError>>>,
         DerivedIndexWorkerError,
     > {
-        let needs_anchor = capabilities.contains(IndexCapability::ScriptHistory)
-            || capabilities.contains(IndexCapability::ScriptLive)
-            || capabilities.contains(IndexCapability::CompactFilters);
-
-        let permit = self
-            .cpu
-            .as_ref()
-            .and_then(|cpu| cpu.try_acquire_background());
-        let parallel = self.cpu.is_none() || permit.is_some();
-        let prepare = |identity: &BlockIdentity, body: &[u8]| -> AnchoredPreparation {
-            let prepare = |spent: &dyn crate::SpentCoins| {
-                self.writer.prepare_block_with_spent_scripts(
-                    capabilities,
-                    identity.height,
-                    identity.hash,
-                    body,
-                    spent,
-                )
+        let prepare = |slot: &mut ReplaySlot| {
+            let ReplaySlot::Work(work) = std::mem::replace(slot, ReplaySlot::Empty) else {
+                unreachable!("replay work is prepared exactly once");
             };
-            if !needs_anchor {
-                return Ok(prepare(&NoSpentScripts));
-            }
-            let anchor = self.live_anchor(identity.height, identity.hash)?;
-            Ok(prepare(&anchor))
+            let undo_bounds = work.undo_bounds;
+            *slot = ReplaySlot::Outcome(prepare_replay(work, capabilities), undo_bounds);
         };
-        let outcomes: Vec<AnchoredPreparation> = if parallel {
-            sub_chunk
-                .par_iter()
-                .zip(bodies.par_iter())
-                .map(|(identity, body)| prepare(identity, body))
-                .collect()
+        if let Some(cpu) = &self.cpu {
+            let jobs = slots.len().min(rayon::current_num_threads());
+            let cursor = Mutex::new(slots.iter_mut());
+            rayon::in_place_scope(|scope| {
+                let cursor = &cursor;
+                for _ in 0..jobs {
+                    scope.spawn(move |_| {
+                        loop {
+                            let (slot, permit) = {
+                                let mut cursor = cursor.lock();
+                                if cursor.as_slice().is_empty()
+                                    || self.runtime.should_stop()
+                                    || self.shutdown.is_triggered()
+                                {
+                                    break;
+                                }
+                                let Some(permit) = cpu.try_acquire_background() else {
+                                    break;
+                                };
+                                let Some(slot) = cursor.next() else {
+                                    unreachable!("the locked cursor is nonempty");
+                                };
+                                (slot, permit)
+                            };
+                            #[cfg(any(test, feature = "test-seam"))]
+                            self.runtime
+                                .fixture_index_work(super::FixtureIndexWork::ReplayProjecting);
+                            prepare(slot);
+                            drop(permit);
+                            #[cfg(any(test, feature = "test-seam"))]
+                            self.runtime
+                                .fixture_index_work(super::FixtureIndexWork::ReplayPrepared);
+                        }
+                    });
+                }
+                #[cfg(any(test, feature = "test-seam"))]
+                self.runtime
+                    .fixture_index_work(super::FixtureIndexWork::ReplayDispatched);
+            });
         } else {
-            sub_chunk
-                .iter()
-                .zip(bodies.iter())
-                .map(|(identity, body)| prepare(identity, body))
-                .collect()
-        };
+            slots.par_iter_mut().for_each(prepare);
+        }
 
-        match outcomes.into_iter().collect::<Result<Vec<_>, _>>() {
+        let outcomes = slots.into_iter().map_while(|slot| match slot {
+            ReplaySlot::Outcome(outcome, undo_bounds) => {
+                Some(outcome.map_err(|error| (error, undo_bounds)))
+            }
+            ReplaySlot::Work(_) => None,
+            ReplaySlot::Empty => unreachable!("claimed replay slots have outcomes"),
+        });
+
+        match outcomes.collect::<Result<Vec<_>, _>>() {
             Ok(prepared) => Ok(ControlFlow::Continue(prepared)),
-            Err(error @ DerivedIndexWorkerError::UndoUnavailable { .. }) => {
+            Err((error @ DerivedIndexWorkerError::UndoUnavailable { height, hash }, bounds)) => {
                 *pending = None;
                 state.batch = PreparedBatch::new(self.batch_limits);
-                self.runtime.stop_undo_group(capabilities, &error);
+                self.runtime.stop_undo_group(
+                    capabilities,
+                    &error,
+                    super::UndoGap {
+                        height,
+                        hash,
+                        bounds,
+                    },
+                );
                 Ok(ControlFlow::Break(ChunkAction::Progressed))
             }
-            Err(error) => Err(error),
+            Err((error, _)) => Err(error),
         }
     }
 
@@ -751,7 +1167,8 @@ impl Worker {
         history: &HistoryLease,
     ) -> Result<(usize, Option<ChunkAction>), DerivedIndexWorkerError> {
         let mut admitted = 0;
-        for (identity, result) in sub_chunk.iter().zip(prepared) {
+        let mut blocks = sub_chunk.iter().zip(prepared);
+        while let Some((identity, result)) = blocks.next() {
             let prepared = result.map_err(DerivedIndexWorkerError::Index)?;
             if identity.height > 0 && prepared.parent_hash != identity.parent_hash {
                 return Err(DerivedIndexWorkerError::MissingTargetChain {
@@ -759,10 +1176,12 @@ impl Worker {
                 });
             }
             if state.batch.try_push(prepared).is_err() {
+                drop(blocks);
                 return Ok((admitted, Some(self.admit_filled_batch(state, history)?)));
             }
             admitted += 1;
             if state.batch.is_full() {
+                drop(blocks);
                 return Ok((admitted, Some(self.admit_filled_batch(state, history)?)));
             }
         }

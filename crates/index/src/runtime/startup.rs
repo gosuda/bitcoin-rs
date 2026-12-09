@@ -352,7 +352,8 @@ fn build_worker(
         facts_charge: setup.spec.facts_charge.clone(),
         facts_gap: setup.spec.facts_gap.clone(),
         cpu: setup.spec.cpu.clone(),
-        buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+        build_charge: open.build_charge,
+        buffered_facts: parking_lot::Mutex::default(),
     }
 }
 
@@ -536,6 +537,7 @@ where
         writer,
         reader,
         batch_limits,
+        build_charge: None,
     })
 }
 
@@ -1316,23 +1318,7 @@ mod tests {
     fn shutdown_before_thread_creation_never_touches_the_store() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("must-not-be-created");
-        let spec = DerivedIndexOpenSpec {
-            scripthash_limit: crate::runtime::DEFAULT_SCRIPTHASH_LIMIT,
-            data_dir: dir.path().to_path_buf(),
-            namespace: "txindex",
-            storage_backend: bitcoin_rs_storage::StorageBackend::RocksDb,
-            epoch: 1,
-            enabled: crate::IndexCapabilities::default(),
-            rollback_rebuild_cutover: 0,
-            canonical_data_root: dir.path().to_path_buf(),
-            open_store: std::sync::Arc::new(|_| Err(DerivedIndexWorkerError::Stopped)),
-            bundle: crate::portable::IndexBundleDirective::None,
-            facts_rx: None,
-            facts_charge: None,
-            query_charge: None,
-            facts_gap: None,
-            cpu: None,
-        };
+        let spec = recovery_open_spec(dir.path());
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         shutdown.trigger();
         let result = open_derived_index_with_timeout(
@@ -1418,12 +1404,6 @@ mod tests {
             if previous + 1 >= 2 {
                 let _ = self.line2_tx.try_send(());
             }
-        }
-    }
-
-    impl Default for RecoveryHeartbeatCounter {
-        fn default() -> Self {
-            Self::new()
         }
     }
 

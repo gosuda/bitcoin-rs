@@ -10,8 +10,8 @@ use crate::utxo::set::{UtxoCoin, UtxoError, UtxoSet};
 use crate::utxo::undo_codec;
 
 pub use crate::utxo::undo_codec::{
-    UndoCodecError, decode as decode_undo_record, encode as encode_undo_record,
-    record_size_limit as undo_record_size_limit,
+    UndoCodecError, decode as decode_undo_record, decode_bounded as decode_undo_record_bounded,
+    encode as encode_undo_record, record_size_limit as undo_record_size_limit,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +182,42 @@ pub fn resolve_coin_entries(
     coins: &crate::CoinStore,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    resolve_coin_entries_with(
+        outpoints,
+        |keys| coins.multi_get(keys),
+        |bytes| bytes.to_vec().into_boxed_slice(),
+    )
+}
+
+pub fn resolve_snapshot_coin_entries(
+    snapshot: &dyn crate::KvSnapshot,
+    outpoints: &[OutPoint],
+) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    resolve_coin_entries_with(
+        outpoints,
+        |keys| {
+            let mut ordered: Vec<_> = keys.iter().enumerate().collect();
+            ordered.sort_unstable_by(|(_, left), (_, right)| left.as_bytes().cmp(right.as_bytes()));
+            let sorted: Vec<_> = ordered
+                .iter()
+                .map(|(_, key)| key.as_bytes().as_slice())
+                .collect();
+            let rows = snapshot.get_many_sorted(crate::ColumnFamily::Coins, &sorted)?;
+            let mut in_input_order = vec![None; keys.len()];
+            for ((position, _), row) in ordered.into_iter().zip(rows) {
+                in_input_order[position] = row;
+            }
+            Ok(in_input_order)
+        },
+        Vec::into_boxed_slice,
+    )
+}
+
+fn resolve_coin_entries_with<Row>(
+    outpoints: &[OutPoint],
+    mut fetch: impl FnMut(&[crate::CoinKey]) -> Result<Vec<Option<Row>>, StorageError>,
+    into_record_bytes: impl Fn(Row) -> Box<[u8]>,
+) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
     let mut slots: HashMap<Txid, usize> = HashMap::with_capacity(outpoints.len());
     let mut keys = Vec::new();
     for outpoint in outpoints {
@@ -192,14 +228,11 @@ pub fn resolve_coin_entries(
     }
     let mut records: Vec<Option<crate::utxo::record::UtxoRecord>> = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(COIN_ENTRY_TXIDS_PER_FETCH) {
-        let values = coins.multi_get(chunk)?;
-        for value in values {
+        for value in fetch(chunk)? {
             records.push(
                 value
-                    .map(|bytes| {
-                        crate::utxo::record::UtxoRecord::from_encoded(
-                            bytes.to_vec().into_boxed_slice(),
-                        )
+                    .map(|row| {
+                        crate::utxo::record::UtxoRecord::from_encoded(into_record_bytes(row))
                     })
                     .transpose()?,
             );

@@ -80,7 +80,7 @@ pub fn decode(bytes: &[u8], expected_hash: Hash256) -> Result<UndoBatch, UndoCod
     decode_bounded(bytes, expected_hash, usize::MAX)
 }
 
-pub(crate) fn decode_bounded(
+pub fn decode_bounded(
     bytes: &[u8],
     expected_hash: Hash256,
     max_restores: usize,

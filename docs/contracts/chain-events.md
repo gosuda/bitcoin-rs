@@ -26,19 +26,16 @@ Owners:
 
 ### `EVT-02`: Ordered commit and best-effort observer delivery
 
-- Before authoritative mutation, the node holds both the mempool chain-change generation fence and chainstate transition reservation.
-- Single-block, window, and mining paths take the chainstate reservation first. They then reserve the mempool generation.
-- Reorg coordination reserves the mempool generation before entering chainstate.
-- `begin_chain_change` releases the mempool writer before returning its guard. Neither ordering nests the two domain locks.
+- Chainstate first takes the transition reservation for a connect, window, local submission, or reorg. It then asks the observer to reserve the mempool generation. `begin_chain_change` releases the mempool writer before returning its guard. The generation stays reserved through mutation and settlement.
 - With both fences held, the apply path runs in this order:
   1. Begin the authoritative chainstate mutation.
   2. Build exact forward and undo facts without mutating the public stable view.
   3. Append required body and undo frames. Sync files and required directory entries.
   4. Apply one atomic storage batch containing coins, metadata, and the new durable head. Wait for durable completion.
   5. Publish the committed chain and coin view.
-  6. Return the committed outcome to node. Feed it into the mempool canonical lifecycle. Remove confirmed transactions. Keep valid children of confirmed parents. Remove mined conflicts and descendants. Update graph and fee-delta state, and update the fee estimator.
-  7. Dispatch node-owned post-commit effects in commit order while the chain transition prevents a later block from overtaking them. Reorg also finishes disconnected-transaction reconsideration before settling the mempool generation.
-  8. Node publishes the stable coherent mempool generation only after mempool alignment and reconsideration.
+  6. Chainstate delivers the committed outcome to the observer. The observer removes confirmed transactions. It keeps valid children of confirmed parents. It removes mined conflicts and descendants and updates the graph, fee state, and fee estimator.
+  7. The observer dispatches node-owned effects in commit order while chainstate holds the reservation. During reorg it also reconsiders disconnected transactions before it settles the mempool generation.
+  8. Chainstate calls the observer to publish the stable mempool generation after alignment and reconsideration.
   9. Release the chainstate transition. Disconnect checkpoint debt is published only after both the mempool generation and chain transition are stable, so checkpoint I/O does not extend the mutation fence.
 - A failure before stable publication leaves the fence closed until explicit recovery. A guard destructor MUST NOT reopen the fence after an error.
 - Observer delivery is bounded.
@@ -59,7 +56,7 @@ Owners:
 
 - Per-capability watermarks select rollback or forward legs.
 - Optional index commit failure MUST NOT block ordinary chain progress.
-- A consumer that cannot obtain a required body reports failure and stops.
+- A missing body stops the applicable forward or rollback leg according to `IDX-06` and `IDX-07`. These clauses distinguish a retry, a capability outage, and a worker failure.
 - It MUST NOT block the apply path.
 - A restart re-plans from the persisted pointer.
 

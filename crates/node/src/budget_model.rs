@@ -67,7 +67,7 @@ pub(crate) enum BudgetError {
 pub(crate) struct BudgetState {
     pub(crate) charges: [u32; 8],
     pub(crate) reserved: [u32; 8],
-    pub(crate) block_staged: bool,
+    pub(crate) engine_cache_sample: u32,
     pub(crate) block_refused: bool,
     pub(crate) consensus_invalid: bool,
     pub(crate) is_mdbx: bool,
@@ -80,6 +80,7 @@ pub(crate) struct BudgetState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     ReserveIngress(u32),
+    ReserveExecution(u32),
     RefuseIngress(u32),
     AllocateIngress(u32),
     ApplyBlock(u32),
@@ -91,6 +92,8 @@ pub(crate) enum Action {
     ReleaseCoinCache(u32),
     GrowEngineCache(u32),
     ShrinkEngineCache(u32),
+    SampleEngineCache(u32),
+    SetMdbx(bool),
     ReserveEngineCache(u32),
     AllocateEngineCache(u32),
     ReleaseEngineCache(u32),
@@ -100,6 +103,7 @@ pub(crate) enum Action {
     ReservePeerReceive(u32),
     AllocatePeerReceive(u32),
     ReleasePeerReceive(u32),
+    TransferReceiveToImage(u32),
     Stutter,
 }
 
@@ -109,7 +113,7 @@ impl BudgetState {
         Self {
             charges: [0; 8],
             reserved: [0; 8],
-            block_staged: false,
+            engine_cache_sample: 0,
             block_refused: false,
             consensus_invalid: false,
             is_mdbx: false,
@@ -125,7 +129,7 @@ impl BudgetState {
         Self {
             charges: [0; 8],
             reserved: [0; 8],
-            block_staged: false,
+            engine_cache_sample: 0,
             block_refused: false,
             consensus_invalid: false,
             is_mdbx: true,
@@ -137,8 +141,19 @@ impl BudgetState {
     }
 
     #[must_use]
+    pub(crate) fn charged_at(&self, idx: usize) -> u64 {
+        u64::from(self.charges[idx])
+            + if idx == AllocationOwner::EngineCache.index() {
+                u64::from(self.engine_cache_sample)
+            } else {
+                0
+            }
+    }
+
+    #[must_use]
     pub(crate) fn total_charges(&self) -> u64 {
-        self.charges.iter().copied().map(u64::from).sum()
+        self.charges.iter().copied().map(u64::from).sum::<u64>()
+            + u64::from(self.engine_cache_sample)
     }
 
     #[must_use]
@@ -162,11 +177,17 @@ impl BudgetState {
     }
 
     pub(crate) fn reserve(&mut self, owner: AllocationOwner, amt: u32) -> Result<(), BudgetError> {
+        if amt == 0 {
+            return Ok(());
+        }
+        if self.is_mdbx && owner == AllocationOwner::EngineCache {
+            return Err(BudgetError::EngineCacheUnsupported);
+        }
         let total = self.total_committed();
         let amt_u64 = u64::from(amt);
         let idx = owner.index();
         if total + amt_u64 > u64::from(self.total_budget)
-            || u64::from(self.charges[idx]) + u64::from(self.reserved[idx]) + amt_u64
+            || self.charged_at(idx) + u64::from(self.reserved[idx]) + amt_u64
                 > u64::from(self.owner_caps[idx])
         {
             if owner == AllocationOwner::StagedImages {
@@ -179,9 +200,6 @@ impl BudgetState {
             if self.background_committed() + amt_u64 > bg_max {
                 return Err(BudgetError::BudgetExhausted);
             }
-        }
-        if self.is_mdbx && owner == AllocationOwner::EngineCache {
-            return Err(BudgetError::EngineCacheUnsupported);
         }
         self.reserved[idx] = self.reserved[idx].saturating_add(amt);
         Ok(())
@@ -198,9 +216,6 @@ impl BudgetState {
         }
         *res -= amt;
         self.charges[idx] = self.charges[idx].saturating_add(amt);
-        if owner == AllocationOwner::StagedImages {
-            self.block_staged = true;
-        }
         Ok(())
     }
 
@@ -214,13 +229,13 @@ impl BudgetState {
             return Err(BudgetError::InsufficientCharge);
         }
         *chg -= amt;
-        if owner == AllocationOwner::StagedImages && *chg == 0 {
-            self.block_staged = false;
-        }
         Ok(())
     }
 
     pub(crate) fn reserve_ingress(&mut self, amt: u32) -> Result<(), BudgetError> {
+        if amt == 0 {
+            return Ok(());
+        }
         let idx = AllocationOwner::StagedImages.index();
         if u64::from(self.charges[idx]) + u64::from(self.reserved[idx]) + u64::from(amt)
             > u64::from(self.ingress_cap)
@@ -247,6 +262,9 @@ pub(crate) fn step(s: &BudgetState, a: Action) -> BudgetState {
     match a {
         Action::ReserveIngress(amt) => {
             let _ = next.reserve_ingress(amt);
+        }
+        Action::ReserveExecution(amt) => {
+            let _ = next.reserve(AllocationOwner::StagedImages, amt);
         }
         Action::RefuseIngress(amt) => {
             if next.total_committed() + u64::from(amt) > u64::from(next.total_budget) {
@@ -287,7 +305,7 @@ pub(crate) fn step(s: &BudgetState, a: Action) -> BudgetState {
             if !next.is_mdbx {
                 let idx = AllocationOwner::EngineCache.index();
                 if next.total_committed() + u64::from(amt) <= u64::from(next.total_budget)
-                    && u64::from(next.charges[idx]) + u64::from(next.reserved[idx]) + u64::from(amt)
+                    && next.charged_at(idx) + u64::from(next.reserved[idx]) + u64::from(amt)
                         <= u64::from(next.owner_caps[idx])
                 {
                     next.charges[idx] = next.charges[idx].saturating_add(amt);
@@ -301,6 +319,21 @@ pub(crate) fn step(s: &BudgetState, a: Action) -> BudgetState {
                 if *chg >= amt {
                     *chg -= amt;
                 }
+            }
+        }
+        Action::SampleEngineCache(amt) => {
+            if !next.is_mdbx {
+                let idx = AllocationOwner::EngineCache.index();
+                next.engine_cache_sample = 0;
+                let engine = next.owner_caps[idx] - next.charges[idx] - next.reserved[idx];
+                let total = u64::from(next.total_budget) - next.total_committed();
+                next.engine_cache_sample = engine.min(amt).min(u32::try_from(total).unwrap_or(0));
+            }
+        }
+        Action::SetMdbx(enabled) => {
+            next.is_mdbx = enabled;
+            if enabled {
+                next.engine_cache_sample = 0;
             }
         }
         Action::ReserveEngineCache(amt) => {
@@ -329,6 +362,19 @@ pub(crate) fn step(s: &BudgetState, a: Action) -> BudgetState {
         }
         Action::ReleasePeerReceive(amt) => {
             let _ = next.release(AllocationOwner::PeerReceive, amt);
+        }
+        Action::TransferReceiveToImage(amt) => {
+            let image = AllocationOwner::StagedImages.index();
+            let receive = AllocationOwner::PeerReceive.index();
+            if amt != 0 && amt <= next.charges[receive] {
+                let occupied = next.charged_at(image) + u64::from(next.reserved[image]);
+                if occupied + u64::from(amt) > u64::from(next.ingress_cap) {
+                    next.block_refused = true;
+                } else {
+                    next.charges[receive] -= amt;
+                    next.charges[image] += amt;
+                }
+            }
         }
         Action::Stutter => {}
     }
@@ -362,18 +408,11 @@ pub(crate) fn step_mutant_ingress_invalidation(s: &BudgetState, a: Action) -> Bu
 // BUD-06
 #[must_use]
 pub(crate) fn step_mutant_mdbx_engine_cache(s: &BudgetState, a: Action) -> BudgetState {
+    let Action::SampleEngineCache(amt) = a else {
+        return step(s, a);
+    };
     let mut next = s.clone();
-    match a {
-        Action::GrowEngineCache(amt) => {
-            let idx = AllocationOwner::EngineCache.index();
-            next.charges[idx] = next.charges[idx].saturating_add(amt);
-        }
-        Action::AllocateEngineCache(amt) => {
-            let idx = AllocationOwner::EngineCache.index();
-            next.charges[idx] = next.charges[idx].saturating_add(amt);
-        }
-        _ => return step(s, a),
-    }
+    next.engine_cache_sample = amt;
     next
 }
 
@@ -383,18 +422,16 @@ pub(crate) fn step_mutant_mdbx_engine_cache(s: &BudgetState, a: Action) -> Budge
 pub(crate) fn safety(s: &BudgetState) -> bool {
     let total_committed = s.total_committed();
     let bg_committed = s.background_committed();
-    let engine_idx = AllocationOwner::EngineCache.index();
+    let image = AllocationOwner::StagedImages.index();
 
     total_committed <= u64::from(s.total_budget)
         && bg_committed <= u64::from(s.total_budget.saturating_sub(s.foreground_reserve))
         && (0..8).all(|idx| {
-            u64::from(s.charges[idx]) + u64::from(s.reserved[idx]) <= u64::from(s.owner_caps[idx])
+            s.charged_at(idx) + u64::from(s.reserved[idx]) <= u64::from(s.owner_caps[idx])
         })
-        && u64::from(s.charges[AllocationOwner::StagedImages.index()])
-            + u64::from(s.reserved[AllocationOwner::StagedImages.index()])
-            <= u64::from(s.ingress_cap)
         && (!s.block_refused || !s.consensus_invalid)
-        && (!s.is_mdbx || (s.charges[engine_idx] == 0 && s.reserved[engine_idx] == 0))
+        && s.ingress_cap <= s.owner_caps[image]
+        && (!s.is_mdbx || s.engine_cache_sample == 0)
 }
 
 #[cfg(test)]
@@ -509,8 +546,8 @@ mod tests {
     #[test]
     fn negative_control_mutant_mdbx_engine_cache_fails_safety() {
         let s = BudgetState::init_mdbx(4, 1);
-        let mutant = step_mutant_mdbx_engine_cache(&s, Action::GrowEngineCache(1));
-        assert_eq!(mutant.charges[AllocationOwner::EngineCache.index()], 1);
+        let mutant = step_mutant_mdbx_engine_cache(&s, Action::SampleEngineCache(1));
+        assert_eq!(mutant.engine_cache_sample, 1);
         assert!(!safety(&mutant));
     }
 
@@ -533,6 +570,8 @@ mod tests {
                 visited.insert((
                     initial.charges,
                     initial.reserved,
+                    initial.engine_cache_sample,
+                    initial.is_mdbx,
                     initial.block_refused,
                     initial.consensus_invalid,
                 ));
@@ -544,6 +583,7 @@ mod tests {
 
                     for &amt in &amounts {
                         actions.push(Action::ReserveIngress(amt));
+                        actions.push(Action::ReserveExecution(amt));
                         actions.push(Action::RefuseIngress(amt));
                         actions.push(Action::AllocateIngress(amt));
                         actions.push(Action::ApplyBlock(amt));
@@ -552,6 +592,7 @@ mod tests {
                         actions.push(Action::ReleaseCoinCache(amt));
                         actions.push(Action::GrowEngineCache(amt));
                         actions.push(Action::ShrinkEngineCache(amt));
+                        actions.push(Action::SampleEngineCache(amt));
                         actions.push(Action::ReserveEngineCache(amt));
                         actions.push(Action::AllocateEngineCache(amt));
                         actions.push(Action::ReleaseEngineCache(amt));
@@ -561,6 +602,7 @@ mod tests {
                         actions.push(Action::ReservePeerReceive(amt));
                         actions.push(Action::AllocatePeerReceive(amt));
                         actions.push(Action::ReleasePeerReceive(amt));
+                        actions.push(Action::TransferReceiveToImage(amt));
                         for owner in [
                             AllocationOwner::FactsQueue,
                             AllocationOwner::IndexBuilder,
@@ -571,14 +613,24 @@ mod tests {
                             actions.push(Action::ReleaseBackground(owner, amt));
                         }
                     }
+                    actions.push(Action::SetMdbx(true));
+                    actions.push(Action::SetMdbx(false));
                     actions.push(Action::Stutter);
 
                     for a in actions {
                         let next = step(&curr, a);
                         assert!(safety(&next), "safety violated at state: {next:?}");
+                        let image = AllocationOwner::StagedImages.index();
+                        if matches!(a, Action::ReserveIngress(_))
+                            && next.reserved[image] > curr.reserved[image]
+                        {
+                            assert!(next.charges[image] + next.reserved[image] <= next.ingress_cap);
+                        }
                         let key = (
                             next.charges,
                             next.reserved,
+                            next.engine_cache_sample,
+                            next.is_mdbx,
                             next.block_refused,
                             next.consensus_invalid,
                         );

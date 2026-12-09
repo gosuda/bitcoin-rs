@@ -5,7 +5,7 @@
 //! foreground reserve (`BUD-05`), and a refusal is never a consensus
 //! invalidation (`BUD-03`).
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 
 /// `BUD-06`: one owner per retained allocation.
@@ -163,6 +163,7 @@ impl ChargeHandle {
 struct CpuLedger {
     background_in_flight: u32,
     foreground_active: u32,
+    foreground_waiting: u32,
 }
 
 /// Bounded CPU share accounting over the one scheduling domain (`BUD-04`).
@@ -173,6 +174,9 @@ pub struct CpuShares {
     total_workers: u32,
     foreground_reserve: u32,
     ledger: Mutex<CpuLedger>,
+    released: Condvar,
+    #[cfg(any(test, feature = "test-seam"))]
+    waiter_registered: Condvar,
 }
 
 impl CpuShares {
@@ -184,15 +188,26 @@ impl CpuShares {
             ledger: Mutex::new(CpuLedger {
                 background_in_flight: 0,
                 foreground_active: 0,
+                foreground_waiting: 0,
             }),
+            released: Condvar::new(),
+            #[cfg(any(test, feature = "test-seam"))]
+            waiter_registered: Condvar::new(),
         }
     }
 
+    /// Acquire for work that can begin immediately. Do not reserve a permit for queued work.
     #[must_use]
     pub fn try_acquire_background(self: &Arc<Self>) -> Option<BackgroundCpuPermit> {
         let mut ledger = self.ledger.lock();
-        let ceiling = self.total_workers.saturating_sub(self.foreground_reserve);
-        if ledger.background_in_flight >= ceiling {
+        let ceiling = self
+            .total_workers
+            .saturating_sub(self.foreground_reserve)
+            .max(1);
+        if ledger.background_in_flight >= ceiling
+            || ledger.background_in_flight + ledger.foreground_active >= self.total_workers
+            || self.total_workers == 1 && ledger.foreground_waiting != 0
+        {
             return None;
         }
         ledger.background_in_flight = ledger.background_in_flight.saturating_add(1);
@@ -203,7 +218,21 @@ impl CpuShares {
 
     #[must_use]
     pub fn acquire_foreground(self: &Arc<Self>) -> ForegroundCpuPermit {
+        let foreground_ceiling = self.total_workers.saturating_sub(1).max(1);
+        let unavailable = |ledger: &CpuLedger| {
+            ledger.foreground_active >= foreground_ceiling
+                || ledger.foreground_active + ledger.background_in_flight >= self.total_workers
+        };
         let mut ledger = self.ledger.lock();
+        if unavailable(&ledger) {
+            ledger.foreground_waiting = ledger.foreground_waiting.saturating_add(1);
+            #[cfg(any(test, feature = "test-seam"))]
+            self.waiter_registered.notify_all();
+            while unavailable(&ledger) {
+                self.released.wait(&mut ledger);
+            }
+            ledger.foreground_waiting -= 1;
+        }
         ledger.foreground_active = ledger.foreground_active.saturating_add(1);
         ForegroundCpuPermit {
             shares: Arc::clone(self),
@@ -220,6 +249,21 @@ impl CpuShares {
         self.ledger.lock().foreground_active
     }
 
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fixture_wait_for_foreground_waiter(&self, timeout: std::time::Duration) -> bool {
+        let mut ledger = self.ledger.lock();
+        !self
+            .waiter_registered
+            .wait_while_for(
+                &mut ledger,
+                |ledger| ledger.foreground_waiting == 0,
+                timeout,
+            )
+            .timed_out()
+    }
+
     #[must_use]
     pub fn foreground_reserve(&self) -> u32 {
         self.foreground_reserve
@@ -234,6 +278,7 @@ impl Drop for BackgroundCpuPermit {
     fn drop(&mut self) {
         let mut ledger = self.shares.ledger.lock();
         ledger.background_in_flight = ledger.background_in_flight.saturating_sub(1);
+        self.shares.released.notify_one();
     }
 }
 
@@ -245,12 +290,15 @@ impl Drop for ForegroundCpuPermit {
     fn drop(&mut self) {
         let mut ledger = self.shares.ledger.lock();
         ledger.foreground_active = ledger.foreground_active.saturating_sub(1);
+        self.shares.released.notify_one();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn unbounded_budget_never_refuses() {
@@ -271,6 +319,78 @@ mod tests {
         assert!(shares.try_acquire_background().is_none());
         assert_eq!(shares.background_in_flight(), 1);
         drop(first);
+        assert_eq!(shares.background_in_flight(), 0);
+    }
+
+    // BUD-04
+    #[test]
+    fn waiting_foreground_gets_the_only_cpu_share_before_background_can_restart() {
+        let shares = Arc::new(CpuShares::new(1, 1));
+        std::thread::scope(|scope| {
+            let background = shares.try_acquire_background();
+            assert!(background.is_some(), "idle background CPU");
+            let (release, hold) = mpsc::channel::<()>();
+            let (report, admitted) = mpsc::channel();
+            let shares = &shares;
+            let waiter = scope.spawn(move || {
+                let _foreground = shares.acquire_foreground();
+                let _ = report.send(shares.foreground_active());
+                let _ = hold.recv();
+            });
+            let registered = shares.fixture_wait_for_foreground_waiter(Duration::from_secs(5));
+            drop(background);
+            let foreground_active = admitted.recv_timeout(Duration::from_secs(5));
+            let background_refused = shares.try_acquire_background().is_none();
+            drop(release);
+            shares.released.notify_all();
+            assert!(waiter.join().is_ok());
+            assert!(
+                registered,
+                "foreground must register before the running background work exits"
+            );
+            assert_eq!(foreground_active, Ok(1));
+            assert!(background_refused);
+        });
+        assert_eq!(shares.foreground_active(), 0);
+        assert_eq!(shares.background_in_flight(), 0);
+        let background = shares.try_acquire_background();
+        assert!(background.is_some());
+        drop(background);
+        assert_eq!(shares.background_in_flight(), 0);
+    }
+
+    // BUD-04, BUD-05
+    #[test]
+    fn queued_foreground_leaves_a_background_slot_on_multiworker_hosts() {
+        let shares = Arc::new(CpuShares::new(3, 2));
+        std::thread::scope(|scope| {
+            let first = shares.acquire_foreground();
+            let second = shares.acquire_foreground();
+            let (report, admitted) = mpsc::channel();
+            let shares = &shares;
+            let waiter = scope.spawn(move || {
+                let _foreground = shares.acquire_foreground();
+                let _ = report.send(shares.foreground_active());
+            });
+            let registered = shares.fixture_wait_for_foreground_waiter(Duration::from_secs(5));
+            let background = shares.try_acquire_background();
+            let active_before_release = (shares.foreground_active(), shares.background_in_flight());
+            let ceiling_enforced = shares.try_acquire_background().is_none();
+
+            drop(second);
+            let foreground_active = admitted.recv_timeout(Duration::from_secs(5));
+            let background_admitted = background.is_some();
+            drop(first);
+            drop(background);
+            shares.released.notify_all();
+            assert!(waiter.join().is_ok());
+            assert!(registered, "the third foreground caller must queue");
+            assert!(background_admitted);
+            assert_eq!(active_before_release, (2, 1));
+            assert!(ceiling_enforced);
+            assert_eq!(foreground_active, Ok(2));
+        });
+        assert_eq!(shares.foreground_active(), 0);
         assert_eq!(shares.background_in_flight(), 0);
     }
 

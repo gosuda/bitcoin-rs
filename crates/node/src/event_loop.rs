@@ -12,6 +12,7 @@ pub(crate) struct EventLoop {
     sync_tick: Receiver<Instant>,
     sync_wake: Receiver<()>,
     sync: Arc<crate::p2p::sync::BlockSync>,
+    writer_wake: crossbeam_channel::Sender<()>,
 }
 
 impl EventLoop {
@@ -19,11 +20,13 @@ impl EventLoop {
     pub(crate) fn with_sync_wake(
         sync: Arc<crate::p2p::sync::BlockSync>,
         sync_wake: Receiver<()>,
+        writer_wake: crossbeam_channel::Sender<()>,
     ) -> Self {
         Self {
             sync_tick: tick(SYNC_TICK),
             sync_wake,
             sync,
+            writer_wake,
         }
     }
 
@@ -75,10 +78,8 @@ impl EventLoop {
     }
 
     fn on_sync_tick(&self) {
-        let started = quanta::Instant::now();
         metrics::counter!("node.event_loop.sync_ticks").increment(1);
-        self.sync.tick();
-        metrics::histogram!("node.event_loop.tick_seconds").record(started.elapsed().as_secs_f64());
+        let _ = self.writer_wake.try_send(());
     }
 }
 

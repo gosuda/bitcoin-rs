@@ -6011,6 +6011,34 @@ mod live_handoff {
             Ok(guard.get(&(height, hash.to_le_bytes())).cloned())
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.load_count.fetch_add(1, Ordering::SeqCst);
+            let guard = self.bodies.read();
+            match guard.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
+        }
+
         fn undo_record(
             &self,
             _height: u32,
@@ -7206,6 +7234,36 @@ mod portable_bundle {
                 return Ok(None);
             }
             Ok(self.bodies.get(&(height, hash.to_le_bytes())).cloned())
+        }
+
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.probe.reconciling.store(true, Ordering::Release);
+            if !self.serve || height < self.from_height {
+                return Ok(None);
+            }
+            match self.bodies.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
         }
 
         fn undo_record(

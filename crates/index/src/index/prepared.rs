@@ -1,6 +1,8 @@
 use super::write::commit_overhead_bytes;
 use super::{capability::IndexCapabilities, capability::IndexWatermark, rows::PendingRows};
 use crate::segment::tail::PreparedTail;
+use bitcoin_rs_storage::{CommittedBlock, CommittedFacts, budget::ChargeHandle};
+use std::sync::Arc;
 
 pub(crate) use super::rows::IndexRowBytes;
 
@@ -8,6 +10,96 @@ pub(crate) use super::rows::IndexRowBytes;
 pub struct PreparedBatchLimits {
     pub max_rows: usize,
     pub max_bytes: usize,
+}
+
+pub(crate) struct QueuedFacts {
+    pub(crate) facts: Arc<CommittedFacts>,
+    bytes: u64,
+    _charge: Option<BuildCredit>,
+}
+
+impl QueuedFacts {
+    pub(crate) fn new(facts: Arc<CommittedFacts>, charge: Option<ChargeHandle>) -> Self {
+        let bytes = facts.size_bytes();
+        Self {
+            facts,
+            bytes,
+            _charge: charge.map(|charge| BuildCredit {
+                charge: Some(charge),
+                bytes,
+            }),
+        }
+    }
+
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+pub(crate) enum PreparedFacts {
+    Owned(Box<CommittedBlock>),
+    Queued {
+        owner: Arc<QueuedFacts>,
+        index: usize,
+    },
+}
+
+impl PreparedFacts {
+    pub(crate) fn uncharged_owner_bytes(&self) -> u64 {
+        match self {
+            Self::Queued { owner, .. } if owner._charge.is_none() => owner.bytes(),
+            _ => 0,
+        }
+    }
+}
+
+impl std::ops::Deref for PreparedFacts {
+    type Target = CommittedBlock;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(block) => block,
+            Self::Queued { owner, index } => &owner.facts.blocks[*index],
+        }
+    }
+}
+
+pub(crate) struct BuildCredit {
+    charge: Option<ChargeHandle>,
+    pub(crate) bytes: u64,
+}
+
+impl BuildCredit {
+    pub(crate) fn acquire(charge: Option<&ChargeHandle>, bytes: u64) -> Option<Self> {
+        if let Some(charge) = charge {
+            charge.charge(bytes).ok()?;
+        }
+        Some(Self {
+            charge: charge.cloned(),
+            bytes,
+        })
+    }
+
+    pub(crate) fn resize(&mut self, bytes: u64) -> bool {
+        if let Some(charge) = &self.charge {
+            if bytes > self.bytes && charge.charge(bytes - self.bytes).is_err() {
+                return false;
+            }
+            if bytes < self.bytes {
+                charge.release(self.bytes - bytes);
+            }
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for BuildCredit {
+    fn drop(&mut self) {
+        if let Some(charge) = &self.charge {
+            charge.release(self.bytes);
+        }
+    }
 }
 
 pub struct PreparedBlock {
@@ -19,8 +111,9 @@ pub struct PreparedBlock {
     pub(crate) family_bytes: IndexRowBytes,
     pub(super) capabilities: IndexCapabilities,
     pub(super) rows: PendingRows,
-    pub(super) committed: Box<bitcoin_rs_storage::CommittedBlock>,
+    pub(super) committed: PreparedFacts,
     pub(super) tail: PreparedTail,
+    pub(crate) build_credit: Option<BuildCredit>,
 }
 
 impl PreparedBlock {
@@ -37,6 +130,7 @@ pub struct PreparedBatch {
     blocks: Vec<PreparedBlock>,
     row_count: usize,
     encoded_bytes: usize,
+    build_bytes: u64,
     family_bytes: IndexRowBytes,
     capabilities: Option<IndexCapabilities>,
 }
@@ -48,6 +142,7 @@ impl PreparedBatch {
             blocks: Vec::new(),
             row_count: 0,
             encoded_bytes: 0,
+            build_bytes: 0,
             family_bytes: IndexRowBytes::ZERO,
             capabilities: None,
         }
@@ -84,6 +179,9 @@ impl PreparedBatch {
         self.family_bytes = new_family;
         self.row_count = new_rows.unwrap_or(usize::MAX);
         self.encoded_bytes = new_bytes.unwrap_or(usize::MAX);
+        self.build_bytes = self
+            .build_bytes
+            .saturating_add(block.build_credit.as_ref().map_or(0, |credit| credit.bytes));
         self.blocks.push(block);
         self.capabilities.get_or_insert(capabilities);
         Ok(())
@@ -103,6 +201,10 @@ impl PreparedBatch {
 
     pub const fn encoded_bytes(&self) -> usize {
         self.encoded_bytes
+    }
+
+    pub(crate) const fn build_bytes(&self) -> u64 {
+        self.build_bytes
     }
 
     pub(crate) const fn family_bytes(&self) -> IndexRowBytes {

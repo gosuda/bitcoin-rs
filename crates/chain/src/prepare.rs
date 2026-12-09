@@ -1,7 +1,7 @@
 use super::SameBlockSpentSet;
 use super::{
-    BlockLocalUtxoView, BlockProvenance, BlockTxPlan, BlockValidationContext, ByteEquality,
-    Chainstate, LOCAL_OVERLAY_TXID_SET_THRESHOLD, PreparedApply, ResolvedUtxoView,
+    BlockLocalUtxoView, BlockTxPlan, BlockValidationContext, ByteEquality, Chainstate,
+    LOCAL_OVERLAY_TXID_SET_THRESHOLD, PreparedApply, ResolvedUtxoView,
     prevout_slot_and_script_bytes,
 };
 use crate::error::ApplyError;
@@ -341,7 +341,7 @@ pub(super) fn verify_block_transactions(
     tx_plan: &BlockTxPlan,
     resolved: Arc<ResolvedUtxoView>,
     context: &BlockValidationContext,
-    provenance: BlockProvenance,
+    skip_scripts: bool,
     script_source: &bitcoin_rs_consensus::kernel::BlockScriptSource,
     script_cache: Option<&bitcoin_rs_consensus::ScriptExecutionCache>,
 ) -> core::result::Result<(ScriptsRan, Option<super::PrevoutHold>), ApplyError> {
@@ -349,7 +349,6 @@ pub(super) fn verify_block_transactions(
     if tx_plan.only_coinbase {
         return Ok((ScriptsRan::Executed, None));
     }
-    let skip_scripts = handles.scripts_verified_upstream(provenance, context.height, context.hash);
     if skip_scripts {
         run_non_script_checks_only(
             view,

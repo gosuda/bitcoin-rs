@@ -44,11 +44,11 @@ New features and refactors MUST preserve the guarantees here even when component
 
 | Work item | Role authority | Consumers/read capability | Stale when | Permissible failure/recovery | Owning clause/proof |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Header tip | Header admission inside the chainstate transition (`ARCH-07`) | `SyncChain::chain_tip` readers; P2P frontier planning | A newer admitted header supersedes it | Invalid header rejected per `P2P-10`; ancestry not admitted | `SYNC-01` / `P2P-10` |
-| Applied-tip commit | Chainstate transition owning mutation and durability (`EVT-02` steps 1 to 5) | `SyncChain::applied_tip`; status RPC snapshots; generation-fenced readers | A newer durable commit publishes | Commit failure publishes nothing; crash replays via `RCV-04` | `SYNC-02`, `SYNC-05` / `EVT-02`; `crates/node/crash_recovery_tests.rs` |
+| Header tip | Header admission inside the chainstate transition (`ARCH-07`) | `TipReader`; P2P frontier planning | A newer admitted header supersedes it | Invalid header rejected per `P2P-10`; ancestry not admitted | `SYNC-01` / `P2P-10` |
+| Applied-tip commit | Chainstate transition owning mutation and durability (`EVT-02` steps 1 to 5) | Applied `TipReader`; status RPC snapshots; generation-fenced readers | A newer durable commit publishes | Commit failure publishes nothing; crash replays via `RCV-04` | `SYNC-02`, `SYNC-05` / `EVT-02`; `crates/node/crash_recovery_tests.rs` |
 | Reorg | Chainstate transition branch switch (`RCV-05`, `RCV-08`) | Chain tip and applied-tip readers observe the new best only after commit | A heavier valid branch commits | Invalid branch poisons the block and descendants; transient failures hand over | `SYNC-04` / `crates/chain/src/reorg.rs` |
 | Post-commit followers | Committed chain effects in commit order (`EVT-02` step 7) | Index worker wakes; mining/announce; mempool followers | The next commit supersedes the prior outcome | Settlement failure closes admission for recovery; the committed outcome is retained | `SYNC-06` / `crates/node/src/chain_effects.rs` |
-| Index watermark/backfill | `IndexWriter` atomic commit paths (`IDX-01`–`IDX-10`) | Watermark-gated queries; RPC readiness projections | A new capability commit or rollback moves the watermark | Worker failure renders queries `Unavailable`; backfill resumes and never signals complete when disabled | `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07` / `crates/index/src/runtime.rs` |
+| Index watermark/backfill | `IndexWriter` atomic commit paths (`IDX-01`–`IDX-12`) | Watermark-gated queries; RPC readiness projections | A new capability commit or rollback moves the watermark | Worker failure renders queries `Unavailable`; backfill resumes and never signals complete when disabled | `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07` / `crates/index/src/runtime.rs` |
 | Retained history | Retention/pruning authority (`ARCH-08`) with `RCV-07` rebuild | Sync, reorg, and historical-validation consumers requiring bodies/undo records | Explicitly permitted pruning; otherwise retained until consumed | A missing prerequisite is reported `Unavailable`/recoverable, never empty success | `SYNC-07` / `RCV-07` |
 | Settlement closure | Chainstate commit retains the outcome; `ConnectMutationError::CommittedButSettlementFailed` closes admission | Mining submission and admission callers observe the error, never a retry | Never stale within the process: the committed tip stands and retry is forbidden | No process-level settlement-injection scenario exists; recovery uses only the existing restart/replay lanes | `SYNC-04` / `crates/node/src/chain_effects.rs::committed_connect_settlement_failure_retains_outcome_and_forbids_retry` |
 
@@ -57,9 +57,9 @@ New features and refactors MUST preserve the guarantees here even when component
 These contracts remain authoritative. This page adds no second source of truth for their content:
 - [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a` chainstate transitions; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
 - [p2p-wire.md](p2p-wire.md) (`P2P-03`/`P2P-05`/`P2P-06`/`P2P-10` capability, frontier recovery, admission, presync gating).
-- [recovery.md](recovery.md) (`RCV-01`–`RCV-15`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
-- [indexing.md](indexing.md) (`IDX-01`–`IDX-10`).
-- [chain-events.md](chain-events.md) (`EVT-01`–`EVT-05`; `EVT-02` owns post-durable-commit applied-tip publication).
+- [recovery.md](recovery.md) (`RCV-01`–`RCV-16`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
+- [indexing.md](indexing.md) (`IDX-01`–`IDX-12`).
+- [chain-events.md](chain-events.md) (`EVT-01`–`EVT-06`; `EVT-02` owns post-durable-commit applied-tip publication).
 - [mempool-mutations.md](mempool-mutations.md) (`MPL-01`–`MPL-04` chain-change generation fencing).
 - [embedding.md](embedding.md) (`EMB-*` startup/shutdown/worker lifecycle and readiness).
 - [../CONSTRAINTS.md](../../CONSTRAINTS.md) (bounded-resource and data-safety invariants).
@@ -69,12 +69,12 @@ These contracts remain authoritative. This page adds no second source of truth f
 
 - The header tip, applied tip, and each derived-index watermark describe different facts.
 - One authority does not prove the others.
-- Header admission inside the chainstate transition publishes the header tip (`ARCH-07`), read through `SyncChain::chain_tip`.
-- The chainstate transition publishes the applied tip through `EVT-02` steps 1 to 5 and is read through `SyncChain::applied_tip`.
+- Header admission publishes the header tip inside the chainstate transition (`ARCH-07`). A header reader does not prove apply progress.
+- The chainstate transition publishes the applied tip through `EVT-02` steps 1 to 5. The applied tip reader returns this independent position.
 - `P2P-05` owns only selection of the next required body.
 - `IndexWriter` atomic commit paths own publication of capability watermarks.
 - Publication uses `commit_block` for selected capabilities, and `seed_script_live_stream` with bounded batch commits for `ScriptLive`.
-- Serving-visible readiness projections are RPC reads of those watermarks, not a second publication.
+- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. If none are configured, only the chain conditions apply. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
 - No consumer may derive "fully synchronized", "validated", or "ready" from a different frontier.
 - `sync_progress` reports blocks and headers separately for this reason (`crates/wire/src/context.rs`).
 
@@ -143,7 +143,7 @@ Distinguish, and never conflate:
 - Discoverability alone is not progress.
 - This clause, not `SYNC-02`, rules out the execution gap where the next block is unowned but the request never reaches a peer.
 - Only the named execution evidence below discharges it.
-- Download/frontier work: the event-loop sync tick drives `BlockSync::tick` only (`crates/node/src/event_loop.rs::on_sync_tick` → `sync.tick()`).
+- The event loop sends a coalesced wake to the chain-owned network writer. The writer runs `BlockSync::tick`. A queued wake does not hold an apply or follower fence.
 - The sync tick does not drive the index worker.
 - Index worker work: the worker has its own wake/timeout reconciliation loop (`crates/index/src/runtime/reconciliation.rs`, with revision-coalesced quiet wait, 1 s `recv_timeout` tick, and `IDX-08`).
 - Committed chain effects send its wakes (`crates/node/src/chain_effects.rs::wake_index`).
@@ -186,10 +186,10 @@ Change-class review aid (not a demand for new tests):
 | `CONV-1` obligation | Observable end-to-end result | Owner / mechanism | Smallest evidence | Open condition |
 | :--- | :--- | :--- | :--- | :--- |
 | Discovery | A lost/cancelled frontier request becomes requestable again | P2P `BlockSync` sweeps (`P2P-05`) | `crates/node/src/p2p/sync.rs` frontier/handover regressions | None recorded |
-| Scheduling/execution | An eligible request is actually sent to a peer, or the tick records why not | Event-loop sync tick → `BlockSync::tick` | `crates/node/src/p2p/sync.rs::tick_fetches_new_tip_headers_from_at_tip_peers`, `crates/node/src/p2p/sync.rs::header_backlog_yields_to_block_apply_and_request_scheduling`, `crates/node/src/p2p/sync.rs::sufficient_work_chain_syncs_presync_then_redownload`, `crates/node/src/p2p/sync.rs::cold_start_stall_hedges_front_without_reassigning_owner`, `crates/node/src/p2p/sync.rs::tick_demotes_peer_after_expired_pending_and_retries_on_alternate_peer`, `crates/node/src/p2p/sync.rs::tick_retries_when_all_selected_peers_have_expired_pending` | None recorded |
+| Scheduling/execution | An eligible request is sent to a peer, or the tick records why not | Chain-owned network writer consumes the event-loop wake | `tick_fetches_new_tip_headers_from_at_tip_peers`, `header_backlog_yields_to_block_apply_and_request_scheduling`, `sufficient_work_chain_syncs_presync_then_redownload`, `cold_start_stall_hedges_front_without_reassigning_owner`, `tick_demotes_peer_after_expired_pending_and_retries_on_alternate_peer`, `tick_retries_when_all_selected_peers_have_expired_pending` in `crates/node/src/p2p/sync.rs` | None recorded |
 | Recovery closure | A peer loss/timeout/failed delivery ends in retry, handover, or terminal outcome without restart | `P2P-05` strike/expiry and peer handover; startup dialing on persisted AddrMan recovery (not `RCV-08`, which covers chainstate reorg disconnect/reconnect) | `crates/node/src/p2p/sync.rs` expiry strikes; `bin/bitcoin-rs/tests/addrman_restart_e2e.rs` restart reconnection | Live reorg + expiry combined lane is main-only |
 | Non-starvation | A foreground commit lands while optional work runs, on paths the fences bound | Apply fences (`EVT-02`) and immutable artifact/replay seeding | `EVT-02` fencing tests; paused-seed concurrent-apply proof | No live-UTXO seed lock; scoped `ScriptLive` unavailability is isolated from other work |
-| Index delay/failure | Queries refuse honestly during index worker failure | `IDX-07` supervision + `SYNC-01` authorities | `unusable_worker_makes_queries_unavailable` (marks the worker failed, asserts `TxQueryError::Unavailable`) | **Not proven for delay or apply isolation:** no test covers queries during index delay/rebuild or applies a block while the index is unusable, so "index failure never blocks apply" is an unproven obligation resting on the `SYNC-03` fences and `EVT-02` evidence |
+| Index delay/failure | Queries refuse honestly during index worker failure | `IDX-07` supervision + `SYNC-01` authorities | `unusable_worker_makes_queries_unavailable` (marks the worker failed, asserts `TxQueryError::Unavailable`); `foreground_submission_commits_while_the_real_index_open_is_paused` in `crates/node/src/state/index.rs` (checks a durable foreground commit before releasing the real index open) | This does not prove foreground isolation during replay or against every index failure. |
 | Durable convergence | A successful apply survives restart at the published tip | Durable head + checkpoint (`RCV-01`–`RCV-04`) | `crates/node/crash_recovery_tests.rs` `RCV-04` matrix | Formal temporal runs are not completed proofs |
 
 ## Formal models

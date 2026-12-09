@@ -49,18 +49,10 @@ impl<'a> CommittedBlockSpentCoins<'a> {
     pub(crate) fn new(block: &'a bitcoin_rs_storage::CommittedBlock) -> Self {
         let mut map = hashbrown::HashMap::new();
         for tx in &block.txs {
-            for out in &tx.outputs {
-                map.insert(
-                    (tx.txid, out.vout),
-                    SpentCoin {
-                        script: out.script.as_ref(),
-                        value: out.value,
-                        height: block.height,
-                        coinbase: false,
-                    },
-                );
-            }
             for input in &tx.inputs {
+                if is_null_prevout(&input.txid, input.vout) {
+                    continue;
+                }
                 map.insert(
                     (input.txid, input.vout),
                     SpentCoin {
@@ -97,9 +89,12 @@ pub(super) fn pending_rows_for_facts(
     let mut live_created: Vec<LiveCreation> = Vec::new();
     let mut live_spent: Vec<([u8; 32], u32)> = Vec::new();
     for tx in &block.txs {
-        for input in &tx.inputs {
-            live_spent.push((input.txid, input.vout));
-        }
+        live_spent.extend(
+            tx.inputs
+                .iter()
+                .filter(|input| !is_null_prevout(&input.txid, input.vout))
+                .map(|input| (input.txid, input.vout)),
+        );
         if height_bytes == [0_u8; crate::types::HEIGHT_SIZE] {
             continue;
         }
@@ -109,7 +104,10 @@ pub(super) fn pending_rows_for_facts(
                 vout: output.vout,
                 scripthash: live_admission(output.script.as_ref()),
                 value: output.value,
-                coinbase: tx.inputs.is_empty(),
+                coinbase: tx
+                    .inputs
+                    .iter()
+                    .all(|input| is_null_prevout(&input.txid, input.vout)),
             });
         }
     }
@@ -160,7 +158,7 @@ pub(super) fn pending_rows_for_image(
             let Ok(vout) = u32::try_from(output) else {
                 continue;
             };
-            let script = output_script_at(&tx, output);
+            let script = tx.output_script(output);
             live_created.push(LiveCreation {
                 txid,
                 vout,
@@ -188,10 +186,12 @@ struct LiveCreation {
     value: u64,
     coinbase: bool,
 }
-
-fn output_script_at<'a>(tx: &TransactionView<'a>, vout: usize) -> &'a [u8] {
-    tx.output_script(vout)
-}
+pub(crate) const PROJECTION_LAYOUT_BYTES_PER_ELEMENT: usize = 4
+    * (core::mem::size_of::<LiveCreation>()
+        + core::mem::size_of::<LiveOp>()
+        + core::mem::size_of::<([u8; 32], u32)>() * 3
+        + core::mem::size_of::<(([u8; 32], u32), CreatedCoin)>()
+        + core::mem::size_of::<(([u8; 32], u32), SpentCoin<'static>)>());
 
 fn output_value_at(tx: &TransactionView<'_>, vout: usize) -> u64 {
     tx.output_value(vout).to_sat()
@@ -418,7 +418,7 @@ fn committed_outputs(
         let Ok(vout) = u32::try_from(index) else {
             break;
         };
-        let script = bitcoin_rs_storage::FactsScript::copy_from_slice(output_script_at(tx, index));
+        let script = bitcoin_rs_storage::FactsScript::copy_from_slice(tx.output_script(index));
         let value = output_value_at(tx, index);
         created.insert(
             (txid, vout),

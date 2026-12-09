@@ -11,7 +11,7 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     }
     !crc
 }
-use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
+use crate::{ColumnFamily, KvSnapshot, KvStore, StorageError, WriteCondition};
 
 pub const DURABLE_HEAD_KEY: &[u8] = b"node:durable-head";
 
@@ -205,6 +205,38 @@ pub trait DurableHeadStore: Send + Sync + 'static {
     fn attest(&self, head: &DurableHead, level: ScriptAttestation) -> Result<(), StorageError>;
 }
 
+pub fn read_snapshot_head(snapshot: &dyn KvSnapshot) -> Result<Option<DurableHead>, StorageError> {
+    decode_head_row(snapshot.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?)
+}
+
+pub fn read_snapshot_attestation(
+    snapshot: &dyn KvSnapshot,
+    head: &DurableHead,
+) -> Result<ScriptAttestation, StorageError> {
+    decode_attestation_row(
+        snapshot.get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY)?,
+        head,
+    )
+}
+
+fn decode_head_row(row: Option<Vec<u8>>) -> Result<Option<DurableHead>, StorageError> {
+    row.map(|bytes| {
+        DurableHead::decode(&bytes).ok_or_else(|| {
+            StorageError::IncompatibleData(DURABLE_HEAD_UNREADABLE_MESSAGE.to_owned())
+        })
+    })
+    .transpose()
+}
+
+fn decode_attestation_row(
+    row: Option<Vec<u8>>,
+    head: &DurableHead,
+) -> Result<ScriptAttestation, StorageError> {
+    row.map_or(Ok(ScriptAttestation::Unattested), |row| {
+        ScriptAttestation::from_row(&row, head)
+    })
+}
+
 pub struct KvDurableHeadStore<S: KvStore> {
     store: std::sync::Arc<S>,
 }
@@ -246,21 +278,15 @@ impl<S: KvStore> KvDurableHeadStore<S> {
 
 impl<S: KvStore> DurableHeadStore for KvDurableHeadStore<S> {
     fn load(&self) -> Result<Option<DurableHead>, StorageError> {
-        self.load_bytes()?
-            .map(|bytes| {
-                DurableHead::decode(&bytes).ok_or_else(|| {
-                    StorageError::IncompatibleData(DURABLE_HEAD_UNREADABLE_MESSAGE.to_owned())
-                })
-            })
-            .transpose()
+        decode_head_row(self.load_bytes()?)
     }
 
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {
-        self.store
-            .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY)?
-            .map_or(Ok(ScriptAttestation::Unattested), |row| {
-                ScriptAttestation::from_row(&row, head)
-            })
+        decode_attestation_row(
+            self.store
+                .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY)?,
+            head,
+        )
     }
 
     fn attest(&self, head: &DurableHead, level: ScriptAttestation) -> Result<(), StorageError> {

@@ -59,7 +59,7 @@ pub use durable_head::{
     KvDurableHeadStore, SCRIPT_ATTESTATION_KEY, ScriptAttestation,
 };
 
-pub use rocksdb_impl::{ROCKSDB_DEFAULT_CACHE_BYTES, RocksDbStore};
+pub use rocksdb_impl::{ROCKSDB_DEFAULT_CACHE_BYTES, RocksDbResources, RocksDbStore};
 #[cfg(feature = "surrealkv")]
 pub use surrealkv_impl::{SURREALKV_DEFAULT_CACHE_BYTES, SurrealKvStore};
 

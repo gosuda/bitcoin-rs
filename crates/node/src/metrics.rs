@@ -224,6 +224,10 @@ fn describe_node_metrics() {
         TXINDEX_READINESS_GAUGE,
         "txindex capability readiness from the live getcapabilities source; 1 for the active state label, 0 for the others"
     );
+    metrics::describe_gauge!(
+        NODE_READINESS_GAUGE,
+        "durable chain and required indexes cover the selected tip"
+    );
     metrics::describe_histogram!(
         "index.family_planned_write_bytes",
         "pre-coalescing planned logical write bytes by index row family"
@@ -370,6 +374,7 @@ fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
 }
 
 pub(crate) const TXINDEX_READINESS_GAUGE: &str = "node.capability.txindex_readiness";
+pub(crate) const NODE_READINESS_GAUGE: &str = "node.ready";
 
 const READINESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -382,15 +387,21 @@ pub(crate) fn publish_txindex_readiness(source: &dyn DerivedIndexCapabilitySourc
     }
 }
 
+pub(crate) fn publish_node_readiness(readiness: &crate::state::Readiness) {
+    metrics::gauge!(NODE_READINESS_GAUGE).set(f64::from(readiness.is_ready()));
+}
+
 pub(crate) fn spawn_readiness_sampler(
     source: Arc<dyn DerivedIndexCapabilitySource>,
+    readiness: crate::state::Readiness,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<JoinHandle<()>, RunError> {
-    spawn_readiness_sampler_polling(source, shutdown, READINESS_SAMPLE_INTERVAL)
+    spawn_readiness_sampler_polling(source, Some(readiness), shutdown, READINESS_SAMPLE_INTERVAL)
 }
 
 fn spawn_readiness_sampler_polling(
     source: Arc<dyn DerivedIndexCapabilitySource>,
+    readiness: Option<crate::state::Readiness>,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     interval: Duration,
 ) -> Result<JoinHandle<()>, RunError> {
@@ -399,6 +410,9 @@ fn spawn_readiness_sampler_polling(
         .spawn(move || {
             while !shutdown.is_triggered() {
                 publish_txindex_readiness(source.as_ref());
+                if let Some(readiness) = &readiness {
+                    publish_node_readiness(readiness);
+                }
                 crossbeam_channel::select! {
                     recv(shutdown.closed()) -> _ => break,
                     recv(crossbeam_channel::after(interval)) -> _ => {}
@@ -801,8 +815,9 @@ mod tests {
         let writer = bitcoin_rs_consensus::latch::LatchWriter::new();
         let reader = writer.reader();
         let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
-        let worker = spawn_readiness_sampler_polling(source, reader, Duration::from_secs(3600))
-            .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
+        let worker =
+            spawn_readiness_sampler_polling(source, None, reader, Duration::from_secs(3600))
+                .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
             let _ = worker.join();

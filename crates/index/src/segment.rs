@@ -4,7 +4,7 @@ pub mod import;
 mod read;
 pub mod spill;
 pub mod tail;
-pub(crate) use read::{RecordPage, SegmentSnapshot};
+pub(crate) use read::{HISTORY_POSTING_SCRATCH_BYTES, RecordPage, SegmentSnapshot};
 pub use tail::{TailWriterState, append_tail_block};
 #[cfg(test)]
 mod tests {
@@ -135,6 +135,104 @@ mod tests {
         let unpaged = snapshot.funding_rows(script, page_of(usize::MAX))?;
         assert!(unpaged.complete);
         assert_eq!(unpaged.rows.len(), usize::try_from(TXS).unwrap_or(0));
+        Ok(())
+    }
+
+    // PRJ-08, QRY-06: a height is indivisible, and repeated inputs or outputs count once per occurrence.
+    #[test]
+    fn history_pages_refuse_an_oversized_first_height_without_losing_the_cursor()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::import::{TxOccurrence, tx_lookup_segment};
+        use crate::segment::{Coverage, SegmentSnapshot};
+        use crate::types::{ScriptHash, ScriptHistoryOccurrence, TxPosition};
+        use crate::{IndexCapabilities, IndexCapability, IndexError, TxIndexSnapshot};
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, PrefixScanLimit, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let script = ScriptHash::from_script_bytes(b"one group per height");
+        let fixture =
+            [(7, 1, 81), (8, 2, 81), (9, 2, 181)].map(|(tag, height, byte_offset)| TxOccurrence {
+                txid: [tag; 32],
+                height,
+                block_hash: [2; 32],
+                position: TxPosition::new(byte_offset, 100),
+            });
+        let mut segment = tx_lookup_segment(fixture.to_vec(), Coverage::new(1, 2, [2; 32]), 0)?;
+        let funding = PostingItem {
+            delta_ordinal: 0,
+            flags: POSTING_FLAG_FUNDING,
+        };
+        let spending = PostingItem {
+            delta_ordinal: 0,
+            flags: POSTING_FLAG_SPENDING,
+        };
+        let postings = [vec![funding], vec![funding], vec![spending; 2049]];
+        let post_rows = postings
+            .into_iter()
+            .zip(0..)
+            .map(|(mut items, ordinal)| {
+                items.push(funding);
+                (
+                    encode_script_post_chunk_key(0, 0, ordinal).to_vec(),
+                    encode_posting_items(&items),
+                )
+            })
+            .collect();
+        segment.families.push((ColumnFamily::ScriptPost, post_rows));
+        segment.families.push((
+            ColumnFamily::ScriptDict,
+            vec![(
+                encode_script_dict_key(0, &script.to_byte_array()).to_vec(),
+                encode_script_dict_value(0).to_vec(),
+            )],
+        ));
+        let caps = IndexCapabilities::TX_LOOKUP.insert(IndexCapability::ScriptHistory);
+        publish_segment(&store, &segment, dir.path(), caps)?;
+        let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+        let newest_bytes = crate::HASH_PREFIX_ROW_SIZE + 2 * ScriptHistoryOccurrence::SIZE;
+        let page = |at, max_bytes| {
+            snapshot.funding_rows_from(
+                script,
+                at,
+                PrefixScanLimit {
+                    max_rows: 2,
+                    max_bytes,
+                },
+            )
+        };
+        assert!(matches!(
+            page(2, newest_bytes - 1),
+            Err(IndexError::HistoryGroupExceedsLimit)
+        ));
+
+        let exact_page = page(2, newest_bytes)?;
+        assert!(!exact_page.complete);
+        assert_eq!(exact_page.rows.len(), 1);
+        let newest = &exact_page.rows[0];
+        assert_eq!(newest.row.height(), 2);
+        let confirmed =
+            ScriptHistoryOccurrence::decode_all(&newest.value).ok_or("malformed newest group")?;
+        assert_eq!(
+            confirmed
+                .iter()
+                .map(|tx| (tx.txid, tx.flags))
+                .collect::<Vec<_>>(),
+            [
+                ([9; 32], POSTING_FLAG_FUNDING | POSTING_FLAG_SPENDING),
+                ([8; 32], POSTING_FLAG_FUNDING)
+            ],
+        );
+        let older = page(newest.row.height() - 1, newest_bytes)?;
+        assert!(older.complete);
+        assert_eq!(older.rows.len(), 1);
+        assert_eq!(older.rows[0].row.height(), 1);
+        let confirmed = ScriptHistoryOccurrence::decode_all(&older.rows[0].value)
+            .ok_or("malformed older group")?;
+        assert_eq!(
+            confirmed.iter().map(|tx| tx.txid).collect::<Vec<_>>(),
+            [[7; 32]]
+        );
         Ok(())
     }
 

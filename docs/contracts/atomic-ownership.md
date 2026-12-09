@@ -22,7 +22,7 @@ Owners:
 - **Valid prefix**: The initial sub-sequence of blocks in a window that passed all validation checks before any failure.
 - **Transition**: The ordered collection of coin creations, spends, and metadata changes produced by one block.
 - **Window delta**: The net difference between the UTXO state before a window and after its valid prefix.
-- **Commit authority**: The single component in storage that writes atomic batches and publishes applied epochs.
+- **Commit authority**: The storage role that writes the canonical atomic batch. Chainstate owns exclusive mutation admission and publishes applied epochs after the batch commits.
 - **Applied epoch**: A published chain position identified by block hash, height, and commit identifier.
 - **Projection**: A derived index built from committed facts.
 - **Committed facts**: The immutable records produced at commit time: transaction identities, byte positions, created coins, spent coins with scripts, and block identifiers.
@@ -153,7 +153,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `CMT-01`: Single commit authority
 
-- One commit authority in storage must own all canonical chain mutations.
+- Chainstate owns canonical mutation ordering and applied publication. Its storage commit authority alone writes the canonical coin and head batch. See `ARCH-07` and `EVT-02`.
 - Independent coin record groups can be installed in parallel under that authority.
 
 ### `CMT-02`: Atomic commit sequence
@@ -376,6 +376,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Ingress processing must reserve resources before materializing variable-sized data structures.
 - A production receive buffer must reserve its allocation capacity before allocation or growth. A replacement buffer must hold its new receipt while the old buffer and receipt remain live during copying.
 - Partial receive state and every final shared raw-byte clone or slice must keep the backing receipt. Encrypted handshake garbage and its AAD allocation have the same ownership rule before a peer exists.
+- A bounded replay or history read must check the locator width or total row size before it copies bytes out of the engine snapshot. A bounded prefix seek applies this check to its first row too. `KvSnapshot` returns a typed refusal for an oversized row; it does not skip that row or use an unbounded copy.
 
 ### `BUD-02`: Unified accounting model
 
@@ -387,15 +388,16 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `BUD-04`: Bounded scheduling domains
 
-- CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
+- Window validation and index preparation use the existing Rayon pool. The node sizes its CPU permit table from that pool. It does not change a process-wide pool limit.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
-- Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
+- The live index worker prepares one body or committed-facts projection per background permit. If permits are in use, it stops at a batch boundary and retries. Offline index builders can use their own allowance.
+- The node does not give permits to queued replay jobs. A replay job takes a permit when it starts one projection and releases it when the projection ends.
 - UTXO statistics MuHash lanes run on the global pool for large batches.
-- Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
-- Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
-- Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
-- The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
+- Foreground validation acquires a foreground permit. While it waits for a permit, foreground validation does not run Rayon jobs. The permit table limits background work to the non-reserved share. On a one-worker host, a waiting foreground job prevents new background work from starting until the foreground job releases its permit.
+- Bulk scoring holds a background permit when it runs.
+- Blocking body and undo reads run outside the Rayon preparation work.
+- The node does not nest worker pools or build per-input task graphs. These permits bound the named preparation work, not all process CPU activity.
 
 ### `BUD-05`: Reserved foreground progress
 

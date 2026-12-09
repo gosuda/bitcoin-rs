@@ -5,6 +5,7 @@ use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Hash256, OutPoint,
 use bitcoin_rs_index::block_log::{BlockLog, BlockRecord};
 use parking_lot::RwLock;
 
+use bitcoin_rs_chain::mutation::{ConnectFailure, ConnectObserver};
 use bitcoin_rs_chain::{ConnectOutcome, DisconnectOutcome};
 use bitcoin_rs_index::runtime::DerivedIndexRuntime;
 use bitcoin_rs_mempool::AdmissionOrigin;
@@ -213,18 +214,14 @@ impl ChainFollowers {
             .transpose()
     }
 
-    pub(crate) fn finish_transition(
-        handles: &bitcoin_rs_chain::Chainstate,
-        transition: bitcoin_rs_chain::ChainTransition<'_>,
+    pub(crate) fn finish_mempool_change(
         mempool_change: Option<ChainChangeGuard>,
     ) -> core::result::Result<(), bitcoin_rs_chain::ApplyError> {
         if let Some(change) = mempool_change
             && change.finish().is_err()
         {
-            handles.fail_closed_for_recovery();
             return Err(bitcoin_rs_chain::ApplyError::Shutdown);
         }
-        drop(transition);
         Ok(())
     }
 
@@ -338,61 +335,52 @@ impl ChainFollowers {
         handles: &bitcoin_rs_chain::Chainstate,
         payload: &BlockImage,
     ) -> core::result::Result<ConnectOutcome, ConnectMutationError> {
-        let transition = handles
-            .begin_transition()
-            .map_err(ConnectMutationError::NotCommitted)?;
-        let mempool_change = self
-            .begin_mempool_change()
-            .map_err(ConnectMutationError::NotCommitted)?;
-        self.apply_connect_in_transition(handles, transition, mempool_change, payload)
+        match handles.connect_window(&[payload], self) {
+            Ok(mut outcomes) => outcomes.pop().ok_or_else(|| {
+                ConnectMutationError::NotCommitted(bitcoin_rs_chain::ApplyError::DurableHeadCommit(
+                    bitcoin_rs_storage::StorageError::InvalidOperation(
+                        "connect produced no outcome",
+                    ),
+                ))
+            }),
+            Err(mut error) => match (*error.source, error.committed.pop()) {
+                (ConnectFailure::Follower(source), Some(outcome)) => {
+                    Err(ConnectMutationError::CommittedButMempoolSettlementRefused {
+                        outcome: Box::new(outcome),
+                        source,
+                    })
+                }
+                (ConnectFailure::Settlement(source), Some(outcome)) => {
+                    Err(ConnectMutationError::CommittedButSettlementFailed {
+                        outcome: Box::new(outcome),
+                        source,
+                    })
+                }
+                (ConnectFailure::Apply(source) | ConnectFailure::Settlement(source), _) => {
+                    Err(ConnectMutationError::NotCommitted(source))
+                }
+                (ConnectFailure::Follower(_) | ConnectFailure::Superseded, _) => Err(
+                    ConnectMutationError::NotCommitted(bitcoin_rs_chain::ApplyError::Shutdown),
+                ),
+            },
+        }
+    }
+}
+
+impl ConnectObserver for ChainFollowers {
+    type Change = Option<ChainChangeGuard>;
+    type Error = bitcoin_rs_mempool::MempoolError;
+
+    fn begin(&self) -> Result<Self::Change, bitcoin_rs_chain::ApplyError> {
+        self.begin_mempool_change()
     }
 
-    pub(crate) fn apply_connect_in_transition(
-        &self,
-        handles: &bitcoin_rs_chain::Chainstate,
-        transition: bitcoin_rs_chain::ChainTransition<'_>,
-        mempool_change: Option<ChainChangeGuard>,
-        payload: &BlockImage,
-    ) -> core::result::Result<ConnectOutcome, ConnectMutationError> {
-        match transition.connect(payload) {
-            Ok(outcome) => {
-                if let Err(source) = self.on_connect(payload, &outcome) {
-                    handles.fail_closed_for_recovery();
-                    return Err(ConnectMutationError::CommittedButMempoolSettlementRefused {
-                        outcome: Box::new(outcome),
-                        source,
-                    });
-                }
-                match Self::finish_transition(handles, transition, mempool_change) {
-                    Ok(()) => Ok(outcome),
-                    Err(source) => Err(ConnectMutationError::CommittedButSettlementFailed {
-                        outcome: Box::new(outcome),
-                        source,
-                    }),
-                }
-            }
-            Err(error) => {
-                if bitcoin_rs_chain::classify_apply_error(&error)
-                    == bitcoin_rs_chain::WindowApplyDisposition::Fatal
-                {
-                    handles.fail_closed_for_recovery();
-                    drop(mempool_change);
-                    drop(transition);
-                    return Err(ConnectMutationError::NotCommitted(error));
-                }
-                if let Err(settlement) =
-                    Self::finish_transition(handles, transition, mempool_change)
-                {
-                    tracing::error!(
-                        original = %error,
-                        finish = %settlement,
-                        "chain transition could not be settled after connect refusal"
-                    );
-                    return Err(ConnectMutationError::NotCommitted(settlement));
-                }
-                Err(ConnectMutationError::NotCommitted(error))
-            }
-        }
+    fn connected(&self, block: &BlockImage, outcome: &ConnectOutcome) -> Result<(), Self::Error> {
+        self.on_connect(block, outcome)
+    }
+
+    fn finish(&self, change: Self::Change) -> Result<(), bitcoin_rs_chain::ApplyError> {
+        Self::finish_mempool_change(change)
     }
 }
 
@@ -405,16 +393,7 @@ pub(crate) fn bootstrap_genesis(
     }
     let genesis = handles.network().genesis_block();
     let payload = BlockImage::from_local(genesis);
-    match followers.apply_connect(handles, &payload) {
-        Ok(outcome) => handles.publish_genesis_tip(outcome.tip),
-        Err(error) => {
-            if let ConnectMutationError::CommittedButSettlementFailed { outcome, .. } = &error {
-                handles.publish_genesis_tip(outcome.tip.clone());
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
+    followers.apply_connect(handles, &payload).map(|_| ())
 }
 
 fn mempool_facts_from_commit(facts: &CommittedFacts) -> TransitionFacts {

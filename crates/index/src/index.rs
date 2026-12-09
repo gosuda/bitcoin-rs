@@ -11,6 +11,7 @@ mod tail_writes;
 mod write;
 
 pub(crate) use block::NoSpentScripts;
+pub(crate) use block::PROJECTION_LAYOUT_BYTES_PER_ELEMENT;
 #[cfg(test)]
 pub(crate) use block::{BodyFacts, committed_block_from_image, parse_body};
 pub use block::{MAX_LIVE_SCRIPT_SIZE, SpentCoin, SpentCoins};
@@ -19,6 +20,7 @@ pub(crate) use capability::read_coverage_floor;
 pub use capability::{IndexCapabilities, IndexCapability, IndexWatermark, IndexWatermarks};
 pub use error::IndexError;
 pub use filters::BasicFilter;
+pub(crate) use prepared::{BuildCredit, PreparedFacts, QueuedFacts};
 pub use prepared::{PreparedBatch, PreparedBatchLimits, PreparedBlock};
 pub use reader::Indexer;
 pub use snapshot::{
@@ -28,7 +30,7 @@ pub use snapshot::{
 pub use state::{ConsumerCursorUpdate, IndexWriteFence};
 pub use write::IndexWriter;
 pub use write::index_format_version;
-pub(crate) use write::{rollback_prepare_capabilities, tail_rollback_group};
+pub(crate) use write::tail_rollback_group;
 
 #[cfg(test)]
 mod filter_build_tests {
@@ -844,7 +846,6 @@ mod tests {
     use super::{
         IndexCapability, IndexError, IndexReader, IndexWatermark, IndexWriter, Indexer, SpentCoins,
     };
-    use crate::segment::tail::PreparedTail;
     use crate::{ScriptHash, ScriptLiveRow};
 
     type StoredRows = Vec<(ColumnFamily, Vec<u8>)>;
@@ -927,7 +928,7 @@ mod tests {
         let store = Arc::new(RocksDbStore::open(dir.path())?);
         let writer = IndexWriter::open(Arc::clone(&store), 1)?;
 
-        let outpoint = spent_outpoint(5, 0);
+        let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&[5; 32])), 0);
         let row = crate::types::ScriptLiveRow::new(scripthash, &outpoint);
         let coin = crate::types::ScriptLiveCoin::new(scripthash, 1_000, 1, false);
         let mut bytes = row.as_bytes().to_vec();
@@ -1329,10 +1330,6 @@ mod tests {
         }
     }
 
-    fn spent_outpoint(label: u8, vout: u32) -> OutPoint {
-        OutPoint::new(Txid(Hash256::from_le_bytes(&[label; 32])), vout)
-    }
-
     fn tx_occurrences(first: u8, count: u8) -> Vec<crate::segment::import::TxOccurrence> {
         (0..count)
             .map(|i| crate::segment::import::TxOccurrence {
@@ -1502,11 +1499,11 @@ mod tests {
         let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
         let mut tail = writer.tail_for(None)?;
         let mut batch = store.new_batch();
-        let prepared = PreparedTail::for_capabilities(
-            &spending,
+        let prepared = writer.prepare_block_from_facts(
             crate::IndexCapabilities::HISTORICAL.with_compact_filters(true),
-        );
-        writer.append_forward_tail(&mut tail, &[(spending, prepared)], &mut batch)?;
+            spending,
+        )?;
+        writer.append_forward_tail(&mut tail, &[prepared], &mut batch)?;
         store.write_durable(batch)?;
 
         let snapshot = store.snapshot()?;

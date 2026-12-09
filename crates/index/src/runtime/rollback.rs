@@ -11,7 +11,9 @@ use crate::NoSpentScripts;
 use crate::reconcile::ReconcileLeg;
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::pruning::{HistoryLease, HistoryUnavailable};
+use bitcoin_rs_consensus::{MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_WEIGHT};
+use bitcoin_rs_storage::StorageError;
+use bitcoin_rs_storage::pruning::HistoryUnavailable;
 
 pub(super) fn index_ahead_capability_label(capabilities: IndexCapabilities) -> Option<String> {
     let names: Vec<&str> = capabilities.iter().map(IndexCapability::name).collect();
@@ -28,7 +30,7 @@ impl Worker {
             return Ok(());
         }
         if self.runtime.script_live_failure.read().is_some()
-            && self.runtime.undo_gap().is_none()
+            && self.runtime.undo_gaps.read()[IndexCapability::ScriptLive.index()].is_none()
             && watermarks.script_live.is_some()
         {
             self.writer
@@ -105,7 +107,7 @@ impl Worker {
             }
             Err(error) => return Err(DerivedIndexWorkerError::HistoryUnavailable(error)),
         };
-        let body = self.load_body(watermark.height, watermark_hash, &lease)?;
+        let body = self.load_body(watermark.height, watermark_hash)?;
         let anchor = capabilities
             .contains(IndexCapability::ScriptLive)
             .then(|| self.live_anchor(watermark.height, watermark.hash))
@@ -115,24 +117,10 @@ impl Worker {
         let spent: &dyn crate::SpentCoins =
             anchor.as_ref().map_or(&NoSpentScripts, |anchor| anchor);
 
-        let prev = if watermark.height == 0 {
-            None
-        } else {
-            let prepared = self
-                .writer
-                .prepare_block_with_spent_scripts(
-                    crate::index::rollback_prepare_capabilities(capabilities),
-                    watermark.height,
-                    watermark.hash,
-                    &body,
-                    spent,
-                )
-                .map_err(DerivedIndexWorkerError::Index)?;
-            Some(IndexWatermark {
-                height: watermark.height.saturating_sub(1),
-                hash: prepared.parent_hash,
-            })
-        };
+        let prev = watermark.height.checked_sub(1).and_then(|height| {
+            let hash = body.get(4..36)?.try_into().ok()?;
+            Some(IndexWatermark { height, hash })
+        });
 
         if self.runtime.should_stop() {
             return Err(DerivedIndexWorkerError::Stopped);
@@ -156,23 +144,25 @@ impl Worker {
         Ok(prev)
     }
 
-    pub(super) fn load_body(
-        &self,
-        height: u32,
-        hash: Hash256,
-        lease: &HistoryLease,
-    ) -> Result<Vec<u8>, DerivedIndexWorkerError> {
-        let _ = lease;
+    fn load_body(&self, height: u32, hash: Hash256) -> Result<Vec<u8>, DerivedIndexWorkerError> {
         let Some(store) = self.body_store.as_ref() else {
             return Err(DerivedIndexWorkerError::NoBodyStore);
         };
-        let body = store.load_block_body(height, hash)?;
+        let body = store
+            .load_block_body_bounded(
+                height,
+                hash,
+                usize::try_from(MAX_BLOCK_SERIALIZED_SIZE).unwrap_or(usize::MAX),
+            )
+            .map_err(|error| {
+                DerivedIndexWorkerError::Storage(StorageError::backend(error.to_string()))
+            })?;
         body.ok_or(DerivedIndexWorkerError::HistoryUnavailable(
             HistoryUnavailable::Missing,
         ))
     }
 
-    pub(super) fn live_anchor(
+    fn live_anchor(
         &self,
         height: u32,
         hash_bytes: [u8; 32],
@@ -183,14 +173,14 @@ impl Worker {
             });
         }
         let hash = Hash256::from_le_bytes(&hash_bytes);
-        let Some(store) = self.body_store.as_ref() else {
-            return Err(DerivedIndexWorkerError::NoBodyStore);
-        };
-        let bytes = store
-            .undo_record(height, hash)
-            .map_err(DerivedIndexWorkerError::Storage)?
+        let limit = super::catch_up::MAX_UNDO_BYTES.saturating_add(MAX_BLOCK_SERIALIZED_SIZE);
+        let bytes = self
+            .load_replay_undo(height, hash, limit)?
             .ok_or(DerivedIndexWorkerError::UndoUnavailable { height, hash })?;
-        UndoScripts::from_undo_bytes(&bytes, hash)
+        let max_restores =
+            usize::try_from(MAX_BLOCK_WEIGHT / (4 * 41) + MAX_BLOCK_WEIGHT / (4 * 9))
+                .unwrap_or(usize::MAX);
+        UndoScripts::from_undo_bytes_bounded(&bytes, hash, max_restores)
             .map_err(|_| DerivedIndexWorkerError::UndoUnavailable { height, hash })
     }
 }

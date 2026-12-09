@@ -27,11 +27,34 @@ pub trait BlockBodyReader {
         Ok(())
     }
 
+    /// Prefetches positions with each locator read capped at one encoded position.
+    ///
+    /// Bounded replay calls this in place of [`Self::prefetch_positions`]; it never
+    /// falls back to an unbounded locator read. The default skips the prefetch. That
+    /// is safe only because each later bounded body read resolves its position with
+    /// a bounded read.
+    fn prefetch_positions_bounded(
+        &mut self,
+        requests: &[(u32, bitcoin_rs_consensus::primitives::Hash256)],
+    ) -> Result<(), StorageError> {
+        let _ = requests;
+        Ok(())
+    }
+
     fn load_block_body(
         &mut self,
         height: u32,
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<Option<Vec<u8>>, StorageError>;
+
+    fn load_block_body_bounded(
+        &mut self,
+        _height: u32,
+        _hash: Hash256,
+        _max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
+    }
 }
 
 struct DirectBlockBodyReader<'a, S: BlockBodyStore + ?Sized> {
@@ -45,6 +68,15 @@ impl<S: BlockBodyStore + ?Sized> BlockBodyReader for DirectBlockBodyReader<'_, S
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         self.store.load_block_body(height, hash)
+    }
+
+    fn load_block_body_bounded(
+        &mut self,
+        height: u32,
+        hash: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        self.store.load_block_body_bounded(height, hash, max_bytes)
     }
 }
 
@@ -131,6 +163,15 @@ pub trait BlockBodyStore: Send + Sync {
         Ok(None)
     }
 
+    fn undo_record_bounded(
+        &self,
+        _height: u32,
+        _hash: Hash256,
+        _max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
+    }
+
     fn load_block_body_range(
         &self,
         _height: u32,
@@ -139,6 +180,17 @@ pub trait BlockBodyStore: Send + Sync {
         _len: u32,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(None)
+    }
+
+    /// Reads at most `len` body bytes without copying an unbounded locator or body.
+    fn load_block_body_range_bounded(
+        &self,
+        _height: u32,
+        _hash: Hash256,
+        _offset: u32,
+        _len: u32,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
     }
 
     fn block_body_metadata(
@@ -156,6 +208,15 @@ pub trait BlockBodyStore: Send + Sync {
             body_size: body.len(),
             tx_count,
         }))
+    }
+
+    /// Reads metadata from a bounded prefix without materializing the complete body.
+    fn block_body_metadata_bounded(
+        &self,
+        _height: u32,
+        _hash: Hash256,
+    ) -> Result<Option<BlockBodyMetadata>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
     }
 
     fn append_cursor(&self) -> Option<BodyExtent> {
@@ -185,11 +246,12 @@ pub struct IndexedBlockBodyStore<S: KvStore> {
     index: Arc<S>,
     files: Arc<FlatFileBlockStore>,
 }
+type PrefetchedPositions = hashbrown::HashMap<(u32, Hash256), Option<BlockFilePosition>>;
+
 enum PositionLookup {
     Direct,
-    Prefetched {
-        entries: hashbrown::HashMap<(u32, Hash256), Option<BlockFilePosition>>,
-    },
+    Prefetched { entries: PrefetchedPositions },
+    PrefetchedBounded { entries: PrefetchedPositions },
 }
 
 fn decode_body_position(
@@ -207,28 +269,104 @@ fn decode_body_position(
         .transpose()
 }
 
+fn locator_read_error(error: crate::BoundedReadError) -> StorageError {
+    match error {
+        error @ crate::BoundedReadError::Limit { .. } => {
+            StorageError::IncompatibleData(error.to_string())
+        }
+        error => StorageError::backend(error.to_string()),
+    }
+}
+
+fn check_body_len(
+    position: BlockFilePosition,
+    max_bytes: usize,
+) -> Result<(), crate::BoundedReadError> {
+    let size = usize::try_from(position.len).unwrap_or(usize::MAX);
+    if size > max_bytes {
+        return Err(crate::BoundedReadError::Limit {
+            size,
+            limit: max_bytes,
+        });
+    }
+    Ok(())
+}
+
 struct IndexedBlockBodyReader<'a> {
     index: Box<dyn KvSnapshot + 'a>,
     files: FlatFileBlockReader,
     positions: PositionLookup,
 }
 
-impl BlockBodyReader for IndexedBlockBodyReader<'_> {
-    fn prefetch_positions(&mut self, requests: &[(u32, Hash256)]) -> Result<(), StorageError> {
+impl IndexedBlockBodyReader<'_> {
+    fn position<E: From<StorageError>>(
+        &self,
+        height: u32,
+        hash: Hash256,
+        lookup: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Option<BlockFilePosition>, E> {
+        match &self.positions {
+            PositionLookup::Direct => {
+                let key = crate::pruning::block_body_key(height, hash);
+                decode_body_position(height, lookup(&key)?.as_deref()).map_err(E::from)
+            }
+            PositionLookup::Prefetched { entries }
+            | PositionLookup::PrefetchedBounded { entries } => {
+                Self::prefetched_position(entries, height, hash)
+            }
+        }
+    }
+
+    fn bounded_position(
+        &self,
+        height: u32,
+        hash: Hash256,
+    ) -> Result<Option<BlockFilePosition>, crate::BoundedReadError> {
+        match &self.positions {
+            PositionLookup::PrefetchedBounded { entries } => {
+                return Self::prefetched_position(entries, height, hash);
+            }
+            PositionLookup::Prefetched { entries } => {
+                let _ =
+                    Self::prefetched_position::<crate::BoundedReadError>(entries, height, hash)?;
+            }
+            PositionLookup::Direct => {}
+        }
+        let key = crate::pruning::block_body_key(height, hash);
+        let raw_position = self.index.get_bounded(
+            crate::pruning::BLOCK_DATA_CF,
+            &key,
+            BlockFilePosition::ENCODED_LEN,
+        )?;
+        decode_body_position(height, raw_position.as_deref()).map_err(Into::into)
+    }
+
+    fn prefetched_position<E: From<StorageError>>(
+        entries: &PrefetchedPositions,
+        height: u32,
+        hash: Hash256,
+    ) -> Result<Option<BlockFilePosition>, E> {
+        entries.get(&(height, hash)).copied().ok_or_else(|| {
+            StorageError::InvalidOperation("body position was not prefetched").into()
+        })
+    }
+
+    fn prefetched_positions(
+        &self,
+        requests: &[(u32, Hash256)],
+        read: impl FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StorageError>,
+    ) -> Result<PrefetchedPositions, StorageError> {
         let keys: Vec<_> = requests
             .iter()
             .map(|&(height, hash)| crate::pruning::block_body_key(height, hash))
             .collect();
         let key_refs: Vec<_> = keys.iter().map(<[u8; 37]>::as_slice).collect();
-        let values = self
-            .index
-            .get_many_sorted(crate::pruning::BLOCK_DATA_CF, &key_refs)?;
+        let values = read(&key_refs)?;
         if values.len() != requests.len() {
             return Err(StorageError::InvalidOperation(
                 "snapshot batch returned the wrong number of values",
             ));
         }
-
         let entries = requests
             .iter()
             .copied()
@@ -237,8 +375,35 @@ impl BlockBodyReader for IndexedBlockBodyReader<'_> {
                 let position = decode_body_position(height, value.as_deref())?;
                 Ok(((height, hash), position))
             })
-            .collect::<Result<hashbrown::HashMap<_, _>, StorageError>>()?;
+            .collect::<Result<PrefetchedPositions, StorageError>>()?;
+        Ok(entries)
+    }
+}
+
+impl BlockBodyReader for IndexedBlockBodyReader<'_> {
+    fn prefetch_positions(&mut self, requests: &[(u32, Hash256)]) -> Result<(), StorageError> {
+        let entries = self.prefetched_positions(requests, |keys| {
+            self.index
+                .get_many_sorted(crate::pruning::BLOCK_DATA_CF, keys)
+        })?;
         self.positions = PositionLookup::Prefetched { entries };
+        Ok(())
+    }
+
+    fn prefetch_positions_bounded(
+        &mut self,
+        requests: &[(u32, Hash256)],
+    ) -> Result<(), StorageError> {
+        let entries = self.prefetched_positions(requests, |keys| {
+            self.index
+                .get_many_sorted_bounded(
+                    crate::pruning::BLOCK_DATA_CF,
+                    keys,
+                    BlockFilePosition::ENCODED_LEN,
+                )
+                .map_err(locator_read_error)
+        })?;
+        self.positions = PositionLookup::PrefetchedBounded { entries };
         Ok(())
     }
 
@@ -247,25 +412,28 @@ impl BlockBodyReader for IndexedBlockBodyReader<'_> {
         height: u32,
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let position = match &self.positions {
-            PositionLookup::Direct => {
-                let key = crate::pruning::block_body_key(height, hash);
-                let encoded = self.index.get(crate::pruning::BLOCK_DATA_CF, &key)?;
-                decode_body_position(height, encoded.as_deref())?
-            }
-            PositionLookup::Prefetched { entries } => {
-                let Some(position) = entries.get(&(height, hash)) else {
-                    return Err(StorageError::InvalidOperation(
-                        "body position was not prefetched",
-                    ));
-                };
-                *position
-            }
-        };
-        let Some(position) = position else {
+        let Some(position) = self.position(height, hash, |key| {
+            self.index.get(crate::pruning::BLOCK_DATA_CF, key)
+        })?
+        else {
             return Ok(None);
         };
         self.files.load(position, height, *hash.as_byte_array())
+    }
+
+    fn load_block_body_bounded(
+        &mut self,
+        height: u32,
+        hash: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        let Some(position) = self.bounded_position(height, hash)? else {
+            return Ok(None);
+        };
+        check_body_len(position, max_bytes)?;
+        self.files
+            .load(position, height, *hash.as_byte_array())
+            .map_err(Into::into)
     }
 }
 
@@ -294,6 +462,46 @@ impl<S: KvStore> IndexedBlockBodyStore<S> {
                 .as_deref(),
         )
     }
+
+    fn bounded_body_position(
+        &self,
+        height: u32,
+        hash: Hash256,
+    ) -> Result<Option<BlockFilePosition>, crate::BoundedReadError> {
+        let key = crate::pruning::block_body_key(height, hash);
+        let raw_position = self.index.get_bounded(
+            crate::pruning::BLOCK_DATA_CF,
+            &key,
+            BlockFilePosition::ENCODED_LEN,
+        )?;
+        decode_body_position(height, raw_position.as_deref()).map_err(Into::into)
+    }
+
+    fn metadata_at_position(
+        &self,
+        height: u32,
+        hash: Hash256,
+        position: BlockFilePosition,
+    ) -> Result<Option<BlockBodyMetadata>, StorageError> {
+        let Some(prefix) = self.files.reader().load_prefix(
+            position,
+            height,
+            *hash.as_byte_array(),
+            SERIALIZED_BLOCK_METADATA_PREFIX_LEN,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(tx_count) = decode_block_tx_count(&prefix) else {
+            return Ok(None);
+        };
+        let body_size = usize::try_from(position.len)
+            .map_err(|_| StorageError::InvalidOperation("block body length does not fit usize"))?;
+        Ok(Some(BlockBodyMetadata {
+            body_size,
+            tx_count,
+        }))
+    }
 }
 
 impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
@@ -303,22 +511,10 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         hash: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
-        let key = crate::pruning::block_body_key(height, hash);
-        let raw_position = self.index.get_bounded(
-            crate::pruning::BLOCK_DATA_CF,
-            &key,
-            BlockFilePosition::ENCODED_LEN,
-        )?;
-        let Some(position) = decode_body_position(height, raw_position.as_deref())? else {
+        let Some(position) = self.bounded_body_position(height, hash)? else {
             return Ok(None);
         };
-        let size = usize::try_from(position.len).unwrap_or(usize::MAX);
-        if size > max_bytes {
-            return Err(crate::BoundedReadError::Limit {
-                size,
-                limit: max_bytes,
-            });
-        }
+        check_body_len(position, max_bytes)?;
         self.files
             .load(position, height, *hash.as_byte_array())
             .map_err(Into::into)
@@ -330,24 +526,13 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         hash: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
-        let key = crate::pruning::block_body_key(height, hash);
-        let raw_position = self.index.get_bounded(
-            crate::pruning::BLOCK_DATA_CF,
-            &key,
-            BlockFilePosition::ENCODED_LEN,
-        )?;
-        let Some(position) = decode_body_position(height, raw_position.as_deref())? else {
+        let Some(position) = self.bounded_body_position(height, hash)? else {
             return Ok(None);
         };
-        let size = usize::try_from(position.len).unwrap_or(usize::MAX);
-        if size > max_bytes {
-            return Err(crate::BoundedReadError::Limit {
-                size,
-                limit: max_bytes,
-            });
-        }
+        check_body_len(position, max_bytes)?;
         self.files
-            .load_for_verification(position, height, *hash.as_byte_array())
+            .reader()
+            .load_frame_bytes(position, height, *hash.as_byte_array(), 0, None)
             .map_err(Into::into)
     }
 
@@ -382,6 +567,19 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         self.index.get(
             crate::ColumnFamily::UndoData,
             &crate::pruning::block_undo_key(height, hash),
+        )
+    }
+
+    fn undo_record_bounded(
+        &self,
+        height: u32,
+        hash: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        self.index.get_bounded(
+            crate::ColumnFamily::UndoData,
+            &crate::pruning::block_undo_key(height, hash),
+            max_bytes,
         )
     }
 
@@ -454,7 +652,8 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
             return Ok(None);
         };
         self.files
-            .load_for_verification(position, height, *hash.as_byte_array())
+            .reader()
+            .load_frame_bytes(position, height, *hash.as_byte_array(), 0, None)
     }
 
     fn load_block_body_range(
@@ -471,6 +670,21 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
             .load_range(position, height, *hash.as_byte_array(), offset, len)
     }
 
+    fn load_block_body_range_bounded(
+        &self,
+        height: u32,
+        hash: Hash256,
+        offset: u32,
+        len: u32,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        let Some(position) = self.bounded_body_position(height, hash)? else {
+            return Ok(None);
+        };
+        self.files
+            .load_range(position, height, *hash.as_byte_array(), offset, len)
+            .map_err(Into::into)
+    }
+
     fn block_body_metadata(
         &self,
         height: u32,
@@ -479,24 +693,19 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         let Some(position) = self.body_position(height, hash)? else {
             return Ok(None);
         };
-        let Some(prefix) = self.files.load_prefix(
-            position,
-            height,
-            *hash.as_byte_array(),
-            SERIALIZED_BLOCK_METADATA_PREFIX_LEN,
-        )?
-        else {
+        self.metadata_at_position(height, hash, position)
+    }
+
+    fn block_body_metadata_bounded(
+        &self,
+        height: u32,
+        hash: Hash256,
+    ) -> Result<Option<BlockBodyMetadata>, crate::BoundedReadError> {
+        let Some(position) = self.bounded_body_position(height, hash)? else {
             return Ok(None);
         };
-        let Some(tx_count) = decode_block_tx_count(&prefix) else {
-            return Ok(None);
-        };
-        let body_size = usize::try_from(position.len)
-            .map_err(|_| StorageError::InvalidOperation("block body length does not fit usize"))?;
-        Ok(Some(BlockBodyMetadata {
-            body_size,
-            tx_count,
-        }))
+        self.metadata_at_position(height, hash, position)
+            .map_err(Into::into)
     }
 
     fn append_cursor(&self) -> Option<BodyExtent> {
@@ -526,8 +735,392 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
 #[cfg(test)]
 mod body_position_prefetch_tests {
     use super::*;
-    use crate::BoundedReadError;
     use crate::test_support::{TestError, TestResult};
+    use crate::{
+        BoundedReadError, BufferedWriteBatch, Bytes, ColumnFamily, KvIter, PersistFault,
+        PrefixScan, PrefixScanLimit, RocksDbStore, WriteCondition,
+    };
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum BoundedSupport {
+        Unsupported,
+        Forwarded,
+    }
+
+    #[derive(Default)]
+    struct ReadCounts {
+        unbounded_copies: AtomicUsize,
+        bounded_locators: AtomicUsize,
+    }
+
+    struct AccountedReads<S>(S, Arc<ReadCounts>, BoundedSupport);
+
+    impl KvStore for AccountedReads<RocksDbStore> {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.get(cf, key)
+        }
+
+        fn iter_prefix(&self, cf: ColumnFamily, prefix: &[u8]) -> Result<KvIter<'_>, StorageError> {
+            self.0.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.0.scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.0.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.0.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.0.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.0.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            Ok(Box::new(AccountedReads(
+                self.0.snapshot()?,
+                Arc::clone(&self.1),
+                self.2,
+            )))
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Bytes>>, StorageError> {
+            self.0.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.0.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.0.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.0.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.0.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.0.arm_persist_fault(fault);
+        }
+    }
+
+    impl KvSnapshot for AccountedReads<Box<dyn KvSnapshot + '_>> {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.1.unbounded_copies.fetch_add(1, Ordering::SeqCst);
+            self.0.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+            self.1.bounded_locators.fetch_add(1, Ordering::SeqCst);
+            match self.2 {
+                BoundedSupport::Unsupported => Err(BoundedReadError::Unsupported),
+                BoundedSupport::Forwarded => self.0.get_bounded(cf, key, max_bytes),
+            }
+        }
+
+        fn iter_prefix(&self, cf: ColumnFamily, prefix: &[u8]) -> Result<KvIter<'_>, StorageError> {
+            self.0.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.0.scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+    }
+
+    #[test]
+    fn legacy_locator_reads_work_without_bounded_get() -> TestResult {
+        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(AccountedReads(
+            RocksDbStore::open(temp.path().join("index"))?,
+            Arc::default(),
+            BoundedSupport::Unsupported,
+        ));
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(index, files);
+        let block = Network::Regtest.genesis_block();
+        let hash = block.block_hash().0;
+        let body = consensus_bytes(&block);
+        store.persist_block_body(0, hash, &body)?;
+
+        let position = store.block_position(0, hash)?;
+        assert!(position.is_some());
+        assert_eq!(store.stage_block_body(0, hash, &body)?, position);
+        assert_eq!(
+            store.load_block_body(0, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        assert_eq!(
+            store.load_block_body_for_verification(0, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        assert_eq!(
+            store.load_block_body_range(0, hash, 80, 1)?.as_deref(),
+            Some(&body[80..81])
+        );
+        assert_eq!(
+            store.block_body_metadata(0, hash)?,
+            Some(BlockBodyMetadata {
+                body_size: body.len(),
+                tx_count: block.txs.len(),
+            })
+        );
+        let mut reader = store.reader()?;
+        assert_eq!(
+            reader.load_block_body(0, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        assert_eq!(
+            reader.load_block_body_bounded(0, hash, body.len()),
+            Err(BoundedReadError::Unsupported)
+        );
+        assert_eq!(
+            store.load_block_body_bounded(0, hash, body.len()),
+            Err(BoundedReadError::Unsupported)
+        );
+        assert_eq!(
+            store.load_block_body_for_verification_bounded(0, hash, body.len()),
+            Err(BoundedReadError::Unsupported)
+        );
+        assert_eq!(
+            store.load_block_body_range_bounded(0, hash, 80, 1),
+            Err(BoundedReadError::Unsupported)
+        );
+        assert_eq!(
+            store.block_body_metadata_bounded(0, hash),
+            Err(BoundedReadError::Unsupported)
+        );
+        reader.prefetch_positions(&[(0, hash)])?;
+        assert_eq!(
+            reader.load_block_body(0, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        assert_eq!(
+            reader.load_block_body_bounded(0, hash, body.len()),
+            Err(BoundedReadError::Unsupported),
+            "a legacy prefetch read its locator unbounded"
+        );
+        let absent = Hash256::from_le_bytes(&[1_u8; 32]);
+        assert!(matches!(
+            reader.load_block_body(0, absent),
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert_eq!(
+            reader.load_block_body(0, hash)?.as_deref(),
+            Some(body.as_slice()),
+            "the refused bounded read must leave legacy reads intact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_reads_round_trip_a_complete_frame_above_the_consensus_limit() -> TestResult {
+        let limit = usize::try_from(bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE)?;
+        let body: Vec<u8> = (0..=255_u8).cycle().take(limit + 1).collect();
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(crate::RocksDbStore::open(temp.path().join("index"))?);
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(index, files);
+        let hash = Hash256::from_le_bytes(&[0x5a; 32]);
+        store.persist_block_body(21, hash, &body)?;
+        let block_file = temp.path().join("blocks").join("blk00000.dat");
+        let appended = std::fs::metadata(&block_file)?.len();
+        let Some(position) = store.block_position(21, hash)? else {
+            return Err(TestError::Missing("position of the persisted legacy frame"));
+        };
+
+        store.persist_block_body(21, hash, &body)?;
+        assert_eq!(
+            std::fs::metadata(&block_file)?.len(),
+            appended,
+            "persisting the same complete legacy frame again must reuse it"
+        );
+        assert_eq!(
+            store.stage_block_body(21, hash, &body)?,
+            Some(position),
+            "staging must reuse the complete legacy frame"
+        );
+        assert_eq!(
+            store.load_block_body(21, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        let verified = store.load_block_body_for_verification(21, hash)?;
+        assert_eq!(verified.as_deref(), Some(body.as_slice()));
+        assert_eq!(
+            store.load_block_body_range(21, hash, 80, 4)?.as_deref(),
+            Some(&body[80..84])
+        );
+        assert_eq!(
+            store.block_body_metadata(21, hash)?,
+            Some(BlockBodyMetadata {
+                body_size: body.len(),
+                tx_count: usize::from(body[bitcoin_rs_consensus::primitives::Header::LEN]),
+            })
+        );
+        let mut reader = store.reader()?;
+        assert_eq!(
+            reader.load_block_body(21, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        reader.prefetch_positions(&[(21, hash)])?;
+        assert_eq!(
+            reader.load_block_body(21, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+
+        let oversized = crate::BoundedReadError::Limit {
+            size: limit + 1,
+            limit,
+        };
+        assert_eq!(
+            store.load_block_body_bounded(21, hash, limit),
+            Err(oversized.clone())
+        );
+        assert_eq!(
+            store.load_block_body_for_verification_bounded(21, hash, limit),
+            Err(oversized.clone())
+        );
+        assert_eq!(
+            reader.load_block_body_bounded(21, hash, limit),
+            Err(oversized)
+        );
+        let admitted = store.load_block_body_bounded(21, hash, limit + 1)?;
+        assert_eq!(
+            admitted.as_deref(),
+            Some(body.as_slice()),
+            "a bounded read copies whatever its own limit admits"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_prefetch_refuses_unsupported_storage() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let reads: Arc<ReadCounts> = Arc::default();
+        let index = Arc::new(AccountedReads(
+            RocksDbStore::open(temp.path().join("index"))?,
+            Arc::clone(&reads),
+            BoundedSupport::Unsupported,
+        ));
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(Arc::clone(&index), files);
+        let hash = Hash256::from_le_bytes(&[7_u8; 32]);
+        store.persist_block_body(7, hash, b"body")?;
+        let mut reader = store.reader()?;
+
+        assert!(matches!(
+            reader.prefetch_positions_bounded(&[(7, hash)]),
+            Err(StorageError::Backend(_))
+        ));
+        assert_eq!(
+            reader.load_block_body_bounded(7, hash, 4),
+            Err(BoundedReadError::Unsupported)
+        );
+        assert_eq!(reads.unbounded_copies.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_prefetch_refuses_oversized_locators_without_copying() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let reads: Arc<ReadCounts> = Arc::default();
+        let index = Arc::new(AccountedReads(
+            RocksDbStore::open(temp.path().join("index"))?,
+            Arc::clone(&reads),
+            BoundedSupport::Forwarded,
+        ));
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(Arc::clone(&index), files);
+        let hash = Hash256::from_le_bytes(&[7_u8; 32]);
+        let oversized = Hash256::from_le_bytes(&[9_u8; 32]);
+        store.persist_block_body(7, hash, b"body")?;
+        let mut batch = index.new_batch();
+        batch.put(
+            crate::pruning::BLOCK_DATA_CF,
+            &crate::pruning::block_body_key(7, oversized),
+            b"legacy-inline-body",
+        );
+        index.write(batch)?;
+
+        let mut reader = store.reader()?;
+        assert_eq!(
+            reader.load_block_body(7, hash)?.as_deref(),
+            Some(b"body".as_slice())
+        );
+        assert_eq!(reads.unbounded_copies.swap(0, Ordering::SeqCst), 1);
+        reader.prefetch_positions_bounded(&[(7, hash)])?;
+        let locator_reads = reads.bounded_locators.load(Ordering::SeqCst);
+        assert_eq!(
+            reader.load_block_body_bounded(7, hash, 4)?.as_deref(),
+            Some(b"body".as_slice())
+        );
+        assert_eq!(
+            reads.bounded_locators.load(Ordering::SeqCst),
+            locator_reads,
+            "a bounded prefetch must spare a bounded body read its locator read"
+        );
+        assert!(matches!(
+            reader.prefetch_positions_bounded(&[(7, hash), (7, oversized)]),
+            Err(StorageError::IncompatibleData(_))
+        ));
+        assert_eq!(
+            reader.load_block_body_bounded(7, hash, 4)?.as_deref(),
+            Some(b"body".as_slice())
+        );
+        assert_eq!(reads.unbounded_copies.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
 
     #[test]
     fn verification_distinguishes_corrupt_frames_from_missing_bodies() -> TestResult {
@@ -602,8 +1195,17 @@ mod body_position_prefetch_tests {
         store.persist_block_body(3, hash3, b"third body")?;
         let mut reader = store.reader()?;
         reader.prefetch_positions(&[(1, hash1), (2, hash2), (3, hash3)])?;
+        assert!(matches!(
+            reader.load_block_body_bounded(2, hash2, b"second body".len() - 1),
+            Err(BoundedReadError::Limit {
+                size: 11,
+                limit: 10
+            })
+        ));
         assert_eq!(
-            reader.load_block_body(2, hash2)?.as_deref(),
+            reader
+                .load_block_body_bounded(2, hash2, b"second body".len())?
+                .as_deref(),
             Some(b"second body".as_slice())
         );
         assert_eq!(
@@ -617,6 +1219,10 @@ mod body_position_prefetch_tests {
         assert!(matches!(
             reader.load_block_body(4, hash4),
             Err(StorageError::InvalidOperation(_))
+        ));
+        assert!(matches!(
+            reader.load_block_body_bounded(4, hash4, 16),
+            Err(BoundedReadError::Storage(_))
         ));
         reader.prefetch_positions(&[(1, hash1)])?;
         assert_eq!(

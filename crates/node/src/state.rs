@@ -12,7 +12,6 @@ use bitcoin_rs_index::runtime::open_derived_index_store_with_scratch;
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_mempool::Mempool;
 use bitcoin_rs_storage::KvStore;
-use bitcoin_rs_storage::StorageBackend;
 use bitcoin_rs_storage::block_body::BlockBodySource;
 use bitcoin_rs_wire::context::PruneService;
 use crossbeam_channel::Receiver;
@@ -97,6 +96,7 @@ pub struct NodeState {
     block_announce_rx: Mutex<Option<crate::p2p::block_announce::BlockAnnounceReceiver>>,
     shutdown: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     _p2p_shutdown_guard: bitcoin_rs_consensus::latch::HookGuard,
+    mining_block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     #[cfg(any(test, feature = "test-seam"))]
     budget: Arc<crate::budget::NodeBudget>,
@@ -135,6 +135,12 @@ impl NodeState {
     #[must_use]
     pub fn block_memory(&self) -> Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory> {
         Arc::clone(&self.block_memory)
+    }
+
+    pub(crate) fn mining_block_memory(
+        &self,
+    ) -> Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory> {
+        Arc::clone(&self.mining_block_memory)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -394,6 +400,20 @@ impl NodeState {
         self.derived_index.status()
     }
 
+    pub(crate) fn readiness(&self) -> Readiness {
+        use bitcoin_rs_index::IndexCapability::{ScriptHistory, ScriptLive, TxLookup};
+        let configured = derived_index_capabilities(&self.config);
+        let required: bitcoin_rs_index::IndexCapabilities = [TxLookup, ScriptHistory, ScriptLive]
+            .into_iter()
+            .filter(|capability| configured.contains(*capability))
+            .collect();
+        Readiness {
+            chain: Arc::clone(&self.chainstate),
+            index: (!required.is_empty())
+                .then(|| self.derived_index.readiness_projection(required)),
+        }
+    }
+
     pub(crate) fn bounded_index_shutdown(
         &mut self,
         deadline: Duration,
@@ -415,9 +435,34 @@ fn derived_index_capabilities(config: &NodeConfig) -> bitcoin_rs_index::IndexCap
         .with_compact_filters(config.indexes.blockfilterindex)
 }
 
+pub(crate) struct Readiness {
+    chain: Arc<bitcoin_rs_chain::Chainstate>,
+    index: Option<bitcoin_rs_index::runtime::DerivedIndexCapability>,
+}
+
+impl Readiness {
+    pub(crate) fn is_ready(&self) -> bool {
+        ready_at_target(&self.chain, |height, hash| {
+            self.index
+                .as_ref()
+                .is_none_or(|index| index.ready_at(height, hash))
+        })
+    }
+}
+
+fn ready_at_target(
+    chain: &bitcoin_rs_chain::Chainstate,
+    index_ready: impl FnOnce(u32, bitcoin_rs_consensus::primitives::Hash256) -> bool,
+) -> bool {
+    let Some(head) = chain.ready_head() else {
+        return false;
+    };
+    index_ready(head.height, head.tip) && chain.ready_head() == Some(head)
+}
+
 fn build_derived_index_open_spec(
     config: &NodeConfig,
-    txindex_cache_bytes: u64,
+    cache: crate::storage_backend::EngineCache,
     epoch: u64,
     guard: &bitcoin_rs_storage::StoreGuard,
     budget: &Arc<crate::budget::NodeBudget>,
@@ -434,7 +479,10 @@ fn build_derived_index_open_spec(
         .canonicalize()
         .unwrap_or_else(|_| config.data_dir.clone());
     let backend = config.storage.backend;
-    let cache_bytes = txindex_cache_bytes;
+    let build_charge = bitcoin_rs_storage::budget::ChargeHandle::new(
+        budget.clone(),
+        bitcoin_rs_storage::budget::BudgetOwner::IndexBuilder,
+    );
     let guard = Arc::clone(guard);
     let seal_scratch = config.data_dir.join("seal-scratch");
     Ok(Some(bitcoin_rs_index::runtime::DerivedIndexOpenSpec {
@@ -447,15 +495,16 @@ fn build_derived_index_open_spec(
         rollback_rebuild_cutover: bitcoin_rs_index::runtime::DEFAULT_ROLLBACK_REBUILD_CUTOVER,
         canonical_data_root,
         open_store: Arc::new(move |dir| {
-            crate::storage_backend::open_txindex(
+            crate::storage_backend::open_generic(
+                TXINDEX_NAMESPACE,
                 backend,
                 dir,
-                Some(cache_bytes),
+                cache.clone(),
                 &guard,
                 DerivedIndexComposer {
-                    backend,
                     epoch,
                     seal_scratch: seal_scratch.clone(),
+                    build_charge: build_charge.clone(),
                 },
             )
         }),
@@ -488,9 +537,9 @@ fn index_bundle_directive(
 }
 
 struct DerivedIndexComposer {
-    backend: StorageBackend,
     epoch: u64,
     seal_scratch: std::path::PathBuf,
+    build_charge: bitcoin_rs_storage::budget::ChargeHandle,
 }
 
 impl crate::storage_backend::StoreConsumer for DerivedIndexComposer {
@@ -501,9 +550,9 @@ impl crate::storage_backend::StoreConsumer for DerivedIndexComposer {
     where
         S: KvStore,
     {
-        let _ = self.backend;
         let batch_limits = DEFAULT_BATCH_LIMITS;
         open_derived_index_store_with_scratch(store, batch_limits, self.epoch, self.seal_scratch)
+            .map(|opened| opened.with_build_charge(self.build_charge))
     }
 }
 
@@ -1375,6 +1424,10 @@ mod tests {
                 cache_allocation,
                 &guard,
                 budget,
+                crate::storage_backend::EngineCache {
+                    bytes: Some(cache_allocation.engine_bytes),
+                    ..crate::storage_backend::EngineCache::default()
+                },
             )?;
             drop(storage);
             drop(guard);
@@ -1453,9 +1506,17 @@ mod tests {
                 cache_allocation,
                 4,
             ));
-            let spec =
-                crate::state::build_derived_index_open_spec(&config, 32 << 20, 1, &guard, &budget)?
-                    .ok_or(TestError::Missing("txindex open spec"))?;
+            let spec = crate::state::build_derived_index_open_spec(
+                &config,
+                crate::storage_backend::EngineCache {
+                    bytes: Some(32 << 20),
+                    ..crate::storage_backend::EngineCache::default()
+                },
+                1,
+                &guard,
+                &budget,
+            )?
+            .ok_or(TestError::Missing("txindex open spec"))?;
             drop(guard);
             assert_directory_locked(dir.path());
 
@@ -1999,6 +2060,71 @@ mod tests {
                 CapabilityState::Disabled,
                 "a disabled config must answer a concrete Disabled row"
             );
+            Ok(())
+        }
+
+        // SYNC-01, SYNC-05
+        #[test]
+        fn readiness_rejects_incomplete_chain_index_and_stale_target() -> Result<(), TestError> {
+            use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time;
+            use bitcoin_rs_consensus::primitives::{BlockImage, Network, unix_time_secs};
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            let state = NodeState::open(config, None)?;
+            let chain = state.chainstate();
+            let genesis = Network::Regtest.genesis_block();
+            let now = u32::try_from(unix_time_secs())?;
+            let first = mined_regtest_child_at_time(genesis.block_hash(), now, 1)?;
+            let second = mined_regtest_child_at_time(first.block_hash(), now.saturating_add(1), 2)?;
+            let expected = first.block_hash().0;
+            let covered = |height, hash| height == 1 && hash == expected;
+            state.apply_block(&BlockImage::from_local(genesis))?;
+            chain
+                .admit_headers(&[first.header])
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert!(!crate::state::ready_at_target(&chain, covered));
+
+            state.apply_block(&BlockImage::from_local(first))?;
+            assert!(!crate::state::ready_at_target(&chain, |_, _| false));
+            assert!(crate::state::ready_at_target(&chain, covered));
+
+            let mut raised_target = None;
+            assert!(!crate::state::ready_at_target(&chain, |height, hash| {
+                raised_target = Some(chain.admit_headers(&[second.header]));
+                covered(height, hash)
+            }));
+            raised_target
+                .ok_or(TestError::Missing("index read at the applied target"))?
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert!(!crate::state::ready_at_target(&chain, covered));
+            Ok(())
+        }
+
+        // BUD-05, IDX-01
+        #[test]
+        fn index_builder_can_reserve_one_maximum_replay_with_the_engine_open()
+        -> Result<(), TestError> {
+            use bitcoin_rs_index::runtime::REPLAY_BUILD_CAPACITY_BYTES;
+            use bitcoin_rs_storage::budget::{BudgetError, BudgetOwner, ChargeHandle};
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.indexes.script_index = crate::config::ScriptIndexMode::Full;
+            let state = NodeState::open(config, None)?;
+            let budget = state.budget();
+            let builder = ChargeHandle::new(budget.clone(), BudgetOwner::IndexBuilder);
+            assert!(budget.charged_bytes(BudgetOwner::EngineCache) > 0);
+            assert_eq!(builder.charge(REPLAY_BUILD_CAPACITY_BYTES), Ok(()));
+            assert_eq!(
+                builder.charge(REPLAY_BUILD_CAPACITY_BYTES),
+                Err(BudgetError::BudgetExhausted)
+            );
+            builder.release(REPLAY_BUILD_CAPACITY_BYTES);
+            assert_eq!(builder.charge(REPLAY_BUILD_CAPACITY_BYTES), Ok(()));
+            builder.release(REPLAY_BUILD_CAPACITY_BYTES);
             Ok(())
         }
 
@@ -2619,7 +2745,7 @@ mod tests {
             let service = Arc::new(super::super::storage::NodePruneService::new(
                 Arc::clone(&store),
                 block_files,
-                authority_state.chainstate().prune_authority(),
+                authority_state.chainstate(),
                 Arc::new(AtomicU32::new(11 + CORE_REORG_SAFETY_MARGIN)),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
             )?);
@@ -3195,7 +3321,7 @@ mod tests {
                 tip_before
             );
             assert_eq!(state.storage.retention().active_leases(), 0);
-            assert!(handles.lock_transition().is_ok());
+            assert!(handles.prune_at_applied_tip(|_| ()).is_ok());
             Ok(())
         }
 

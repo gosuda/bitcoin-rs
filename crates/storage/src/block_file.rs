@@ -299,27 +299,6 @@ impl FlatFileBlockStore {
         self.reader().load(position, height, hash)
     }
 
-    /// Preserves corrupt referenced frames as errors, separately from missing files.
-    pub(crate) fn load_for_verification(
-        &self,
-        position: BlockFilePosition,
-        height: u32,
-        hash: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        self.reader()
-            .load_frame_bytes(position, height, hash, 0, None)
-    }
-
-    pub(crate) fn load_prefix(
-        &self,
-        position: BlockFilePosition,
-        height: u32,
-        hash: [u8; 32],
-        limit: usize,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        self.reader().load_prefix(position, height, hash, limit)
-    }
-
     /// Loads `len` body bytes starting `offset` bytes into the body.
     ///
     /// `offset` is relative to the **body**, not to the record header, so a caller
@@ -422,7 +401,7 @@ impl FlatFileBlockStore {
                     .to_owned(),
             ));
         }
-        let recovered_offset = framed_stats_between(&mut file, scan_start, file_len)?.1;
+        let recovered_offset = framed_end_between(&mut file, scan_start, file_len)?;
         if recovered_offset != file_len {
             tracing::info!(
                 target: "bitcoin_rs_storage::block_file",
@@ -513,7 +492,8 @@ impl FlatFileBlockReader {
         }
     }
 
-    fn load_frame_bytes(
+    /// Preserves corrupt referenced frames as errors, separately from missing files.
+    pub(crate) fn load_frame_bytes(
         &mut self,
         position: BlockFilePosition,
         height: u32,
@@ -726,19 +706,18 @@ fn validate_committed_extent(blocks_dir: &Path, extent: BodyExtent) -> Result<()
         Err(error) => return Err(error.into()),
     };
     if file.metadata()?.len() < extent.offset
-        || framed_stats_between(&mut file, 0, extent.offset)?.1 != extent.offset
+        || framed_end_between(&mut file, 0, extent.offset)? != extent.offset
     {
         return Err(corrupt());
     }
     Ok(())
 }
 
-fn framed_stats_between(
+fn framed_end_between(
     file: &mut File,
     mut offset: u64,
     file_len: u64,
-) -> Result<(u64, u64), StorageError> {
-    let mut rows = 0_u64;
+) -> Result<u64, StorageError> {
     while offset < file_len {
         let remaining = file_len
             .checked_sub(offset)
@@ -762,9 +741,8 @@ fn framed_stats_between(
             _ => break,
         };
         offset = next;
-        rows = rows.saturating_add(1);
     }
-    Ok((rows, offset))
+    Ok(offset)
 }
 
 fn read_exact_or_none(reader: &mut impl io::Read, bytes: &mut [u8]) -> Result<bool, StorageError> {
@@ -1058,8 +1036,43 @@ mod tests {
         );
         assert_eq!(store.load(third, 3, hash(3))?, Some(b"third".to_vec()));
         assert_eq!(
-            store.load_prefix(second, 2, hash(2), 4)?,
+            store.reader().load_prefix(second, 2, hash(2), 4)?,
             Some(b"a lo".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_frame_above_the_consensus_limit_round_trips() -> Result<(), crate::StorageError> {
+        let limit = usize::try_from(bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE)
+            .map_err(|_| crate::StorageError::InvalidOperation("test limit exceeds usize"))?;
+        let body: Vec<u8> = (0..=255_u8).cycle().take(limit + 1).collect();
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let position = store.append(21, hash(21), &body)?;
+        let file = store.file_path(position.file_no);
+        let appended = std::fs::metadata(&file)?.len();
+        let tail = u32::try_from(limit - 3)
+            .map_err(|_| crate::StorageError::InvalidOperation("test range exceeds u32"))?;
+
+        assert_eq!(
+            store.load(position, 21, hash(21))?.as_deref(),
+            Some(body.as_slice())
+        );
+        let ranged = store.load_range(position, 21, hash(21), tail, 4)?;
+        assert_eq!(ranged.as_deref(), Some(&body[limit - 3..]));
+        let mut reader = store.reader();
+        let frame = reader.load_frame_bytes(position, 21, hash(21), 0, None)?;
+        assert_eq!(frame.as_deref(), Some(body.as_slice()));
+        assert_eq!(
+            store.persist(Some(position), 21, hash(21), &body)?,
+            position,
+            "a complete matching frame must be reused, not appended again"
+        );
+        assert_eq!(
+            std::fs::metadata(file)?.len(),
+            appended,
+            "an idempotent persist must not grow the block file"
         );
         Ok(())
     }

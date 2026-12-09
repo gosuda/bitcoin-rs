@@ -186,20 +186,6 @@ struct RpcBindings {
     listeners: Vec<(RpcServer, RpcSurface)>,
 }
 
-#[cfg(test)]
-fn bind_rpc(
-    state: &NodeState,
-    mining_control: &Arc<dyn MiningControl>,
-    block_body_source: Arc<dyn BlockBodySource>,
-) -> Result<RpcBindings, RunError> {
-    bind_rpc_with_pool(
-        state,
-        mining_control,
-        block_body_source,
-        bitcoin_rs_wire::context::PoolHandles::default(),
-    )
-}
-
 fn rpc_context_handles(
     state: &NodeState,
     mining_control: &Arc<dyn MiningControl>,
@@ -323,9 +309,14 @@ fn bind_rpc_with_pool(
 }
 
 #[cfg(test)]
+type BeforeBootstrapGenesis = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
+
+#[cfg(test)]
 std::thread_local! {
     static BOOTSTRAP_DRAIN_REACHED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static BEFORE_BOOTSTRAP_GENESIS: std::cell::Cell<Option<BeforeBootstrapGenesis>> =
+        const { std::cell::Cell::new(None) };
     static BEFORE_CLEAN_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -394,10 +385,12 @@ pub(crate) struct NodeServices {
     #[cfg(feature = "pool")]
     pool: Option<crate::pool::PoolService>,
     event_loop: Option<std::thread::JoinHandle<()>>,
+    chain_writer: Option<std::thread::JoinHandle<()>>,
     shutdown_forwarder: Option<(
         std::thread::JoinHandle<()>,
         Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     )>,
+    external_shutdown_hook: Option<bitcoin_rs_consensus::latch::HookGuard>,
     metrics: Option<crate::metrics::MetricsServer>,
     rpc_threads: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
     rpc_addresses: Vec<(RpcSurface, std::net::SocketAddr)>,
@@ -485,6 +478,12 @@ impl NodeServices {
             if handle.join().is_err() {
                 set_first_error(first_error, RunError::EventLoopPanicked);
             }
+        }
+        if let Some(handle) = self.chain_writer.take()
+            && handle.join().is_err()
+        {
+            tracing::error!("chain writer panicked");
+            set_first_error(first_error, RunError::ClosedForRecovery);
         }
         for handle in self.rpc_threads.drain(..) {
             match handle.join() {
@@ -585,6 +584,7 @@ impl NodeServices {
                 set_first_error(first_error, error);
             }
         }
+        drop(self.external_shutdown_hook.take());
     }
 }
 
@@ -718,7 +718,6 @@ pub(crate) fn start_node(
 ) -> Result<Node, RunError> {
     config.validate()?;
     bitcoin_rs_consensus::trace::register_probes();
-    cap_global_thread_pool();
     let injected_shutdown = runtime.shutdown;
     let state = NodeState::open(config, runtime.mempool_observer.as_ref())?;
     let mut guard = StartupGuard {
@@ -737,37 +736,31 @@ pub(crate) fn start_node(
     tracing::info!(config = ?state.config(), "bitcoin-rs node booting");
     init_metrics_services(state, &mut guard.services)?;
 
-    let injected_shutdown_forwarder = if let Some(rx) = injected_shutdown {
-        let state_shutdown = state.shutdown_writer();
-        let chainstate_for_signal = state.chainstate();
-        let forwarder_stop = Arc::new(state.shutdown_reader().child());
-        let forwarder_stop_reader = forwarder_stop.reader();
-        Some((
-            std::thread::Builder::new()
+    let external_shutdown = if injected_shutdown.is_some() || install_signals {
+        let requested = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
+        let pending = requested.reader();
+        if let Some(rx) = injected_shutdown {
+            let forwarder_stop = Arc::new(state.shutdown_reader().child());
+            let stop = forwarder_stop.reader();
+            let worker = std::thread::Builder::new()
                 .name("bitcoin-rs-shutdown-forwarder".into())
                 .spawn(move || {
                     crossbeam_channel::select! {
-                        recv(rx) -> _ => {}
-                        recv(forwarder_stop_reader.closed()) -> _ => {}
+                        recv(rx) -> _ => requested.trigger(),
+                        recv(stop.closed()) -> _ => {}
                     }
-                    state_shutdown.trigger();
-                    chainstate_for_signal.request_shutdown();
-                })?,
-            forwarder_stop,
-        ))
-    } else {
-        if install_signals {
-            let chainstate_for_signal = state.chainstate();
-            let state_shutdown = state.shutdown_writer();
+                })?;
+            guard.services.shutdown_forwarder = Some((worker, forwarder_stop));
+        } else {
             guard.services.signal_handler =
                 Some(crate::signal::ShutdownHandler::install(move || {
-                    state_shutdown.trigger();
-                    chainstate_for_signal.request_shutdown();
+                    requested.trigger()
                 })?);
         }
+        Some(pending)
+    } else {
         None
     };
-    guard.services.shutdown_forwarder = injected_shutdown_forwarder;
     let block_body_source = state.block_body_source()?;
     let chainstate = state.chainstate();
     let recent_block = crate::p2p::RecentBlockSlot::new(state.block_memory());
@@ -785,11 +778,21 @@ pub(crate) fn start_node(
     let (sync_wake_tx, sync_wake_rx) = bounded(1);
     let sync = state.sync();
     let peer_ready_sync = Arc::clone(&sync);
-    let loop_handle = EventLoop::with_sync_wake(sync, sync_wake_rx);
+    let (writer_wake, writer) = chainstate.spawn_network_writer({
+        let sync = Arc::clone(&sync);
+        move || {
+            let started = quanta::Instant::now();
+            sync.tick();
+            metrics::histogram!("node.event_loop.tick_seconds")
+                .record(started.elapsed().as_secs_f64());
+        }
+    })?;
+    guard.services.chain_writer = Some(writer);
+    let loop_handle = EventLoop::with_sync_wake(sync, sync_wake_rx, writer_wake);
     let coordinator = Arc::new(crate::MiningCoordinator::new(
         state.mempool_reader(),
         Arc::clone(&chainstate),
-        state.block_memory(),
+        state.mining_block_memory(),
         state.stable_read(),
         state.chain_followers(),
         final_payout_script(state.config()),
@@ -839,19 +842,16 @@ pub(crate) fn start_node(
             Arc::clone(&node_tx_inv),
             state.shutdown_reader(),
         ));
-    let tx_policy = unsize_tx_policy(Arc::clone(&state.tx_policy));
     let node_ibd: Arc<dyn bitcoin_rs_p2p::listener::IbdState> =
         Arc::new(crate::p2p::NodeIbd(state.ibd()));
-    let block_sync_obs = unsize_block_sync(Arc::clone(&peer_ready_sync));
-    let block_announcer_obs = unsize_block_announcer(Arc::clone(&block_announcer));
     let listener_extras = bitcoin_rs_p2p::ListenerExtras {
         tx_inventory: Some(tx_inventory),
         compact_hints: Some(compact_hints),
         tx_ingress: Some(tx_ingress),
-        tx_policy: Some(tx_policy),
+        tx_policy: Some(state.tx_policy.clone()),
         ibd: Some((node_ibd, state.config().network)),
-        block_sync: Some(block_sync_obs),
-        block_announcer: Some(block_announcer_obs),
+        block_sync: Some(peer_ready_sync.clone()),
+        block_announcer: Some(block_announcer.clone()),
         block_memory: Some(state.block_memory()),
     };
     let (relay_queue, relay_rx) =
@@ -885,6 +885,14 @@ pub(crate) fn start_node(
         )
         .map_err(RunError::GatewayObserverLeg)?;
 
+    #[cfg(test)]
+    if let Some(pending) = &external_shutdown {
+        BEFORE_BOOTSTRAP_GENESIS.with(|slot| {
+            if let Some(hook) = slot.take() {
+                hook(pending);
+            }
+        });
+    }
     crate::chain_effects::bootstrap_genesis(&chainstate, &state.chain_followers()).map_err(
         |source| RunError::BootstrapGenesis {
             source: Box::new(source),
@@ -935,6 +943,13 @@ pub(crate) fn start_node(
                 });
             })?,
     );
+    if let Some(pending) = external_shutdown {
+        let state_shutdown = state.shutdown_writer();
+        guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
+            state_shutdown.trigger();
+            chainstate.request_shutdown();
+        }));
+    }
     Ok(guard.finish(context))
 }
 fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Result<(), RunError> {
@@ -953,6 +968,7 @@ fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Resu
     services.readiness_sampler = if services.metrics.is_some() {
         Some(crate::metrics::spawn_readiness_sampler(
             state.derived_index_status(),
+            state.readiness(),
             state.shutdown_reader(),
         )?)
     } else {
@@ -991,40 +1007,6 @@ fn final_payout_script(config: &NodeConfig) -> Vec<u8> {
         return pool.reward_script.clone();
     }
     config.mining.payout_script.clone()
-}
-const GLOBAL_RAYON_THREADS: usize = 4;
-
-pub(crate) fn worker_shares() -> u32 {
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    u32::try_from(available.min(GLOBAL_RAYON_THREADS)).unwrap_or(1)
-}
-
-fn cap_global_thread_pool() {
-    let threads = worker_shares();
-    if let Err(error) = rayon::ThreadPoolBuilder::new()
-        .num_threads(usize::try_from(threads).unwrap_or(GLOBAL_RAYON_THREADS))
-        .build_global()
-    {
-        tracing::debug!(%error, "global rayon pool already configured, keeping it");
-    }
-}
-
-fn unsize_tx_policy(
-    policy: Arc<crate::p2p::tx_policy::NodeTxPolicy>,
-) -> Arc<dyn bitcoin_rs_p2p::listener::TxPolicyObserver> {
-    policy
-}
-
-fn unsize_block_sync(
-    sync: Arc<crate::p2p::sync::BlockSync>,
-) -> Arc<dyn bitcoin_rs_p2p::listener::BlockSyncObserver> {
-    sync
-}
-
-fn unsize_block_announcer(
-    announcer: Arc<crate::p2p::BlockAnnouncer>,
-) -> Arc<dyn bitcoin_rs_p2p::listener::BlockAnnounceObserver> {
-    announcer
 }
 #[cfg(test)]
 mod tests {
@@ -1987,7 +1969,7 @@ mod tests {
             Arc::new(crate::MiningCoordinator::new(
                 state.mempool_reader(),
                 state.chainstate(),
-                state.block_memory(),
+                state.mining_block_memory(),
                 state.stable_read(),
                 state.chain_followers(),
                 vec![0x51],
@@ -2252,6 +2234,35 @@ mod tests {
     }
 
     #[test]
+    fn teardown_chain_writer_panic_requires_recovery_and_preserves_checkpoint()
+    -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let chain = state.chainstate();
+        let (wake, worker) =
+            chain.spawn_network_writer(|| panic!("injected chain writer panic"))?;
+        let mut services = NodeServices::default();
+        services.chain_writer = Some(worker);
+        wake.send(())
+            .map_err(|_| TestError::Missing("chain writer wake receiver"))?;
+        drop(wake);
+        assert_eq!(
+            chain.shutdown_reader().closed().recv_timeout(WITNESS_BOUND),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        assert!(chain.is_closed_for_recovery());
+
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        assert!(
+            matches!(result, Err(RunError::ClosedForRecovery)),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(current)?, previous);
+        Ok(())
+    }
+
+    #[test]
     fn teardown_metrics_panic_reports_failure_and_preserves_checkpoint() -> Result<(), TestError> {
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
@@ -2307,6 +2318,157 @@ mod tests {
         );
         assert_eq!(crate::signal::testing::closed_total(), closed_before + 1);
         Ok(())
+    }
+
+    #[test]
+    fn queued_and_startup_shutdown_wait_for_genesis_commit() -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        for timing in ["prequeued", "during-startup"] {
+            let config = isolated_config(&temp.path().join(timing));
+            let genesis = config.network.genesis_block_hash();
+            let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+            if timing == "prequeued" {
+                shutdown_tx.send(())?;
+            }
+            BEFORE_BOOTSTRAP_GENESIS.with(|slot| {
+                slot.set(Some(Box::new(move |pending| {
+                    if timing == "during-startup" {
+                        assert_eq!(shutdown_tx.try_send(()), Ok(()));
+                    }
+                    assert_eq!(
+                        pending.closed().recv_timeout(WITNESS_BOUND),
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                        "{timing}: the real forwarder must record shutdown before genesis"
+                    );
+                })));
+            });
+
+            let node = start_node(
+                config,
+                RuntimeInputs::default().with_shutdown(shutdown_rx),
+                false,
+            )?;
+            assert_eq!(
+                node.state
+                    .durable_head()
+                    .load()?
+                    .map(|head| (head.tip, head.height)),
+                Some((genesis, 0)),
+                "{timing}"
+            );
+            assert!(node.state.shutdown_reader().is_triggered(), "{timing}");
+            assert!(
+                node.state.chainstate().shutdown_reader().is_triggered(),
+                "{timing}"
+            );
+            node.shutdown_blocking()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "pool")]
+    mod pool_startup_shutdown {
+        use super::*;
+        use bitcoin_rs_wire::mining::pool::ShareTarget;
+
+        enum ShutdownTiming {
+            Queued,
+            DuringStartup,
+        }
+
+        struct ClearBootstrapWitness;
+
+        impl Drop for ClearBootstrapWitness {
+            fn drop(&mut self) {
+                BEFORE_BOOTSTRAP_GENESIS.with(|slot| drop(slot.take()));
+            }
+        }
+
+        fn require_initial_template_before_shutdown(
+            timing: ShutdownTiming,
+        ) -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mut config = isolated_config(&temp.path().join("node"));
+            config.mining.payout_script = vec![0x51];
+            config.pool = Some(crate::config::PoolConfig {
+                datadir: temp.path().join("pool"),
+                v1_bind: Some(pool_listener.local_addr()?),
+                sv2_bind: None,
+                sv2_authority_key: None,
+                allow_non_loopback: false,
+                max_connections: 128,
+                max_connections_per_ip: 8,
+                share_difficulty: "1".to_owned(),
+                share_target: ShareTarget::from_pool_difficulty_decimal("1")?,
+                window_work: 1_000,
+                fee_bps: 0,
+                reward_script: vec![0x51],
+                maturity: 100,
+                payout_confirmations: 6,
+                reorg_watch_depth: 1_000,
+                min_payout_sat: 1_000,
+                max_payout_outputs: 10,
+            });
+            let genesis = config.network.genesis_block_hash();
+            let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+            let send_at_witness = match timing {
+                ShutdownTiming::Queued => {
+                    shutdown_tx.send(())?;
+                    None
+                }
+                ShutdownTiming::DuringStartup => Some(shutdown_tx),
+            };
+            let _clear_witness = ClearBootstrapWitness;
+            BEFORE_BOOTSTRAP_GENESIS.with(|slot| {
+                slot.set(Some(Box::new(move |pending| {
+                    if let Some(sender) = send_at_witness {
+                        assert_eq!(sender.try_send(()), Ok(()));
+                    }
+                    assert_eq!(
+                        pending.closed().recv_timeout(WITNESS_BOUND),
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                        "the real forwarder must record shutdown before genesis"
+                    );
+                    drop(pool_listener);
+                })));
+            });
+
+            let node = start_node(
+                config,
+                RuntimeInputs::default().with_shutdown(shutdown_rx),
+                false,
+            )?;
+            let mining_info = node.mining_control()?.mining_info()?;
+            assert_eq!(
+                mining_info
+                    .last_candidate
+                    .map(|candidate| candidate.transactions),
+                Some(1),
+                "the pool must assemble a coinbase-only template for the fresh chain"
+            );
+            assert_eq!(
+                node.state
+                    .durable_head()
+                    .load()?
+                    .map(|head| (head.tip, head.height)),
+                Some((genesis, 0))
+            );
+            assert!(node.state.shutdown_reader().is_triggered());
+            assert!(node.state.chainstate().shutdown_reader().is_triggered());
+            node.shutdown_blocking()?;
+            Ok(())
+        }
+
+        #[test]
+        fn queued_shutdown_is_applied_after_pool_initial_template() -> Result<(), TestError> {
+            require_initial_template_before_shutdown(ShutdownTiming::Queued)
+        }
+
+        #[test]
+        fn startup_shutdown_is_applied_after_pool_initial_template() -> Result<(), TestError> {
+            require_initial_template_before_shutdown(ShutdownTiming::DuringStartup)
+        }
     }
 
     #[test]
@@ -2943,14 +3105,19 @@ mod tests {
         let coordinator = Arc::new(crate::MiningCoordinator::new(
             state.mempool_reader(),
             state.chainstate(),
-            state.block_memory(),
+            state.mining_block_memory(),
             state.stable_read(),
             state.chain_followers(),
             super::final_payout_script(state.config()),
             state.config().mining.coinbase_reserve,
         ));
         let mining_control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> = coordinator;
-        let mut bindings = bind_rpc(state, &mining_control, state.block_body_source()?)?;
+        let mut bindings = bind_rpc_with_pool(
+            state,
+            &mining_control,
+            state.block_body_source()?,
+            bitcoin_rs_wire::context::PoolHandles::default(),
+        )?;
         assert_eq!(bindings.listeners.len(), 1);
         Ok(bindings.listeners.remove(0).0)
     }

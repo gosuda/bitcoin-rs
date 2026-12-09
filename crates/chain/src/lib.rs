@@ -423,6 +423,7 @@ pub use checkpoint::{CheckpointError, CheckpointSetupError};
 mod error;
 pub mod events;
 mod maintenance;
+pub mod mutation;
 pub use maintenance::MaintenanceError;
 pub mod quarantine;
 pub mod recovery;
@@ -533,12 +534,23 @@ impl Drop for TransitionGuard<'_> {
 
 fn begin_chain_transition<'a>(
     admission: &'a ApplyAdmission,
+    shutdown: &LatchWriter,
     chain_transition: &'a TransitionAuthority,
+    acquire: impl FnOnce(&'a TransitionAuthority) -> TransitionAuthorityGuard<'a>,
 ) -> core::result::Result<TransitionGuard<'a>, ApplyError> {
+    if shutdown.reader().is_triggered() {
+        return Err(ApplyError::Shutdown);
+    }
     let admission_guard = admission.enter()?;
-    let transition = chain_transition.lock();
+    let transition = acquire(chain_transition);
     let started = quanta::Instant::now();
-    if let Err(err) = admission.ensure_open() {
+    if let Err(err) = admission.ensure_open().and_then(|()| {
+        if shutdown.reader().is_triggered() {
+            Err(ApplyError::Shutdown)
+        } else {
+            Ok(())
+        }
+    }) {
         let transition_held_us = started.elapsed().as_micros();
         tracing::debug!(transition_held_us, "chainstate: transition held");
         return Err(err);
@@ -550,46 +562,18 @@ fn begin_chain_transition<'a>(
     })
 }
 
-pub struct TransitionLock<'a> {
+struct TransitionLock<'a> {
     chainstate: &'a Chainstate,
     guard: TransitionGuard<'a>,
 }
 
 impl<'a> TransitionLock<'a> {
     #[must_use]
-    pub fn into_transition(self) -> ChainTransition<'a> {
+    fn into_transition(self) -> ChainTransition<'a> {
         ChainTransition {
             chainstate: self.chainstate,
             _lock: self.guard,
         }
-    }
-}
-
-pub struct PruneAuthority {
-    admission: Arc<ApplyAdmission>,
-    chain_transition: TransitionAuthority,
-    applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
-}
-
-impl PruneAuthority {
-    pub fn begin(&self) -> core::result::Result<PruneGuard<'_>, ApplyError> {
-        let transition = begin_chain_transition(&self.admission, &self.chain_transition)?;
-        Ok(PruneGuard {
-            _transition: transition,
-            applied_tip: &self.applied_tip,
-        })
-    }
-}
-
-pub struct PruneGuard<'a> {
-    _transition: TransitionGuard<'a>,
-    applied_tip: &'a ArcSwapOption<TipSnapshot>,
-}
-
-impl PruneGuard<'_> {
-    #[must_use]
-    pub fn applied_tip_height(&self) -> Option<u32> {
-        self.applied_tip.load().as_ref().map(|tip| tip.height)
     }
 }
 
@@ -765,6 +749,8 @@ pub struct Chainstate {
     pub(crate) window_limits: crate::window_limits::WindowLimitsSource,
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
+    pub(crate) validation_cpu: Option<Arc<bitcoin_rs_storage::budget::CpuShares>>,
+    network_writer_started: Arc<AtomicBool>,
     ibd: Arc<crate::chain::InitialBlockDownload>,
     pub(crate) consensus_quarantine: Arc<quarantine::ConsensusQuarantine>,
 }
@@ -805,16 +791,13 @@ pub struct AdmissionGuard<'a> {
     _guard: RwLockWriteGuard<'a, ()>,
 }
 
-pub struct ChainTransition<'a> {
+struct ChainTransition<'a> {
     chainstate: &'a Chainstate,
     _lock: TransitionGuard<'a>,
 }
 
 impl<'a> ChainTransition<'a> {
-    pub fn connect(
-        &self,
-        payload: &BlockImage,
-    ) -> core::result::Result<ConnectOutcome, ApplyError> {
+    fn connect(&self, payload: &BlockImage) -> core::result::Result<ConnectOutcome, ApplyError> {
         let mut outcomes = self
             .connect_window(&[payload])
             .map_err(|error| *error.source)?;
@@ -823,7 +806,7 @@ impl<'a> ChainTransition<'a> {
         ))
     }
 
-    pub fn disconnect(
+    fn disconnect(
         &self,
         block: &Block,
     ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
@@ -837,10 +820,15 @@ impl<'a> ChainTransition<'a> {
         result
     }
 
-    pub fn connect_window(
+    fn connect_window(
         &self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let _cpu = self
+            .chainstate
+            .validation_cpu
+            .as_ref()
+            .map(|cpu| cpu.acquire_foreground());
         let mut result = apply_window_admitted(self.chainstate, payloads);
         if let Err(error) = &mut result
             && (error.disposition == WindowApplyDisposition::Fatal
@@ -852,7 +840,7 @@ impl<'a> ChainTransition<'a> {
         result
     }
 
-    pub fn chainstate(&self) -> &'a Chainstate {
+    fn chainstate(&self) -> &'a Chainstate {
         self.chainstate
     }
 }
@@ -861,7 +849,11 @@ impl Chainstate {
     fn publish_applied(&self, tip: &TipSnapshot, kind: crate::events::HintKind) {
         {
             let _gate = self.tip_notification.gate.lock();
-            self.applied_tip.store(Some(Arc::new(tip.clone())));
+            let applied = Arc::new(tip.clone());
+            if tip.height == 0 {
+                self.seed_genesis_header_tip(&applied);
+            }
+            self.applied_tip.store(Some(applied));
             self.tip_notification.changed.notify_all();
         }
         self.chain_events.record(kind, tip.height, tip.hash);
@@ -909,6 +901,8 @@ impl Chainstate {
             capture_rawtx: parts.capture_rawtx,
             capture_block_bytes: parts.capture_block_bytes,
             facts: Arc::new(FactsGate::default()),
+            validation_cpu: None,
+            network_writer_started: Arc::default(),
             retention: parts.retention,
             window_limits: parts.window_limits,
             prevout_charge: None,
@@ -929,8 +923,11 @@ impl Chainstate {
 
     pub fn request_shutdown(&self) {
         self.shutdown.trigger();
-        let _gate = self.tip_notification.gate.lock();
-        self.tip_notification.changed.notify_all();
+        crate::chain::ActiveTipWait::wake_waiters(self);
+    }
+
+    pub fn set_validation_cpu(&mut self, cpu: Arc<bitcoin_rs_storage::budget::CpuShares>) {
+        self.validation_cpu = Some(cpu);
     }
 
     #[must_use]
@@ -1034,9 +1031,12 @@ impl Chainstate {
     }
 
     pub fn publish_genesis_tip(&self, tip: TipSnapshot) {
-        let tip = Arc::new(tip);
+        self.seed_genesis_header_tip(&Arc::new(tip));
+    }
+
+    fn seed_genesis_header_tip(&self, genesis: &Arc<TipSnapshot>) {
         self.chain_tip
-            .rcu(|current| current.clone().or_else(|| Some(Arc::clone(&tip))));
+            .rcu(|current| current.clone().or_else(|| Some(Arc::clone(genesis))));
     }
 
     #[must_use]
@@ -1056,6 +1056,37 @@ impl Chainstate {
             .ok()
             .flatten()
             .map_or(0, |head| head.commit_id)
+    }
+
+    #[must_use]
+    pub fn ready_head(&self) -> Option<bitcoin_rs_storage::DurableHead> {
+        if self.shutdown.reader().is_triggered()
+            || self.ibd.is_active(
+                bitcoin_rs_consensus::primitives::unix_time_secs(),
+                self.network,
+            )
+        {
+            return None;
+        }
+        let applied = self.applied_tip.load_full()?;
+        let target = self.chain_tip.load_full()?;
+        if (applied.hash, applied.height) != (target.hash, target.height) {
+            return None;
+        }
+        let snapshot = self.commit_authority.store().snapshot().ok()?;
+        let head =
+            bitcoin_rs_storage::durable_head::read_snapshot_head(snapshot.as_ref()).ok()??;
+        if (applied.hash, applied.height) != (head.tip, head.height) {
+            return None;
+        }
+        let attested =
+            bitcoin_rs_storage::durable_head::read_snapshot_attestation(snapshot.as_ref(), &head)
+                .ok()?;
+        let required = match self.validation_mode {
+            ValidationMode::Full => bitcoin_rs_storage::ScriptAttestation::Full,
+            ValidationMode::AssumeValid => bitcoin_rs_storage::ScriptAttestation::AssumeValid,
+        };
+        (attested >= required).then_some(head)
     }
 
     pub fn set_pow_valid_block(&self, hook: PowValidBlockHook) -> Result<(), PowValidBlockHook> {
@@ -1273,24 +1304,43 @@ impl Chainstate {
         }
     }
 
-    pub fn prune_authority(&self) -> PruneAuthority {
-        PruneAuthority {
-            admission: Arc::clone(&self.admission),
-            chain_transition: self.chain_transition.clone(),
-            applied_tip: Arc::clone(&self.applied_tip),
-        }
+    pub fn prune_at_applied_tip<T>(
+        &self,
+        prune: impl FnOnce(Option<u32>) -> T,
+    ) -> core::result::Result<T, ApplyError> {
+        let _transition = self.lock_transition()?;
+        let height = self.applied_tip.load().as_ref().map(|tip| tip.height);
+        Ok(prune(height))
     }
 
-    pub fn lock_transition(&self) -> core::result::Result<TransitionLock<'_>, ApplyError> {
-        let guard = begin_chain_transition(&self.admission, &self.chain_transition)?;
+    fn lock_transition(&self) -> core::result::Result<TransitionLock<'_>, ApplyError> {
+        let guard = begin_chain_transition(
+            &self.admission,
+            &self.shutdown,
+            &self.chain_transition,
+            TransitionAuthority::lock,
+        )?;
         Ok(TransitionLock {
             chainstate: self,
             guard,
         })
     }
 
-    pub fn begin_transition(&self) -> core::result::Result<ChainTransition<'_>, ApplyError> {
+    fn begin_transition(&self) -> core::result::Result<ChainTransition<'_>, ApplyError> {
         Ok(self.lock_transition()?.into_transition())
+    }
+
+    fn begin_foreground_transition(&self) -> core::result::Result<ChainTransition<'_>, ApplyError> {
+        let guard = begin_chain_transition(
+            &self.admission,
+            &self.shutdown,
+            &self.chain_transition,
+            TransitionAuthority::lock_foreground,
+        )?;
+        Ok(ChainTransition {
+            chainstate: self,
+            _lock: guard,
+        })
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -1332,6 +1382,8 @@ impl Chainstate {
             block_tree,
             utxo,
             coin_stats,
+            validation_cpu: None,
+            network_writer_started: Arc::default(),
             chain_events,
             block_body_store: None,
             undo_store,
@@ -1494,18 +1546,74 @@ impl Chainstate {
     }
 
     pub fn validate_block(&self, payload: &BlockImage) -> core::result::Result<(), ApplyError> {
-        let _lock = self.lock_transition()?;
-        match apply_block_admitted(
+        self.admission.ensure_open()?;
+        if self.shutdown.reader().is_triggered() {
+            return Err(ApplyError::Shutdown);
+        }
+        let _cpu = self
+            .validation_cpu
+            .as_ref()
+            .map(|cpu| cpu.acquire_foreground());
+        let tip = self.applied_tip.load_full();
+        let snapshot = self
+            .commit_authority
+            .store()
+            .snapshot()
+            .map_err(ApplyError::CoinStoreRead)?;
+        let head = bitcoin_rs_storage::durable_head::read_snapshot_head(snapshot.as_ref())
+            .map_err(ApplyError::CoinStoreRead)?;
+        if head.map(|head| (head.tip, head.height))
+            != tip.as_ref().map(|tip| (tip.hash, tip.height))
+        {
+            return Err(ApplyError::ConcurrentChainChange);
+        }
+        let header_tip = self.chain_tip.load_full();
+        let scripts_verified = self.scripts_verified_upstream(
+            BlockProvenance::Network,
+            head.map_or(0, |head| head.height.saturating_add(1)),
+            payload.block_hash().0,
+        );
+        let result = apply_block_admitted(
             self,
             payload,
             None,
             connect::ApplyScope {
                 provenance: BlockProvenance::Network,
                 staged: None,
+                proposal: Some(connect::ProposalView {
+                    coins: snapshot.as_ref(),
+                    tip: &tip,
+                    scripts_verified,
+                }),
             },
             ApplyIntent::Propose,
             PublishMode::Now,
-        )? {
+        );
+        drop(snapshot);
+        self.admission.ensure_open()?;
+        if self.shutdown.reader().is_triggered() {
+            return Err(ApplyError::Shutdown);
+        }
+        let current_head = self
+            .durable_head
+            .load()
+            .map_err(ApplyError::CoinStoreRead)?;
+        let current_tip = self.applied_tip.load_full();
+        let same_tip = match (&tip, &current_tip) {
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_tip || head != current_head {
+            return Err(ApplyError::ConcurrentChainChange);
+        }
+        if scripts_verified
+            && header_tip.as_ref().map(|tip| tip.hash)
+                != self.header_tip().as_ref().map(|tip| tip.hash)
+        {
+            return Err(ApplyError::ConcurrentChainChange);
+        }
+        match result? {
             ApplyFinish::Proposed => Ok(()),
             ApplyFinish::Committed(_) => {
                 unreachable!("propose intent does not persist")
@@ -1527,15 +1635,15 @@ pub use crate::window_limits::{
 };
 
 #[derive(Debug)]
-pub struct WindowApplyError {
+pub struct WindowApplyError<E = ApplyError> {
     pub applied: usize,
     pub committed: Vec<ConnectOutcome>,
-    pub source: Box<ApplyError>,
+    pub source: Box<E>,
     pub disposition: WindowApplyDisposition,
     pub invalidated: Box<[Hash256]>,
 }
 
-impl core::fmt::Display for WindowApplyError {
+impl<E: core::fmt::Display> core::fmt::Display for WindowApplyError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -1545,7 +1653,7 @@ impl core::fmt::Display for WindowApplyError {
     }
 }
 
-impl std::error::Error for WindowApplyError {
+impl<E: std::error::Error + 'static> std::error::Error for WindowApplyError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
     }
@@ -2473,6 +2581,32 @@ pub mod chain;
 mod tests {
     use super::*;
 
+    // ARCH-07
+    #[test]
+    fn genesis_tip_seed_preserves_supplied_snapshot_and_never_sets_applied_authority()
+    -> crate::test_fixtures::TestResult {
+        let state = crate::test_fixtures::handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let mut tree = BlockTree::new();
+        tree.insert_header(
+            Network::Regtest.genesis_block().header,
+            crate::chain::NodeStatus::HeaderValid,
+        )?;
+        let mut supplied = tree
+            .tip()
+            .ok_or(crate::test_fixtures::TestError::Missing("fixture genesis"))?
+            .as_ref()
+            .clone();
+        supplied.height = 17;
+        state.publish_genesis_tip(supplied.clone());
+        let mut later = supplied.clone();
+        later.height += 1;
+        state.publish_genesis_tip(later);
+        assert_eq!(state.header_tip().as_deref(), Some(&supplied));
+        assert!(state.applied_tip_snapshot().is_none());
+        assert!(state.durable_head.load()?.is_none());
+        Ok(())
+    }
+
     mod admission_tests {
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
@@ -3189,6 +3323,45 @@ mod tests {
             inner: MemoryKvStore,
             poisoned_keys: Mutex<HashSet<Vec<u8>>>,
             fail_multi_get: AtomicBool,
+            snapshot_gate: Mutex<Option<SnapshotGate>>,
+        }
+
+        struct SnapshotGate {
+            captured: crossbeam_channel::Sender<()>,
+            resume: crossbeam_channel::Receiver<()>,
+        }
+
+        struct PoisonedCoinSnapshot<'a> {
+            inner: Box<dyn KvSnapshot + 'a>,
+            source: &'a PoisonedStore,
+        }
+
+        impl KvSnapshot for PoisonedCoinSnapshot<'_> {
+            fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                if cf == ColumnFamily::Coins && self.source.poisoned_keys.lock().contains(key) {
+                    return Err(PoisonedStore::injected());
+                }
+                self.inner.get(cf, key)
+            }
+
+            fn iter_prefix<'a>(
+                &'a self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+            ) -> Result<KvIter<'a>, StorageError> {
+                self.inner.iter_prefix(cf, prefix)
+            }
+
+            fn scan_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                limit: PrefixScanLimit,
+            ) -> Result<PrefixScan, StorageError> {
+                self.inner
+                    .scan_prefix_from_bounded(cf, prefix, start, limit)
+            }
         }
 
         impl PoisonedStore {
@@ -3197,6 +3370,7 @@ mod tests {
                     inner: MemoryKvStore::default(),
                     poisoned_keys: Mutex::new(HashSet::new()),
                     fail_multi_get: AtomicBool::new(false),
+                    snapshot_gate: Mutex::new(None),
                 })
             }
 
@@ -3261,7 +3435,16 @@ mod tests {
             }
 
             fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
-                self.inner.snapshot()
+                let inner = self.inner.snapshot()?;
+                let gate = self.snapshot_gate.lock().take();
+                if let Some(gate) = gate {
+                    gate.captured.send(()).map_err(StorageError::backend)?;
+                    gate.resume.recv().map_err(StorageError::backend)?;
+                }
+                Ok(Box::new(PoisonedCoinSnapshot {
+                    inner,
+                    source: self,
+                }))
             }
 
             fn multi_get(
@@ -3437,6 +3620,52 @@ mod tests {
                 matches!(error, ApplyError::CoinStoreRead(_)),
                 "expected a typed coin store read error, got: {error}"
             );
+            Ok(())
+        }
+
+        // ARCH-07, SYNC-05
+        #[test]
+        fn proposal_snapshot_allows_a_commit_and_refuses_its_stale_verdict() -> TestResult {
+            use std::time::Duration;
+
+            let store = PoisonedStore::new();
+            let chain = handles_with_store(
+                Network::Regtest,
+                Arc::new(UtxoSet::new()),
+                Arc::clone(&store),
+            );
+            let genesis = Network::Regtest.genesis_block();
+            let child = BlockImage::from_local(mined_child(genesis.block_hash(), 1)?);
+            chain.apply_block(&BlockImage::from_local(genesis))?;
+            let (captured, entered) = crossbeam_channel::bounded(1);
+            let (advance, resume) = crossbeam_channel::bounded(1);
+            *store.snapshot_gate.lock() = Some(SnapshotGate { captured, resume });
+            let (committed, finished) = crossbeam_channel::bounded(1);
+            let (verdict, published_first) = std::thread::scope(|scope| {
+                let advance_guard = advance;
+                let proposal = scope.spawn(|| chain.validate_block(&child));
+                entered
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| TestError::Missing("proposal did not capture its snapshot"))?;
+                let chain = &chain;
+                let child = &child;
+                let writer = scope.spawn(move || {
+                    let _ = committed.send(chain.apply_block(child));
+                });
+                let published_first = finished.recv_timeout(Duration::from_secs(2));
+                let _ = advance_guard.send(());
+                writer
+                    .join()
+                    .map_err(|_| TestError::Missing("writer panicked"))?;
+                let verdict = proposal
+                    .join()
+                    .map_err(|_| TestError::Missing("proposal panicked"))?;
+                Ok::<_, TestError>((verdict, published_first))
+            })?;
+            let outcome = published_first
+                .map_err(|_| TestError::Missing("proposal blocked the writer"))??;
+            assert_eq!(outcome.hash, child.block_hash().0);
+            assert!(matches!(verdict, Err(ApplyError::ConcurrentChainChange)));
             Ok(())
         }
 
@@ -6539,6 +6768,7 @@ mod tests {
                         crate::durable::replay_token_for_test(),
                     ),
                     staged: None,
+                    proposal: None,
                 },
                 crate::ApplyIntent::Commit,
                 crate::window::PublishMode::Grouped(&mut group),

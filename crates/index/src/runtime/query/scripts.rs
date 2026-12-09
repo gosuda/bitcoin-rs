@@ -6,11 +6,28 @@ use super::{
 use crate::types::ScriptHistoryOccurrence;
 
 const PAGE_SCAN_ROWS: usize = 32;
+const MIN_HISTORY_TRANSACTION_WEIGHT: u64 = 4 * (4 + 1 + 41 + 1 + 9 + 4);
+const _: () = assert!(usize::BITS <= u64::BITS);
+#[expect(
+    clippy::as_conversions,
+    reason = "usize::MAX widens exactly to u64 because usize has at most 64 bits"
+)]
+const _: () = assert!(bitcoin_rs_consensus::MAX_BLOCK_WEIGHT <= usize::MAX as u64);
+#[expect(
+    clippy::as_conversions,
+    reason = "the transaction count is at most MAX_BLOCK_WEIGHT, which fits usize"
+)]
+const PAGE_SCAN_BYTES: usize = crate::HASH_PREFIX_ROW_SIZE
+    + (bitcoin_rs_consensus::MAX_BLOCK_WEIGHT / MIN_HISTORY_TRANSACTION_WEIGHT) as usize
+        * ScriptHistoryOccurrence::SIZE;
 
-const PAGE_SCAN_BYTES: usize = 1 << 20;
-
-fn storage_error(error: impl core::fmt::Display) -> TxQueryError {
-    TxQueryError::Storage(error.to_string().into())
+fn storage_error(error: crate::IndexError) -> TxQueryError {
+    match error {
+        crate::IndexError::HistoryGroupExceedsLimit => {
+            TxQueryError::Unavailable(TxUnavailableCause::RowBudgetExceeded)
+        }
+        error => TxQueryError::Storage(error.to_string().into()),
+    }
 }
 
 fn order_by_height_txid_vout(
@@ -52,8 +69,8 @@ impl DerivedIndexQueryEngine {
         budget: &mut QueryBudget,
         scripthash: ScriptHash,
     ) -> Result<Vec<TxIndexScanRow>, TxQueryError> {
-        let mut limit = budget.next_scan_limit()?;
-        limit.max_rows = limit.max_rows.min(self.scripthash_limit.saturating_add(1));
+        let limit =
+            budget.next_history_scan_limit(self.scripthash_limit.saturating_add(1), usize::MAX)?;
         let scan = snapshot
             .funding_rows(scripthash, limit)
             .map_err(storage_error)?;
@@ -79,8 +96,8 @@ impl DerivedIndexQueryEngine {
         budget: &mut QueryBudget,
         scripthash: ScriptHash,
     ) -> Result<ScriptLiveScan, TxQueryError> {
-        let mut limit = budget.next_scan_limit()?;
-        limit.max_rows = limit.max_rows.min(self.scripthash_limit.saturating_add(1));
+        let limit =
+            budget.next_page_scan_limit(self.scripthash_limit.saturating_add(1), usize::MAX)?;
         let scan: ScriptLiveScan = snapshot
             .live_rows(scripthash, limit)
             .map_err(storage_error)?;
@@ -198,12 +215,12 @@ impl DerivedIndexQueryEngine {
             }
             if let Some(positions) = positions {
                 for &position in positions {
-                    let Some(transaction) =
+                    let Some(charged) =
                         self.resolve_positioned_transaction(budget, height, hash, position)?
                     else {
                         break;
                     };
-                    if let Some(record) = Self::spending_input(&transaction, height, outpoint)? {
+                    if let Some(record) = Self::spending_input(&charged.0, height, outpoint)? {
                         return Ok(Some(record));
                     }
                 }
@@ -304,17 +321,14 @@ impl DerivedIndexQueryEngine {
                     row_hash = Some(resolved);
                     resolved
                 };
-                let transaction = if let Some(transaction) =
-                    self.resolve_positioned_transaction(budget, height, hash, occurrence.position)?
-                {
+                let positioned =
+                    self.resolve_positioned_transaction(budget, height, hash, occurrence.position)?;
+                let block;
+                let transaction = if let Some((transaction, _)) = &positioned {
                     transaction
                 } else {
-                    let block = self.resolve_block(budget, height, hash)?;
-                    block
-                        .txs
-                        .iter()
-                        .find(|candidate| candidate.txid() == txid)
-                        .cloned()
+                    block = self.resolve_block(budget, height, hash)?;
+                    block.txs.iter().find(|candidate| candidate.txid() == txid)
                         .ok_or(TxQueryError::Storage(
                             "script-history funding occurrence names a transaction absent from its block"
                                 .into(),
@@ -322,7 +336,7 @@ impl DerivedIndexQueryEngine {
                 };
                 if transaction.txid() != txid
                     || !Self::collect_funding_outputs(
-                        &transaction,
+                        transaction,
                         height,
                         scripthash,
                         &mut funding_outputs,
@@ -424,7 +438,7 @@ impl DerivedIndexQueryEngine {
             return Self::scoped_absence(prefix, "transaction index");
         }
         for height in heights {
-            let limit = budget.next_page_scan_limit(1, PAGE_SCAN_BYTES)?;
+            let limit = budget.next_history_scan_limit(1, PAGE_SCAN_BYTES)?;
             let scan = snapshot
                 .funding_rows_from(scripthash, height, limit)
                 .map_err(storage_error)?;
@@ -473,7 +487,7 @@ impl DerivedIndexQueryEngine {
             if newer <= height {
                 break;
             }
-            let limit = budget.next_page_scan_limit(1, PAGE_SCAN_BYTES)?;
+            let limit = budget.next_history_scan_limit(1, PAGE_SCAN_BYTES)?;
             let scan = snapshot
                 .funding_rows_from(scripthash, newer, limit)
                 .map_err(storage_error)?;
@@ -518,7 +532,7 @@ impl DerivedIndexQueryEngine {
         let mut listed = std::collections::BTreeSet::<Txid>::new();
         let mut start_height = occurrence_cursor.map_or(u32::MAX, |cursor| cursor.height);
         'scan: loop {
-            let scan_limit = budget.next_page_scan_limit(PAGE_SCAN_ROWS, PAGE_SCAN_BYTES)?;
+            let scan_limit = budget.next_history_scan_limit(PAGE_SCAN_ROWS, PAGE_SCAN_BYTES)?;
             let scan = snapshot
                 .funding_rows_from(scripthash, start_height, scan_limit)
                 .map_err(storage_error)?;

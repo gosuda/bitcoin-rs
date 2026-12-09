@@ -2,7 +2,8 @@ use super::BlockSync;
 use super::ExpectedApplyCache;
 use super::ExpectedBlockHashes;
 use super::SchedulerState;
-use super::chain::{WindowApplyDisposition, WindowCommitError};
+use bitcoin_rs_chain::WindowApplyDisposition;
+use bitcoin_rs_chain::mutation::ConnectFailure;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use std::time::Instant;
 use std::vec::Vec;
@@ -170,7 +171,9 @@ impl BlockSync {
     }
     fn handle_commit_window_error(
         &self,
-        error: &WindowCommitError,
+        error: &bitcoin_rs_chain::WindowApplyError<
+            ConnectFailure<bitcoin_rs_mempool::MempoolError>,
+        >,
         chunk: &[DrainedBlock],
         chunk_start: usize,
         drained_len: usize,

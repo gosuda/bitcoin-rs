@@ -1,13 +1,13 @@
 # Startup
 
-The binary parses the CLI, resolves config, opens the data directory under a lock, restores chainstate from an accepted checkpoint or cold, verifies the recent tip, then binds services in a fixed order: metrics, RPC, P2P, and finally the event loop. Most steps log one INFO or DEBUG line you can match against a real run; the metrics bind and ZMQ bind emit no line. This page walks that order with the owning file and function for each step. [run/first-start.md](../run/first-start.md) covers the operator procedure, [embed/lifecycle.md](../embed/lifecycle.md) covers embedding, and `EVT-02` in `docs/contracts/architecture.md` owns the event contract.
+The binary parses the CLI, resolves config, opens the data directory under a lock, restores chainstate from an accepted checkpoint or cold, verifies the recent tip, then binds services in a fixed order: metrics, RPC, P2P, and finally the event loop. Most steps log one INFO or DEBUG line you can match against a real run; the metrics bind and ZMQ bind emit no line. This page walks that order with the owning file and function for each step. [run/first-start.md](../run/first-start.md) covers the operator procedure, [embed/lifecycle.md](../embed/lifecycle.md) covers embedding, and `EVT-02` in `docs/contracts/chain-events.md` owns the event contract.
 
 ## From main to open
 
 `main` (`bin/bitcoin-rs/src/main.rs`) parses `CliArgs`, resolves config through `config::resolve` (CLI flags and env merged onto optional `--config` and `--bitcoin-conf` files), and calls `bitcoin_rs_node::run` (`crates/node/src/lifecycle.rs`, exported via `run.rs`). `start_node` (`crates/node/src/lifecycle.rs`) is the sequence owner:
 
 1. `config.validate()` again at the node boundary (`lifecycle.rs`).
-2. Register consensus trace probes and cap the global rayon pool at 4 threads (`cap_global_thread_pool`, `GLOBAL_RAYON_THREADS = 4`, in `lifecycle.rs`).
+2. Register consensus trace probes. Validation and live index preparation share the existing Rayon pool through CPU permits. The node does not set a fixed process-wide thread limit.
 3. `NodeState::open` (`crates/node/src/state/open.rs`), the storage and chainstate open described next.
 4. Start index workers, then log `bitcoin-rs node booting` with the full config (`lifecycle.rs`).
 5. Init metrics (`init_metrics_services`, `lifecycle.rs`) when `--metrics-bind` is set, plus the readiness sampler.
@@ -34,7 +34,7 @@ The binary parses the CLI, resolves config, opens the data directory under a loc
 8. Install the tip-staged hook for mining, the mempool gateway, block-announce queue, and chain followers (`open.rs`).
 9. Configure checkpointing and clear any disconnect marker (`open.rs`); an unrecoverable durable-head gap returns `UnrecoverableDurableHeadGap` naming the three on-disk paths to fix or wipe.
 10. Restore the mempool snapshot (`open.rs`) with its `mempool snapshot revalidation finished` line, then open the block sync.
-11. `verify_startup_window` (`open.rs`) re-verifies the last `STARTUP_VERIFY_DEPTH = 6` blocks (`crates/chain/src/verify.rs:24`) at `CheckLevel::CheckUndoAndCommitments`, logging `startup verification passed blocks=5` (`open.rs`). Failure returns `StartupVerification` with the four paths to inspect.
+11. `verify_startup_window` (`open.rs`) re-verifies the last `STARTUP_VERIFY_DEPTH = 6` blocks (`crates/chain/src/verify.rs:23-26`) at `CheckLevel::CheckUndoAndCommitments`, logging `startup verification passed blocks=5` (`open.rs`). Failure returns `StartupVerification` with the four paths to inspect.
 
 One real cold start, trimmed (timestamps and LSM-tree table recovery removed; `$DATA` is the data directory):
 
@@ -63,9 +63,9 @@ The bind order is:
 
 ## The event loop
 
-`EventLoop::spin` (`crates/node/src/event_loop.rs:31`) selects on three channels: shutdown close, a 1-second `SYNC_TICK` timer, and a sync wake that peer readiness or inbound messages send. Each tick calls `BlockSync::tick` (see [header-sync-and-block-download.md](header-sync-and-block-download.md)). Two guards sit after every iteration: `sync.closed_for_recovery()` requests shutdown and increments `node.sync.apply_halt_shutdowns` (`event_loop.rs:78`), and every `SYNC_PROGRESS_INTERVAL = 1 minute` of elapsed time emits sync progress (`progress_due`, `event_loop.rs:95`; the test `telemetry_uses_elapsed_time_not_wake_count` pins that progress uses elapsed time, not wake count, `event_loop.rs:105`).
+The event loop waits for shutdown, the one-second sync timer, or a peer wake. A timer or wake offers work to the chain writer. At most one wake can wait while that writer runs `BlockSync::tick` (see [header-sync-and-block-download.md](header-sync-and-block-download.md)). The loop requests shutdown if chainstate closes for recovery. It reports sync progress by elapsed time, regardless of the number of wakes.
 
-The stats heartbeat logs `event loop heartbeat` with iteration and tick counts every 1024 iterations at debug level (`event_loop.rs:41`, `STATS_INTERVAL` at `event_loop.rs:10`).
+The stats heartbeat logs `event loop heartbeat` with iteration and tick counts every 1024 iterations at debug level (`event_loop.rs:43-44`, `STATS_INTERVAL` at `event_loop.rs:6`).
 
 ## Shutdown
 
@@ -79,21 +79,21 @@ The shutdown latch and chainstate shutdown request propagate to every service. `
 | Durable head gap that replay cannot close | `recover_disconnect_marker` (`open.rs`) | `UnrecoverableDurableHeadGap { chainstate, checkpoints, txindex, source }` |
 | Last 6 blocks fail undo/commitment checks | `verify_startup_window` (`open.rs`) | `StartupVerification` naming blocks, chainstate, checkpoints, txindex paths |
 | Stored chain was not fully script-validated | `require_full_script_attestation` (`open.rs`) | warning `the stored chain was not fully script-validated; rebuilding it with full validation` (`require_full_script_attestation` in `crates/chain/src/recovery.rs`) |
-| RPC port taken | `start_rpc_listeners` | `failed to bind RPC listener at {address}` (`run.rs:41`) |
+| RPC port taken | `start_rpc_listeners` | `failed to bind RPC listener at {address}` (`run.rs:42`) |
 | Metrics evidence identity mismatch | `init_metrics_services` | `metrics recorder already serves a different evidence identity` (`run.rs:71`) |
 
 ## Where this is proven
 
 | Invariant | Test | Location |
 |---|---|---|
-| Event-loop progress uses elapsed time | `telemetry_uses_elapsed_time_not_wake_count` | `crates/node/src/event_loop.rs:105` |
-| Startup window depth and level | `STARTUP_VERIFY_DEPTH = 6`, `CheckLevel::CheckUndoAndCommitments` | `crates/chain/src/verify.rs:24`, `open.rs` |
+| Event-loop progress uses elapsed time | `telemetry_uses_elapsed_time_not_wake_count` | `crates/node/src/event_loop.rs:96` |
+| Startup window depth and level | `STARTUP_VERIFY_DEPTH = 6`, `CheckLevel::CheckUndoAndCommitments` | `crates/chain/src/verify.rs:23-26`, `open.rs` |
 | Durable head recovery | `torn_disconnect_replays_parent_tip` | `crates/node/crash_recovery_tests.rs` |
 | Crash recovery end to end | crash-recovery suite | `crates/node/crash_recovery_tests.rs` (clause `SYNC-05` evidence) |
 
 Commands run for this page: the regtest traces above come from `./target/release/bitcoin-rs --network regtest --data-dir $DATA --log-level debug` with `generatetoaddress` over RPC; the restart traces (checkpoint restore lines) come from a second and third start on the same datadir.
 
-Contracts named: `EVT-02`, `SYNC-05` (`docs/contracts/architecture.md`, `docs/contracts/synchronization.md`).
+Contracts named: `EVT-02`, `SYNC-05` (`docs/contracts/chain-events.md`, `docs/contracts/synchronization.md`).
 
 ## Limits
 

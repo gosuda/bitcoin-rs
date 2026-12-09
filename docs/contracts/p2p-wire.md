@@ -446,17 +446,17 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 ### `P2P-10`: Header presync gates admission on committed work
 
 - **Owner**: `HeadersSyncState` (`sync/headers_presync.rs`) is the sole admission decider for a page that continues a live presync state. `BlockSync::presync_fork` (`sync/headers.rs`) is the sole admission decider for all other pages.
-- `BlockSync::route_headers_batch` (`sync/headers.rs`) is the sole caller.
-- `SyncChain::admit_headers` gets only these inputs: an empty page, a self-valid page at or above the threshold, a page whose first parent is `Invalid`, local input that has no source, and headers that a presync state released. It never gets a collected-but-unverified batch.
+- `BlockSync::route_headers_batch` (`sync/headers.rs`) is the only P2P caller of chain header admission.
+- The P2P caller sends an empty page, a self-valid page at or above the threshold, a page with an `Invalid` first parent, local input with no source, or headers from presync. It sends no collected page before presync verifies it.
 - Authority: Core `HeadersSync` (`headerssync.h`, `headerssync.cpp`, wired at `net_processing.cpp`).
 - Page self-validity: `BlockSync::presync_fork` owns this precondition for every page from a peer that does not continue a live presync state, on the `headers` route and on the body-carried and stale-tip route.
-- A page that continues a live presync state does not go through `presync_fork`. The state checks each header of that page itself (`HeadersSyncState::process`). It stores no header of that page and gives `admit_headers` only headers that its redownload pass verified. A continuity break in that page is not a peer fault. This is different from Core, which checks the full message (`CheckHeadersPoW`) before the continuation check.
+- A page that continues a live presync state does not go through `presync_fork`. `HeadersSyncState::process` checks each header. It submits only the headers that its redownload pass verified to chainstate. A continuity break in this page is not a peer fault. Core checks the full message with `CheckHeadersPoW` before the continuation check.
 - Each header of the page MUST pass its own proof of work and MUST link to the header before it. The first header MUST link to its known parent.
-- If one header fails, the node refuses the full page with that error (a proof-of-work error from `validate_pow` or `NonContinuousHeader`). No header of the page goes to the block tree or to presync, and `SyncChain::admit_headers` is not called. `is_peer_fault` classifies the error, and a fault disconnects the source.
+- If one header fails, the node refuses the full page with that error. It sends none of that page to chain header admission or presync. `is_peer_fault` classifies the error and a peer fault disconnects the source.
 - This is the Core order: `CheckHeadersPoW` in `ProcessHeadersMessage` checks the full message before it processes a header.
-- If the parent of the first header is unknown, the node refuses the full page and does not call `admit_headers`. The error is the proof-of-work error of the first header if it fails, else `MissingParent`. `MissingParent` is not a peer fault. It starts an ancestry request: to the source for a `headers` page or a body-carried page, and to an eligible peer for a staged body retry (`request_headers_from_eligible`). This applies also to a page that starts with a known header that has no parent (genesis).
-- If the parent of the first header is `Invalid`, the page goes to `admit_headers`. `admit_headers` stores no header of it and gives `KnownInvalidHeader` for a known first header, a proof-of-work error for a first header that fails it, or else `InvalidParent`.
-- A self-valid page below the threshold on the body-carried and stale-tip route is not stored. If its first header fails a contextual rule, the node refuses the page with that error and does not call `admit_headers`.
+- If the parent of the first header is unknown, the node refuses the full page before chainstate admission. It returns the proof-of-work error if that check fails, else `MissingParent`. `MissingParent` starts an ancestry request. It is not a peer fault. The node asks the source for a `headers` page or a body-carried page. For a staged body retry, it asks an eligible peer with `request_headers_from_eligible`. This also applies to a page that starts with a known header without a parent, such as genesis.
+- If the parent of the first header is `Invalid`, the page goes to chainstate admission. Admission stores no header of it and gives `KnownInvalidHeader` for a known first header, a proof-of-work error for a first header that fails it, or else `InvalidParent`.
+- The node does not store a self-valid page below the threshold on the body-carried and stale-tip route. If its first header fails a contextual rule, the node returns that error before chainstate admission.
 - A self-valid page at or above the threshold whose later header fails a contextual rule keeps its valid prefix. The threshold check uses the proof of work of the full page.
 - Proof: in `crates/node/src/p2p/sync.rs`, `a_failed_pow_keeps_a_low_work_embedded_page_out_of_the_tree`, `a_non_continuous_last_header_keeps_a_longer_embedded_page_out` and `a_non_continuous_wire_page_is_refused_before_presync` prove full-page validation. `a_genesis_first_wire_page_stores_no_fork` and `a_genesis_first_embedded_page_stores_no_fork` prove the parent rule. `a_contextually_invalid_low_work_embedded_page_is_refused_without_admission` proves contextual refusal. `an_unconnected_page_with_a_failed_first_pow_blames_its_peer` proves the disconnect.
 - Chains below the anti-DoS work threshold are collected first. The threshold is `max(minimum_chain_work, applied-tip work - 144 blocks of the tip's work)` (Core `GetAntiDoSWorkThreshold`; `BlockSync::anti_dos_work_threshold`), so a low-work fork off an old block is never stored. The decision and the presync state use one computed value. If the applied tip is missing from the block tree, the threshold is the larger of `minimum_chain_work` and the full tip work.
@@ -541,8 +541,8 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 ## P2P synchronization and inbound eviction scope limits
 
-- Peer lifecycle boundary: header-request planning and getdata fan-out run in `BlockSync` behind the node `SyncChain` seam.
-- Node owns applied-chain mutation.
+- `BlockSync` owns header-request planning and `getdata` fan-out.
+- The chainstate owner admits headers and applies blocks. `BlockSync` uses the concrete sync endpoint.
 - `P2pService` holds no shadow window.
 - Inbound eviction retains the service, recency, block-credit, and discouragement differences in policy §7 item 12.
 

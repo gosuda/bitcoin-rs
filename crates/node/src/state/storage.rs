@@ -26,7 +26,6 @@ pub(super) struct NodeStorage {
     block_body_store: Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     prune_height: Option<u32>,
-    engine_cache_probe: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(super) deferred: Arc<dyn DeferredChainstateServices>,
     pub(super) coins: Arc<bitcoin_rs_storage::CoinStore>,
     pub(super) commit_authority: Arc<bitcoin_rs_storage::CommitAuthority>,
@@ -65,7 +64,6 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
             self.cache_allocation.coin_bytes,
             Some(coin_charge),
         ));
-        let engine_weak = Arc::downgrade(&dyn_store);
         let commit_authority = Arc::new(bitcoin_rs_storage::CommitAuthority::new(
             dyn_store,
             Arc::clone(&coins),
@@ -90,11 +88,6 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         let admitted_checkpoint = pending_retirement
             .map(|pending| pending.retire(&*store))
             .transpose()?;
-        let engine_cache_probe: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || {
-            engine_weak
-                .upgrade()
-                .map_or(0, |store| store.engine_cache_bytes())
-        });
         let deferred: Arc<dyn DeferredChainstateServices> = Arc::new(ChainstateStoreServices {
             store: Arc::clone(&store),
         });
@@ -109,7 +102,6 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
             )),
             retention,
             prune_height,
-            engine_cache_probe,
             deferred,
             coins,
             commit_authority,
@@ -124,6 +116,7 @@ impl NodeStorage {
         cache_allocation: bitcoin_rs_storage::ChainstateCacheBudget,
         guard: &StoreGuard,
         budget: Arc<crate::budget::NodeBudget>,
+        cache: crate::storage_backend::EngineCache,
     ) -> Result<(Self, Arc<FlatFileBlockStore>), NodeOpenError> {
         let chainstate_dir = config.data_dir.join("chainstate");
         std::fs::create_dir_all(&chainstate_dir).map_err(|source| {
@@ -138,7 +131,7 @@ impl NodeStorage {
             "chainstate",
             backend,
             &chainstate_dir,
-            Some(cache_allocation.engine_bytes),
+            cache,
             guard,
             ChainstateComposer {
                 backend,
@@ -157,10 +150,6 @@ impl NodeStorage {
 
     pub(super) const fn stored_prune_height(&self) -> Option<u32> {
         self.prune_height
-    }
-
-    pub(super) fn engine_cache_probe(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        Arc::clone(&self.engine_cache_probe)
     }
 
     pub(super) fn block_body_store(
@@ -207,7 +196,7 @@ pub(super) trait DeferredChainstateServices: Send + Sync {
     fn prune_service(
         &self,
         block_files: Arc<FlatFileBlockStore>,
-        authority: bitcoin_rs_chain::PruneAuthority,
+        authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError>;
@@ -221,7 +210,7 @@ impl<S: KvStore> DeferredChainstateServices for ChainstateStoreServices<S> {
     fn prune_service(
         &self,
         block_files: Arc<FlatFileBlockStore>,
-        authority: bitcoin_rs_chain::PruneAuthority,
+        authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError> {
@@ -252,9 +241,15 @@ impl BlockBodySource for StoredBlockBodySource {
         hash: bitcoin_rs_consensus::primitives::BlockHash,
     ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
         self.store
-            .load_block_body_for_verification(height, hash.0)
+            .load_block_body_for_verification_bounded(
+                height,
+                hash.0,
+                usize::try_from(bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE)
+                    .unwrap_or(usize::MAX),
+            )
             .map_err(|error| match error {
-                StorageError::CorruptBlockFrame(_) => {
+                bitcoin_rs_storage::BoundedReadError::CorruptFrame(_)
+                | bitcoin_rs_storage::BoundedReadError::Limit { .. } => {
                     bitcoin_rs_storage::block_body::BlockBodyReadError::Corrupt(error.to_string())
                 }
                 _ => bitcoin_rs_storage::block_body::BlockBodyReadError::Read(error.to_string()),
@@ -274,7 +269,7 @@ impl BlockBodySource for StoredBlockBodySource {
     ) -> Option<Vec<u8>> {
         match self
             .store
-            .load_block_body_range(height, hash.0, offset, len)
+            .load_block_body_range_bounded(height, hash.0, offset, len)
         {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -296,7 +291,7 @@ impl BlockBodySource for StoredBlockBodySource {
         hash: bitcoin_rs_consensus::primitives::BlockHash,
     ) -> Option<BlockBodyMetadata> {
         self.store
-            .block_body_metadata(height, hash.0)
+            .block_body_metadata_bounded(height, hash.0)
             .ok()
             .flatten()
     }
@@ -305,7 +300,7 @@ impl BlockBodySource for StoredBlockBodySource {
 pub(super) struct NodePruneService<S: KvStore> {
     store: Arc<S>,
     block_files: Arc<FlatFileBlockStore>,
-    authority: bitcoin_rs_chain::PruneAuthority,
+    authority: Arc<bitcoin_rs_chain::Chainstate>,
     pruneheight: Mutex<Option<u32>>,
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
@@ -315,7 +310,7 @@ impl<S: KvStore> NodePruneService<S> {
     pub(super) fn new(
         store: Arc<S>,
         block_files: Arc<FlatFileBlockStore>,
-        authority: bitcoin_rs_chain::PruneAuthority,
+        authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     ) -> Result<Self, NodeOpenError> {
@@ -336,44 +331,43 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         &self,
         requested_height: u32,
     ) -> core::result::Result<PruneResult, PruneServiceError> {
-        let authority = self
-            .authority
-            .begin()
-            .map_err(|error| PruneServiceError::failed(error.to_string()))?;
-        let applied_tip_height = authority
-            .applied_tip_height()
-            .ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
-        let updated_pruneheight = self
-            .pruneheight
-            .lock()
-            .map_or(requested_height, |height| height.max(requested_height));
-        let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
-        bitcoin_rs_storage::pruning::prune_to_height(
-            &*self.store,
-            &self.block_files,
-            &self.retention,
-            applied_tip_height,
-            durable_tip_height,
-            updated_pruneheight,
-            |_pruned_below| Ok(()),
-        )
-        .map_err(|err| match err {
-            PruneError::Storage(StorageError::InvalidOperation(message)) => {
-                PruneServiceError::failed(message)
-            }
-            other => PruneServiceError::failed(other.to_string()),
-        })?;
+        self.authority
+            .prune_at_applied_tip(|height| {
+                let applied_tip_height = height
+                    .ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
+                let updated_pruneheight = self
+                    .pruneheight
+                    .lock()
+                    .map_or(requested_height, |height| height.max(requested_height));
+                let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
+                bitcoin_rs_storage::pruning::prune_to_height(
+                    &*self.store,
+                    &self.block_files,
+                    &self.retention,
+                    applied_tip_height,
+                    durable_tip_height,
+                    updated_pruneheight,
+                    |_pruned_below| Ok(()),
+                )
+                .map_err(|err| match err {
+                    PruneError::Storage(StorageError::InvalidOperation(message)) => {
+                        PruneServiceError::failed(message)
+                    }
+                    other => PruneServiceError::failed(other.to_string()),
+                })?;
 
-        {
-            let mut published = self.pruneheight.lock();
-            *published = Some(published.map_or(updated_pruneheight, |height| {
-                height.max(updated_pruneheight)
-            }));
-        }
+                {
+                    let mut published = self.pruneheight.lock();
+                    *published = Some(published.map_or(updated_pruneheight, |height| {
+                        height.max(updated_pruneheight)
+                    }));
+                }
 
-        Ok(PruneResult {
-            pruneheight: updated_pruneheight,
-        })
+                Ok(PruneResult {
+                    pruneheight: updated_pruneheight,
+                })
+            })
+            .map_err(|error| PruneServiceError::failed(error.to_string()))?
     }
 
     fn status(&self) -> PruneStatus {
@@ -434,6 +428,33 @@ mod body_read_tests {
             Err(StorageError::InvalidOperation("injected body read failure"))
         }
 
+        fn load_block_body_for_verification_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            _: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.load_block_body(height, hash).map_err(Into::into)
+        }
+
+        fn load_block_body_range(
+            &self,
+            _: u32,
+            _: Hash256,
+            _: u32,
+            _: u32,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
+            panic!("the source must not fall back to a legacy range read")
+        }
+
+        fn block_body_metadata(
+            &self,
+            _: u32,
+            _: Hash256,
+        ) -> Result<Option<BlockBodyMetadata>, StorageError> {
+            panic!("the source must not fall back to legacy metadata")
+        }
+
         fn sync(&self) -> Result<(), StorageError> {
             panic!("a read must not commit storage");
         }
@@ -442,11 +463,72 @@ mod body_read_tests {
     #[test]
     fn stored_body_read_preserves_failure_instead_of_reporting_absence() {
         let source = StoredBlockBodySource::new(Arc::new(UnreadableStore));
-        match source.block_body(1, Hash256::default().into()) {
-            Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(error)) => {
-                assert!(error.contains("injected body read failure"));
-            }
-            _ => panic!("I/O failure proves neither corruption, absence nor a successful read"),
-        }
+        assert!(
+            matches!(source.block_body(1, Hash256::default().into()), Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(error)) if error.contains("injected body read failure"))
+        );
+    }
+
+    #[test]
+    fn stored_range_and_metadata_refuse_legacy_only_reads() {
+        let source = StoredBlockBodySource::new(Arc::new(UnreadableStore));
+        let hash = Hash256::default().into();
+        assert_eq!(source.block_body_range(1, hash, 0, 1), None);
+        assert_eq!(source.block_body_metadata(1, hash), None);
+    }
+
+    #[test]
+    fn stored_body_above_the_consensus_size_is_corruption_and_not_a_served_body()
+    -> crate::test_support::TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(bitcoin_rs_storage::block_body::IndexedBlockBodyStore::new(
+            Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(dir.path())?),
+        ));
+        let hash = Hash256::from_le_bytes(&[1; 32]);
+        store.persist_block_body(
+            1,
+            hash,
+            &vec![0x5a; usize::try_from(bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE)? + 1],
+        )?;
+        let source = StoredBlockBodySource::new(store);
+        assert!(matches!(
+            source.block_body(1, hash.into()),
+            Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Corrupt(
+                _
+            ))
+        ));
+        assert!(matches!(
+            source.block_body(1, Hash256::from_le_bytes(&[2; 32]).into()),
+            Ok(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_range_and_metadata_resolve_bounded_reads() -> crate::test_support::TestResult {
+        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(bitcoin_rs_storage::block_body::IndexedBlockBodyStore::new(
+            Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(dir.path())?),
+        ));
+        let block = Network::Regtest.genesis_block();
+        let body = consensus_bytes(&block);
+        let hash = block.block_hash();
+        store.persist_block_body(0, hash.0, &body)?;
+        let source = StoredBlockBodySource::new(store);
+        assert_eq!(
+            source.block_body_range(0, hash, 80, 4).as_deref(),
+            Some(&body[80..84])
+        );
+        assert_eq!(
+            source.block_body_metadata(0, hash),
+            Some(BlockBodyMetadata {
+                body_size: body.len(),
+                tx_count: block.txs.len(),
+            })
+        );
+        Ok(())
     }
 }

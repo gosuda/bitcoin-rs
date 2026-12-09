@@ -23,8 +23,8 @@ mod block_forward_tests {
     use parking_lot::RwLock;
 
     use crate::p2p::sync::BlockSync;
-    use crate::p2p::sync::chain::SyncChain;
-    use crate::p2p::sync::test_support::{TestChain, mined_chain};
+    use crate::p2p::sync::test_support::{fixture_endpoint, mined_chain};
+    use crate::sync::SyncEndpoint;
     use crate::test_support::{TestError, TestResult};
     use bitcoin_rs_chain::chain::regtest_fixture;
     use bitcoin_rs_p2p::PeerSource;
@@ -55,7 +55,7 @@ mod block_forward_tests {
         let block_tree = Arc::new(RwLock::new(tree));
         let (sync_headers_tx, sync_headers_rx) = crossbeam_channel::unbounded();
         let (sync_blocks_tx, sync_blocks_rx) = crossbeam_channel::unbounded();
-        let chain: Arc<dyn SyncChain> = Arc::new(TestChain::new(
+        let chain: Arc<SyncEndpoint> = Arc::new(fixture_endpoint(
             chain_tip,
             Arc::new(ArcSwapOption::empty()),
             Arc::clone(&block_tree),
@@ -220,7 +220,7 @@ mod block_forward_tests {
         let (mut tree, blocks) = mined_chain(2, 0)?;
         let chain_tip = tree.tip_handle();
         let applied_tip = Arc::new(ArcSwapOption::new(chain_tip.load_full()));
-        let chain: Arc<dyn SyncChain> = Arc::new(TestChain::new(
+        let chain: Arc<SyncEndpoint> = Arc::new(fixture_endpoint(
             chain_tip,
             applied_tip,
             Arc::new(RwLock::new(tree)),
@@ -1954,7 +1954,7 @@ mod header_ingress_tests {
     }
 
     fn run_sustained_ingress_case(delivery: HeaderDelivery) -> TestResult {
-        use crate::p2p::sync::test_support::{TestChain, mined_chain};
+        use crate::p2p::sync::test_support::{fixture_endpoint, mined_chain};
         use arc_swap::ArcSwapOption;
         use bitcoin_rs_p2p::test_support::{connect_peer, synthetic_peer, test_addr};
         use parking_lot::RwLock;
@@ -1969,7 +1969,7 @@ mod header_ingress_tests {
         let (headers_tx, headers_rx) = crossbeam_channel::bounded(CAPACITY);
         let (blocks_tx, blocks_rx) = crossbeam_channel::bounded(256);
         let sync = Arc::new(crate::p2p::sync::BlockSync::new(
-            Arc::new(TestChain::new(tip, Arc::clone(&applied), tree)),
+            Arc::new(fixture_endpoint(tip, Arc::clone(&applied), tree)),
             Arc::clone(&peers),
             headers_rx.clone(),
             blocks_rx.clone(),
@@ -2118,7 +2118,9 @@ mod header_ingress_tests {
 )]
 mod inv_tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
+    use crate::p2p::NodeTxPolicy;
     use bitcoin::hashes::Hash as _;
     use bitcoin::p2p::message_blockdata::Inventory;
     use bitcoin_rs_consensus::primitives::{Hash256, Txid};
@@ -2135,50 +2137,17 @@ mod inv_tests {
         crate::p2p::peer_token(lease.source_ip(SocketAddr::from(([127, 0, 0, 1], 8333))))
     }
 
-    fn request_missing_parents(peers: &PeerTable, source: PeerToken, parents: &[Txid]) -> bool {
-        let Some(session) = peers.sessions().into_iter().find(|session| {
-            session.endpoint == source.endpoint
-                && session.lease.connection_id().get() == source.connection_id
-        }) else {
-            return false;
-        };
-        let lease = session.lease;
-        let connection = lease.source(session.endpoint);
-        if crate::p2p::peer_token(connection) != source {
-            return false;
-        }
-        let mut witness = false;
-        peers.for_each_ready_lease(|addr, current, info| {
-            if addr == source.endpoint && current.same_connection(&lease) {
-                witness = info.services & bitcoin::p2p::ServiceFlags::WITNESS.to_u64() != 0;
-            }
-        });
-        let mut seen = hashbrown::HashSet::new();
-        let mut items: Vec<Inventory> = parents
-            .iter()
-            .filter(|txid| seen.insert(**txid))
-            .map(|txid| Inventory::Transaction(bitcoin::Txid::from_byte_array(*txid.as_bytes())))
-            .collect();
-        if items.is_empty() {
-            return false;
-        }
-        if witness {
-            bitcoin_rs_p2p::inv::request_witness(&mut items);
-        }
-        peers.send(connection, Message::GetData(items)).is_ok() && !lease.is_cancelled()
-    }
-
     #[test]
     fn missing_parents_use_txids_and_deduplicate_repeated_inputs() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (sender, receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(2);
         let lease = PeerLease::new(sender);
         let source = source(&lease);
         table.register(source.addr.expect("known destination"), lease.clone());
 
-        assert!(request_missing_parents(
-            &table,
-            source,
+        assert!(policy.request_missing_parents(
+            crate::p2p::peer_source(source),
             &[parent(1), parent(2), parent(1)],
         ));
         let expected = Message::GetData(vec![
@@ -2186,7 +2155,7 @@ mod inv_tests {
             Inventory::Transaction(bitcoin::Txid::from_byte_array(*parent(2).as_bytes())),
         ]);
         assert!(matches!(receiver.try_recv(), Ok(message) if message == expected));
-        assert!(!request_missing_parents(&table, source, &[]));
+        assert!(!policy.request_missing_parents(crate::p2p::peer_source(source), &[]));
         assert!(receiver.try_recv().is_err());
         assert!(!lease.is_cancelled());
     }
@@ -2194,11 +2163,11 @@ mod inv_tests {
     #[test]
     fn missing_parents_request_witness_by_service_not_announcement_preference() {
         use bitcoin::p2p::ServiceFlags;
-        use std::sync::Arc;
 
         for witness in [false, true] {
             for wtxid_relay in [false, true] {
-                let table = PeerTable::new();
+                let table = Arc::new(PeerTable::new());
+                let policy = NodeTxPolicy::with_table(Arc::clone(&table));
                 let (sender, receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(1);
                 let lease = PeerLease::new(sender);
                 let source = source(&lease);
@@ -2230,9 +2199,8 @@ mod inv_tests {
                 info.wtxid_relay = wtxid_relay;
                 assert!(table.publish_info(source.addr.expect("known destination"), &lease, info,));
 
-                assert!(request_missing_parents(
-                    &table,
-                    source,
+                assert!(policy.request_missing_parents(
+                    crate::p2p::peer_source(source),
                     &[parent(1), parent(1)],
                 ));
                 let txid = bitcoin::Txid::from_byte_array(*parent(1).as_bytes());
@@ -2253,7 +2221,8 @@ mod inv_tests {
 
     #[test]
     fn stale_missing_parent_source_cannot_send_to_or_cancel_replacement() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (old_sender, old_receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(1);
         let old = PeerLease::new(old_sender);
         let stale_source = source(&old);
@@ -2266,49 +2235,51 @@ mod inv_tests {
         );
 
         assert!(current.send(Message::Ping(7)).is_ok());
-        assert!(!request_missing_parents(&table, stale_source, &[parent(1)]));
+        policy.request_missing_parents(crate::p2p::peer_source(stale_source), &[parent(1)]);
         assert!(old_receiver.try_recv().is_err());
         assert!(!current.is_cancelled());
         assert!(matches!(new_receiver.try_recv(), Ok(Message::Ping(7))));
         assert!(new_receiver.try_recv().is_err());
-        assert!(request_missing_parents(
-            &table,
-            source(&current),
-            &[parent(1)],
-        ));
+        assert!(
+            policy
+                .request_missing_parents(crate::p2p::peer_source(source(&current)), &[parent(1)],)
+        );
         assert!(matches!(new_receiver.try_recv(), Ok(Message::GetData(_))));
     }
 
     #[test]
     fn missing_parent_request_keeps_outbound_saturation_policy() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (sender, _receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(1);
         let lease = PeerLease::new(sender);
         let source = source(&lease);
-        assert!(!request_missing_parents(&table, source, &[parent(1)]));
+        policy.request_missing_parents(crate::p2p::peer_source(source), &[parent(1)]);
         table.register(source.addr.expect("known destination"), lease.clone());
         assert!(lease.send(Message::Ping(1)).is_ok());
 
-        assert!(!request_missing_parents(&table, source, &[parent(1)]));
+        policy.request_missing_parents(crate::p2p::peer_source(source), &[parent(1)]);
         assert!(lease.is_cancelled());
     }
 
     #[test]
     fn cancelled_missing_parent_source_does_not_enqueue_a_request() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (sender, receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(1);
         let lease = PeerLease::new(sender);
         let source = source(&lease);
         table.register(source.addr.expect("known destination"), lease.clone());
         lease.cancel();
 
-        assert!(!request_missing_parents(&table, source, &[parent(1)]));
+        policy.request_missing_parents(crate::p2p::peer_source(source), &[parent(1)]);
         assert!(receiver.try_recv().is_err());
     }
 
     #[test]
     fn missing_parents_serve_unidentified_inbound_through_own_lease() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (sender, receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(2);
         let lease = PeerLease::new_inbound(sender);
         let source = crate::p2p::peer_token(lease.source(None));
@@ -2322,17 +2293,16 @@ mod inv_tests {
         assert_ne!(other_source.connection_id, source.connection_id);
         table.register_unidentified(other.clone());
 
-        assert!(request_missing_parents(
-            &table,
-            source,
-            &[parent(1), parent(1)],
-        ));
+        assert!(
+            policy
+                .request_missing_parents(crate::p2p::peer_source(source), &[parent(1), parent(1)],)
+        );
         let expected = Message::GetData(vec![Inventory::Transaction(
             bitcoin::Txid::from_byte_array(*parent(1).as_bytes()),
         )]);
         assert!(matches!(receiver.try_recv(), Ok(message) if message == expected));
         assert!(other_receiver.try_recv().is_err());
-        assert!(!request_missing_parents(&table, source, &[]));
+        assert!(!policy.request_missing_parents(crate::p2p::peer_source(source), &[]));
         assert!(receiver.try_recv().is_err());
         assert!(other_receiver.try_recv().is_err());
         assert!(!lease.is_cancelled());
@@ -2341,14 +2311,15 @@ mod inv_tests {
 
     #[test]
     fn missing_parents_resolve_unidentified_sessions() {
-        let table = PeerTable::new();
+        let table = Arc::new(PeerTable::new());
+        let policy = NodeTxPolicy::with_table(Arc::clone(&table));
         let (sender, receiver) = bitcoin_rs_p2p::test_support::message_channel_bounded(2);
         let lease = PeerLease::new(sender);
         table.register_unidentified(lease.clone());
         let source = crate::p2p::peer_token(lease.source(None));
         assert!(source.endpoint.is_none());
 
-        assert!(request_missing_parents(&table, source, &[parent(1)]));
+        assert!(policy.request_missing_parents(crate::p2p::peer_source(source), &[parent(1)]));
         let expected = Message::GetData(vec![Inventory::Transaction(
             bitcoin::Txid::from_byte_array(*parent(1).as_bytes()),
         )]);
@@ -2360,7 +2331,7 @@ mod inv_tests {
             addr: None,
             connection_id: source.connection_id.wrapping_add(1),
         };
-        assert!(!request_missing_parents(&table, stale, &[parent(1)]));
+        policy.request_missing_parents(crate::p2p::peer_source(stale), &[parent(2)]);
         assert!(receiver.try_recv().is_err());
     }
 }
@@ -2943,7 +2914,7 @@ mod loopback_serving_tests {
         wait_until("handshake credits returned", || {
             node.aggregate.pending() == 0
         })?;
-        let queued = saturate(
+        saturate(
             &node,
             &mut hogs,
             &hog_sessions,
@@ -2953,28 +2924,14 @@ mod loopback_serving_tests {
         )?;
         let budget = victim_session.lease.budget_handle();
         let before_refusals = budget.refusals();
-        let started = Instant::now();
         victim.send(&request)?;
         wait_until("getblocktxn deferred on reservation refusal", || {
             budget.refusals() > before_refusals
         })?;
-        println!(
-            "C saturated queued={queued:?} shared={} victim_pending={:?} refusals={} elapsed_ms={}",
-            node.aggregate.pending(),
-            budget.pending(),
-            budget.refusals(),
-            started.elapsed().as_millis()
-        );
         drop(hogs);
         wait_until("hog credits returned", || node.aggregate.pending() == 0)?;
         let nonce = victim.ping()?;
         let received = victim.read_through_pong(nonce)?;
-        println!(
-            "C recovered replies={} elapsed_ms={} messages={:?}",
-            received.len(),
-            started.elapsed().as_millis(),
-            messages_of(received.clone())
-        );
         assert!(
             matches!(received.as_slice(), [(Message::BlockTxn(_), _)]),
             "the original request must be answered once after recovery"
@@ -3376,7 +3333,7 @@ pub use block_announce::{
 pub(crate) use block_stager::BlockStager;
 pub use chain_query::{ActiveChainQuery, RecentBlockSlot};
 pub use download_window::default_sync_budget;
-pub use sync::{BlockSync, StaleTipRetainer, SyncChain};
+pub use sync::{BlockSync, StaleTipRetainer};
 pub use tx_policy::{
     InboundBody, InboundPackage, MAX_DECODED_PACKAGES_PER_PEER, NodeTxPolicy, OpenedPackage,
     PackageCapacity, PackageCharge, PackageOpening, PackagePlan, PackageRefusal, PackageRejection,

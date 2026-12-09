@@ -393,6 +393,7 @@ pub(super) fn apply_window_admitted(
             ApplyScope {
                 provenance: BlockProvenance::Network,
                 staged: workspace.as_ref(),
+                proposal: None,
             },
             PublishMode::Grouped(&mut group),
         ) {
