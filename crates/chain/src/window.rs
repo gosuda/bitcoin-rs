@@ -909,6 +909,7 @@ fn prepare_window<'a>(
                 break;
             }
         }
+        let bip30_duplicate_visible = scan_required.then_some(duplicates_visible);
         if index > 0
             && duplicates_visible
             && !bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash)
@@ -975,6 +976,7 @@ fn prepare_window<'a>(
             view,
             tx_plan,
             resolved,
+            bip30_duplicate_visible,
         });
     }
     metrics::histogram!("node.window.prepare_seconds")

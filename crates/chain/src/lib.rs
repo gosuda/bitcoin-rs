@@ -1808,6 +1808,7 @@ struct PreparedApply<'b> {
     tx_plan: BlockTxPlan,
     resolved: Arc<ResolvedUtxoView>,
     legacy_sigop_cost: u32,
+    bip30_duplicate_visible: Option<bool>,
 }
 
 struct ByteEquality<'a> {

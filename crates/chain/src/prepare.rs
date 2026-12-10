@@ -69,6 +69,7 @@ pub(super) fn prepare_apply<'b, S: bitcoin_rs_storage::utxo::contract::OutputSou
         tx_plan,
         resolved,
         legacy_sigop_cost,
+        bip30_duplicate_visible: None,
     })
 }
 
