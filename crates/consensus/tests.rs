@@ -10321,7 +10321,7 @@ mod shared_sighash {
             VerifyFlags::MANDATORY,
             &mut ScriptStageTimings::default(),
             &parsed,
-            None,
+            bitcoin_rs_consensus::verify_tx::BlockScriptCache::Uncached,
         )
     }
 
@@ -10860,7 +10860,7 @@ mod validation_engine {
             VerifyFlags::MANDATORY,
             &mut ScriptStageTimings::default(),
             &parsed,
-            None,
+            bitcoin_rs_consensus::verify_tx::BlockScriptCache::Uncached,
         );
         assert!(
             script_reason(native_block).starts_with("script failed:"),

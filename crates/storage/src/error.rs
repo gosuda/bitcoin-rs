@@ -46,3 +46,15 @@ pub(crate) fn copy_bounded(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Bounde
     }
     Ok(bytes.to_vec())
 }
+
+pub(crate) fn copy_row_bounded(
+    key: &[u8],
+    value: &[u8],
+    limit: usize,
+) -> Result<crate::KvPair, BoundedReadError> {
+    let size = key.len().saturating_add(value.len());
+    if size > limit {
+        return Err(BoundedReadError::Limit { size, limit });
+    }
+    Ok((key.to_vec(), value.to_vec()))
+}

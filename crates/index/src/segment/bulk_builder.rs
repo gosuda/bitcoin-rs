@@ -1893,7 +1893,8 @@ mod cpu_reserve_tests {
 
     // BUD-05
     #[test]
-    fn single_worker_host_runs_background_scoring_without_a_permit() -> Result<(), CpuTestError> {
+    fn idle_single_worker_host_holds_and_releases_a_background_permit() -> Result<(), CpuTestError>
+    {
         let cpu = Arc::new(CpuShares::new(1, 1));
         let budget = Arc::new(RecordingBudget {
             cpu: Arc::clone(&cpu),
@@ -1906,10 +1907,16 @@ mod cpu_reserve_tests {
             Some(Arc::clone(&cpu)),
             dir.path().to_path_buf(),
         );
-        let rows = builder.build_generation_rows(1, &[sample_block()])?;
+        let block = sample_block();
+        let rows = builder.build_generation_rows(1, std::slice::from_ref(&block))?;
         assert_eq!(cpu.foreground_reserve(), 1);
-        assert_eq!(budget.observed_max.load(Ordering::SeqCst), 0);
-        drop(rows);
+        assert_eq!(budget.observed_min.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.observed_max.load(Ordering::SeqCst), 1);
+        assert_eq!(cpu.background_in_flight(), 0);
+        assert_eq!(
+            rows.coverage,
+            Coverage::new(block.height, block.height, block.hash)
+        );
         Ok(())
     }
 }

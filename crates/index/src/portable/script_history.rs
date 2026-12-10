@@ -162,8 +162,8 @@ mod tests {
     use crate::portable::{IndexBundleError, ManifestArtifactTarget, SpillBudget};
     use crate::segment::bulk_builder::BulkSegmentBuilder;
     use crate::segment::format::{
-        TX_KIND_TXID, decode_spend_dir_key, decode_tx_dir_key, decode_tx_dir_value,
-        decode_tx_ordinal_value, encode_tx_ordinal_key, tx_dir_kind_prefix,
+        TX_KIND_TXID, TX_ORDINAL_VALUE_LEN, decode_spend_dir_key, decode_tx_dir_key,
+        decode_tx_dir_value, decode_tx_ordinal_value, encode_tx_ordinal_key, tx_dir_kind_prefix,
     };
     use crate::segment::import::{ImportedSegment, put_segment};
     use crate::segment::import::{ScriptHistoryImportError, script_history_segment};
@@ -905,10 +905,12 @@ mod tests {
                 let (height, offset, len) = decode_tx_dir_value(&value)
                     .ok_or_else(|| std::io::Error::other("spender directory value"))?;
                 let row = receiver_store
-                    .get(
+                    .get_bounded(
                         ColumnFamily::TxDir,
                         &encode_tx_ordinal_key(generation, ordinal),
-                    )?
+                        TX_ORDINAL_VALUE_LEN,
+                    )
+                    .map_err(bitcoin_rs_storage::StorageError::backend)?
                     .and_then(|value| decode_tx_ordinal_value(&value))
                     .ok_or_else(|| std::io::Error::other("spender ordinal row"))?;
                 assert_eq!(row.txid, spender, "the ordinal row carries the full txid");

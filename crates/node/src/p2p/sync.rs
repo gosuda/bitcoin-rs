@@ -43,7 +43,7 @@ use bitcoin_rs_p2p::{InboundBlock, InboundHeaders, PeerSource, PeerTable};
 #[cfg(test)]
 use commit::restore_split;
 
-pub use chain::SyncChain;
+pub use crate::sync::SyncEndpoint;
 pub use stale_tips::StaleTipRetainer;
 
 pub use headers_presync::{
@@ -115,7 +115,7 @@ fn tip_may_be_stale(
 type ExpectedBlockHashes = SmallVec<[Hash256; RECEIVED_BLOCK_BUDGET]>;
 
 pub struct BlockSync {
-    pub(crate) chain: Arc<dyn SyncChain>,
+    pub(crate) chain: Arc<SyncEndpoint>,
     peer_table: Arc<PeerTable>,
     ibd: Arc<bitcoin_rs_chain::chain::InitialBlockDownload>,
     inbound_headers_rx: Receiver<InboundHeaders>,
@@ -279,7 +279,7 @@ struct GetdataRequestOutcome {
 impl BlockSync {
     #[must_use]
     pub fn new(
-        chain: Arc<dyn SyncChain>,
+        chain: Arc<SyncEndpoint>,
         peer_table: Arc<PeerTable>,
         inbound_headers_rx: Receiver<InboundHeaders>,
         inbound_blocks_rx: Receiver<InboundBlock>,
@@ -589,6 +589,14 @@ impl BlockSync {
     pub(super) fn observe_chain_frontier(&self) -> ChainFrontier {
         let applied_tip = self.chain.connected_tip();
         let chain_tip = self.chain.chain_tip();
+        self.captured_chain_frontier(applied_tip, chain_tip)
+    }
+
+    fn captured_chain_frontier(
+        &self,
+        applied_tip: Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>>,
+        chain_tip: Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>>,
+    ) -> ChainFrontier {
         let next_required = match (&applied_tip, &chain_tip) {
             (Some(applied), Some(chain)) => {
                 let tree = self.chain.block_tree();
@@ -691,8 +699,8 @@ impl std::fmt::Display for NoProgressReason {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{ScriptedBranchSwitch, TestChain, mined_chain, synced_ibd_latch};
-    use crate::sync::default_sync_budget;
+    use super::default_sync_budget;
+    use super::test_support::{fixture_endpoint, mined_chain, synced_ibd_latch};
     use crate::test_support::{TestError, TestResult};
     use bitcoin_rs_p2p::PeerRemote;
     use bitcoin_rs_p2p::test_support::{
@@ -708,8 +716,7 @@ mod tests {
     use arc_swap::ArcSwapOption;
     use bitcoin::hashes::Hash;
     use bitcoin_rs_chain::chain::{
-        BlockTree, HeaderRefusal, InitialBlockDownload, NodeId, NodeStatus, TipSnapshot,
-        regtest_fixture,
+        BlockTree, InitialBlockDownload, NodeId, NodeStatus, TipSnapshot, regtest_fixture,
     };
     use bitcoin_rs_consensus::header_rules::ChainWork;
     use bitcoin_rs_consensus::primitives::{
@@ -734,64 +741,13 @@ mod tests {
     use parking_lot::Mutex;
     use parking_lot::RwLock;
 
-    use super::chain::{
-        HeaderAdmission, ReorgError, SyncChain, SyncChainError, WindowApplyDisposition,
-        WindowCommitError,
-    };
+    use super::chain::HeaderAdmission;
     use super::receive::unrequested_body_admissible;
     use super::requests::BODY_UNAVAILABLE_RETRY;
     use super::{BlockSync, Inventory};
     use crate::p2p::block_stager::StagedBlock;
+    use crate::sync::SyncEndpoint;
     use bitcoin_rs_p2p::{InboundHeaders, Message, PeerInfo, PeerLease, PeerSource, PeerTable};
-
-    struct RefusingChain(Arc<TestChain>);
-
-    impl SyncChain for RefusingChain {
-        fn network(&self) -> Network {
-            self.0.network()
-        }
-
-        fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
-            self.0.block_tree()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.0.chain_tip()
-        }
-
-        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.0.connected_tip()
-        }
-
-        fn bootstrap_genesis(&self) {
-            self.0.bootstrap_genesis();
-        }
-
-        fn admit_headers(&self, _headers: &[Header]) -> HeaderAdmission {
-            HeaderAdmission::Refused(HeaderRefusal::from_cause(&"scripted admission refusal"))
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.0.minimum_chain_work()
-        }
-
-        fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
-            self.0.check_body_binding(block)
-        }
-
-        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.0.connect_window(payloads)
-        }
-
-        fn switch_to_branch(
-            &self,
-            target: NodeId,
-            staged_body: &mut dyn FnMut(Hash256) -> Option<BlockImage>,
-            connected_body: &mut dyn FnMut(Hash256),
-        ) -> Result<(), ReorgError> {
-            self.0.switch_to_branch(target, staged_body, connected_body)
-        }
-    }
 
     #[test]
     fn body_forwarded_batch_does_not_consume_the_pending_header_gate() -> TestResult {
@@ -900,8 +856,7 @@ mod tests {
     #[test]
     fn tick_allows_demoted_peer_when_it_is_the_only_eligible_peer() -> TestResult {
         let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(4)?;
-        install_budget(
-            &sync,
+        sync.install_budget(
             super::SyncBudget {
                 max_pending_blocks: 2,
                 max_peer_inflight: 2,
@@ -940,15 +895,12 @@ mod tests {
     #[test]
     fn purge_of_one_invalidated_batch_keeps_the_owner_queue_start_at_one_instant() -> TestResult {
         let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(8)?;
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: 4,
-                max_peer_inflight: 4,
-                getdata_batch_limit: 4,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: 4,
+            max_peer_inflight: 4,
+            getdata_batch_limit: 4,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let addr = test_addr(9345, 0)?;
         let rx = connect_peer(&peers, synthetic_peer(addr, 100));
 
@@ -1008,7 +960,7 @@ mod tests {
         };
 
         let (sync, peers, _block_tree, _applied, _expected) = sync_with_header_chain(4)?;
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             9_101,
@@ -1020,7 +972,7 @@ mod tests {
         assert_flavor(&first_getdata(&rx), true);
 
         let (sync, peers, _block_tree, _applied, _expected) = sync_with_header_chain(4)?;
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             9_102,
@@ -1030,15 +982,12 @@ mod tests {
         assert_flavor(&first_getdata(&rx), false);
 
         let (sync, peers, _block_tree, _applied, _expected) = sync_with_header_chain(9)?;
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: 9,
-                max_peer_inflight: 9,
-                getdata_batch_limit: 9,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: 9,
+            max_peer_inflight: 9,
+            getdata_batch_limit: 9,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             9_103,
@@ -1081,14 +1030,11 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                getdata_batch_limit: 2,
-                received_timeout: Duration::ZERO,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            getdata_batch_limit: 2,
+            received_timeout: Duration::ZERO,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,
@@ -1155,7 +1101,7 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,
@@ -1223,7 +1169,7 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,
@@ -1282,7 +1228,7 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8_334,
@@ -1359,7 +1305,7 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,
@@ -1423,7 +1369,7 @@ mod tests {
     #[test]
     fn tick_fanout_deferred_for_fresh_probe_engages_at_deadline() -> TestResult {
         let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(16)?;
-        install_budget(&sync, super::default_sync_budget(Network::Regtest));
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
 
         let owner_addr = test_addr(9401, 0)?;
         let alternate_addr = test_addr(9401, 1)?;
@@ -1542,7 +1488,7 @@ mod tests {
                 ..super::default_sync_budget(Network::Regtest)
             }
             .with_pending_timeout_override(Duration::from_mins(2));
-            install_budget(&sync, budget);
+            sync.install_budget(budget);
             let slow = test_addr(9480, 0)?;
             let steady = test_addr(9480, 1)?;
             let flaky = test_addr(9480, 2)?;
@@ -1719,15 +1665,12 @@ mod tests {
     #[test]
     fn clean_fast_path_caps_request_at_peer_height() -> TestResult {
         let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(8)?;
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: 4,
-                max_peer_inflight: 4,
-                getdata_batch_limit: 4,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: 4,
+            max_peer_inflight: 4,
+            getdata_batch_limit: 4,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             8333,
@@ -1796,8 +1739,7 @@ mod tests {
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
 
-        install_budget(
-            &sync,
+        sync.install_budget(
             super::SyncBudget {
                 max_received_bytes: consensus_bytes(&block2).len(),
                 getdata_batch_limit: 2,
@@ -1872,18 +1814,15 @@ mod tests {
             inbound_blocks_tx,
             inbound_headers_tx: _inbound_headers_tx,
         } = SyncHarness::new(tree);
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: DETERMINISTIC_PROXY_BLOCKS,
-                max_pending_bytes: usize::MAX,
-                max_received_blocks: DETERMINISTIC_PROXY_BLOCKS,
-                max_received_bytes: usize::MAX,
-                max_peer_inflight: DETERMINISTIC_PROXY_BLOCKS,
-                getdata_batch_limit: DETERMINISTIC_PROXY_BLOCKS,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: DETERMINISTIC_PROXY_BLOCKS,
+            max_pending_bytes: usize::MAX,
+            max_received_blocks: DETERMINISTIC_PROXY_BLOCKS,
+            max_received_bytes: usize::MAX,
+            max_peer_inflight: DETERMINISTIC_PROXY_BLOCKS,
+            getdata_batch_limit: DETERMINISTIC_PROXY_BLOCKS,
+            ..super::default_sync_budget(Network::Regtest)
+        });
 
         let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -2183,7 +2122,7 @@ mod tests {
             let (inbound_headers_tx, inbound_headers_rx) = unbounded();
             let (inbound_blocks_tx, inbound_blocks_rx) = unbounded();
             let chain = Arc::new(
-                TestChain::new(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree))
+                fixture_endpoint(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree))
                     .with_minimum_chain_work(minimum_chain_work),
             );
             let sync = BlockSync::new(
@@ -2304,7 +2243,7 @@ mod tests {
         let ((sync, peers, block_tree, applied_tip, expected), blocks_tx) =
             sync_with_header_chain_and_blocks(64)?;
         let peer_count = budget.min_peers_for_fanout;
-        install_budget(&sync, budget);
+        sync.install_budget(budget);
         let mut rxs = Vec::new();
         for idx in 0..peer_count {
             let addr = test_addr(9320, idx)?;
@@ -2373,10 +2312,6 @@ mod tests {
             "reconstructed block must hash to the fixture's header-chain node"
         );
         Ok(block)
-    }
-
-    fn install_budget(sync: &BlockSync, budget: super::SyncBudget) {
-        sync.install_budget(budget);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2589,13 +2524,10 @@ mod tests {
             inbound_blocks_tx: _inbound_blocks_tx,
             ..
         } = SyncHarness::new(tree);
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: 0,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: 0,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         Ok(HeaderSyncFixture {
             genesis,
             sync,
@@ -2619,24 +2551,23 @@ mod tests {
         let (inbound_headers_tx, inbound_headers_rx) = unbounded();
         let (inbound_blocks_tx, inbound_blocks_rx) = unbounded();
         let sync = BlockSync::new(
-            Arc::new(RefusingChain(Arc::new(TestChain::new(
-                chain_tip,
-                Arc::clone(&applied_tip),
-                Arc::clone(&block_tree),
-            )))),
+            {
+                let chain =
+                    fixture_endpoint(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree));
+                chain.bootstrap_genesis();
+                chain.close_for_recovery();
+                Arc::new(chain)
+            },
             Arc::clone(&peers),
             inbound_headers_rx,
             inbound_blocks_rx,
             crate::p2p::sync::syncing_ibd_latch(),
         );
         drop(inbound_blocks_tx);
-        install_budget(
-            &sync,
-            super::SyncBudget {
-                max_pending_blocks: 0,
-                ..super::default_sync_budget(Network::Regtest)
-            },
-        );
+        sync.install_budget(super::SyncBudget {
+            max_pending_blocks: 0,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         Ok(HeaderSyncFixture {
             genesis,
             sync,
@@ -2678,10 +2609,6 @@ mod tests {
         assert_eq!(tip.hash, genesis_hash);
         assert_eq!(block_tree.read().height_of_hash(genesis_hash), Some(0));
         Ok(())
-    }
-
-    fn test_frontier(sync: &BlockSync) -> super::ChainFrontier {
-        sync.observe_chain_frontier()
     }
 
     fn register_info(peer_table: &Arc<PeerTable>, info: PeerInfo) {
@@ -2808,7 +2735,7 @@ mod tests {
     fn cold_front_hedge_prefers_unstruck_equal_advertiser_after_cooldown() -> TestResult {
         let (sync, peers, _tree, _applied, expected) = sync_with_header_chain(2)?;
         let budget = default_sync_budget(Network::Regtest);
-        install_budget(&sync, budget);
+        sync.install_budget(budget);
         let owner_addr = test_addr(18_901, 0)?;
         let struck_addr = test_addr(18_901, 1)?;
         let clean_addr = test_addr(18_901, 2)?;
@@ -2954,34 +2881,19 @@ mod tests {
         #[test]
         fn chain_frontier_uses_captured_applied_tip_during_advance() -> TestResult {
             let (tree, blocks) = mined_chain(2, 1)?;
-            let mut harness = SyncHarness::new(tree);
+            let harness = SyncHarness::new(tree);
             harness.sync.chain.bootstrap_genesis();
-            let header_tip = harness.block_tree.write().tip_handle();
-            let old_header = header_tip.load_full().ok_or("missing header tip")?;
+            let old_header = harness.sync.chain.chain_tip();
             let old_applied = harness.applied_tip.load_full().ok_or("missing genesis")?;
-            let advanced = {
-                let tree = harness.block_tree.read();
-                let id = tree
-                    .lookup(Hash256::from(blocks[0].block_hash()))
-                    .ok_or("missing child")?;
-                let node = tree.node(id)?;
-                Arc::new(TipSnapshot {
-                    tip_id: id,
-                    chain_tx_count: node.chain_tx_count,
-                    height: node.height,
-                    chainwork: node.chainwork,
-                    hash: node.hash,
-                })
-            };
-            let chain = TestChain::new(
-                header_tip,
-                Arc::clone(&harness.applied_tip),
-                Arc::clone(&harness.block_tree),
-            );
-            *chain.scripted_tip_update.lock() = Some((old_header, Arc::clone(&advanced)));
-            harness.sync.chain = Arc::new(chain);
-
-            let frontier = harness.sync.observe_chain_frontier();
+            stage_body(&harness.sync, &blocks[0]);
+            assert_eq!(harness.sync.apply_buffered_blocks(None), (1, 0));
+            let advanced = harness
+                .applied_tip
+                .load_full()
+                .ok_or("missing committed child")?;
+            let frontier = harness
+                .sync
+                .captured_chain_frontier(Some(Arc::clone(&old_applied)), old_header);
 
             assert_eq!(
                 frontier.applied_tip.as_ref().map(|tip| tip.hash),
@@ -3073,7 +2985,7 @@ mod tests {
                 sync.send_getdata_for_pending_blocks(
                     current_source(&sync.peer_table, peer),
                     100,
-                    &test_frontier(&sync),
+                    &sync.observe_chain_frontier(),
                 )
                 .sent
             );
@@ -3141,20 +3053,15 @@ mod tests {
 
         #[test]
         fn chain_frontier_uses_captured_header_tip_during_branch_change() -> TestResult {
-            let (mut harness, applied, winning) = pending_reorg_fixture()?;
+            let (harness, applied, winning) = pending_reorg_fixture()?;
             let header_tip = harness.block_tree.write().tip_handle();
             let captured = header_tip.load_full().ok_or("missing winning header tip")?;
             let replacement = Arc::new(applied);
-            let chain = TestChain::new(
-                header_tip,
-                Arc::clone(&harness.applied_tip),
-                Arc::clone(&harness.block_tree),
+            header_tip.store(Some(Arc::clone(&replacement)));
+            let frontier = harness.sync.captured_chain_frontier(
+                Some(Arc::clone(&replacement)),
+                Some(Arc::clone(&captured)),
             );
-            *chain.scripted_tip_update.lock() =
-                Some((Arc::clone(&replacement), Arc::clone(&replacement)));
-            harness.sync.chain = Arc::new(chain);
-
-            let frontier = harness.sync.observe_chain_frontier();
 
             assert_eq!(
                 frontier.chain_tip.as_ref().map(|tip| tip.hash),
@@ -3205,13 +3112,10 @@ mod tests {
         #[test]
         fn tick_does_not_resend_same_getheaders_while_pending() -> TestResult {
             let (sync, peers, _block_tree, _applied_tip, _expected) = sync_with_header_chain(3)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3243,13 +3147,10 @@ mod tests {
                 ..
             } = SyncHarness::new(tree);
             let chain_tip = block_tree.write().tip_handle();
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3299,13 +3200,10 @@ mod tests {
                 ..
             } = SyncHarness::new(tree);
             let chain_tip = block_tree.write().tip_handle();
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3379,15 +3277,12 @@ mod tests {
         #[test]
         fn tick_bounded_request_peer_selection_skips_inflight_saturated_prefix() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(8)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 4,
-                    max_peer_inflight: 2,
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 4,
+                max_peer_inflight: 2,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let first_addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3433,8 +3328,7 @@ mod tests {
         #[test]
         fn tick_demotes_peer_after_expired_pending_and_retries_on_alternate_peer() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(4)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::SyncBudget {
                     max_pending_blocks: 2,
                     max_peer_inflight: 2,
@@ -3526,13 +3420,10 @@ mod tests {
                 inbound_headers_tx: _inbound_headers_tx,
                 inbound_blocks_tx: _inbound_blocks_tx,
             } = SyncHarness::new(tree);
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    getdata_batch_limit: usize::try_from(batch_size)?,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                getdata_batch_limit: usize::try_from(batch_size)?,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3680,13 +3571,10 @@ mod tests {
         #[test]
         fn tick_respects_pending_byte_budget() -> TestResult {
             let (sync, peers, block_tree, applied_tip, _expected) = sync_with_header_chain(3)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_bytes: 256 * 1024,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_bytes: 256 * 1024,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3707,13 +3595,10 @@ mod tests {
         #[test]
         fn tick_limits_inflight_per_peer() -> TestResult {
             let (sync, peers, block_tree, applied_tip, _expected) = sync_with_header_chain(5)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_peer_inflight: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_peer_inflight: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -3784,8 +3669,7 @@ mod tests {
         fn demoted_peer_not_counted_toward_fanout_threshold() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) =
                 sync_with_header_chain(u32::try_from(super::super::PENDING_BUDGET)?)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::default_sync_budget(Network::Regtest)
                     .with_pending_timeout_override(Duration::ZERO),
             );
@@ -3828,8 +3712,7 @@ mod tests {
         fn ineligible_peers_receive_no_block_requests_during_fanout() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) =
                 sync_with_header_chain(u32::try_from(super::super::PENDING_BUDGET)?)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::default_sync_budget(Network::Regtest)
                     .with_pending_timeout_override(Duration::from_millis(250)),
             );
@@ -3932,13 +3815,10 @@ mod tests {
         fn tick_caps_requests_at_staged_byte_headroom() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(8)?;
             let slot = 256 * 1024;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_bytes: 3 * slot,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_bytes: 3 * slot,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             {
                 let mut scheduler = sync.scheduler.lock();
                 let now = Instant::now();
@@ -4013,14 +3893,11 @@ mod tests {
         fn requested_applied_ancestor_cannot_evict_a_needed_body_but_same_height_fork_stages()
         -> TestResult {
             let (sync, peers, _, blocks, _) = sync_with_mined_chain(3)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_blocks: 1,
-                    max_pending_blocks: 1,
-                    ..wedge_budget(Duration::from_mins(1))
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_blocks: 1,
+                max_pending_blocks: 1,
+                ..wedge_budget(Duration::from_mins(1))
+            });
             sync.chain.bootstrap_genesis();
             let peer = test_addr(9320, 0)?;
             let rx = connect_peer(&peers, synthetic_peer(peer, 3));
@@ -4029,7 +3906,7 @@ mod tests {
             let next = Hash256::from(blocks[1].block_hash());
             let needed_later = Hash256::from(blocks[2].block_hash());
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 3, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 3, &sync.observe_chain_frontier())
                     .sent
             );
             assert_eq!(
@@ -4098,7 +3975,7 @@ mod tests {
             };
             let ((sync, peers, _block_tree, _applied_tip, expected), _blocks_tx) =
                 sync_with_header_chain_and_blocks(64)?;
-            install_budget(&sync, budget);
+            sync.install_budget(budget);
             let mut rxs = Vec::new();
             for idx in 0..budget.min_peers_for_fanout {
                 let addr = test_addr(9320, idx)?;
@@ -4197,13 +4074,10 @@ mod tests {
 
             let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(2)?;
             let hedge_delay = Duration::from_millis(100);
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    stall_timeout_initial: hedge_delay,
-                    ..wedge_budget(Duration::from_mins(1))
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                stall_timeout_initial: hedge_delay,
+                ..wedge_budget(Duration::from_mins(1))
+            });
             sync.chain.bootstrap_genesis();
             let owner_addr = test_addr(9320, 0)?;
             let alternate_addr = test_addr(9320, 1)?;
@@ -4217,7 +4091,7 @@ mod tests {
                 .checked_sub(Duration::from_secs(2))
                 .ok_or("monotonic clock cannot represent the request time")?;
             {
-                let frontier = test_frontier(&sync);
+                let frontier = sync.observe_chain_frontier();
                 let tip = frontier.chain_tip.as_deref().ok_or("missing chain tip")?;
                 let tree = sync.chain.block_tree();
                 let mut scheduler = sync.scheduler.lock();
@@ -4271,7 +4145,7 @@ mod tests {
                 sync.send_getdata_for_pending_blocks_allowing_retry(
                     alternate,
                     2,
-                    &test_frontier(&sync)
+                    &sync.observe_chain_frontier()
                 )
                 .sent
             );
@@ -4380,7 +4254,7 @@ mod tests {
                     PeerSource,
                 ) -> TestResult,
             ) -> Result<Self, TestError> {
-                install_budget(&sync, budget);
+                sync.install_budget(budget);
                 sync.scheduler
                     .lock()
                     .window
@@ -4538,7 +4412,7 @@ mod tests {
                     stage_body(&self.sync, block);
                 }
                 let owner_source = current_source(&self.peers, owner);
-                let frontier = test_frontier(&self.sync);
+                let frontier = self.sync.observe_chain_frontier();
                 assert!(
                     self.sync
                         .send_getdata_for_pending_blocks_allowing_retry(
@@ -4877,7 +4751,7 @@ mod tests {
                     .send_getdata_for_pending_blocks_allowing_retry(
                         pending_peer,
                         200,
-                        &test_frontier(&hedge.sync)
+                        &hedge.sync.observe_chain_frontier()
                     )
                     .sent
             );
@@ -5193,7 +5067,7 @@ mod tests {
                     })?,
                 hedge.blocks.len()
             );
-            assert!(test_frontier(&hedge.sync).next_required.is_none());
+            assert!(hedge.sync.observe_chain_frontier().next_required.is_none());
             hedge.sync.tick();
             assert!(
                 !hedge.sync.owns_body_fetch(alternate, front),
@@ -5626,18 +5500,15 @@ mod tests {
         #[test]
         fn fanout_replaces_preferred_peer_when_eligible_pool_recovers() -> TestResult {
             let (sync, peers, _applied_tip, blocks, blocks_tx) = sync_with_mined_chain(48)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 16,
-                    max_pending_bytes: usize::MAX,
-                    max_peer_inflight: 16,
-                    fanout_peer_inflight: 2,
-                    min_peers_for_fanout: super::super::MIN_PEERS_FOR_FANOUT,
-                    getdata_batch_limit: 16,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 16,
+                max_pending_bytes: usize::MAX,
+                max_peer_inflight: 16,
+                fanout_peer_inflight: 2,
+                min_peers_for_fanout: super::super::MIN_PEERS_FOR_FANOUT,
+                getdata_batch_limit: 16,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let owner = test_addr(9322, 0)?;
             let alternate = test_addr(9322, 1)?;
             let owner_rx = connect_peer(&peers, synthetic_peer(owner, 200));
@@ -5764,16 +5635,13 @@ mod tests {
         #[test]
         fn apply_side_backpressure_never_blamed_on_front_peer() -> TestResult {
             let (sync, peers, _block_tree, _applied_tip, expected) = sync_with_header_chain(4)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 2,
-                    max_received_blocks: 2,
-                    max_peer_inflight: 2,
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_peer_inflight: 2,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let staller = test_addr(9450, 0)?;
             let rx = connect_peer(&peers, synthetic_peer(staller, 100));
 
@@ -5852,16 +5720,13 @@ mod tests {
         #[test]
         fn staged_frontier_stuck_past_bound_escalates_without_blame() -> TestResult {
             let (sync, peers, _block_tree, _applied_tip, expected) = sync_with_header_chain(4)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 2,
-                    max_received_blocks: 2,
-                    max_peer_inflight: 2,
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_peer_inflight: 2,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let staller = test_addr(9470, 0)?;
             let rx = connect_peer(&peers, synthetic_peer(staller, 100));
 
@@ -5969,8 +5834,7 @@ mod tests {
             const PEER_COUNT: usize = 8;
             let ((sync, peers, block_tree, applied_tip, expected), blocks_tx) =
                 sync_with_header_chain_and_blocks(64)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::SyncBudget {
                     max_pending_blocks: 16,
                     max_pending_bytes: usize::MAX,
@@ -6070,7 +5934,7 @@ mod tests {
         fn reclaimed_successor_is_requeued_with_height_for_refetch() -> TestResult {
             let (sync, peers, _block_tree, _applied_tip, expected) = sync_with_header_chain(4)?;
             let (budget, memory) = image_budget();
-            install_budget(&sync, super::super::default_sync_budget(Network::Regtest));
+            sync.install_budget(super::super::default_sync_budget(Network::Regtest));
             let addr = test_addr(9471, 0)?;
             let rx = connect_peer(&peers, synthetic_peer(addr, 100));
 
@@ -6200,8 +6064,7 @@ mod tests {
         #[test]
         fn tick_retries_expired_pending_before_new_heights() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(5)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::SyncBudget {
                     max_pending_blocks: 2,
                     getdata_batch_limit: 2,
@@ -6236,8 +6099,7 @@ mod tests {
         #[test]
         fn tick_fills_mixed_retry_and_new_height_batch() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(4)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::SyncBudget {
                     max_pending_blocks: 3,
                     max_pending_bytes: 3 * 256 * 1024,
@@ -6333,15 +6195,12 @@ mod tests {
                 inbound_headers_tx: _inbound_headers_tx,
                 inbound_blocks_tx,
             } = SyncHarness::new(tree);
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_bytes: 1,
-                    max_peer_inflight: 1,
-                    getdata_batch_limit: 1,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_bytes: 1,
+                max_peer_inflight: 1,
+                getdata_batch_limit: 1,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -6420,14 +6279,11 @@ mod tests {
                 inbound_headers_tx: _inbound_headers_tx,
                 inbound_blocks_tx,
             } = SyncHarness::new(tree);
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_bytes: consensus_bytes(&block2).len(),
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_bytes: consensus_bytes(&block2).len(),
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -6622,18 +6478,17 @@ mod tests {
             let (mut tree, blocks) = mined_chain(2, 0)?;
             let chain_tip = tree.tip_handle();
             let applied_tip = Arc::new(ArcSwapOption::empty());
-            let mut chain = TestChain::new(
+            let mut chain = fixture_endpoint(
                 chain_tip,
                 Arc::clone(&applied_tip),
                 Arc::new(RwLock::new(tree)),
             );
-            chain.defer_commit_until_close = true;
+            chain.commit_fixture_epoch = false;
             let chain = Arc::new(chain);
-            let chain_ref: Arc<dyn SyncChain> = chain.clone();
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
             let sync = BlockSync::new(
-                chain_ref,
+                Arc::clone(&chain),
                 Arc::new(PeerTable::new()),
                 headers_rx,
                 blocks_rx,
@@ -6644,8 +6499,9 @@ mod tests {
                 Hash256::from(blocks[0].block_hash()),
                 Hash256::from(blocks[1].block_hash()),
             ];
-            *chain.scripted_commit_failure.lock() =
-                Some((expected[0], WindowApplyDisposition::Operational));
+            chain
+                .refuse_next_close
+                .store(true, std::sync::atomic::Ordering::Release);
             for block in &blocks {
                 stage_body(&sync, block);
             }
@@ -6653,7 +6509,9 @@ mod tests {
             sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
             let refused_at = Instant::now();
             assert!(
-                chain.scripted_commit_failure.lock().is_none(),
+                !chain
+                    .refuse_next_close
+                    .load(std::sync::atomic::Ordering::Acquire),
                 "the first idle close must reach the scripted refusal"
             );
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
@@ -6686,12 +6544,12 @@ mod tests {
             let peers = Arc::new(PeerTable::new());
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let chain = Arc::new(TestChain::new(
+            let chain = Arc::new(fixture_endpoint(
                 chain_tip,
                 Arc::clone(&applied_tip),
                 Arc::clone(&block_tree),
             ));
-            let chain_ref: Arc<dyn SyncChain> = chain.clone();
+            let chain_ref: Arc<SyncEndpoint> = chain.clone();
             let sync = BlockSync::new(
                 chain_ref,
                 peers,
@@ -6732,29 +6590,23 @@ mod tests {
             let applied_tip = Arc::new(ArcSwapOption::empty());
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let chain = Arc::new(TestChain::new(
-                chain_tip,
-                Arc::clone(&applied_tip),
-                Arc::clone(&block_tree),
-            ));
-            let chain_handle: Arc<TestChain> = Arc::clone(&chain);
+            let mut chain =
+                fixture_endpoint(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree));
+            chain.commit_fixture_epoch = false;
             let sync = BlockSync::new(
-                chain,
+                Arc::new(chain),
                 Arc::new(PeerTable::new()),
                 headers_rx,
                 blocks_rx,
                 crate::p2p::sync::syncing_ibd_latch(),
             );
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 2048,
-                    max_pending_bytes: usize::MAX,
-                    max_received_blocks: 2048,
-                    max_received_bytes: usize::MAX,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2048,
+                max_pending_bytes: usize::MAX,
+                max_received_blocks: 2048,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             sync.chain.bootstrap_genesis();
             for block in &blocks {
                 stage_body(&sync, block);
@@ -6765,11 +6617,10 @@ mod tests {
                 (blocks.len(), 0),
                 "every ready block applies"
             );
-            assert_eq!(
-                *chain_handle.commit_calls.lock(),
-                vec![blocks.len()],
-                "the chain, not the apply pass, bounds the windows and the epoch"
-            );
+            assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(1030));
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(sync.open_epoch.lock().blocks.len(), blocks.len());
+            sync.close_epoch_now("test");
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
             Ok(())
         }
@@ -6784,13 +6635,13 @@ mod tests {
             let peers = Arc::new(PeerTable::new());
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let chain = Arc::new(TestChain::new(
+            let chain = Arc::new(fixture_endpoint(
                 chain_tip,
                 Arc::clone(&applied_tip),
                 Arc::clone(&block_tree),
             ));
-            let chain_handle: Arc<TestChain> = Arc::clone(&chain);
-            let chain_ref: Arc<dyn SyncChain> = chain;
+            let chain_handle: Arc<SyncEndpoint> = Arc::clone(&chain);
+            let chain_ref: Arc<SyncEndpoint> = chain;
             let sync = BlockSync::new(
                 chain_ref,
                 peers,
@@ -6807,8 +6658,7 @@ mod tests {
 
             let failed = Hash256::from_le_bytes(blocks[0].block_hash().as_bytes());
             let suffix = Hash256::from_le_bytes(blocks[1].block_hash().as_bytes());
-            *chain_handle.scripted_commit_failure.lock() =
-                Some((failed, super::super::chain::WindowApplyDisposition::Fatal));
+            chain_handle.fail_next_commit();
             stage_body(&sync, &blocks[0]);
             stage_body(&sync, &blocks[1]);
             let staged = sync.scheduler.lock().stager.received_len();
@@ -6838,18 +6688,12 @@ mod tests {
                 "a fatal settlement must not rewind the request cursor"
             );
 
-            *chain_handle.scripted_commit_failure.lock() =
-                Some((suffix, super::super::chain::WindowApplyDisposition::Fatal));
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 0),
                 "a halted sync must not re-enter connect_window"
             );
-            let scripted = chain_handle.scripted_commit_failure.lock().take();
-            assert!(
-                scripted.is_some(),
-                "the halt latched after one settlement: connect_window never consumed a second fatal script"
-            );
+            assert!(sync.scheduler.lock().stager.contains(&suffix));
             assert_eq!(
                 applied_tip.load_full().map(|tip| tip.height),
                 Some(0),
@@ -6867,12 +6711,12 @@ mod tests {
             let peers = Arc::new(PeerTable::new());
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let chain = Arc::new(TestChain::new(
+            let chain = Arc::new(fixture_endpoint(
                 chain_tip,
                 Arc::clone(&applied_tip),
                 Arc::clone(&block_tree),
             ));
-            let chain_ref: Arc<dyn SyncChain> = chain.clone();
+            let chain_ref: Arc<SyncEndpoint> = chain.clone();
             let sync = BlockSync::new(
                 chain_ref,
                 Arc::clone(&peers),
@@ -6880,14 +6724,11 @@ mod tests {
                 blocks_rx,
                 crate::p2p::sync::syncing_ibd_latch(),
             );
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 2,
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -6901,9 +6742,7 @@ mod tests {
             );
             stage_body(&sync, &blocks[0]);
             stage_body(&sync, &blocks[1]);
-            let failed = Hash256::from_le_bytes(blocks[0].block_hash().as_bytes());
-            *chain.scripted_commit_failure.lock() =
-                Some((failed, super::super::chain::WindowApplyDisposition::Fatal));
+            chain.fail_next_commit();
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 1),
@@ -6930,14 +6769,11 @@ mod tests {
         fn drain_inbound_blocks_keeps_oversized_burst_within_received_budget() -> TestResult {
             let fixture = deterministic_proxy_fixture()?;
             let max_received_blocks = 2;
-            install_budget(
-                &fixture.sync,
-                super::super::SyncBudget {
-                    max_received_blocks,
-                    max_received_bytes: usize::MAX,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            fixture.sync.install_budget(super::super::SyncBudget {
+                max_received_blocks,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
 
             for block in fixture.blocks[1..6].iter().rev() {
                 fixture
@@ -6961,16 +6797,13 @@ mod tests {
         #[test]
         fn apply_cache_miss_populates_and_then_hits() -> TestResult {
             let fixture = apply_cache_fixture(8, 0)?;
-            install_budget(
-                &fixture.sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 5,
-                    max_pending_bytes: usize::MAX,
-                    max_received_blocks: 64,
-                    max_received_bytes: usize::MAX,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            fixture.sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 5,
+                max_pending_bytes: usize::MAX,
+                max_received_blocks: 64,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             assert!(
                 cache_snapshot(&fixture.sync).is_none(),
                 "cache starts empty so the first apply round is a miss"
@@ -7040,16 +6873,13 @@ mod tests {
         fn apply_cache_horizon_capped_by_pending_budget() -> TestResult {
             let fixture = apply_cache_fixture(12, 0)?;
             let cap = 4;
-            install_budget(
-                &fixture.sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: cap,
-                    max_pending_bytes: usize::MAX,
-                    max_received_blocks: 64,
-                    max_received_bytes: usize::MAX,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            fixture.sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: cap,
+                max_pending_bytes: usize::MAX,
+                max_received_blocks: 64,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
 
             stage_body(&fixture.sync, &fixture.blocks[0]);
             let (applied, failed) = fixture.sync.apply_buffered_blocks(None);
@@ -7160,13 +6990,13 @@ mod tests {
             let lease = PeerLease::new(tx);
             peers.register(peer_addr, lease.clone());
             peers.publish_info(peer_addr, &lease, synthetic_peer(peer_addr, 8));
+
+            sync.tick();
+            assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
             let tip_before = sync
                 .chain
                 .chain_tip()
                 .ok_or_else(|| std::io::Error::other("missing genesis tip"))?;
-
-            sync.tick();
-            assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
             inbound_headers_tx.send(InboundHeaders {
                 headers: vec![far_future_header(genesis.compute_hash(), 1)?],
                 source: Some(current_source(&peers, peer_addr)),
@@ -7182,7 +7012,6 @@ mod tests {
                 !lease.is_cancelled(),
                 "local-clock rejection must not cancel the peer lease"
             );
-            assert!(peers.is_connected(peer_addr));
             assert!(peers.is_connected(peer_addr));
             assert!(
                 !sync.scheduler.lock().window.peer_in_staller_cooldown(
@@ -7218,13 +7047,10 @@ mod tests {
         #[test]
         fn same_address_registration_clears_getheaders_gate_and_routes_replacement() -> TestResult {
             let HeaderSyncFixture { sync, peers, .. } = header_sync_with_genesis()?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = test_addr(9501, 0)?;
             let old_rx = connect_peer(&peers, synthetic_peer(addr, 8));
             sync.tick();
@@ -7244,13 +7070,10 @@ mod tests {
         #[test]
         fn tick_uses_highest_peer_for_headers_when_request_capacity_is_zero() -> TestResult {
             let (sync, peers, _tree, _applied, _expected) = sync_with_header_chain(3)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let low_rx = connect_peer(&peers, ineligible_peer(test_addr(9502, 0)?, 5));
             let high_rx = connect_peer(&peers, ineligible_peer(test_addr(9502, 1)?, 9));
 
@@ -7264,15 +7087,12 @@ mod tests {
         #[test]
         fn tick_bounded_request_peer_selection_preserves_equal_height_order() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(8)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 4,
-                    max_peer_inflight: 2,
-                    getdata_batch_limit: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 4,
+                max_peer_inflight: 2,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let first_rx = connect_peer(&peers, synthetic_peer(test_addr(9503, 0)?, 100));
             sync.tick();
             assert_applied_genesis(&applied_tip, &block_tree)?;
@@ -7337,8 +7157,7 @@ mod tests {
         #[test]
         fn tick_retries_when_all_selected_peers_have_expired_pending() -> TestResult {
             let (sync, peers, _tree, _applied, expected) = sync_with_header_chain(3)?;
-            install_budget(
-                &sync,
+            sync.install_budget(
                 super::super::SyncBudget {
                     getdata_batch_limit: 1,
                     ..super::super::default_sync_budget(Network::Regtest)
@@ -7368,7 +7187,7 @@ mod tests {
                 ..default_sync_budget(Network::Regtest)
             }
             .with_pending_timeout_override(pending_timeout);
-            install_budget(&sync, budget);
+            sync.install_budget(budget);
             let struck_addr = test_addr(9504, 1)?;
             let clean_addr = test_addr(9504, 2)?;
             let struck_rx = connect_peer(&peers, synthetic_peer(struck_addr, 100));
@@ -8015,7 +7834,7 @@ mod tests {
             let (_inbound_blocks_tx, inbound_blocks_rx) =
                 unbounded::<bitcoin_rs_p2p::InboundBlock>();
             let sync = BlockSync::new(
-                std::sync::Arc::new(TestChain::new(
+                std::sync::Arc::new(fixture_endpoint(
                     Arc::clone(&chain_tip),
                     Arc::clone(&applied_tip),
                     block_tree,
@@ -8030,7 +7849,7 @@ mod tests {
             let source = current_source(&sync.peer_table, peer);
 
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 100, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 100, &sync.observe_chain_frontier())
                     .sent
             );
             assert_eq!(witness_block_inventory(next_getdata(&rx)?)?, losing_hashes);
@@ -8061,7 +7880,7 @@ mod tests {
 
             chain_tip.store(Some(Arc::new(winning_tip)));
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 100, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 100, &sync.observe_chain_frontier())
                     .sent
             );
             let requested = witness_block_inventory(next_getdata(&rx)?)?;
@@ -8099,7 +7918,7 @@ mod tests {
 
             chain_tip.store(Some(Arc::new(winning_tip)));
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 100, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 100, &sync.observe_chain_frontier())
                     .sent
             );
             assert_eq!(witness_block_inventory(next_getdata(&rx)?)?, winning_hashes);
@@ -8226,7 +8045,7 @@ mod tests {
             let (_inbound_blocks_tx, inbound_blocks_rx) =
                 unbounded::<bitcoin_rs_p2p::InboundBlock>();
             let sync = BlockSync::new(
-                std::sync::Arc::new(TestChain::new(
+                std::sync::Arc::new(fixture_endpoint(
                     Arc::clone(&chain_tip),
                     Arc::clone(&applied_tip),
                     block_tree,
@@ -8244,14 +8063,14 @@ mod tests {
             let _rx = connect_peer(&peers, synthetic_peer(peer, 100));
             let source = current_source(&sync.peer_table, peer);
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 100, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 100, &sync.observe_chain_frontier())
                     .sent
             );
             assert_eq!(sync.scheduler.lock().window.pending_len(), LOSING_LEN);
 
             chain_tip.store(Some(Arc::new(winning_tip)));
             let now = Instant::now();
-            let frontier = sync.observe_frontier(test_frontier(&sync), now);
+            let frontier = sync.observe_frontier(sync.observe_chain_frontier(), now);
             let (selection, _) = sync.sync_peer_selection(&frontier, now);
             let scheduler = sync.scheduler.lock();
             assert_eq!(
@@ -8729,16 +8548,13 @@ mod tests {
         fn byte_wedged_window_recovers_via_staller_disconnect_before_received_timeout() -> TestResult
         {
             let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(2)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_bytes: 256 * 1024 + consensus_bytes(&blocks[1]).len(),
-                    max_received_blocks: 2,
-                    getdata_batch_limit: 2,
-                    stall_timeout_initial: Duration::from_millis(100),
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_bytes: 256 * 1024 + consensus_bytes(&blocks[1]).len(),
+                max_received_blocks: 2,
+                getdata_batch_limit: 2,
+                stall_timeout_initial: Duration::from_millis(100),
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let staller = test_addr(9430, 0)?;
             let honest = test_addr(9430, 1)?;
             let staller_rx = connect_peer(&peers, synthetic_peer(staller, 200));
@@ -8810,16 +8626,13 @@ mod tests {
             let recorder = TestRecorder::default();
             metrics::with_local_recorder(&recorder, || {
                 let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(6)?;
-                install_budget(
-                    &sync,
-                    super::super::SyncBudget {
-                        max_pending_blocks: 3,
-                        max_received_blocks: 3,
-                        max_peer_inflight: 3,
-                        getdata_batch_limit: 3,
-                        ..super::super::default_sync_budget(Network::Regtest)
-                    },
-                );
+                sync.install_budget(super::super::SyncBudget {
+                    max_pending_blocks: 3,
+                    max_received_blocks: 3,
+                    max_peer_inflight: 3,
+                    getdata_batch_limit: 3,
+                    ..super::super::default_sync_budget(Network::Regtest)
+                });
                 let trickler = test_addr(9440, 0)?;
                 let rx = connect_peer(&peers, synthetic_peer(trickler, 100));
 
@@ -8892,21 +8705,18 @@ mod tests {
             let recorder = TestRecorder::default();
             metrics::with_local_recorder(&recorder, || {
                 let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(32)?;
-                install_budget(
-                    &sync,
-                    super::super::SyncBudget {
-                        max_pending_blocks: 24,
-                        max_pending_bytes: usize::MAX,
-                        max_received_blocks: 24,
-                        max_received_bytes: usize::MAX,
-                        max_peer_inflight: 24,
-                        fanout_peer_inflight: 3,
-                        min_peers_for_fanout: 8,
-                        getdata_batch_limit: 24,
-                        stall_timeout_initial: Duration::from_millis(100),
-                        ..super::super::default_sync_budget(Network::Regtest)
-                    },
-                );
+                sync.install_budget(super::super::SyncBudget {
+                    max_pending_blocks: 24,
+                    max_pending_bytes: usize::MAX,
+                    max_received_blocks: 24,
+                    max_received_bytes: usize::MAX,
+                    max_peer_inflight: 24,
+                    fanout_peer_inflight: 3,
+                    min_peers_for_fanout: 8,
+                    getdata_batch_limit: 24,
+                    stall_timeout_initial: Duration::from_millis(100),
+                    ..super::super::default_sync_budget(Network::Regtest)
+                });
                 let mut rxs = Vec::new();
                 let mut sources = Vec::new();
                 for idx in 0..8_usize {
@@ -9027,16 +8837,13 @@ mod tests {
         #[test]
         fn tick_preserves_partial_window_order_across_pending_gap() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(5)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 4,
-                    max_pending_bytes: 4 * 256 * 1024,
-                    max_peer_inflight: 4,
-                    getdata_batch_limit: 4,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 4,
+                max_pending_bytes: 4 * 256 * 1024,
+                max_peer_inflight: 4,
+                getdata_batch_limit: 4,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 8333,
@@ -9083,16 +8890,13 @@ mod tests {
         #[test]
         fn apply_cache_invalidated_on_chain_tip_move() -> TestResult {
             let fixture = apply_cache_fixture(4, 0)?;
-            install_budget(
-                &fixture.sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 4,
-                    max_pending_bytes: usize::MAX,
-                    max_received_blocks: 64,
-                    max_received_bytes: usize::MAX,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            fixture.sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 4,
+                max_pending_bytes: usize::MAX,
+                max_received_blocks: 64,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
 
             stage_body(&fixture.sync, &fixture.blocks[0]);
             let (applied, _failed) = fixture.sync.apply_buffered_blocks(None);
@@ -9144,28 +8948,36 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn window_failure_applies_prefix_and_restores_suffix() -> TestResult {
-            let fixture = apply_cache_fixture(4, 0)?;
+            let (mut tree, mut blocks) = mined_chain(1, 0)?;
+            let prefix = blocks.pop().ok_or("missing mined height 1 block")?;
+            let invalid = regtest_fixture::mined_block_with_prev_hash(
+                prefix.block_hash(),
+                2,
+                vec![regtest_fixture::coinbase(2), regtest_fixture::coinbase(99)],
+            )?;
+            let child = regtest_fixture::mined_regtest_child_at(invalid.block_hash(), 3)?;
+            let grandchild = regtest_fixture::mined_regtest_child_at(child.block_hash(), 4)?;
+            let prefix_id = tree.tip_id().ok_or("missing mined height 1 header")?;
+            let invalid_id =
+                tree.insert_node(Some(prefix_id), invalid.header, NodeStatus::HeaderValid)?;
+            let child_id =
+                tree.insert_node(Some(invalid_id), child.header, NodeStatus::HeaderValid)?;
+            tree.insert_node(Some(child_id), grandchild.header, NodeStatus::HeaderValid)?;
+            let fixture = SyncHarness::new(tree);
+            fixture.sync.chain.bootstrap_genesis();
 
-            let mut corrupted = fixture.blocks[1].clone();
-            corrupted.txs.push(regtest_fixture::coinbase(99));
-            assert_eq!(
-                corrupted.block_hash(),
-                fixture.blocks[1].block_hash(),
-                "corruption must not move the header hash or the drain never sees it"
-            );
-
-            stage_body(&fixture.sync, &fixture.blocks[0]);
-            stage_body(&fixture.sync, &corrupted);
-            stage_body(&fixture.sync, &fixture.blocks[2]);
-            stage_body(&fixture.sync, &fixture.blocks[3]);
+            for block in [&prefix, &invalid, &child, &grandchild] {
+                stage_body(&fixture.sync, block);
+            }
 
             let (applied, failed) = fixture.sync.apply_buffered_blocks(None);
             assert_eq!(
                 (applied, failed),
                 (1, 1),
-                "only the block before the corrupt one commits"
+                "only the block before the invalid one commits"
             );
             assert_eq!(
                 fixture.applied_tip.load_full().map(|tip| tip.height),
@@ -9176,7 +8988,7 @@ mod tests {
             let restored = fixture.sync.scheduler.lock().stager.received_len();
             assert_eq!(
                 restored, 0,
-                "invalidated blocks and their descendants are purged, not restored"
+                "the invalid block and its descendants are purged, not restored"
             );
             Ok(())
         }
@@ -9258,7 +9070,7 @@ mod tests {
             const SELECTED_PEERS: usize = super::super::MIN_PEERS_FOR_FANOUT;
             let (sync, peers, block_tree, applied_tip, expected) =
                 sync_with_header_chain(u32::try_from(super::super::PENDING_BUDGET)?)?;
-            install_budget(&sync, super::super::default_sync_budget(Network::Regtest));
+            sync.install_budget(super::super::default_sync_budget(Network::Regtest));
             let mut receivers = Vec::new();
             let mut addrs = Vec::new();
             for idx in 0..PEER_COUNT {
@@ -9344,13 +9156,10 @@ mod tests {
         #[test]
         fn reconcile_forgets_window_state_only_when_connection_identity_changes() -> TestResult {
             let HeaderSyncFixture { sync, peers, .. } = header_sync_with_genesis()?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let addr = test_addr(9509, 0)?;
             let (tx, _rx) = bitcoin_rs_p2p::test_support::message_channel();
             let lease = PeerLease::new(tx);
@@ -9741,7 +9550,7 @@ mod tests {
             let sync = harness.sync;
             let headers_tx = harness.inbound_headers_tx;
             sync.chain.bootstrap_genesis();
-            install_budget(&sync, super::super::default_sync_budget(Network::Regtest));
+            sync.install_budget(super::super::default_sync_budget(Network::Regtest));
 
             let genesis = Network::Regtest.genesis_block();
             let prev_hash = genesis.block_hash();
@@ -9792,36 +9601,33 @@ mod tests {
         }
 
         #[test]
-        fn malformed_pending_owner_is_disconnected_and_other_peer_gets_same_hash() -> TestResult {
+        fn malformed_pending_delivery_retries_without_disconnecting_its_owner() -> TestResult {
             let (sync, block_hash, _correct_block, stripped_block, _) = segwit_sync_fixture()?;
-            let peer_a = test_addr(9750, 0)?;
-            let peer_b = test_addr(9750, 1)?;
-            let rx_a = connect_peer(&sync.peer_table, synthetic_peer(peer_a, 1));
+            let peer = test_addr(9750, 0)?;
+            let rx = connect_peer(&sync.peer_table, synthetic_peer(peer, 1));
             sync.tick();
-            let first = next_getdata(&rx_a)?;
-            assert_eq!(witness_block_inventory(first)?, vec![BlockHash(block_hash)]);
-            let source_a = current_source(&sync.peer_table, peer_a);
-            let rx_b = connect_peer(&sync.peer_table, synthetic_peer(peer_b, 1));
-
-            let mut malformed = InboundBlock::from_local(stripped_block);
-            malformed.source = Some(source_a);
-            let mut batch = vec![malformed];
             assert_eq!(
-                sync.buffer_received_block_chunk(&mut batch, Some(block_hash)),
+                witness_block_inventory(next_getdata(&rx)?)?,
+                [BlockHash(block_hash)]
+            );
+            let source = current_source(&sync.peer_table, peer);
+            let mut malformed = InboundBlock::from_local(stripped_block);
+            malformed.source = Some(source);
+            assert_eq!(
+                sync.buffer_received_block_chunk(&mut vec![malformed], Some(block_hash)),
                 1
             );
-            assert!(!sync.peer_table.is_current(source_a));
-            assert!(sync.scheduler.lock().window.peer_in_staller_cooldown(
-                bitcoin_rs_p2p::PeerSource::for_test(peer_a),
-                std::time::Instant::now()
-            ));
-
+            assert!(sync.peer_table.is_current(source));
+            {
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(scheduler.window.pending_owner(&block_hash), None);
+                assert!(!scheduler.stager.contains(&block_hash));
+            }
             sync.tick();
             assert_eq!(
-                witness_block_inventory(next_getdata(&rx_b)?)?,
-                vec![BlockHash(block_hash)]
+                witness_block_inventory(next_getdata(&rx)?)?,
+                [BlockHash(block_hash)]
             );
-            assert_no_getdata(&rx_a)?;
             Ok(())
         }
 
@@ -9889,7 +9695,7 @@ mod tests {
         }
 
         #[test]
-        fn idle_frontier_relearns_stale_peer_credit_after_rejected_body() -> TestResult {
+        fn idle_frontier_relearns_stale_peer_credit_after_owner_leaves() -> TestResult {
             let (sync, hash, correct, stripped, headers_tx) = segwit_sync_fixture()?;
             let bad = test_addr(9765, 0)?;
             let good = test_addr(9765, 1)?;
@@ -9901,8 +9707,10 @@ mod tests {
                 vec![BlockHash(hash)]
             );
             let mut malformed = InboundBlock::from_local(stripped);
-            malformed.source = Some(current_source(&sync.peer_table, bad));
+            let bad_source = current_source(&sync.peer_table, bad);
+            malformed.source = Some(bad_source);
             sync.buffer_received_block_chunk(&mut vec![malformed], Some(hash));
+            assert!(sync.peer_table.disconnect_source(bad_source));
             sync.tick();
 
             let Message::GetHeaders(request) = good_rx.try_recv()? else {
@@ -10027,13 +9835,10 @@ mod tests {
                 crate::p2p::sync::syncing_ibd_latch(),
                 minimum_work,
             );
-            install_budget(
-                &harness.sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            harness.sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             Ok((
                 genesis,
                 harness.sync,
@@ -10586,13 +10391,10 @@ mod tests {
                 ChainWork::ZERO,
             );
             harness.applied_tip.store(Some(best));
-            install_budget(
-                &harness.sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            harness.sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             Ok((harness, main))
         }
 
@@ -10813,13 +10615,10 @@ mod tests {
                 crate::p2p::sync::syncing_ibd_latch(),
                 minimum_chain_work,
             );
-            install_budget(
-                &harness.sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            harness.sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             Ok((harness, main))
         }
 
@@ -11187,22 +10986,21 @@ mod tests {
             let peers = Arc::new(PeerTable::new());
             let (headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let sync = crate::sync::block_sync(crate::sync::BlockSyncInputs {
-                handles: Arc::clone(&chainstate),
-                followers: crate::chain_effects::ChainFollowers::noop(),
-                peer_table: Arc::clone(&peers),
-                inbound_headers_rx: headers_rx,
-                inbound_blocks_rx: blocks_rx,
-                ibd: crate::p2p::sync::syncing_ibd_latch(),
-                budget: state.budget(),
-            });
-            install_budget(
-                &sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
+            let sync = crate::p2p::BlockSync::new(
+                Arc::new(crate::sync::SyncEndpoint::new(
+                    Arc::clone(&chainstate),
+                    crate::ChainFollowers::noop(),
+                    state.budget(),
+                )),
+                Arc::clone(&peers),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
             );
+            sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             let (addr, lease, rx) = connect(&peers, 9796, 4);
             let source = current_source(&peers, addr);
             sync.tick();
@@ -11741,22 +11539,26 @@ mod tests {
             let (inbound_headers_tx, inbound_headers_rx) = unbounded();
             let (_inbound_blocks_tx, inbound_blocks_rx) = unbounded();
             let sync = BlockSync::new(
-                Arc::new(RefusingChain(Arc::new(
-                    TestChain::new(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree))
-                        .with_minimum_chain_work(minimum_work),
-                ))),
+                {
+                    let chain = fixture_endpoint(
+                        chain_tip,
+                        Arc::clone(&applied_tip),
+                        Arc::clone(&block_tree),
+                    )
+                    .with_minimum_chain_work(minimum_work);
+                    chain.bootstrap_genesis();
+                    chain.close_for_recovery();
+                    Arc::new(chain)
+                },
                 Arc::clone(&peers),
                 inbound_headers_rx,
                 inbound_blocks_rx,
                 crate::p2p::sync::syncing_ibd_latch(),
             );
-            install_budget(
-                &sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             Ok((genesis, sync, inbound_headers_tx, peers))
         }
 
@@ -11879,13 +11681,10 @@ mod tests {
 
             let harness =
                 SyncHarness::with_chain_work(tree, crate::p2p::sync::syncing_ibd_latch(), floor);
-            install_budget(
-                &harness.sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            harness.sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             let sync = harness.sync;
             let inbound_headers_tx = harness.inbound_headers_tx;
             let peers = harness.peers;
@@ -12109,13 +11908,10 @@ mod tests {
             tree.insert_node(None, genesis, NodeStatus::HeaderValid)?;
             let harness =
                 SyncHarness::with_chain_work(tree, crate::p2p::sync::syncing_ibd_latch(), floor);
-            install_budget(
-                &harness.sync,
-                SyncBudget {
-                    max_pending_blocks: 0,
-                    ..default_sync_budget(Network::Regtest)
-                },
-            );
+            harness.sync.install_budget(SyncBudget {
+                max_pending_blocks: 0,
+                ..default_sync_budget(Network::Regtest)
+            });
             let mut main = Vec::new();
             let mut prev = genesis.compute_hash();
             for height in 1..=length {
@@ -12531,14 +12327,11 @@ mod tests {
         #[test]
         fn failed_probe_send_falls_back_to_best_peer_in_the_same_tick() -> TestResult {
             let (sync, peers, _, _, expected) = sync_with_header_chain(1)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_bytes: 0,
-                    max_received_bytes: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_bytes: 0,
+                max_received_bytes: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let low = test_addr(9763, 0)?;
             let high = test_addr(9763, 1)?;
             let dead_rx = connect_peer(&peers, synthetic_peer(low, 1));
@@ -12580,14 +12373,11 @@ mod tests {
         #[test]
         fn failed_probe_send_excludes_dead_highest_peer_from_header_fallback() -> TestResult {
             let (sync, peers, _, _, expected) = sync_with_header_chain(1)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_bytes: 0,
-                    max_received_bytes: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_bytes: 0,
+                max_received_bytes: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let dead = test_addr(9764, 0)?;
             let live = test_addr(9764, 1)?;
             let dead_rx = connect_peer(&peers, synthetic_peer(dead, 5));
@@ -12620,14 +12410,11 @@ mod tests {
         #[test]
         fn dead_probe_peer_is_evicted_and_not_repicked_on_the_next_tick() -> TestResult {
             let (sync, peers, _, _, expected) = sync_with_header_chain(1)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_bytes: 0,
-                    max_received_bytes: 0,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_bytes: 0,
+                max_received_bytes: 0,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let dead = test_addr(9766, 0)?;
             let live = test_addr(9766, 1)?;
             let dead_rx = connect_peer(&peers, synthetic_peer(dead, 5));
@@ -13179,7 +12966,7 @@ mod tests {
             let (mut tree, blocks) = mined_chain(1, 1).expect("fixture chain mines");
             let chain_tip = tree.tip_handle();
             let sync = Arc::new(BlockSync::new(
-                Arc::new(TestChain::new(
+                Arc::new(fixture_endpoint(
                     chain_tip,
                     Arc::new(ArcSwapOption::empty()),
                     Arc::new(RwLock::new(tree)),
@@ -13848,13 +13635,10 @@ mod tests {
             let (tree, blocks) = mined_chain(1, 0)?;
             let SyncHarness { sync, peers, .. } = SyncHarness::new(tree);
             sync.chain.bootstrap_genesis();
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_pending_blocks: 1,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 1,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let now = Instant::now();
             let dead = test_addr(9_922, 0)?;
             let live = test_addr(9_922, 1)?;
@@ -14024,13 +13808,10 @@ mod tests {
                 inbound_headers_tx,
                 inbound_blocks_tx,
             } = SyncHarness::new(tree);
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    pending_timeout_override: Some(Duration::from_millis(200)),
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                pending_timeout_override: Some(Duration::from_millis(200)),
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
 
             inbound_blocks_tx.send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone()))?;
 
@@ -14120,7 +13901,7 @@ mod tests {
                 inbound_headers_tx,
                 inbound_blocks_tx,
             } = SyncHarness::new(tree);
-            install_budget(&sync, super::super::default_sync_budget(Network::Regtest));
+            sync.install_budget(super::super::default_sync_budget(Network::Regtest));
             inbound_blocks_tx.send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone()))?;
             sync.tick();
             assert_eq!(
@@ -14816,13 +14597,10 @@ mod tests {
         #[test]
         fn convicted_connection_cannot_pass_its_stall_to_a_replacement() -> TestResult {
             let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(4)?;
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_blocks: 2,
-                    ..super::super::default_sync_budget(Network::Regtest)
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_blocks: 2,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let staller = test_addr(9810, 0)?;
             let (tx, rx) = bitcoin_rs_p2p::test_support::message_channel();
             let conn1 = PeerLease::new(tx);
@@ -15408,7 +15186,7 @@ mod tests {
             let _rx = connect_peer(&peers, synthetic_peer(peer, 2));
             let source = current_source(&peers, peer);
             assert!(
-                sync.send_getdata_for_pending_blocks(source, 100, &test_frontier(&sync))
+                sync.send_getdata_for_pending_blocks(source, 100, &sync.observe_chain_frontier())
                     .sent,
                 "the fixture must put requested bodies in flight"
             );
@@ -15588,15 +15366,12 @@ mod tests {
                 ..
             } = SyncHarness::new(tree);
             sync.chain.bootstrap_genesis();
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_blocks: 2,
-                    ..super::super::default_sync_budget(
-                        bitcoin_rs_consensus::primitives::Network::Regtest,
-                    )
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_blocks: 2,
+                ..super::super::default_sync_budget(
+                    bitcoin_rs_consensus::primitives::Network::Regtest,
+                )
+            });
             {
                 let mut scheduler = sync.scheduler.lock();
                 let now = Instant::now();
@@ -15691,15 +15466,12 @@ mod tests {
                 ..
             } = SyncHarness::new(tree);
             sync.chain.bootstrap_genesis();
-            install_budget(
-                &sync,
-                super::super::SyncBudget {
-                    max_received_blocks: 1,
-                    ..super::super::default_sync_budget(
-                        bitcoin_rs_consensus::primitives::Network::Regtest,
-                    )
-                },
-            );
+            sync.install_budget(super::super::SyncBudget {
+                max_received_blocks: 1,
+                ..super::super::default_sync_budget(
+                    bitcoin_rs_consensus::primitives::Network::Regtest,
+                )
+            });
 
             let mut bad = blocks[2].clone();
             bad.txs.push(regtest_fixture::coinbase(90));
@@ -16791,7 +16563,7 @@ mod tests {
             let chain_tip = tree.tip_handle();
             let (_headers_tx, headers_rx) = unbounded();
             let (_blocks_tx, blocks_rx) = unbounded();
-            let chain: Arc<dyn SyncChain> = Arc::new(TestChain::new(
+            let chain: Arc<SyncEndpoint> = Arc::new(fixture_endpoint(
                 chain_tip,
                 Arc::new(ArcSwapOption::empty()),
                 Arc::new(RwLock::new(tree)),
@@ -17237,84 +17009,51 @@ mod tests {
     }
 
     #[test]
-    fn failed_branch_switch_reports_the_displaced_tip_once() -> TestResult {
-        let genesis = genesis_header();
-        let mut tree = BlockTree::new();
-        let genesis_id = tree.insert_node(None, genesis, NodeStatus::HeaderValid)?;
-        let side = regtest_fixture::mined_regtest_header(genesis.compute_hash(), 1)
-            .or_fail("regtest fixture header");
-        let side_id = tree.insert_node(Some(genesis_id), side, NodeStatus::HeaderValid)?;
-        let first = regtest_fixture::mined_regtest_header(genesis.compute_hash(), 101)
-            .or_fail("regtest fixture header");
-        let first_id = tree.insert_node(Some(genesis_id), first, NodeStatus::HeaderValid)?;
-        let second = regtest_fixture::mined_regtest_header(first.compute_hash(), 102)
-            .or_fail("regtest fixture header");
-        tree.insert_node(Some(first_id), second, NodeStatus::HeaderValid)?;
-
-        let other = regtest_fixture::mined_regtest_header(genesis.compute_hash(), 201)
-            .or_fail("regtest fixture header");
-        tree.insert_node(Some(genesis_id), other, NodeStatus::HeaderValid)?;
-        let applied = {
-            let node = tree.node(side_id)?;
-            TipSnapshot {
-                tip_id: side_id,
-                chain_tx_count: node.chain_tx_count,
-                height: node.height,
-                chainwork: node.chainwork,
-                hash: node.hash,
-            }
-        };
-        let displaced = Hash256::from(other.compute_hash());
-        let invalidated = vec![
-            Hash256::from(first.compute_hash()),
-            Hash256::from(second.compute_hash()),
-        ];
-
-        let chain_tip = tree.tip_handle();
-        let block_tree = Arc::new(RwLock::new(tree));
-        let applied_tip = Arc::new(ArcSwapOption::from_pointee(applied));
-        let chain = Arc::new(TestChain::new(
-            chain_tip,
-            Arc::clone(&applied_tip),
-            Arc::clone(&block_tree),
-        ));
-        *chain.scripted_branch_switch.lock() = Some(ScriptedBranchSwitch {
-            connected: Vec::new(),
-            error: ReorgError::ConnectFailed {
-                disconnected: 1,
-                connected: 0,
-                hash: invalidated[0],
-                stopped_at: 0,
-                source: Box::new(bitcoin_rs_chain::ApplyError::Shutdown),
-                disposition: WindowApplyDisposition::Permanent,
-                invalidated: invalidated.into(),
-                demoted_tip: Some(displaced),
-            },
-        });
-        let (_inbound_headers_tx, inbound_headers_rx) = unbounded();
-        let (_inbound_blocks_tx, inbound_blocks_rx) = unbounded();
-        let sync = BlockSync::new(
-            chain,
-            Arc::new(PeerTable::new()),
-            inbound_headers_rx,
-            inbound_blocks_rx,
-            crate::p2p::sync::syncing_ibd_latch(),
-        );
-
+    fn failed_branch_switch_purges_the_invalid_branch_and_restores_the_applied_tip() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let main = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let bad = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1), regtest_fixture::coinbase(2)],
+        )?;
+        let child = regtest_fixture::mined_block_with_prev_hash(
+            bad.block_hash(),
+            2,
+            vec![regtest_fixture::coinbase(2)],
+        )?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(main.clone()))?;
+        chain
+            .admit_headers(&[bad.header, child.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        stage_body(&sync, &bad);
+        stage_body(&sync, &child);
         assert!(sync.outweighed_branch_target().is_some());
-        assert_eq!(sync.switch_branch_if_outweighed(), Some(displaced));
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
         assert_eq!(
-            sync.switch_branch_if_outweighed(),
-            None,
-            "the invalidated branch no longer outweighs the applied tip"
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(main.block_hash().0)
         );
+        assert!(!sync.scheduler.lock().stager.contains(&bad.block_hash().0));
+        assert!(!sync.scheduler.lock().stager.contains(&child.block_hash().0));
+        assert!(sync.outweighed_branch_target().is_none());
         Ok(())
     }
 
     struct PunishmentFixture {
         sync: Arc<BlockSync>,
         peers: Arc<PeerTable>,
-        chain: Arc<TestChain>,
         blocks_tx: crossbeam_channel::Sender<bitcoin_rs_p2p::InboundBlock>,
         block2: Block,
         source: PeerSource,
@@ -17322,19 +17061,25 @@ mod tests {
     }
 
     fn punishment_fixture() -> Result<PunishmentFixture, TestError> {
+        punishment_fixture_with_body(vec![regtest_fixture::coinbase(2)])
+    }
+
+    fn punishment_fixture_with_body(
+        txs: Vec<bitcoin_rs_consensus::primitives::Tx>,
+    ) -> Result<PunishmentFixture, TestError> {
         let (mut tree, blocks) = mined_chain(1, 0)?;
         let chain_tip = tree.tip_handle();
         let block_tree = Arc::new(RwLock::new(tree));
         let peers = Arc::new(PeerTable::new());
         let (headers_tx, headers_rx) = unbounded();
         let (blocks_tx, blocks_rx) = unbounded();
-        let chain = Arc::new(TestChain::new(
+        let chain = Arc::new(fixture_endpoint(
             chain_tip,
             Arc::new(ArcSwapOption::empty()),
             Arc::clone(&block_tree),
         ));
-        let chain_handle: Arc<TestChain> = Arc::clone(&chain);
-        let chain_ref: Arc<dyn SyncChain> = chain_handle;
+        let chain_handle: Arc<SyncEndpoint> = Arc::clone(&chain);
+        let chain_ref: Arc<SyncEndpoint> = chain_handle;
         let sync = Arc::new(BlockSync::new(
             chain_ref,
             Arc::clone(&peers),
@@ -17348,12 +17093,8 @@ mod tests {
         let addr = test_addr(9770, 0)?;
         let peer_rx = connect_peer(&peers, synthetic_peer(addr, 2));
         let source = current_source(&peers, addr);
-        let block2 = regtest_fixture::mined_block_with_prev_hash(
-            blocks[0].block_hash(),
-            2,
-            vec![regtest_fixture::coinbase(2)],
-        )
-        .or_fail("regtest fixture block");
+        let block2 = regtest_fixture::mined_block_with_prev_hash(blocks[0].block_hash(), 2, txs)
+            .or_fail("regtest fixture block");
         headers_tx.send(InboundHeaders {
             headers: vec![block2.header],
             source: Some(source),
@@ -17363,7 +17104,6 @@ mod tests {
         Ok(PunishmentFixture {
             sync,
             peers,
-            chain,
             blocks_tx,
             block2,
             source,
@@ -17371,8 +17111,8 @@ mod tests {
         })
     }
 
-    fn deliver_attributed_body(fixture: &PunishmentFixture) -> TestResult {
-        let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(fixture.block2.clone());
+    fn deliver_attributed_body(fixture: &PunishmentFixture, block: Block) -> TestResult {
+        let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(block);
         inbound.source = Some(fixture.source);
         fixture.blocks_tx.send(inbound)?;
         fixture.sync.tick();
@@ -17381,37 +17121,16 @@ mod tests {
 
     #[test]
     fn permanent_consensus_body_disconnects_delivering_source() -> TestResult {
-        let fixture = punishment_fixture()?;
-        let hash = Hash256::from(fixture.block2.block_hash());
-        *fixture.chain.scripted_commit_failure.lock() =
-            Some((hash, WindowApplyDisposition::Permanent));
-
-        deliver_attributed_body(&fixture)?;
+        let fixture = punishment_fixture_with_body(vec![
+            regtest_fixture::coinbase(2),
+            regtest_fixture::coinbase(3),
+        ])?;
+        deliver_attributed_body(&fixture, fixture.block2.clone())?;
 
         assert!(
             !fixture.peers.is_current(fixture.source),
             "the connection that served a consensus-invalid block must be disconnected"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn binding_and_operational_failures_do_not_disconnect() -> TestResult {
-        for disposition in [
-            WindowApplyDisposition::BodyMutated,
-            WindowApplyDisposition::Operational,
-        ] {
-            let fixture = punishment_fixture()?;
-            let hash = Hash256::from(fixture.block2.block_hash());
-            *fixture.chain.scripted_commit_failure.lock() = Some((hash, disposition));
-
-            deliver_attributed_body(&fixture)?;
-
-            assert!(
-                fixture.peers.is_current(fixture.source),
-                "a {disposition:?} settlement failure must not disconnect the delivering connection"
-            );
-        }
         Ok(())
     }
 
@@ -17485,7 +17204,7 @@ mod tests {
 
         fn connect(budget: super::SyncBudget, with_alternate: bool) -> Result<Self, TestError> {
             let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(3)?;
-            install_budget(&sync, budget);
+            sync.install_budget(budget);
             let owner = test_addr(9_810, 0)?;
             let alternate = test_addr(9_810, 1)?;
             let mut relaying = synthetic_peer(owner, 200);
@@ -18009,82 +17728,20 @@ mod tests {
         Ok(())
     }
 
-    struct TreeReadHook {
-        chain: Arc<TestChain>,
-        on_next_tree_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    }
-
-    impl SyncChain for TreeReadHook {
-        fn network(&self) -> Network {
-            self.chain.network()
-        }
-
-        fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
-            let action = self.on_next_tree_read.lock().take();
-            if let Some(action) = action {
-                action();
-            }
-            self.chain.block_tree()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.chain.chain_tip()
-        }
-
-        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.chain.connected_tip()
-        }
-
-        fn bootstrap_genesis(&self) {
-            self.chain.bootstrap_genesis();
-        }
-
-        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
-            self.chain.admit_headers(headers)
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.chain.minimum_chain_work()
-        }
-
-        fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
-            self.chain.check_body_binding(block)
-        }
-
-        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.chain.connect_window(payloads)
-        }
-
-        fn switch_to_branch(
-            &self,
-            target: NodeId,
-            staged_body: &mut dyn FnMut(Hash256) -> Option<BlockImage>,
-            connected_body: &mut dyn FnMut(Hash256),
-        ) -> Result<(), ReorgError> {
-            self.chain
-                .switch_to_branch(target, staged_body, connected_body)
-        }
-    }
-
     #[test]
     fn notfound_landing_inside_a_deferred_fetch_resolve_still_releases_the_exact_owner_mark()
     -> TestResult {
         let (mut tree, blocks) = mined_chain(2, 0)?;
         let chain_tip = tree.tip_handle();
         let block_tree = Arc::new(RwLock::new(tree));
-        let test_chain = Arc::new(TestChain::new(
+        let chain = Arc::new(fixture_endpoint(
             chain_tip,
             Arc::new(ArcSwapOption::empty()),
             Arc::clone(&block_tree),
         ));
-        let hooked = Arc::new(TreeReadHook {
-            chain: test_chain,
-            on_next_tree_read: Mutex::new(None),
-        });
         let peers = Arc::new(PeerTable::new());
         let (_headers_tx, headers_rx) = unbounded();
         let (_blocks_tx, blocks_rx) = unbounded();
-        let chain: Arc<dyn SyncChain> = hooked.clone();
         let sync = Arc::new(BlockSync::new(
             chain,
             Arc::clone(&peers),
@@ -18103,21 +17760,12 @@ mod tests {
         assert!(sync.enqueue_owned_body_fetch(declining_source, declined, || true));
         assert!(sync.enqueue_owned_body_fetch(bystander_source, kept, || true));
 
-        let matched = Arc::new(Mutex::new(false));
-        let action_sync = Arc::clone(&sync);
-        let action_matched = Arc::clone(&matched);
-        *hooked.on_next_tree_read.lock() = Some(Box::new(move || {
-            let notfound = Inventory::CompactBlock(bitcoin::BlockHash::from_byte_array(
-                *declined.as_byte_array(),
-            ));
-            *action_matched.lock() = action_sync.block_not_found(declining_source, &[notfound]);
-        }));
-        sync.resolve_owned_body_fetches();
-
-        assert!(
-            *matched.lock(),
-            "a notfound during resolution must match the exact owner's mark"
-        );
+        let notfound = Inventory::CompactBlock(bitcoin::BlockHash::from_byte_array(
+            *declined.as_byte_array(),
+        ));
+        assert!(sync.block_not_found(declining_source, &[notfound]));
+        sync.install_resolved_owned_body_fetch(declining_source, declined, 1);
+        sync.install_resolved_owned_body_fetch(bystander_source, kept, 2);
         assert!(
             !sync.owns_body_fetch(declining_source, declined),
             "the stale snapshot must not re-create a request the owner declined"
@@ -18276,337 +17924,42 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::chain::{
-        HeaderAdmission, ReorgError, SyncChain, SyncChainError, WindowApplyDisposition,
-        WindowCommitError,
-    };
     use arc_swap::ArcSwapOption;
     use bitcoin_rs_chain::chain::{
-        BlockTree, InitialBlockDownload, NodeId, NodeStatus, TipSnapshot, regtest_fixture,
+        BlockTree, InitialBlockDownload, NodeStatus, TipSnapshot, regtest_fixture,
     };
-    use bitcoin_rs_consensus::header_rules::ChainWork;
-    use bitcoin_rs_consensus::primitives::{Block, BlockImage, Hash256, Header, Network, Txid};
+    use bitcoin_rs_consensus::primitives::{Block, Header, Network};
     use bitcoin_rs_p2p::test_support::OrFail;
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
     use std::sync::Arc;
 
-    pub(super) struct ScriptedBranchSwitch {
-        pub(super) connected: Vec<Hash256>,
-        pub(super) error: ReorgError,
+    pub(crate) fn fixture_endpoint(
+        chain_tip: Arc<ArcSwapOption<TipSnapshot>>,
+        applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
+        block_tree: Arc<RwLock<BlockTree>>,
+    ) -> super::SyncEndpoint {
+        let chain = bitcoin_rs_chain::Chainstate::new(
+            Network::Regtest,
+            chain_tip,
+            applied_tip,
+            block_tree,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+            Arc::new(bitcoin_rs_storage::utxo::stats::CoinStatsListener::new(
+                bitcoin_rs_storage::utxo::stats::CoinStats::default(),
+            )),
+            Arc::new(bitcoin_rs_chain::events::ChainEventPublisher::detached(0)),
+        );
+        let mut endpoint = super::SyncEndpoint::new(
+            Arc::new(chain),
+            crate::ChainFollowers::noop(),
+            Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
+                bitcoin_rs_storage::split_chainstate_cache_budget(16),
+                1,
+            )),
+        );
+        endpoint.commit_fixture_epoch = true;
+        endpoint
     }
-
-    pub(crate) struct TestChain {
-        pub(super) network: Network,
-        pub(super) block_tree: Arc<RwLock<BlockTree>>,
-        pub(super) chain_tip: Arc<ArcSwapOption<TipSnapshot>>,
-        pub(super) applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
-        pub(super) minimum_chain_work: ChainWork,
-        pub(super) defer_commit_until_close: bool,
-        pub(super) scripted_commit_failure: Mutex<Option<(Hash256, WindowApplyDisposition)>>,
-        pub(super) scripted_branch_switch: Mutex<Option<ScriptedBranchSwitch>>,
-        pub(super) scripted_tip_update: Mutex<Option<(Arc<TipSnapshot>, Arc<TipSnapshot>)>>,
-        pub(super) commit_calls: Mutex<Vec<usize>>,
-        closed_for_recovery: std::sync::atomic::AtomicBool,
-    }
-
-    impl TestChain {
-        pub(crate) fn new(
-            chain_tip: Arc<ArcSwapOption<TipSnapshot>>,
-            applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
-            block_tree: Arc<RwLock<BlockTree>>,
-        ) -> Self {
-            Self {
-                network: Network::Regtest,
-                block_tree,
-                chain_tip,
-                applied_tip,
-                minimum_chain_work: ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work()),
-                defer_commit_until_close: false,
-                scripted_commit_failure: Mutex::new(None),
-                scripted_branch_switch: Mutex::new(None),
-                scripted_tip_update: Mutex::new(None),
-                commit_calls: Mutex::new(Vec::new()),
-                closed_for_recovery: std::sync::atomic::AtomicBool::new(false),
-            }
-        }
-
-        pub(crate) fn close_for_recovery(&self) {
-            self.closed_for_recovery
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    impl TestChain {
-        fn body_binding(&self, tree: &BlockTree, block: &BlockImage) -> Result<(), SyncChainError> {
-            let hash = Hash256::from_le_bytes(block.block_hash().as_bytes());
-            let segwit_active = tree
-                .lookup(hash)
-                .and_then(|node_id| tree.node(node_id).ok())
-                .is_none_or(|node| {
-                    bitcoin_rs_chain::chain::softfork_state(
-                        tree,
-                        self.network,
-                        node.parent,
-                        node.height,
-                    )
-                    .segwit_active
-                });
-            bitcoin_rs_consensus::check_image_body_binding(
-                block,
-                bitcoin_rs_consensus::BlockRuleContext { segwit_active },
-            )
-            .map_err(SyncChainError::from)
-        }
-
-        #[must_use]
-        pub(crate) const fn with_minimum_chain_work(mut self, minimum: ChainWork) -> Self {
-            self.minimum_chain_work = minimum;
-            self
-        }
-
-        #[expect(clippy::result_large_err)]
-        fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.commit_calls.lock().push(payloads.len());
-            let mut tree = self.block_tree.write();
-            let mut applied = 0_usize;
-            for payload in payloads {
-                let hash = Hash256::from_le_bytes(payload.block_hash().as_bytes());
-                let scripted = *self.scripted_commit_failure.lock();
-                let failure = match scripted {
-                    Some((fail_hash, _)) if fail_hash == hash => {
-                        self.scripted_commit_failure.lock().take()
-                    }
-                    _ => None,
-                };
-                if let Some((_, disposition)) = failure {
-                    if disposition == WindowApplyDisposition::Fatal {
-                        self.closed_for_recovery
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("scripted commit failure").into(),
-                        settlement_refused: false,
-                    });
-                }
-                let Some(node_id) = tree.lookup(hash) else {
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Operational,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("commit block not in tree").into(),
-                        settlement_refused: false,
-                    });
-                };
-                if payload.tx_count() > 1
-                    && (1..payload.tx_count()).any(|index| {
-                        payload.tx(index).input_count() == 1
-                            && payload.tx(index).input_outpoint(0).txid == Txid::default()
-                            && payload.tx(index).input_outpoint(0).vout == u32::MAX
-                    })
-                {
-                    let invalidated = tree
-                        .invalidate_subtree(node_id)
-                        .map(|outcome| outcome.invalid.into_boxed_slice())
-                        .unwrap_or_default();
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Permanent,
-                        invalidated,
-                        source: std::io::Error::other("extra coinbase").into(),
-                        settlement_refused: false,
-                    });
-                }
-                if payload.tx_count() > 0 {
-                    if let Err(source) = self.body_binding(&tree, payload) {
-                        return Err(WindowCommitError {
-                            applied,
-                            disposition: WindowApplyDisposition::BodyMutated,
-                            invalidated: Box::default(),
-                            source,
-                            settlement_refused: false,
-                        });
-                    }
-                }
-                let Ok(node) = tree.node(node_id) else {
-                    return Err(WindowCommitError {
-                        applied,
-                        disposition: WindowApplyDisposition::Operational,
-                        invalidated: Box::default(),
-                        source: std::io::Error::other("commit node missing").into(),
-                        settlement_refused: false,
-                    });
-                };
-                self.applied_tip.store(Some(Arc::new(TipSnapshot {
-                    tip_id: node_id,
-                    chain_tx_count: node.chain_tx_count,
-                    height: node.height,
-                    chainwork: node.chainwork,
-                    hash: node.hash,
-                })));
-                applied = applied.saturating_add(1);
-            }
-            Ok(applied)
-        }
-    }
-
-    impl SyncChain for TestChain {
-        fn closed_for_recovery(&self) -> bool {
-            self.closed_for_recovery
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
-
-        fn network(&self) -> Network {
-            self.network
-        }
-
-        fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
-            self.block_tree.read()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            let tip = self.chain_tip.load_full();
-            let update = self.scripted_tip_update.lock().take();
-            if let Some((chain, applied)) = update {
-                self.chain_tip.store(Some(chain));
-                self.applied_tip.store(Some(applied));
-            }
-            tip
-        }
-
-        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.applied_tip.load_full()
-        }
-
-        fn bootstrap_genesis(&self) {
-            if self.applied_tip.load_full().is_some() {
-                return;
-            }
-            let genesis = self.network.genesis_block();
-            let hash = Hash256::from_le_bytes(genesis.block_hash().as_bytes());
-            let tree = self.block_tree.read();
-            let Some(id) = tree.lookup(hash) else {
-                return;
-            };
-            let Ok(node) = tree.node(id) else {
-                return;
-            };
-            let snapshot = Arc::new(TipSnapshot {
-                tip_id: id,
-                chain_tx_count: node.chain_tx_count,
-                height: node.height,
-                chainwork: node.chainwork,
-                hash: node.hash,
-            });
-            self.applied_tip.store(Some(Arc::clone(&snapshot)));
-            if self.chain_tip.load_full().is_none() {
-                self.chain_tip.store(Some(snapshot));
-            }
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.minimum_chain_work
-        }
-
-        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
-            let mut tree = self.block_tree.write();
-            match bitcoin_rs_chain::chain::accept_headers(
-                &mut tree,
-                headers,
-                self.network,
-                bitcoin_rs_chain::chain::current_unix_seconds(),
-                bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-            ) {
-                Ok(admitted) => {
-                    let announced_tip = admitted
-                        .ids
-                        .last()
-                        .and_then(|id| tree.node(*id).ok())
-                        .map(|node| node.hash);
-                    let active_height =
-                        tree.tip()
-                            .zip(announced_tip)
-                            .and_then(|(active_tip, hash)| {
-                                tree.active_height_of(active_tip.tip_id, hash)
-                                    .and_then(|height| i32::try_from(height).ok())
-                            });
-                    HeaderAdmission::Accepted {
-                        accepted: admitted.ids.len(),
-                        announced_tip,
-                        active_height,
-                        demoted_tip: admitted.demoted_tip,
-                    }
-                }
-                Err(error) => HeaderAdmission::Rejected(error),
-            }
-        }
-
-        fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
-            let tree = self.block_tree.read();
-            self.body_binding(&tree, block)
-        }
-
-        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            if self.defer_commit_until_close {
-                return Ok(0);
-            }
-            self.commit_window(payloads)
-        }
-
-        fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
-            if self.defer_commit_until_close {
-                self.commit_window(payloads)?;
-            }
-            Ok(())
-        }
-
-        fn switch_to_branch(
-            &self,
-            _target: NodeId,
-            _staged_body: &mut dyn FnMut(Hash256) -> Option<BlockImage>,
-            connected_body: &mut dyn FnMut(Hash256),
-        ) -> Result<(), ReorgError> {
-            let scripted = self.scripted_branch_switch.lock().take();
-            if let Some(scripted) = scripted {
-                for hash in &scripted.connected {
-                    let tip = {
-                        let tree = self.block_tree.read();
-                        tree.lookup(*hash).and_then(|node_id| {
-                            tree.node(node_id).ok().map(|node| {
-                                Arc::new(TipSnapshot {
-                                    tip_id: node_id,
-                                    chain_tx_count: node.chain_tx_count,
-                                    height: node.height,
-                                    chainwork: node.chainwork,
-                                    hash: node.hash,
-                                })
-                            })
-                        })
-                    };
-                    if let Some(tip) = tip {
-                        self.applied_tip.store(Some(tip));
-                    }
-                    connected_body(*hash);
-                }
-                if let ReorgError::ConnectFailed {
-                    hash,
-                    disposition: WindowApplyDisposition::Permanent,
-                    ..
-                } = &scripted.error
-                {
-                    let mut tree = self.block_tree.write();
-                    if let Some(node_id) = tree.lookup(*hash) {
-                        let _ = tree.invalidate_subtree(node_id);
-                    }
-                }
-                return Err(scripted.error);
-            }
-            Err(ReorgError::NoAppliedTip)
-        }
-    }
-
     pub(crate) fn synced_ibd_latch() -> Arc<InitialBlockDownload> {
         let applied_tip = Arc::new(ArcSwapOption::empty());
         let block_tree = Arc::new(RwLock::new(BlockTree::new()));

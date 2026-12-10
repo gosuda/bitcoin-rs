@@ -17,9 +17,28 @@ use bitcoin_rs_storage::{ColumnFamily, KvSnapshot, PrefixScan, PrefixScanLimit, 
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use zerocopy::IntoBytes as _;
 
+const HISTORY_POST_ROW_BYTES: usize =
+    format::SCRIPT_POST_KEY_LEN + format::MAX_HISTORY_POST_VALUE_BYTES;
+pub(crate) const HISTORY_POSTING_SCRATCH_BYTES: usize = HISTORY_POST_ROW_BYTES
+    + format::HISTORY_POST_DECODE_BYTES
+    + format::TX_ORDINAL_KEY_LEN
+    + format::TX_ORDINAL_VALUE_LEN
+    + format::SCRIPT_DICT_VALUE_LEN;
+
+fn bounded_history_error(error: bitcoin_rs_storage::BoundedReadError) -> IndexError {
+    match error {
+        bitcoin_rs_storage::BoundedReadError::Limit { .. } => {
+            malformed("script-history source width")
+        }
+        error => StorageError::backend(error).into(),
+    }
+}
+
 const RECORD_ROW_LIMIT: usize = 4_000_000;
 
 const TX_DIR_CHUNK_ROWS: usize = 1_024;
+const TX_DIR_ROW_BYTES: usize = format::TX_DIR_KEY_LEN + format::TX_DIR_VALUE_LEN;
+const TX_ORDINAL_ROW_BYTES: usize = format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN;
 
 struct TxidRowStream {
     scope: Scope,
@@ -414,13 +433,16 @@ struct TxRef {
     position: TxPosition,
 }
 
-fn resolve_ordinal(
+fn read_tx_ordinal(
     kv: &dyn KvSnapshot,
     scope: Scope,
     ordinal: u32,
 ) -> Result<Option<format::TxOrdinalRow>, IndexError> {
     let key = format::encode_tx_ordinal_key(scope.segment_id(), ordinal);
-    let Some(value) = kv.get(ColumnFamily::TxDir, &key)? else {
+    let Some(value) = kv
+        .get_bounded(ColumnFamily::TxDir, &key, format::TX_ORDINAL_VALUE_LEN)
+        .map_err(bounded_history_error)?
+    else {
         return Ok(None);
     };
     format::decode_tx_ordinal_value(&value)
@@ -472,7 +494,7 @@ fn funding_identity(
     scope: Scope,
     candidate: TxCandidate,
 ) -> Result<FundingTransaction, IndexError> {
-    let Some(row) = resolve_ordinal(kv, scope, candidate.ordinal)? else {
+    let Some(row) = read_tx_ordinal(kv, scope, candidate.ordinal)? else {
         return Err(malformed("tx_dir ordinal absent from tx directory"));
     };
     if row.height != candidate.height || TxPosition::new(row.offset, row.len) != candidate.position
@@ -547,7 +569,7 @@ impl<'a> SegmentSnapshot<'a> {
 
     fn resolve_ordinal(&self, scope: Scope, ordinal: u32) -> Result<Option<TxRef>, IndexError> {
         Ok(
-            resolve_ordinal(self.kv.as_ref(), scope, ordinal)?.map(|row| TxRef {
+            read_tx_ordinal(self.kv.as_ref(), scope, ordinal)?.map(|row| TxRef {
                 txid: row.txid,
                 height: row.height,
                 position: TxPosition::new(row.offset, row.len),
@@ -620,7 +642,15 @@ impl<'a> SegmentSnapshot<'a> {
         }
         let dict_key =
             format::encode_script_dict_key(scope.segment_id(), &scripthash.to_byte_array());
-        let Some(value) = self.kv.get(ColumnFamily::ScriptDict, &dict_key)? else {
+        let Some(value) = self
+            .kv
+            .get_bounded(
+                ColumnFamily::ScriptDict,
+                &dict_key,
+                format::SCRIPT_DICT_VALUE_LEN,
+            )
+            .map_err(bounded_history_error)?
+        else {
             return Ok(());
         };
         let script_id = format::decode_script_dict_value(&value)
@@ -642,24 +672,36 @@ impl<'a> SegmentSnapshot<'a> {
         query: ScriptQuery,
         window: &mut HistoryWindow,
     ) -> Result<(), IndexError> {
-        let mut prefix = query.scope.prefix().to_vec();
-        prefix.extend_from_slice(&query.script_id.to_be_bytes());
-        let mut postings = Vec::new();
-        for entry in self.kv.iter_prefix(ColumnFamily::ScriptPost, &prefix)? {
-            let (_key, value) = entry?;
-            let items = format::decode_posting_items(&value)
-                .ok_or_else(|| malformed("script_post value"))?;
-            postings.extend(
-                items
-                    .into_iter()
-                    .map(|item| (item.delta_ordinal, item.flags)),
-            );
-        }
-        for (ordinal, flags) in postings.into_iter().rev() {
-            self.push_posting(query, ordinal, flags, window)?;
-            if window.is_closed() {
-                break;
+        let segment = query.scope.segment_id();
+        let mut seek = format::encode_script_post_key(segment, query.script_id, u32::MAX);
+        let prefix: [u8; 12] = std::array::from_fn(|i| seek[i]);
+        while let Some((key, value)) = self
+            .kv
+            .last_prefix_from_bounded(
+                ColumnFamily::ScriptPost,
+                &prefix,
+                &seek,
+                HISTORY_POST_ROW_BYTES,
+            )
+            .map_err(bounded_history_error)?
+        {
+            let (_, _, slot) =
+                format::decode_script_post_key(&key).ok_or_else(|| malformed("script_post key"))?;
+            if key.len() != format::SCRIPT_POST_KEY_LEN {
+                return Err(malformed("script_post key"));
             }
+            let items = format::decode_history_postings(None, &value)
+                .ok_or_else(|| malformed("script_post value"))?;
+            for item in items.into_iter().rev() {
+                self.push_posting(query, item.delta_ordinal, item.flags, window)?;
+                if window.is_closed() {
+                    return Ok(());
+                }
+            }
+            let Some(before) = slot.checked_sub(1) else {
+                break;
+            };
+            seek = format::encode_script_post_key(segment, query.script_id, before);
         }
         Ok(())
     }
@@ -673,36 +715,39 @@ impl<'a> SegmentSnapshot<'a> {
         let Some(bound) = self.last_ordinal_at_or_below(query.scope, query.start)? else {
             return Ok(());
         };
-        let mut prefix = query.scope.prefix().to_vec();
-        prefix.extend_from_slice(&query.script_id.to_be_bytes());
-        let limit = PrefixScanLimit {
-            max_rows: 1,
-            max_bytes: usize::MAX,
-        };
-        let mut seek =
-            format::encode_script_post_chunk_key(segment, query.script_id, bound).to_vec();
+        let first = format::encode_script_post_chunk_key(segment, query.script_id, bound);
+        let prefix = &first[..12];
+        let mut seek = [0; format::SCRIPT_POST_KEY_LEN + 1];
+        seek[..first.len()].copy_from_slice(&first);
+        let mut start = &seek[..first.len()];
         loop {
-            let scan = self.kv.scan_prefix_from_bounded(
-                ColumnFamily::ScriptPost,
-                &prefix,
-                &seek,
-                limit,
-            )?;
-            let Some((key, value)) = scan.rows.into_iter().next() else {
+            let Some((key, value)) = self
+                .kv
+                .first_prefix_from_bounded(
+                    ColumnFamily::ScriptPost,
+                    prefix,
+                    start,
+                    HISTORY_POST_ROW_BYTES,
+                )
+                .map_err(bounded_history_error)?
+            else {
                 return Ok(());
             };
-            let (_gen, _script, base) = format::decode_script_post_chunk_key(&key)
+            let (_, _, base) = format::decode_script_post_chunk_key(&key)
                 .ok_or_else(|| malformed("script_post key"))?;
-            let postings = format::decode_chunk_postings(base, &value)
+            if key.len() != format::SCRIPT_POST_KEY_LEN {
+                return Err(malformed("script_post key"));
+            }
+            let items = format::decode_history_postings(Some(base), &value)
                 .ok_or_else(|| malformed("script_post value"))?;
-            for (ordinal, flags) in postings.into_iter().rev() {
-                self.push_posting(query, ordinal, flags, window)?;
+            for item in items.into_iter().rev() {
+                self.push_posting(query, item.delta_ordinal, item.flags, window)?;
                 if window.is_closed() {
                     return Ok(());
                 }
             }
-            seek = key;
-            seek.push(0);
+            seek[..first.len()].copy_from_slice(&key);
+            start = &seek;
         }
     }
 
@@ -727,8 +772,7 @@ impl<'a> SegmentSnapshot<'a> {
                 position: tx.position,
                 flags,
             },
-        );
-        Ok(())
+        )
     }
 
     fn last_ordinal_at_or_below(
@@ -761,15 +805,16 @@ impl<'a> SegmentSnapshot<'a> {
 
     fn first_stored_ordinal(&self, scope: Scope) -> Result<Option<u32>, IndexError> {
         let prefix = format::tx_dir_kind_prefix(scope.segment_id(), format::TX_KIND_ORDINAL);
-        let scan = self.scan(
-            ColumnFamily::TxDir,
-            &prefix,
-            PrefixScanLimit {
-                max_rows: 1,
-                max_bytes: usize::MAX,
-            },
-        )?;
-        let Some((key, _)) = scan.rows.into_iter().next() else {
+        let Some((key, _)) = self
+            .kv
+            .first_prefix_from_bounded(
+                ColumnFamily::TxDir,
+                &prefix,
+                &prefix,
+                format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN,
+            )
+            .map_err(bounded_history_error)?
+        else {
             return Ok(None);
         };
         let ordinal: [u8; 4] = key
@@ -786,14 +831,14 @@ impl<'a> SegmentSnapshot<'a> {
         limit: PrefixScanLimit,
     ) -> Result<TxIndexScan, IndexError> {
         let start = start_height.unwrap_or(u32::MAX);
-        let mut window = HistoryWindow::new(limit);
+        let mut window = HistoryWindow::new(limit, scripthash);
         for &scope in self.scopes(IndexCapability::ScriptHistory).iter().rev() {
             if window.is_closed() {
                 break;
             }
             self.stream_script_occurrences(scope, scripthash, start, &mut window)?;
         }
-        Ok(window.finish(scripthash))
+        Ok(window.finish())
     }
 
     fn spending_rows_for(
@@ -902,14 +947,19 @@ struct ScriptQuery {
     start: u32,
 }
 
+fn compare_history_occurrences(
+    left: &ScriptHistoryOccurrence,
+    right: &ScriptHistoryOccurrence,
+) -> std::cmp::Ordering {
+    right
+        .position
+        .cmp(&left.position)
+        .then_with(|| right.txid.cmp(&left.txid))
+        .then_with(|| right.scripthash.cmp(&left.scripthash))
+}
+
 fn normalize_history_occurrences(occurrences: &mut Vec<ScriptHistoryOccurrence>) {
-    occurrences.sort_by(|left, right| {
-        right
-            .position
-            .cmp(&left.position)
-            .then_with(|| right.txid.cmp(&left.txid))
-            .then_with(|| right.scripthash.cmp(&left.scripthash))
-    });
+    occurrences.sort_by(compare_history_occurrences);
     occurrences.dedup_by(|duplicate, retained| {
         if duplicate.scripthash == retained.scripthash
             && duplicate.txid == retained.txid
@@ -927,20 +977,20 @@ fn normalize_history_occurrences(occurrences: &mut Vec<ScriptHistoryOccurrence>)
 /// newest first; the first group that does not fit closes the window, and every
 /// older group is then outside the page (`complete` is false).
 struct HistoryWindow {
-    max_groups: usize,
-    max_bytes: usize,
-    groups: Vec<(u32, Vec<ScriptHistoryOccurrence>)>,
+    limit: PrefixScanLimit,
+    prefix: [u8; 8],
+    rows: Vec<TxIndexScanRow>,
     current: Option<(u32, Vec<ScriptHistoryOccurrence>)>,
     bytes: usize,
     dropped: bool,
 }
 
 impl HistoryWindow {
-    fn new(limit: PrefixScanLimit) -> Self {
+    fn new(limit: PrefixScanLimit, scripthash: ScriptHash) -> Self {
         Self {
-            max_groups: limit.max_rows,
-            max_bytes: limit.max_bytes,
-            groups: Vec::new(),
+            limit,
+            prefix: ScriptHashRow::scan_prefix(scripthash),
+            rows: Vec::new(),
             current: None,
             bytes: 0,
             dropped: false,
@@ -951,53 +1001,67 @@ impl HistoryWindow {
         self.dropped
     }
 
-    fn push(&mut self, height: u32, occurrence: ScriptHistoryOccurrence) {
-        if self.dropped {
-            return;
+    fn push(&mut self, height: u32, occurrence: ScriptHistoryOccurrence) -> Result<(), IndexError> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| *current != height)
+        {
+            self.close_current();
         }
-        if let Some((current, group)) = self.current.as_mut() {
-            if *current == height {
-                group.push(occurrence);
-                return;
+        let remaining = self.limit.max_bytes.saturating_sub(self.bytes);
+        let max_occurrences =
+            remaining.saturating_sub(crate::HASH_PREFIX_ROW_SIZE) / ScriptHistoryOccurrence::SIZE;
+        let (_, group) = self.current.get_or_insert_with(|| (height, Vec::new()));
+        let compare =
+            |existing: &ScriptHistoryOccurrence| compare_history_occurrences(existing, &occurrence);
+        let slot = match group.last().map(compare) {
+            None | Some(std::cmp::Ordering::Less) => Err(group.len()),
+            Some(std::cmp::Ordering::Equal) => Ok(group.len() - 1),
+            Some(std::cmp::Ordering::Greater) => group.binary_search_by(compare),
+        };
+        match slot {
+            Ok(index) => group[index].flags |= occurrence.flags,
+            Err(index) => {
+                if self.rows.len() == self.limit.max_rows || group.len() == max_occurrences {
+                    if self.rows.is_empty() {
+                        return Err(IndexError::HistoryGroupExceedsLimit);
+                    }
+                    self.current = None;
+                    self.dropped = true;
+                    return Ok(());
+                }
+                if group.len() == group.capacity() {
+                    let capacity = group
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(1)
+                        .min(max_occurrences);
+                    group.reserve_exact(capacity - group.len());
+                }
+                group.insert(index, occurrence);
             }
         }
-        self.close_current();
-        self.current = Some((height, vec![occurrence]));
+        Ok(())
     }
 
     fn close_current(&mut self) {
-        let Some((height, mut group)) = self.current.take() else {
+        let Some((height, group)) = self.current.take() else {
             return;
         };
-        normalize_history_occurrences(&mut group);
-        let row_bytes = crate::HASH_PREFIX_ROW_SIZE
-            .saturating_add(ScriptHistoryOccurrence::encode_all(&group).len());
-        let kept = self.groups.len();
-        let fits = kept < self.max_groups
-            && (kept == 0 || self.bytes.saturating_add(row_bytes) <= self.max_bytes);
-        if fits {
-            self.bytes = self.bytes.saturating_add(row_bytes);
-            self.groups.push((height, group));
-        } else {
-            self.dropped = true;
-        }
+        let value = ScriptHistoryOccurrence::encode_all(&group);
+        self.bytes += crate::HASH_PREFIX_ROW_SIZE + value.len();
+        let row = HashPrefixRow {
+            prefix: self.prefix,
+            height: crate::types::encode_height(height),
+        };
+        self.rows.push(TxIndexScanRow { row, value });
     }
 
-    fn finish(mut self, scripthash: ScriptHash) -> TxIndexScan {
+    fn finish(mut self) -> TxIndexScan {
         self.close_current();
-        let rows = self
-            .groups
-            .into_iter()
-            .map(|(height, group)| TxIndexScanRow {
-                row: HashPrefixRow {
-                    prefix: ScriptHashRow::scan_prefix(scripthash),
-                    height: crate::types::encode_height(height),
-                },
-                value: ScriptHistoryOccurrence::encode_all(&group),
-            })
-            .collect();
         TxIndexScan {
-            rows,
+            rows: self.rows,
             encoded_bytes: self.bytes,
             complete: !self.dropped,
         }
@@ -1127,16 +1191,24 @@ impl TxIndexSnapshot for SegmentSnapshot<'_> {
             complete: true,
         };
         for &scope in self.scopes(IndexCapability::ScriptHistory) {
-            let remaining = PrefixScanLimit {
-                max_rows: limit.max_rows.saturating_sub(result.examined_rows),
-                max_bytes: limit.max_bytes.saturating_sub(result.encoded_bytes),
-            };
-            if remaining.max_rows == 0 || remaining.max_bytes == 0 {
+            let remaining_bytes = limit.max_bytes.saturating_sub(result.encoded_bytes);
+            let max_rows = limit
+                .max_rows
+                .saturating_sub(result.examined_rows)
+                .min(remaining_bytes / (TX_DIR_ROW_BYTES + TX_ORDINAL_ROW_BYTES));
+            if max_rows == 0 {
                 result.complete = false;
                 break;
             }
             let prefix = format::tx_dir_scan_prefix(scope.segment_id(), txid.as_bytes());
-            let scan = self.scan(ColumnFamily::TxDir, &prefix, remaining)?;
+            let scan = self.scan(
+                ColumnFamily::TxDir,
+                &prefix,
+                PrefixScanLimit {
+                    max_rows,
+                    max_bytes: max_rows * TX_DIR_ROW_BYTES,
+                },
+            )?;
             result.complete &= scan.complete;
             for (key, value) in scan.rows {
                 result.examined_rows = result.examined_rows.saturating_add(1);
@@ -1147,10 +1219,7 @@ impl TxIndexSnapshot for SegmentSnapshot<'_> {
                 let Some(candidate) = decode_tx_dir_row(scope, &key, &value)? else {
                     continue;
                 };
-                result.encoded_bytes = result
-                    .encoded_bytes
-                    .saturating_add(format::TX_ORDINAL_KEY_LEN)
-                    .saturating_add(format::TX_ORDINAL_VALUE_LEN);
+                result.encoded_bytes = result.encoded_bytes.saturating_add(TX_ORDINAL_ROW_BYTES);
                 let transaction = funding_identity(self.kv.as_ref(), scope, candidate)?;
                 if transaction.txid == *txid {
                     result.rows.push(transaction);
@@ -1560,6 +1629,54 @@ mod tests {
                 .and_then(|rows| rows.get(key).cloned()))
         }
 
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            let value = self.rows.get(&cf.index()).and_then(|rows| rows.get(key));
+            if let Some(value) = value.filter(|value| value.len() > max_bytes) {
+                return Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                    size: value.len(),
+                    limit: max_bytes,
+                });
+            }
+            Ok(value.cloned())
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .rows
+                .get(&cf.index())
+                .and_then(|rows| rows.range(start.max(prefix).to_vec()..).next())
+                .filter(|(key, _)| key.starts_with(prefix));
+            bounded_fixture_row(row, max_bytes)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .rows
+                .get(&cf.index())
+                .and_then(|rows| rows.range(..=start.to_vec()).next_back())
+                .filter(|(key, _)| key.starts_with(prefix));
+            bounded_fixture_row(row, max_bytes)
+        }
+
         fn iter_prefix<'a>(
             &'a self,
             cf: ColumnFamily,
@@ -1614,6 +1731,23 @@ mod tests {
                 complete: true,
             })
         }
+    }
+
+    fn bounded_fixture_row(
+        row: Option<(&Vec<u8>, &Vec<u8>)>,
+        limit: usize,
+    ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError> {
+        let Some((key, value)) = row else {
+            return Ok(None);
+        };
+        let actual = key.len() + value.len();
+        if actual > limit {
+            return Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                size: actual,
+                limit,
+            });
+        }
+        Ok(Some((key.clone(), value.clone())))
     }
 
     fn txid(index: u32) -> [u8; 32] {
@@ -1926,6 +2060,23 @@ mod tests {
         assert!(!limited.complete);
         assert_eq!(limited.examined_rows, 2);
         assert_eq!(limited.rows.len(), 1);
+        let max_bytes = format::TX_DIR_KEY_LEN
+            + format::TX_DIR_VALUE_LEN
+            + format::TX_ORDINAL_KEY_LEN
+            + format::TX_ORDINAL_VALUE_LEN;
+        let byte_limited = snapshot
+            .funding_transaction_rows(
+                &txid,
+                PrefixScanLimit {
+                    max_rows: usize::MAX,
+                    max_bytes,
+                },
+            )
+            .expect("bounded funding identities");
+        assert_eq!(byte_limited.rows, scan.rows[..1]);
+        assert_eq!(byte_limited.examined_rows, 1);
+        assert_eq!(byte_limited.encoded_bytes, max_bytes);
+        assert!(!byte_limited.complete);
     }
 
     // PRJ-08
@@ -1991,46 +2142,6 @@ mod tests {
         assert_eq!(
             scan.encoded_bytes,
             crate::HASH_PREFIX_ROW_SIZE + ScriptHistoryOccurrence::SIZE
-        );
-    }
-
-    // PRJ-08
-    #[test]
-    fn history_window_merges_duplicates_before_charging_older_height() {
-        let scripthash = ScriptHash::from_byte_array([0x52; 32]);
-        let occurrence = ScriptHistoryOccurrence {
-            scripthash,
-            txid: txid(1),
-            position: TxPosition::new(10, 90),
-            flags: ScriptHistoryOccurrence::FUNDING,
-        };
-        let row_bytes = crate::HASH_PREFIX_ROW_SIZE + ScriptHistoryOccurrence::SIZE;
-        let mut window = HistoryWindow::new(PrefixScanLimit {
-            max_rows: 2,
-            max_bytes: 2 * row_bytes,
-        });
-        window.push(43, occurrence);
-        window.push(42, occurrence);
-        window.push(
-            42,
-            ScriptHistoryOccurrence {
-                flags: ScriptHistoryOccurrence::SPENDING,
-                ..occurrence
-            },
-        );
-        let scan = window.finish(scripthash);
-        assert!(
-            scan.complete,
-            "duplicate flags must not evict an older height"
-        );
-        assert_eq!(scan.rows.len(), 2);
-        assert_eq!(scan.encoded_bytes, 2 * row_bytes);
-        assert_eq!(
-            ScriptHistoryOccurrence::decode_all(&scan.rows[1].value),
-            Some(vec![ScriptHistoryOccurrence {
-                flags: ScriptHistoryOccurrence::FUNDING | ScriptHistoryOccurrence::SPENDING,
-                ..occurrence
-            }])
         );
     }
 

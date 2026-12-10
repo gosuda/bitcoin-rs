@@ -85,6 +85,8 @@ pub enum IndexError {
     ResetInProgress,
     #[error("capability reset version exhausted")]
     ResetVersionOverflow,
+    #[error("one script-history height exceeds the read limit")]
+    HistoryGroupExceedsLimit,
     #[error("capability reset scan returned an empty incomplete result")]
     ResetScanIncomplete,
     #[error("invalid TxIndex ordinary-state revision encoding")]

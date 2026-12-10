@@ -35,6 +35,7 @@ fn staged_temp_name(name: &str) -> String {
 
 pub(crate) struct SnapshotControl {
     chainstate: Arc<Chainstate>,
+    stable: bitcoin_rs_chain::chain::StableRead,
     data_dir: PathBuf,
     network: Network,
     export: Mutex<()>,
@@ -149,9 +150,15 @@ struct Encoded {
 }
 
 impl SnapshotControl {
-    pub(crate) fn new(chainstate: Arc<Chainstate>, data_dir: PathBuf, network: Network) -> Self {
+    pub(crate) fn new(
+        chainstate: Arc<Chainstate>,
+        stable: bitcoin_rs_chain::chain::StableRead,
+        data_dir: PathBuf,
+        network: Network,
+    ) -> Self {
         Self {
             chainstate,
+            stable,
             data_dir,
             network,
             export: Mutex::new(()),
@@ -304,7 +311,10 @@ impl SnapshotControl {
         sink: &mut W,
         stop: &dyn Fn() -> bool,
     ) -> Result<Encoded, SnapshotExportError> {
-        let transition = self.chainstate.lock_transition()?;
+        let transition = self.stable.lock();
+        if self.chainstate.is_closed_for_recovery() {
+            return Err(ApplyError::Shutdown.into());
+        }
         let permitted = quanta::Instant::now();
         let encoded = self.encode_under_view(sink, stop);
         drop(transition);
@@ -398,7 +408,16 @@ mod tests {
         let state = applied_fixture(dir.path())?;
         let chain = state.chainstate();
         chain.fail_closed_for_recovery();
-        assert!(chain.lock_transition().is_err());
+        assert!(matches!(
+            chain.prune_at_applied_tip(|_| ()),
+            Err(ApplyError::Shutdown)
+        ));
+        assert!(matches!(
+            state
+                .snapshots
+                .export_until(&dir.path().join("closed.dat"), &|| false),
+            Err(SnapshotExportError::Admission(ApplyError::Shutdown))
+        ));
 
         let report = state.snapshots.chainstates();
         assert_eq!(report.headers, 200);

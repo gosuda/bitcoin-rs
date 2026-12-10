@@ -3,6 +3,7 @@ use bitcoin_rs_node::test_support::TestError;
 type Result<T, E = TestError> = core::result::Result<T, E>;
 
 use bitcoin_rs_chain::chain::regtest_fixture;
+use bitcoin_rs_chain::mutation::ConnectFailure;
 use bitcoin_rs_node::{Network, NodeConfig, NodeOpenError, state::NodeState};
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, PersistFault, StorageBackend};
@@ -823,11 +824,13 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
         .cloned()
         .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
         .collect();
-    let mut epoch = chain.hold_epoch()?;
-    for window in [&images[..window_a.len()], &images[window_a.len()..]] {
-        let refs: Vec<_> = window.iter().collect();
+    let refs: Vec<_> = images.iter().collect();
+    let mut epoch = chain
+        .hold_epoch(state.chain_followers())
+        .map_err(|error| TestError::message(error.to_string()))?;
+    for end in [window_a.len(), refs.len()] {
         let committed = epoch
-            .connect_window(&refs)
+            .connect_window(&refs[..end])
             .map_err(|error| TestError::message(format!("{error:?}")))?;
         if !committed.is_empty() {
             return Err(TestError::message("the epoch committed before its close"));
@@ -848,7 +851,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
             .arm_persist_fault(PersistFault::KillBeforeSync);
     }
     epoch
-        .commit()
+        .commit(&refs)
         .map_err(|error| TestError::message(format!("{error:?}")))?;
     Err(TestError::message(
         "the epoch commit returned instead of holding or killing the process",
@@ -1160,7 +1163,9 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
         state.publish_checkpoint()?;
         let chainstate = state.chainstate();
         let error = {
-            let mut epoch = chainstate.hold_epoch()?;
+            let mut epoch = chainstate
+                .hold_epoch(state.chain_followers())
+                .map_err(|error| TestError::message(error.to_string()))?;
             let refs: Vec<_> = epoch_blocks.iter().collect();
             if !epoch
                 .connect_window(&refs)
@@ -1173,7 +1178,7 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
                 .commit_authority()
                 .store()
                 .arm_persist_fault(fault);
-            epoch.commit().err().ok_or_else(|| {
+            epoch.commit(&refs).err().ok_or_else(|| {
                 TestError::message(format!("{context}: the faulted batch committed"))
             })?
         };
@@ -1346,28 +1351,37 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
             .collect()
     };
     let (window_a, window_b) = (images(&vector.window_a), images(&vector.window_b));
+    let refs: Vec<_> = window_a.iter().chain(&window_b).collect();
     let chainstate = state.chainstate();
     let error = {
-        let mut epoch = chainstate.hold_epoch()?;
+        let mut epoch = chainstate
+            .hold_epoch(state.chain_followers())
+            .map_err(|error| TestError::message(error.to_string()))?;
         if !epoch
-            .connect_window(&window_a.iter().collect::<Vec<_>>())
+            .connect_window(&refs[..window_a.len()])
             .map_err(|error| TestError::message(format!("{error:?}")))?
             .is_empty()
         {
             return Err(TestError::message("the epoch committed before the failure"));
         }
         epoch
-            .connect_window(&window_b.iter().collect::<Vec<_>>())
+            .connect_window(&refs)
             .err()
             .ok_or_else(|| TestError::message("the epoch connects the invalid script"))?
     };
 
+    let applied_in_window_b = error
+        .applied
+        .checked_sub(window_a.len())
+        .ok_or_else(|| TestError::message("the epoch did not commit the first window"))?;
     let first_failure = vector
         .window_b
-        .get(error.applied)
+        .get(applied_in_window_b)
         .ok_or_else(|| TestError::message("the failure names no block of the window"))?;
     assert_eq!(first_failure.block_hash().0.to_string(), CORE_REJECTED);
-    let bitcoin_rs_chain::ApplyError::Consensus(consensus) = error.source.as_ref() else {
+    let ConnectFailure::Apply(bitcoin_rs_chain::ApplyError::Consensus(consensus)) =
+        error.source.as_ref()
+    else {
         return Err(TestError::message(format!(
             "the first failure is not a consensus rejection: {}",
             error.source
@@ -1399,7 +1413,7 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
         vector
             .window_a
             .iter()
-            .chain(&vector.window_b[..error.applied])
+            .chain(&vector.window_b[..applied_in_window_b])
             .map(|block| block.block_hash().0.to_string())
             .collect::<Vec<_>>(),
         "the epoch commits every block before the first failure"
@@ -1422,7 +1436,7 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
             &chain,
             "core-vector"
         )?,
-        vector.prefix.len() + vector.window_a.len() + error.applied,
+        vector.prefix.len() + vector.window_a.len() + applied_in_window_b,
         "the engine holds the head before the first failure"
     );
     assert_core_tip(&NodeState::open(config, None)?, "after a restart")

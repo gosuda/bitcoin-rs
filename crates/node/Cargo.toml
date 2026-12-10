@@ -140,6 +140,14 @@ name = "pool_ledger"
 path = "pool_ledger_tests.rs"
 
 [[test]]
+name = "pipeline_measurement"
+path = "pipeline_measurement_tests.rs"
+
+[[test]]
+name = "replay_capacity"
+path = "replay_capacity_tests.rs"
+
+[[test]]
 name = "global_pool"
 path = "global_pool_tests.rs"
 

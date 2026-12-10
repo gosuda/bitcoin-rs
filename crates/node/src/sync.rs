@@ -1,185 +1,188 @@
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
-use crate::p2p::sync::chain::{
-    HeaderAdmission, ReorgError, SyncChain, SyncChainError, WindowApplyDisposition,
-    WindowCommitError,
-};
+use bitcoin_rs_chain::chain::HeaderAdmission;
+use bitcoin_rs_chain::mutation::{ConnectFailure, HeldEpoch};
+use bitcoin_rs_chain::reorg::ReorgError;
+use bitcoin_rs_chain::{WindowApplyDisposition, WindowApplyError};
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header, Network};
-use bitcoin_rs_p2p::{InboundHeaders, PeerTable};
-use crossbeam_channel::Receiver;
+use bitcoin_rs_mempool::MempoolError;
 
 pub use crate::p2p::sync::{BlockSync, default_sync_budget};
 
-struct NodeSyncChain {
+#[derive(Debug, thiserror::Error)]
+#[error("window stopped after {applied} committed blocks: {source}")]
+pub struct WindowStop {
+    pub(crate) applied: usize,
+    pub(crate) disposition: WindowApplyDisposition,
+    pub(crate) invalidated: Box<[Hash256]>,
+    pub(crate) source: Box<ConnectFailure<MempoolError>>,
+}
+
+impl From<WindowApplyError<ConnectFailure<MempoolError>>> for WindowStop {
+    fn from(error: WindowApplyError<ConnectFailure<MempoolError>>) -> Self {
+        Self {
+            applied: error.applied,
+            disposition: error.disposition,
+            invalidated: error.invalidated,
+            source: error.source,
+        }
+    }
+}
+
+pub struct SyncEndpoint {
     handles: Arc<bitcoin_rs_chain::Chainstate>,
     block_tree: bitcoin_rs_chain::chain::BlockTreeReader,
     followers: crate::chain_effects::ChainFollowers,
     budget: Arc<crate::budget::NodeBudget>,
-    epoch: parking_lot::Mutex<Option<LiveEpoch>>,
+    minimum_chain_work: bitcoin_rs_consensus::header_rules::ChainWork,
+    epoch: parking_lot::Mutex<Option<HeldEpoch<crate::chain_effects::ChainFollowers>>>,
     connected: arc_swap::ArcSwapOption<bitcoin_rs_chain::chain::TipSnapshot>,
     #[cfg(test)]
-    assert_epoch_exclusion_before_settlement: Option<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) commit_fixture_epoch: bool,
+    #[cfg(test)]
+    pub(crate) refuse_next_close: core::sync::atomic::AtomicBool,
 }
 
-struct LiveEpoch {
-    epoch: bitcoin_rs_chain::HeldEpoch,
-    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
-}
-
-#[must_use]
-pub struct BlockSyncInputs {
-    pub handles: Arc<bitcoin_rs_chain::Chainstate>,
-    pub followers: crate::chain_effects::ChainFollowers,
-    pub peer_table: Arc<PeerTable>,
-    pub inbound_headers_rx: Receiver<InboundHeaders>,
-    pub inbound_blocks_rx: Receiver<bitcoin_rs_p2p::InboundBlock>,
-    pub ibd: Arc<bitcoin_rs_chain::chain::InitialBlockDownload>,
-    pub budget: Arc<crate::budget::NodeBudget>,
-}
-
-impl NodeSyncChain {
-    fn new(
+impl SyncEndpoint {
+    #[must_use]
+    pub fn new(
         handles: Arc<bitcoin_rs_chain::Chainstate>,
         followers: crate::chain_effects::ChainFollowers,
         budget: Arc<crate::budget::NodeBudget>,
     ) -> Self {
         Self {
             block_tree: handles.block_tree_reader(),
+            minimum_chain_work: bitcoin_rs_consensus::header_rules::ChainWork::from_be_bytes(
+                handles.network().minimum_chain_work(),
+            ),
             handles,
             followers,
             budget,
             epoch: parking_lot::Mutex::new(None),
             connected: arc_swap::ArcSwapOption::empty(),
             #[cfg(test)]
-            assert_epoch_exclusion_before_settlement: None,
+            commit_fixture_epoch: false,
+            #[cfg(test)]
+            refuse_next_close: core::sync::atomic::AtomicBool::new(false),
         }
     }
-}
 
-#[must_use]
-pub fn block_sync(inputs: BlockSyncInputs) -> BlockSync {
-    BlockSync::new(
-        Arc::new(NodeSyncChain::new(
-            Arc::clone(&inputs.handles),
-            inputs.followers,
-            inputs.budget,
-        )),
-        inputs.peer_table,
-        inputs.inbound_headers_rx,
-        inputs.inbound_blocks_rx,
-        inputs.ibd,
-    )
-}
+    pub(crate) fn minimum_chain_work(&self) -> bitcoin_rs_consensus::header_rules::ChainWork {
+        self.minimum_chain_work
+    }
 
-fn settle_window_failure(
-    handles: &bitcoin_rs_chain::Chainstate,
-    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
-    mut error: bitcoin_rs_chain::WindowApplyError,
-) -> bitcoin_rs_chain::WindowApplyError {
-    if error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal
-        || bitcoin_rs_chain::classify_apply_error(&error.source)
-            == bitcoin_rs_chain::WindowApplyDisposition::Fatal
-    {
-        handles.fail_closed_for_recovery();
-        error.disposition = bitcoin_rs_chain::WindowApplyDisposition::Fatal;
-    } else if let Err(finish_source) =
-        crate::chain_effects::ChainFollowers::finish_chain_change(handles, mempool_change)
-    {
-        tracing::error!(
-            original = %error.source,
-            finish = %finish_source,
-            "chain transition could not be settled after a window failure; \
-             mempool admission stays closed until recovery or restart"
+    pub(crate) fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowStop> {
+        let mut slot = self.epoch.lock();
+        let epoch = match slot.as_mut() {
+            Some(epoch) => epoch,
+            None if payloads.is_empty() => return Ok(0),
+            None => slot.insert(self.handles.hold_epoch(self.followers.clone())?),
+        };
+        let mut settled = 0;
+        let mut start = epoch.len().min(payloads.len());
+        loop {
+            let end = start
+                + bitcoin_rs_chain::window_len_within(
+                    payloads[start..]
+                        .iter()
+                        .map(|payload| payload.bytes().len()),
+                    self.budget.script_batch_limits(),
+                );
+            match epoch.connect_window(&payloads[settled..end]) {
+                Ok(committed) => settled += committed.len(),
+                Err(mut error) => {
+                    error.applied += settled;
+                    self.connected.store(None);
+                    slot.take();
+                    return Err(error.into());
+                }
+            }
+            if end == payloads.len() {
+                break;
+            }
+            start = end;
+        }
+        let close = epoch.is_empty();
+        #[cfg(test)]
+        let close = close || self.commit_fixture_epoch;
+        if !close {
+            self.connected.store(epoch.tip().cloned().map(Arc::new));
+            return Ok(settled);
+        }
+        let result = slot.take().map_or_else(
+            || Ok(Vec::new()),
+            |epoch| epoch.commit(&payloads[settled..]),
         );
-        error.disposition = bitcoin_rs_chain::WindowApplyDisposition::Fatal;
-    }
-    error
-}
-
-fn settle_window_refused(
-    handles: &bitcoin_rs_chain::Chainstate,
-    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
-    refusal: WindowCommitError,
-) -> WindowCommitError {
-    handles.fail_closed_for_recovery();
-    drop(mempool_change);
-    tracing::error!(
-        refusal = %refusal.source,
-        "chain transition halted after a committed window: a follower refused settlement; \
-         mempool admission stays closed until recovery or restart"
-    );
-    refusal
-}
-
-fn settle_window_success(
-    handles: &bitcoin_rs_chain::Chainstate,
-    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
-    applied: usize,
-) -> core::result::Result<usize, bitcoin_rs_chain::WindowApplyError> {
-    match crate::chain_effects::ChainFollowers::finish_chain_change(handles, mempool_change) {
-        Ok(()) => Ok(applied),
-        Err(finish_source) => {
-            tracing::error!(
-                finish = %finish_source,
-                "chain transition could not be settled after a committed window; \
-                 mempool admission stays closed until recovery or restart"
-            );
-            Err(bitcoin_rs_chain::WindowApplyError {
-                applied,
-                committed: Vec::new(),
-                source: Box::new(finish_source),
-                disposition: bitcoin_rs_chain::WindowApplyDisposition::Fatal,
-                invalidated: Box::default(),
+        self.connected.store(None);
+        result
+            .map(|committed| settled + committed.len())
+            .map_err(|mut error| {
+                error.applied += settled;
+                error.into()
             })
-        }
     }
-}
 
-#[cfg(test)]
-pub(crate) fn fixture_insert_header_node(
-    handles: &bitcoin_rs_chain::Chainstate,
-    parent: bitcoin_rs_chain::chain::NodeId,
-    header: bitcoin_rs_consensus::primitives::Header,
-    status: bitcoin_rs_chain::chain::NodeStatus,
-) -> Result<bitcoin_rs_chain::chain::NodeId, bitcoin_rs_chain::chain::ChainError> {
-    let mut tree = handles.block_tree().write();
-    tree.insert_node(Some(parent), header, status)
-}
+    #[cfg(test)]
+    pub(crate) fn with_minimum_chain_work(
+        mut self,
+        minimum: bitcoin_rs_consensus::header_rules::ChainWork,
+    ) -> Self {
+        self.minimum_chain_work = minimum;
+        self
+    }
 
-impl SyncChain for NodeSyncChain {
-    fn closed_for_recovery(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn close_for_recovery(&self) {
+        self.handles.fail_closed_for_recovery();
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit(&self) {
+        self.handles
+            .commit_authority()
+            .store()
+            .arm_persist_fault(bitcoin_rs_storage::PersistFault::FailApply);
+    }
+
+    pub(crate) fn closed_for_recovery(&self) -> bool {
         self.handles.is_closed_for_recovery()
     }
 
-    fn network(&self) -> Network {
+    pub(crate) fn network(&self) -> Network {
         self.handles.network()
     }
 
-    fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, bitcoin_rs_chain::chain::BlockTree> {
+    pub(crate) fn block_tree(
+        &self,
+    ) -> parking_lot::RwLockReadGuard<'_, bitcoin_rs_chain::chain::BlockTree> {
         self.block_tree.read()
     }
 
-    fn chain_tip(&self) -> Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+    pub(crate) fn chain_tip(&self) -> Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
         self.handles.header_tip()
     }
 
-    fn connected_tip(&self) -> Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+    pub(crate) fn connected_tip(&self) -> Option<Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
         self.connected
             .load_full()
             .or_else(|| self.handles.applied_tip_snapshot())
     }
 
-    fn bootstrap_genesis(&self) {
+    pub(crate) fn durable_height(&self) -> u32 {
+        self.handles
+            .applied_tip_snapshot()
+            .map_or(0, |tip| tip.height)
+    }
+
+    pub(crate) fn bootstrap_genesis(&self) {
         if let Err(error) = crate::chain_effects::bootstrap_genesis(&self.handles, &self.followers)
         {
             tracing::warn!(%error, "failed to bootstrap genesis");
         }
     }
 
-    fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
+    pub(crate) fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
         let admitted = match self.epoch.lock().as_ref() {
-            Some(live) => live.epoch.admit_headers(headers),
+            Some(epoch) => epoch.admit_headers(headers),
             None => self.handles.admit_headers(headers),
         };
         match admitted {
@@ -198,7 +201,10 @@ impl SyncChain for NodeSyncChain {
         }
     }
 
-    fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
+    pub(crate) fn check_body_binding(
+        &self,
+        block: &BlockImage,
+    ) -> Result<(), bitcoin_rs_consensus::ConsensusError> {
         let hash = Hash256::from(block.block_hash());
         let segwit_active = {
             let tree = self.block_tree.read();
@@ -218,66 +224,50 @@ impl SyncChain for NodeSyncChain {
             block,
             bitcoin_rs_consensus::BlockRuleContext { segwit_active },
         )
-        .map_err(SyncChainError::from)
     }
 
-    fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-        let mut slot = self.epoch.lock();
-        let held = slot.as_ref().map_or(0, |live| live.epoch.len());
-        if payloads.len() < held {
-            return Err(operational(SyncChainError::Message(format!(
-                "the apply owner gave {} blocks for an epoch that holds {held}",
-                payloads.len()
-            ))));
-        }
-        let live = match slot.as_mut() {
-            Some(live) => live,
-            None => slot.insert(self.open_live_epoch()?),
-        };
-        let _foreground = self.budget.cpu().acquire_foreground();
-        let stopped = self.connect_epoch(&mut live.epoch, held, payloads);
-        self.connected
-            .store(live.epoch.tip().cloned().map(Arc::new));
-        match stopped {
-            Ok(durable) if !live.epoch.is_empty() => Ok(durable),
-            stopped => {
-                let mempool_change = live.mempool_change.take();
-                let live = slot.take();
-                drop(slot);
-                let result = self.settle_call(stopped, mempool_change);
-                drop(live);
-                result
-            }
-        }
+    pub(crate) fn connect_and_close_epoch(
+        &self,
+        payloads: &[&BlockImage],
+    ) -> Result<usize, WindowStop> {
+        let durable = self.connect_window(payloads)?;
+        self.close_epoch(&payloads[durable..])
+            .map_err(|mut error| {
+                error.applied += durable;
+                error
+            })?;
+        Ok(payloads.len())
     }
 
-    fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
+    pub(crate) fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowStop> {
         let mut slot = self.epoch.lock();
-        let Some(mut live) = slot.take() else {
+        #[cfg(test)]
+        if self
+            .refuse_next_close
+            .swap(false, core::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(WindowStop {
+                applied: 0,
+                disposition: WindowApplyDisposition::Operational,
+                invalidated: Box::default(),
+                source: Box::new(ConnectFailure::Apply(
+                    bitcoin_rs_chain::ApplyError::ConcurrentChainChange,
+                )),
+            });
+        }
+        let Some(epoch) = slot.take() else {
             return Ok(());
         };
-        let stopped = match live.epoch.commit() {
-            Ok(committed) => self
-                .settle(payloads, 0, &committed)
-                .map_err(EpochStop::from),
-            Err(error) => Err(self.settle_failure(payloads, 0, error)),
-        };
+        let result = epoch.commit(payloads).map(drop).map_err(WindowStop::from);
         self.connected.store(None);
-        let mempool_change = live.mempool_change.take();
-        drop(slot);
-        let result = self.settle_call(stopped, mempool_change).map(drop);
-        drop(live);
         result
     }
 
-    fn epoch_contended(&self) -> bool {
-        self.epoch
-            .lock()
-            .as_ref()
-            .is_some_and(|live| live.epoch.contended())
+    pub(crate) fn epoch_contended(&self) -> bool {
+        self.epoch.lock().as_ref().is_some_and(HeldEpoch::contended)
     }
 
-    fn switch_to_branch(
+    pub(crate) fn switch_to_branch(
         &self,
         target: bitcoin_rs_chain::chain::NodeId,
         staged_body: &mut dyn FnMut(Hash256) -> Option<BlockImage>,
@@ -298,200 +288,15 @@ impl SyncChain for NodeSyncChain {
     }
 }
 
-enum EpochStop {
-    Apply(bitcoin_rs_chain::WindowApplyError),
-    Refused {
-        settlement: SettleRefusal,
-        invalidated: Box<[Hash256]>,
-    },
-}
-
-struct SettleRefusal {
-    applied: usize,
-    refusal: bitcoin_rs_mempool::MempoolError,
-}
-
-impl From<SettleRefusal> for EpochStop {
-    fn from(settlement: SettleRefusal) -> Self {
-        Self::Refused {
-            settlement,
-            invalidated: Box::default(),
-        }
-    }
-}
-
-impl NodeSyncChain {
-    fn connect_epoch(
-        &self,
-        epoch: &mut bitcoin_rs_chain::HeldEpoch,
-        held: usize,
-        payloads: &[&BlockImage],
-    ) -> Result<usize, EpochStop> {
-        let mut settled = 0_usize;
-        let mut start = held;
-        while start < payloads.len() {
-            let end = start.saturating_add(
-                bitcoin_rs_chain::window_len_within(
-                    payloads[start..]
-                        .iter()
-                        .map(|payload| payload.bytes().len()),
-                    self.budget.script_batch_limits(),
-                )
-                .max(1),
-            );
-            match epoch.connect_window(&payloads[start..end]) {
-                Ok(committed) => settled = self.settle(payloads, settled, &committed)?,
-                Err(error) => return Err(self.settle_failure(payloads, settled, error)),
-            }
-            start = end;
-        }
-        Ok(settled)
-    }
-
-    #[expect(clippy::result_large_err)]
-    fn open_live_epoch(&self) -> Result<LiveEpoch, WindowCommitError> {
-        let epoch = self
-            .handles
-            .hold_epoch()
-            .map_err(|source| operational(source.into()))?;
-        let mempool_change = self
-            .followers
-            .begin_mempool_change()
-            .map_err(|source| operational(source.into()))?;
-        Ok(LiveEpoch {
-            epoch,
-            mempool_change,
-        })
-    }
-
-    #[expect(clippy::result_large_err)]
-    fn settle_call(
-        &self,
-        stopped: Result<usize, EpochStop>,
-        mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
-    ) -> Result<usize, WindowCommitError> {
-        #[cfg(test)]
-        if let Some(assert_exclusion) = &self.assert_epoch_exclusion_before_settlement {
-            assert_exclusion();
-        }
-        match stopped {
-            Ok(durable) => settle_window_success(&self.handles, mempool_change, durable)
-                .map_err(window_commit_error),
-            Err(EpochStop::Apply(error)) => Err(window_commit_error(settle_window_failure(
-                &self.handles,
-                mempool_change,
-                error,
-            ))),
-            Err(EpochStop::Refused {
-                settlement,
-                invalidated,
-            }) => Err(settle_window_refused(
-                &self.handles,
-                mempool_change,
-                WindowCommitError {
-                    applied: settlement.applied,
-                    invalidated,
-                    ..refused_window(settlement.refusal)
-                },
-            )),
-        }
-    }
-
-    fn settle_failure(
-        &self,
-        payloads: &[&BlockImage],
-        settled: usize,
-        mut error: bitcoin_rs_chain::WindowApplyError,
-    ) -> EpochStop {
-        match self.settle(payloads, settled, &error.committed) {
-            Ok(applied) => {
-                error.applied = applied;
-                EpochStop::Apply(error)
-            }
-            Err(settlement) => {
-                log::error!(
-                    "window application failed before follower settlement was refused: original={}, refusal={}",
-                    error.source,
-                    settlement.refusal
-                );
-                EpochStop::Refused {
-                    settlement,
-                    invalidated: error.invalidated,
-                }
-            }
-        }
-    }
-
-    fn settle(
-        &self,
-        payloads: &[&BlockImage],
-        settled: usize,
-        committed: &[bitcoin_rs_chain::ConnectOutcome],
-    ) -> Result<usize, SettleRefusal> {
-        let applied = settled.saturating_add(committed.len());
-        settle_committed_followers(&self.followers, &payloads[settled..], committed)
-            .map_err(|refusal| SettleRefusal { applied, refusal })?;
-        Ok(applied)
-    }
-}
-
-fn operational(source: SyncChainError) -> WindowCommitError {
-    WindowCommitError {
-        applied: 0,
-        disposition: WindowApplyDisposition::Operational,
-        invalidated: Box::default(),
-        source,
-        settlement_refused: false,
-    }
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "WindowCommitError stays unboxed on the sync commit path"
-)]
-pub(crate) fn connect_and_close_epoch(
-    chain: &dyn SyncChain,
-    payloads: &[&BlockImage],
-) -> Result<usize, WindowCommitError> {
-    let durable = chain.connect_window(payloads)?;
-    chain
-        .close_epoch(&payloads[durable..])
-        .map_err(|mut error| {
-            error.applied += durable;
-            error
-        })?;
-    Ok(payloads.len())
-}
-
-fn refused_window(source: bitcoin_rs_mempool::MempoolError) -> WindowCommitError {
-    WindowCommitError {
-        applied: 0,
-        disposition: WindowApplyDisposition::Fatal,
-        invalidated: Box::default(),
-        source: SyncChainError::Message(format!("mempool settlement refused: {source}")),
-        settlement_refused: true,
-    }
-}
-
-fn settle_committed_followers(
-    followers: &crate::chain_effects::ChainFollowers,
-    payloads: &[&BlockImage],
-    committed: &[bitcoin_rs_chain::ConnectOutcome],
-) -> core::result::Result<(), bitcoin_rs_mempool::MempoolError> {
-    for (payload, outcome) in payloads.iter().zip(committed) {
-        followers.on_connect(payload, outcome)?;
-    }
-    Ok(())
-}
-
-fn window_commit_error(error: bitcoin_rs_chain::WindowApplyError) -> WindowCommitError {
-    WindowCommitError {
-        applied: error.applied,
-        disposition: error.disposition,
-        invalidated: error.invalidated,
-        source: (*error.source).into(),
-        settlement_refused: false,
-    }
+#[cfg(test)]
+pub(crate) fn fixture_insert_header_node(
+    handles: &bitcoin_rs_chain::Chainstate,
+    parent: bitcoin_rs_chain::chain::NodeId,
+    header: bitcoin_rs_consensus::primitives::Header,
+    status: bitcoin_rs_chain::chain::NodeStatus,
+) -> Result<bitcoin_rs_chain::chain::NodeId, bitcoin_rs_chain::chain::ChainError> {
+    let mut tree = handles.block_tree().write();
+    tree.insert_node(Some(parent), header, status)
 }
 
 #[cfg(test)]
@@ -508,9 +313,9 @@ mod tests {
     use hashbrown::HashMap;
     use parking_lot::{Mutex, RwLock};
 
-    use crate::p2p::sync::chain::{SyncChain, WindowApplyDisposition, WindowCommitError};
+    use super::WindowStop;
     use crate::test_support::TestError;
-    use bitcoin_rs_chain::Chainstate;
+    use bitcoin_rs_chain::{Chainstate, WindowApplyDisposition};
 
     fn sync_unit_test_budget() -> Arc<crate::budget::NodeBudget> {
         Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
@@ -553,7 +358,7 @@ mod tests {
             Arc::new(RwLock::new(tree)),
         ));
         let followers = crate::chain_effects::ChainFollowers::noop();
-        let adapter = super::NodeSyncChain::new(
+        let adapter = super::SyncEndpoint::new(
             Arc::clone(&handles),
             followers.clone(),
             sync_unit_test_budget(),
@@ -671,7 +476,7 @@ mod tests {
         let handles = Arc::new(chainstate);
         let followers = crate::chain_effects::ChainFollowers::noop();
         let adapter =
-            super::NodeSyncChain::new(Arc::clone(&handles), followers.clone(), Arc::clone(&budget));
+            super::SyncEndpoint::new(Arc::clone(&handles), followers.clone(), Arc::clone(&budget));
         adapter.bootstrap_genesis();
 
         let owned_payloads: Vec<BlockImage> = blocks
@@ -1145,7 +950,7 @@ mod tests {
             let (handles, main, mut bodies) = matured_chain(101)?;
             let handles = Arc::new(handles);
             let followers = crate::chain_effects::ChainFollowers::noop();
-            let adapter = super::super::NodeSyncChain::new(
+            let adapter = super::super::SyncEndpoint::new(
                 Arc::clone(&handles),
                 followers,
                 super::sync_unit_test_budget(),
@@ -1241,7 +1046,7 @@ mod tests {
             let (handles, main, mut bodies) = matured_chain(101)?;
             let handles = Arc::new(handles);
             let followers = crate::chain_effects::ChainFollowers::noop();
-            let adapter = super::super::NodeSyncChain::new(
+            let adapter = super::super::SyncEndpoint::new(
                 Arc::clone(&handles),
                 followers,
                 super::sync_unit_test_budget(),
@@ -1330,7 +1135,7 @@ mod tests {
         -> Result<(), crate::test_support::TestError> {
             let (handles, main, mut bodies) = matured_chain(101)?;
             let handles = Arc::new(handles);
-            let adapter = super::super::NodeSyncChain::new(
+            let adapter = super::super::SyncEndpoint::new(
                 Arc::clone(&handles),
                 crate::chain_effects::ChainFollowers::noop(),
                 super::sync_unit_test_budget(),
@@ -1632,6 +1437,10 @@ mod tests {
             };
             use bitcoin_rs_storage::StorageError;
             use bitcoin_rs_storage::block_body::BlockBodyStore;
+            use bitcoin_rs_wire::mining::{
+                BlockTemplateMode, BlockTemplateRequest, BlockTemplateResult, CoinbaseReserve,
+                MiningControl,
+            };
             use parking_lot::Mutex;
 
             #[derive(Default)]
@@ -1777,8 +1586,9 @@ mod tests {
                 dyn_store,
                 Arc::clone(&coins),
             ));
-            let handles =
-                bitcoin_rs_chain::Chainstate::from_parts(bitcoin_rs_chain::ChainstateParts {
+            let transition = bitcoin_rs_chain::chain::TransitionDomain::new();
+            let handles = Arc::new(bitcoin_rs_chain::Chainstate::from_parts(
+                bitcoin_rs_chain::ChainstateParts {
                     network: Network::Regtest,
                     block_tree: tree,
                     restored_applied_tip: None,
@@ -1794,7 +1604,7 @@ mod tests {
                     durable_head,
                     coins,
                     commit_authority,
-                    chain_transition: bitcoin_rs_chain::chain::TransitionDomain::new().authority(),
+                    chain_transition: transition.authority(),
                     assume_valid_height: 0,
                     validation_mode: bitcoin_rs_chain::ValidationMode::AssumeValid,
                     validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
@@ -1811,14 +1621,16 @@ mod tests {
                         bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
                             Network::Regtest,
                         ),
-                });
+                },
+            ));
             handles.apply_block(&BlockImage::from_local(genesis))?;
-            for block in &blocks {
+            for block in &blocks[..100] {
                 handles.apply_block(&BlockImage::from_local(block.clone()))?;
             }
 
             let parent = parent_tx.ok_or(TestError::Missing("built package transaction"))?;
             let tip = &blocks[100];
+            followers.apply_connect(&handles, &BlockImage::from_local(tip.clone()))?;
             let child_txid = tip.txs[2].txid();
 
             let nonfinal = Tx {
@@ -1856,29 +1668,84 @@ mod tests {
             );
             assert!(gateway.read().contains_txid(&nonfinal_txid));
 
-            let invalidation = crate::reorg::invalidate_block(
-                &handles,
-                &followers,
-                Hash256::from_le_bytes(tip.block_hash().as_bytes()),
-            )
-            .map_err(TestError::from)?;
+            let block_memory = Arc::new(bitcoin_rs_p2p::inbound::block_memory::BlockMemory::new(
+                Arc::new(crate::budget::BudgetedIngressLedger::for_execution(
+                    super::sync_unit_test_budget(),
+                )),
+            ));
+            let mining: Arc<dyn MiningControl> = Arc::new(crate::mining::MiningCoordinator::new(
+                gateway.reader(),
+                Arc::clone(&handles),
+                block_memory,
+                transition.stable_read(),
+                followers.clone(),
+                vec![0x51],
+                CoinbaseReserve::default(),
+            ));
+            followers.mining().attach(&mining);
+            let mine = || match mining.get_block_template(BlockTemplateRequest {
+                mode: BlockTemplateMode::Template,
+                capabilities: Vec::new(),
+                rules: Vec::new(),
+                long_poll_id: None,
+                coinbase_budget: None,
+            })? {
+                BlockTemplateResult::Template(template) => Ok(template.candidate),
+                BlockTemplateResult::Proposal(_) => {
+                    Err(TestError::ExpectationFailed("mining template"))
+                }
+            };
+            let old_tip_hash = Hash256::from(tip.block_hash());
+            let old_commit = handles.durable_commit_id();
+            let old_candidate = mine()?;
+            assert_eq!(old_candidate.previous_block_hash, old_tip_hash);
+            assert!(
+                old_candidate
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.txid)
+                    .eq([nonfinal_txid])
+            );
+            let retired_candidate = Arc::downgrade(&old_candidate);
+            drop(old_candidate);
+            assert!(retired_candidate.upgrade().is_some());
+
+            let invalidation = crate::reorg::invalidate_block(&handles, &followers, old_tip_hash)?;
             assert_eq!(
                 *invalidation
                     .invalid
                     .first()
                     .ok_or(TestError::Missing("invalidated block"))?,
-                Hash256::from_le_bytes(tip.block_hash().as_bytes())
+                old_tip_hash
             );
             assert_eq!(
                 invalidation.demoted_tip, None,
                 "an invalidated old tip is Invalid, never a stale-tip candidate"
             );
+            let settled_hash = Hash256::from(blocks[99].block_hash());
+            let applied = handles
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("applied reorg tip"))?;
+            assert_eq!((applied.height, applied.hash), (100, settled_hash));
+            let settled_commit = handles.durable_commit_id();
+            assert!(settled_commit > old_commit);
+            let epoch = followers
+                .epoch()
+                .current()
+                .ok_or(TestError::Missing("settled reorg epoch"))?;
             assert_eq!(
-                handles.applied_tip().load_full().map(|tip| tip.height),
-                Some(100)
+                (epoch.tip.height, epoch.tip.hash, epoch.commit_id),
+                (100, settled_hash, settled_commit)
             );
+            assert!(
+                retired_candidate.upgrade().is_none(),
+                "settlement must release the obsolete mining candidate before another request"
+            );
+            assert!(gateway.stable_generation().is_some());
 
             let pool = gateway.read();
+            assert_eq!(pool.settled_at_commit(), settled_commit);
+            let settled_sequence = pool.sequence_number();
             assert!(pool.contains_txid(&parent.txid()));
             assert!(pool.contains_txid(&child_txid));
             assert!(
@@ -1886,6 +1753,23 @@ mod tests {
                 "the resident entry made nonfinal by the lower tip must be swept"
             );
             drop(pool);
+            let candidate = mine()?;
+            assert_eq!(
+                (
+                    candidate.height,
+                    candidate.previous_block_hash,
+                    candidate.mempool_sequence
+                ),
+                (101, settled_hash, settled_sequence)
+            );
+            assert!(
+                candidate
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.txid)
+                    .eq([parent.txid(), child_txid])
+            );
+            drop(candidate);
             let seen = stream.0.lock().clone();
             let reorg: Vec<(Txid, bitcoin_rs_mempool::MutationOutcome)> = seen
                 .iter()
@@ -1906,6 +1790,88 @@ mod tests {
                 ],
                 "one ordered stream: dependency-ordered re-admission, then the sweep"
             );
+
+            let fork_root = applied.tip_id;
+            let root_hash = blocks[99].block_hash();
+            let first =
+                mined_block_with_prev_hash(root_hash, 101, vec![regtest_fixture::coinbase(101)]);
+            let last = mined_block_with_prev_hash(
+                first.block_hash(),
+                102,
+                vec![regtest_fixture::coinbase(102)],
+            );
+            let first_id = crate::sync::fixture_insert_header_node(
+                &handles,
+                fork_root,
+                first.header,
+                NodeStatus::HeaderValid,
+            )?;
+            let target = crate::sync::fixture_insert_header_node(
+                &handles,
+                first_id,
+                last.header,
+                NodeStatus::HeaderValid,
+            )?;
+            let target_hash = Hash256::from(last.block_hash());
+            let staged = [first, last].map(BlockImage::from_local);
+
+            let parent_txid = parent.txid();
+            let mut competing_txs = tip.txs.clone();
+            competing_txs[0].outputs[0].script_pubkey = Script::from_bytes(push_int(3));
+            let competing = mined_block_with_prev_hash(root_hash, 101, competing_txs);
+            let competing_hash = Hash256::from(competing.block_hash());
+            crate::sync::fixture_insert_header_node(
+                &handles,
+                fork_root,
+                competing.header,
+                NodeStatus::HeaderValid,
+            )?;
+            let mut competing = Some(BlockImage::from_local(competing));
+            let mut competing_connect = None;
+            crate::reorg::switch_to_branch(
+                &handles,
+                &followers,
+                target,
+                |hash| {
+                    if let Some(block) = competing.take() {
+                        let result = followers.apply_connect(&handles, &block);
+                        if result.is_ok() {
+                            let pool = gateway.read();
+                            assert!(!pool.contains_txid(&parent_txid));
+                            assert!(!pool.contains_txid(&child_txid));
+                        }
+                        competing_connect = Some(result);
+                    }
+                    staged
+                        .iter()
+                        .find(|body| Hash256::from(body.block_hash()) == hash)
+                        .cloned()
+                },
+                |_| {},
+            )?;
+            let connected = competing_connect.ok_or(TestError::Missing("competing connect"))??;
+            assert_eq!(connected.hash, competing_hash);
+            let epoch = followers
+                .epoch()
+                .current()
+                .ok_or(TestError::Missing("settled fork epoch"))?;
+            assert_eq!(
+                (epoch.tip.height, epoch.tip.hash, epoch.commit_id),
+                (102, target_hash, handles.durable_commit_id())
+            );
+            assert_eq!(gateway.settled_at_commit(), epoch.commit_id);
+            let candidate = mine()?;
+            assert_eq!(
+                (candidate.height, candidate.previous_block_hash),
+                (103, target_hash)
+            );
+            assert!(
+                candidate
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.txid)
+                    .eq([parent_txid, child_txid])
+            );
             Ok(())
         }
 
@@ -1921,7 +1887,7 @@ mod tests {
                 Arc::new(ArcSwapOption::empty()),
                 Arc::new(RwLock::new(tree)),
             ));
-            let adapter = super::super::NodeSyncChain::new(
+            let adapter = super::super::SyncEndpoint::new(
                 Arc::clone(&handles),
                 crate::chain_effects::ChainFollowers::noop(),
                 super::sync_unit_test_budget(),
@@ -2086,15 +2052,17 @@ mod tests {
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
             ));
-            let sync = Arc::new(crate::sync::block_sync(crate::sync::BlockSyncInputs {
-                handles: Arc::clone(handles),
-                followers,
-                peer_table: Arc::new(bitcoin_rs_p2p::PeerTable::new()),
+            let sync = Arc::new(crate::p2p::BlockSync::new(
+                Arc::new(crate::sync::SyncEndpoint::new(
+                    Arc::clone(handles),
+                    followers,
+                    super::sync_unit_test_budget(),
+                )),
+                Arc::new(bitcoin_rs_p2p::PeerTable::new()),
                 inbound_headers_rx,
                 inbound_blocks_rx,
                 ibd,
-                budget: super::sync_unit_test_budget(),
-            }));
+            ));
             (sync, inbound_blocks_tx)
         }
 
@@ -2111,15 +2079,17 @@ mod tests {
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
             ));
-            let sync = Arc::new(crate::sync::block_sync(crate::sync::BlockSyncInputs {
-                handles: Arc::clone(&handles),
-                followers,
-                peer_table: peers,
+            let sync = Arc::new(crate::p2p::BlockSync::new(
+                Arc::new(crate::sync::SyncEndpoint::new(
+                    Arc::clone(&handles),
+                    followers,
+                    super::sync_unit_test_budget(),
+                )),
+                peers,
                 inbound_headers_rx,
                 inbound_blocks_rx,
                 ibd,
-                budget: super::sync_unit_test_budget(),
-            }));
+            ));
 
             inbound_blocks_tx
                 .send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone()))
@@ -2160,7 +2130,8 @@ mod tests {
             let requests_for_closure = Arc::clone(&shutdown_requests);
             let (wake_tx, wake_rx) = bounded::<()>(1);
             let (requested_tx, requested_rx) = bounded::<()>(1);
-            let loop_handle = EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx);
+            let (writer_wake, _writer_rx) = bounded(1);
+            let loop_handle = EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx, writer_wake);
             let spinner = std::thread::Builder::new()
                 .name("fatal-halt-spinner".into())
                 .spawn(move || {
@@ -2199,70 +2170,9 @@ mod tests {
         }
     }
 
-    // SYNC-04
-    #[test]
-    fn fatal_window_settlement_closes_the_chain_for_recovery() -> Result<(), TestError> {
-        use bitcoin_rs_chain::{ApplyError, WindowApplyDisposition, WindowApplyError};
-        use bitcoin_rs_consensus::ValidationEngine;
-        use bitcoin_rs_mempool::{Mempool, MempoolGateway, MempoolLimits};
-
-        let genesis = Network::Regtest.genesis_block();
-        let mut tree = BlockTree::new();
-        tree.insert_node(None, genesis.header, NodeStatus::HeaderValid)?;
-        let handles = apply_handles(
-            tree.tip_handle(),
-            Arc::new(ArcSwapOption::empty()),
-            Arc::new(RwLock::new(tree)),
-        );
-        let gateway = Arc::new(MempoolGateway::new(
-            Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
-            None,
-            ValidationEngine::Native,
-            None,
-        ));
-        let followers = crate::chain_effects::ChainFollowers::new(
-            Arc::new(RwLock::new(bitcoin_rs_index::block_log::BlockLog::new())),
-            Arc::new(crate::NoOpZmqPublisher),
-            None,
-            None,
-            Arc::new(crate::mining::MiningGenerationSignal::new()),
-            Some(gateway),
-        );
-        let transition = handles
-            .begin_transition()
-            .map_err(|error| TestError::Apply(Box::new(error)))?;
-        let change = followers
-            .begin_mempool_change()
-            .map_err(|error| TestError::Apply(Box::new(error)))?;
-        let fatal = WindowApplyError {
-            applied: 0,
-            committed: Vec::new(),
-            source: Box::new(ApplyError::CoinStoreRead(
-                bitcoin_rs_storage::StorageError::InvalidOperation("fatal settlement probe"),
-            )),
-            disposition: WindowApplyDisposition::Operational,
-            invalidated: Box::default(),
-        };
-        let settled = super::settle_window_failure(transition.chainstate(), change, fatal);
-        assert_eq!(settled.disposition, WindowApplyDisposition::Fatal);
-        assert!(
-            handles.is_closed_for_recovery(),
-            "a fatal window failure must close the chain for recovery"
-        );
-        assert!(
-            handles.shutdown_reader().is_triggered(),
-            "a fatal window failure must request node shutdown"
-        );
-        assert!(
-            matches!(handles.begin_transition(), Err(ApplyError::Shutdown)),
-            "a closed chain must refuse the next transition instead of retrying"
-        );
-        Ok(())
-    }
-
     struct RefusedWindowObserver {
         gateway: Mutex<Option<Arc<bitcoin_rs_mempool::MempoolGateway>>>,
-        adapter: Mutex<Option<Arc<super::NodeSyncChain>>>,
+        adapter: Mutex<Option<Arc<super::SyncEndpoint>>>,
         payloads: Mutex<Vec<BlockImage>>,
         entered: Mutex<Option<crossbeam_channel::Sender<()>>>,
         release: Mutex<Option<crossbeam_channel::Receiver<()>>>,
@@ -2336,17 +2246,19 @@ mod tests {
             };
             let observed = match closed {
                 Ok(applied) => ObservedWindow::Committed { applied },
-                Err(WindowCommitError {
+                Err(WindowStop {
                     applied,
                     disposition,
                     invalidated,
-                    settlement_refused,
-                    ..
+                    source,
                 }) => ObservedWindow::Refused {
                     applied,
                     disposition,
                     invalidated: invalidated.to_vec(),
-                    settlement_refused,
+                    settlement_refused: matches!(
+                        *source,
+                        bitcoin_rs_chain::mutation::ConnectFailure::Follower(_)
+                    ),
                 },
             };
             *self.outcome.lock() = Some(observed);
@@ -2378,7 +2290,7 @@ mod tests {
         handles: Arc<Chainstate>,
         gateway: Arc<bitcoin_rs_mempool::MempoolGateway>,
         followers: crate::chain_effects::ChainFollowers,
-        adapter: Arc<super::NodeSyncChain>,
+        adapter: Arc<super::SyncEndpoint>,
         observer: Arc<RefusedWindowObserver>,
         entered: crossbeam_channel::Receiver<()>,
         release: crossbeam_channel::Sender<()>,
@@ -2425,7 +2337,7 @@ mod tests {
             Arc::new(ArcSwapOption::empty()),
             Arc::new(RwLock::new(tree)),
         ));
-        let adapter = Arc::new(super::NodeSyncChain::new(
+        let adapter = Arc::new(super::SyncEndpoint::new(
             Arc::clone(&handles),
             followers.clone(),
             sync_unit_test_budget(),
@@ -2522,7 +2434,7 @@ mod tests {
         );
         assert!(
             matches!(
-                fixture.handles.begin_transition(),
+                fixture.handles.prune_at_applied_tip(|_| ()),
                 Err(bitcoin_rs_chain::ApplyError::Shutdown)
             ),
             "a halted chain must refuse the next transition instead of reopening"
@@ -2647,9 +2559,9 @@ mod tests {
         use bitcoin_rs_consensus::primitives::{Block, BlockImage, Hash256};
         use crossbeam_channel::{Sender, bounded};
 
-        use super::super::NodeSyncChain;
+        use super::super::SyncEndpoint;
         use super::fatal_halt::{live_sync, regtest_chainstate};
-        use super::{SyncChain, sync_unit_test_budget};
+        use super::sync_unit_test_budget;
         use crate::event_loop::EventLoop;
         use crate::test_support::TestError;
 
@@ -2670,7 +2582,7 @@ mod tests {
         }
 
         fn assert_epoch_exclusion_during_settlement(
-            settle: impl FnOnce(&NodeSyncChain, &BlockImage) -> Result<(), TestError>,
+            settle: impl FnOnce(&SyncEndpoint, &BlockImage) -> Result<(), TestError>,
         ) -> Result<(), TestError> {
             use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2737,7 +2649,7 @@ mod tests {
                 ValidationEngine::Native,
                 None,
             ));
-            let followers = crate::chain_effects::ChainFollowers::new(
+            let mut followers = crate::chain_effects::ChainFollowers::new(
                 Arc::new(RwLock::new(bitcoin_rs_index::block_log::BlockLog::new())),
                 Arc::new(crate::NoOpZmqPublisher),
                 None,
@@ -2752,8 +2664,7 @@ mod tests {
             let fenced_gateway = Arc::clone(&gateway);
             let settlement_seen = Arc::new(AtomicBool::new(false));
             let settled = Arc::clone(&settlement_seen);
-            let mut adapter = NodeSyncChain::new(handles, followers, sync_unit_test_budget());
-            adapter.assert_epoch_exclusion_before_settlement = Some(Box::new(move || {
+            followers.before_finish = Some(Arc::new(move || {
                 assert_eq!(
                     follower_epoch.current().map(|epoch| epoch.tip.hash),
                     Some(committed_tip),
@@ -2765,7 +2676,9 @@ mod tests {
                     "chain mutation acquired its reservation before mempool settlement"
                 );
                 settled.store(true, Ordering::Relaxed);
+                Ok(())
             }));
+            let adapter = SyncEndpoint::new(handles, followers, sync_unit_test_budget());
 
             let durable = adapter
                 .connect_window(&[&payload])
@@ -2803,7 +2716,8 @@ mod tests {
             use bitcoin_rs_chain::ApplyError;
             use bitcoin_rs_chain::chain::regtest_fixture;
 
-            use crate::p2p::sync::chain::{SyncChainError, WindowApplyDisposition};
+            use bitcoin_rs_chain::WindowApplyDisposition;
+            use bitcoin_rs_chain::mutation::ConnectFailure;
 
             assert_epoch_exclusion_during_settlement(|adapter, held| {
                 let header = held.header();
@@ -2819,8 +2733,8 @@ mod tests {
                 assert_eq!(error.disposition, WindowApplyDisposition::Operational);
                 assert!(
                     matches!(
-                        &error.source,
-                        SyncChainError::Apply(ApplyError::PrevHashMismatch { tip, prev })
+                        error.source.as_ref(),
+                        ConnectFailure::Apply(ApplyError::PrevHashMismatch { tip, prev })
                             if *tip == Hash256::from(held.block_hash())
                                 && *prev == Hash256::from(header.prev_blockhash)
                     ),
@@ -2884,10 +2798,17 @@ mod tests {
             sync.tick();
             assert_eq!(applied_height(&handles), Some(0));
 
+            let hash = blocks
+                .last()
+                .ok_or(TestError::Missing("last block"))?
+                .block_hash()
+                .0;
             let waiter_handles = Arc::clone(&handles);
             let (acquired_tx, acquired_rx) = bounded(1);
             let waiter = std::thread::spawn(move || {
-                let acquired = waiter_handles.begin_transition().is_ok();
+                let acquired = waiter_handles
+                    .committed_submission(hash)
+                    .is_ok_and(|committed| committed);
                 let _ = acquired_tx.send((acquired, applied_height(&waiter_handles)));
             });
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2934,7 +2855,9 @@ mod tests {
             let latch = bitcoin_rs_consensus::latch::LatchWriter::new();
             latch.trigger();
             let (_wake_tx, wake_rx) = bounded::<()>(1);
-            EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx).spin(&latch.reader(), || {});
+            let (writer_wake, _writer_rx) = bounded(1);
+            EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx, writer_wake)
+                .spin(&latch.reader(), || {});
             assert_eq!(applied_height(&handles), Some(3));
             Ok(())
         }

@@ -16,6 +16,23 @@ pub const SCRIPT_DICT_VALUE_LEN: usize = 4;
 
 pub const SCRIPT_POST_KEY_LEN: usize = 16;
 pub const SCRIPT_POST_CHUNK_MAX_BYTES: usize = 4096;
+const MAX_HISTORY_POSTING_ORDINALS: usize = SCRIPT_POST_CHUNK_MAX_BYTES / 2 + 1;
+const MIN_OUTPUT_WEIGHT: usize = 4 * (8 + 1);
+const _: () = assert!(usize::BITS <= u64::BITS);
+#[expect(
+    clippy::as_conversions,
+    reason = "usize::MAX widens exactly to u64 because usize has at most 64 bits"
+)]
+const _: () = assert!(bitcoin_rs_consensus::MAX_BLOCK_WEIGHT <= usize::MAX as u64);
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "MAX_BLOCK_WEIGHT fits usize"
+)]
+pub(crate) const MAX_HISTORY_POST_VALUE_BYTES: usize = SCRIPT_POST_CHUNK_MAX_BYTES
+    + 2 * (bitcoin_rs_consensus::MAX_BLOCK_WEIGHT as usize / MIN_OUTPUT_WEIGHT);
+pub(crate) const HISTORY_POST_DECODE_BYTES: usize =
+    MAX_HISTORY_POSTING_ORDINALS * std::mem::size_of::<PostingItem>();
 
 pub const SPEND_DIR_TXID_PREFIX_LEN: usize = 8;
 pub const SPEND_DIR_OUTPOINT_PREFIX_LEN: usize = 20;
@@ -403,8 +420,51 @@ fn chunk_row(gen_id: u64, script_id: u32, base: u32, chunk: &[PostingItem]) -> (
 
 // PRJ-08
 #[must_use]
-pub fn decode_posting_items(mut bytes: &[u8]) -> Option<Vec<PostingItem>> {
+pub fn decode_posting_items(bytes: &[u8]) -> Option<Vec<PostingItem>> {
     let mut items = Vec::new();
+    visit_posting_items(bytes, |item| {
+        items.push(item);
+        Some(())
+    })?;
+    Some(items)
+}
+
+pub(crate) fn decode_history_postings(base: Option<u32>, bytes: &[u8]) -> Option<Vec<PostingItem>> {
+    let max_items = MAX_HISTORY_POSTING_ORDINALS.min(bytes.len() / 2);
+    let mut items = Vec::<PostingItem>::with_capacity(max_items);
+    let mut ordinal = base.unwrap_or_default();
+    visit_posting_items(bytes, |item| {
+        if base.is_some() {
+            if items.is_empty() && item.delta_ordinal != 0 {
+                return None;
+            }
+            ordinal = ordinal.checked_add(item.delta_ordinal)?;
+        } else {
+            ordinal = item.delta_ordinal;
+        }
+        if let Some(last) = items
+            .last_mut()
+            .filter(|last| last.delta_ordinal == ordinal)
+        {
+            last.flags |= item.flags;
+        } else {
+            if items.len() == max_items {
+                return None;
+            }
+            items.push(PostingItem {
+                delta_ordinal: ordinal,
+                flags: item.flags,
+            });
+        }
+        Some(())
+    })?;
+    Some(items)
+}
+
+fn visit_posting_items(
+    mut bytes: &[u8],
+    mut visit: impl FnMut(PostingItem) -> Option<()>,
+) -> Option<()> {
     while !bytes.is_empty() {
         let (delta, read_len) = decode_uvarint(bytes)?;
         bytes = &bytes[read_len..];
@@ -413,12 +473,12 @@ pub fn decode_posting_items(mut bytes: &[u8]) -> Option<Vec<PostingItem>> {
         }
         let flags = bytes[0];
         bytes = &bytes[1..];
-        items.push(PostingItem {
+        visit(PostingItem {
             delta_ordinal: delta,
             flags,
-        });
+        })?;
     }
-    Some(items)
+    Some(())
 }
 
 /// One spend event: the spent outpoint, by the first eight bytes of its transaction id,

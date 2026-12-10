@@ -154,27 +154,27 @@ structure primitives.tx.Tx where
   lock_time : primitives.units.LockTime
 
 /-- [bitcoin_rs_consensus::primitives::layout::ByteSpan]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 63:0-66:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 68:0-71:1
     Visibility: public -/
 structure primitives.layout.ByteSpan where
   start : Std.U32
   len : Std.U32
 
 /-- [bitcoin_rs_consensus::primitives::layout::OutputLayout]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 303:0-306:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 321:0-324:1
     Visibility: public -/
 structure primitives.layout.OutputLayout where
   value : primitives.layout.ByteSpan
   script_pubkey : primitives.layout.ByteSpan
 
 /-- [bitcoin_rs_consensus::primitives::layout::WitnessItemLayout]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 220:0-222:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 238:0-240:1
     Visibility: public -/
 structure primitives.layout.WitnessItemLayout where
   item : primitives.layout.ByteSpan
 
 /-- [bitcoin_rs_consensus::primitives::layout::InputLayout]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 257:0-264:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 275:0-282:1
     Visibility: public -/
 structure primitives.layout.InputLayout where
   outpoint : primitives.layout.ByteSpan
@@ -185,7 +185,7 @@ structure primitives.layout.InputLayout where
   witness_item_count : Std.U32
 
 /-- [bitcoin_rs_consensus::primitives::layout::TxLayout]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 321:0-331:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 339:0-349:1
     Visibility: public -/
 structure primitives.layout.TxLayout where
   span : primitives.layout.ByteSpan
@@ -199,7 +199,7 @@ structure primitives.layout.TxLayout where
   segwit : Bool
 
 /-- [bitcoin_rs_consensus::primitives::layout::ParsedTransaction]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 706:0-709:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 729:0-732:1
     Visibility: public -/
 structure primitives.layout.ParsedTransaction where
   bytes : Slice Std.U8
@@ -245,7 +245,7 @@ def primitives.layout.WITNESS_ITEM_DECODE_BYTES : Result Std.Usize := do
 def primitives.layout.SCRIPT_BYTE_DECODE_BYTES : Std.Usize := 1#usize
 
 /-- [bitcoin_rs_consensus::primitives::layout::larger]:
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 31:0-33:1 -/
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 36:0-38:1 -/
 def primitives.layout.larger
   (left : Std.Usize) (right : Std.Usize) : Result Std.Usize := do
   if left > right
@@ -253,7 +253,7 @@ def primitives.layout.larger
   else ok right
 
 /-- [bitcoin_rs_consensus::primitives::layout::DECODE_EXPANSION]
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 36:0-48:2 -/
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 41:0-53:2 -/
 @[global_simps, irreducible]
 def primitives.layout.DECODE_EXPANSION : Result Std.Usize := do
   let i ← primitives.layout.TX_DECODE_BYTES
@@ -273,7 +273,7 @@ def primitives.layout.DECODE_EXPANSION : Result Std.Usize := do
   primitives.layout.larger i4 i11
 
 /-- [bitcoin_rs_consensus::primitives::layout::decode_reservation]:
-    Source: 'crates/consensus/src/primitives/layout.rs', lines 56:0-58:1
+    Source: 'crates/consensus/src/primitives/layout.rs', lines 61:0-63:1
     Visibility: public -/
 def primitives.layout.decode_reservation
   (wire_len : Std.Usize) : Result Std.Usize := do

@@ -1218,115 +1218,11 @@ fn presync_salt() -> [u8; 16] {
 #[cfg(test)]
 mod stale_tip_routing_tests {
     use super::super::BlockSync;
-    use super::super::chain::HeaderAdmission;
-    use super::super::chain::SyncChain;
-    use super::super::chain::SyncChainError;
-    use super::super::chain::WindowCommitError;
-    use bitcoin_rs_chain::chain::TipSnapshot;
+    use super::super::test_support::fixture_endpoint;
     use bitcoin_rs_chain::chain::{BlockTree, NodeStatus};
     use bitcoin_rs_consensus::header_rules::ChainWork;
-    use bitcoin_rs_consensus::primitives::{Hash256, Header, Network};
-    use parking_lot::RwLockReadGuard;
+    use bitcoin_rs_consensus::primitives::{Hash256, Network};
     use std::sync::Arc;
-
-    struct RoutingStubChain {
-        tree: parking_lot::RwLock<BlockTree>,
-        network: Network,
-        floor: ChainWork,
-        applied: parking_lot::RwLock<Option<Arc<TipSnapshot>>>,
-    }
-
-    impl RoutingStubChain {
-        fn with_floor(tree: BlockTree, floor: ChainWork) -> Self {
-            let applied = tree.tip();
-            Self {
-                tree: parking_lot::RwLock::new(tree),
-                network: Network::Regtest,
-                floor,
-                applied: parking_lot::RwLock::new(applied),
-            }
-        }
-    }
-
-    impl SyncChain for RoutingStubChain {
-        fn network(&self) -> Network {
-            self.network
-        }
-
-        fn block_tree(&self) -> RwLockReadGuard<'_, BlockTree> {
-            self.tree.read()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.tree.read().tip()
-        }
-
-        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.applied.read().clone()
-        }
-
-        fn bootstrap_genesis(&self) {}
-
-        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
-            let mut tree = self.tree.write();
-            match bitcoin_rs_chain::chain::accept_headers(
-                &mut tree,
-                headers,
-                self.network,
-                bitcoin_rs_chain::chain::current_unix_seconds(),
-                bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-            ) {
-                Ok(admitted) => {
-                    let announced_tip = admitted
-                        .ids
-                        .last()
-                        .and_then(|id| tree.node(*id).ok())
-                        .map(|node| node.hash);
-                    let active_height = tree.tip().zip(announced_tip).and_then(|(tip, hash)| {
-                        tree.active_height_of(tip.tip_id, hash)
-                            .and_then(|h| i32::try_from(h).ok())
-                    });
-                    HeaderAdmission::Accepted {
-                        accepted: admitted.ids.len(),
-                        announced_tip,
-                        active_height,
-                        demoted_tip: admitted.demoted_tip,
-                    }
-                }
-                Err(error) => HeaderAdmission::Rejected(error),
-            }
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.floor
-        }
-
-        fn check_body_binding(
-            &self,
-            _block: &bitcoin_rs_consensus::primitives::BlockImage,
-        ) -> Result<(), SyncChainError> {
-            Ok(())
-        }
-
-        fn connect_window(
-            &self,
-            _payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
-        ) -> Result<usize, WindowCommitError> {
-            Ok(0)
-        }
-
-        fn switch_to_branch(
-            &self,
-            _target: bitcoin_rs_chain::chain::NodeId,
-            _staged_body: &mut dyn FnMut(
-                Hash256,
-            )
-                -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
-            _connected_body: &mut dyn FnMut(Hash256),
-        ) -> Result<(), bitcoin_rs_chain::reorg::ReorgError> {
-            Ok(())
-        }
-    }
 
     fn routing_sync(
         tree: BlockTree,
@@ -1339,7 +1235,17 @@ mod stale_tip_routing_tests {
         let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
         let (headers_tx, headers_rx) = crossbeam_channel::unbounded();
         let (_blocks_tx, blocks_rx) = crossbeam_channel::unbounded();
-        let chain: Arc<dyn SyncChain> = Arc::new(RoutingStubChain::with_floor(tree, floor));
+        let mut tree = tree;
+        let applied = Arc::new(arc_swap::ArcSwapOption::new(tree.tip()));
+        let header_tip = tree.tip_handle();
+        let chain = Arc::new(
+            fixture_endpoint(
+                header_tip,
+                applied,
+                Arc::new(parking_lot::RwLock::new(tree)),
+            )
+            .with_minimum_chain_work(floor),
+        );
         let sync = BlockSync::new(
             chain,
             Arc::clone(&peers),

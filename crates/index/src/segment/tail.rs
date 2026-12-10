@@ -8,7 +8,7 @@ use super::format::{self, PostingItem, ScriptStats, TAIL_RETAIN_MAX_BYTES};
 use super::{Coverage, SealedGen, sealed_generations};
 use crate::{IndexCapabilities, IndexCapability, IndexError};
 use bitcoin_rs_storage::committed_facts::{CommittedBlock, CreatedOutput, SpentPrevout};
-use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily, KvSnapshot};
+use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily, KvSnapshot, StorageError};
 use sha2::Digest as _;
 use std::collections::VecDeque;
 
@@ -1134,10 +1134,17 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         last_log = Some((height, value));
     }
 
-    let gen0 = 0u64.to_be_bytes();
     let ordinal_gen0 = format::tx_dir_kind_prefix(0, format::TX_KIND_ORDINAL);
-    for item in snapshot.iter_prefix(ColumnFamily::TxDir, &ordinal_gen0)? {
-        let (key, value) = item?;
+    let row_bytes = format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN;
+    let mut seek = Vec::with_capacity(row_bytes + 1);
+    seek.extend_from_slice(&ordinal_gen0);
+    while let Some((key, value)) = snapshot
+        .first_prefix_from_bounded(ColumnFamily::TxDir, &ordinal_gen0, &seek, row_bytes)
+        .map_err(StorageError::backend)?
+    {
+        seek.clear();
+        seek.extend_from_slice(&key);
+        seek.push(0);
         let (Some(ordinal), Some(row)) = (
             format::decode_tx_ordinal_key(&key),
             format::decode_tx_ordinal_value(&value),
@@ -1149,6 +1156,7 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         }
         state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
     }
+    let gen0 = 0u64.to_be_bytes();
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
         let (key, value) = item?;
         if let (Some((_, hash)), Some(id)) = (

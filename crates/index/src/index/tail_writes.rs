@@ -1,5 +1,6 @@
 use super::capability::{IndexCapabilities, IndexCapability, IndexWatermark, IndexWatermarks};
 use super::error::IndexError;
+use super::prepared::PreparedBlock;
 use super::rows::IndexRowBytes;
 use super::write::IndexWriter;
 use crate::segment::format::SCRIPT_STATS_VALUE_LEN;
@@ -99,7 +100,7 @@ fn group_sealed_generations(
     capabilities: IndexCapabilities,
 ) -> Result<Vec<SealedGen>, IndexError> {
     let mut sealed: BTreeMap<u64, SealedGen> = BTreeMap::new();
-    for capability in segment_capabilities(capabilities) {
+    for capability in capabilities.without(IndexCapability::ScriptLive).iter() {
         for record in sealed_generations(snapshot, capability)? {
             let existing = sealed.get(&record.gen_id);
             if existing.is_some_and(|existing| existing != &record) {
@@ -129,15 +130,15 @@ impl<S: KvStore> IndexWriter<S> {
     pub(super) fn append_forward_tail(
         &self,
         state: &mut TailWriterState,
-        blocks: &[(CommittedBlock, PreparedTail)],
+        blocks: &[PreparedBlock],
         batch: &mut BufferedWriteBatch,
     ) -> Result<(), IndexError> {
         let snapshot = self.indexer.store.snapshot()?;
-        for (block, prepared) in blocks {
+        for block in blocks {
             tail::append_prepared_tail_block(
                 batch,
-                block,
-                prepared,
+                &block.committed,
+                &block.tail,
                 state,
                 snapshot
                     .get(ColumnFamily::IdxMeta, &tail::log_key(block.height))?
@@ -202,6 +203,7 @@ impl<S: KvStore> IndexWriter<S> {
                 state.first_height()
             }
             RollbackTail::Retire { retired, .. } => {
+                let sealed_capabilities = capabilities.without(IndexCapability::ScriptLive);
                 for retiring in retired {
                     state
                         .sealed
@@ -209,7 +211,7 @@ impl<S: KvStore> IndexWriter<S> {
                     segment::stage_retirement(
                         self.indexer.store.as_ref(),
                         batch,
-                        segment_capabilities(capabilities).collect(),
+                        sealed_capabilities,
                         retiring.gen_id,
                     )?;
                 }
@@ -218,7 +220,7 @@ impl<S: KvStore> IndexWriter<S> {
         };
         tail::put_generation_descriptors(
             batch,
-            segment_capabilities(capabilities),
+            capabilities.without(IndexCapability::ScriptLive).iter(),
             tail::TailBounds {
                 newest: published_newest,
                 first_height,
@@ -347,12 +349,6 @@ fn owned_tail_log_ranges(
         *range = Some(first..=watermark.height);
     }
     Ok(ranges)
-}
-
-fn segment_capabilities(capabilities: IndexCapabilities) -> impl Iterator<Item = IndexCapability> {
-    capabilities
-        .iter()
-        .filter(|capability| *capability != IndexCapability::ScriptLive)
 }
 
 /// Upper bound on the bytes one block's tail append writes. The append runs
@@ -541,15 +537,6 @@ mod rollback_retire_tests {
                 ))
         });
         Ok(rows)
-    }
-
-    fn sealed_record_count(store: &MemoryKvStore) -> Result<usize, crate::portable::TestError> {
-        Ok(store
-            .iter_prefix(
-                ColumnFamily::IdxMeta,
-                &crate::segment::sealed_gen_prefix(IndexCapability::TxLookup),
-            )?
-            .count())
     }
 
     fn sealed_count(
@@ -995,7 +982,7 @@ mod rollback_retire_tests {
         writer.tail = None;
 
         assert_eq!(writer.watermarks()?.tx_lookup, Some(tip));
-        assert_eq!(sealed_record_count(&store)?, 1);
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 1);
         let before = data_rows(&store)?;
         assert!(!before.is_empty());
 
@@ -1022,7 +1009,7 @@ mod rollback_retire_tests {
         let store = Arc::new(MemoryKvStore::open_checkpoint(dir.path())?);
         let writer = IndexWriter::open(Arc::clone(&store), 2)?;
         assert_eq!(writer.watermarks()?.tx_lookup, Some(tip));
-        assert_eq!(sealed_record_count(&store)?, 1);
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 1);
         assert_eq!(data_rows(&store)?, before);
         Ok(())
     }

@@ -137,7 +137,7 @@ pub fn decode(
     decode_bounded(bytes, expected_hash, inputs, usize::MAX)
 }
 
-pub(crate) fn decode_bounded(
+pub fn decode_bounded(
     bytes: &[u8],
     expected_hash: Hash256,
     inputs: &[OutPoint],

@@ -1,4 +1,6 @@
 use crate::batch::{BatchOp, BufferedWriteBatch};
+use crate::budget::ChargeHandle;
+use crate::trait_::WriteDurability;
 use crate::{
     BoundedReadError, ColumnFamily, KvIter, KvPair, KvSnapshot, KvStore, PrefixScan,
     PrefixScanLimit, StorageError, WriteCondition,
@@ -12,24 +14,9 @@ use surrealkv::LSMIterator;
 
 pub const SURREALKV_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES: usize = 64 * 1024 * 1024;
+const LIVE_MEMTABLE_SLOTS: u16 = 3;
 const INGEST_BATCH_TARGET_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WriteDurability {
-    Default,
-    Deferred,
-    Durable,
-}
-
-impl WriteDurability {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Deferred => "deferred",
-            Self::Durable => "durable",
-        }
-    }
-}
 fn sync_dir(dir: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     {
@@ -154,6 +141,7 @@ impl BridgeHandle {
                         .with_enable_vlog(false)
                         .with_block_cache_capacity(cache_bytes)
                         .with_max_memtable_size(max_memtable)
+                        .with_memtable_stall_threshold(usize::from(LIVE_MEMTABLE_SLOTS - 1))
                         .build_async()
                         .await
                         .map_err(StorageError::backend);
@@ -206,9 +194,19 @@ impl BridgeHandle {
             })
             .map_err(StorageError::Io)?;
 
-        let (tree, rt_handle) = init_rx.recv().map_err(|_| {
-            StorageError::Backend("surrealkv runtime worker failed to init".to_string())
-        })??;
+        let initialized = init_rx
+            .recv()
+            .map_err(|_| {
+                StorageError::Backend("surrealkv runtime worker failed to init".to_string())
+            })
+            .and_then(|result| result);
+        let (tree, rt_handle) = match initialized {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _worker_result = thread_handle.join();
+                return Err(error);
+            }
+        };
 
         let handle = Self {
             queue,
@@ -386,6 +384,17 @@ fn fetch_stream_page(
     (page, next_cursor, err, exhausted)
 }
 
+struct EngineCacheCharge {
+    bytes: u64,
+    charge: ChargeHandle,
+}
+
+impl Drop for EngineCacheCharge {
+    fn drop(&mut self) {
+        self.charge.release(self.bytes);
+    }
+}
+
 pub struct SurrealKvStore {
     tree: Arc<surrealkv::Tree>,
     bridge: Arc<BridgeHandle>,
@@ -395,6 +404,7 @@ pub struct SurrealKvStore {
     path: PathBuf,
     #[cfg(any(test, feature = "test-seam"))]
     faults: crate::trait_::PersistFaultSlot,
+    _cache_charge: Option<EngineCacheCharge>,
     guard: Option<crate::StoreGuard>,
 }
 
@@ -418,20 +428,64 @@ impl SurrealKvStore {
     }
 
     pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: u64) -> Result<Self, StorageError> {
-        let path = path.as_ref().to_path_buf();
+        let cache_bytes = if cache_bytes == 0 {
+            SURREALKV_DEFAULT_CACHE_BYTES
+        } else {
+            cache_bytes
+        };
+        Self::open_configured(
+            path.as_ref(),
+            cache_bytes,
+            SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES,
+            None,
+        )
+    }
+
+    /// Opens this store with a fixed allowance for its block cache and memtables.
+    ///
+    /// The receipt covers configured capacity through store destruction, not
+    /// native transient allocations or process RSS.
+    pub fn open_budgeted(
+        path: impl AsRef<Path>,
+        engine_bytes: u64,
+        charge: ChargeHandle,
+    ) -> Result<Self, StorageError> {
+        let slots = u64::from(LIVE_MEMTABLE_SLOTS);
+        let max_memtable = usize::try_from(engine_bytes / (2 * slots))
+            .unwrap_or(usize::MAX)
+            .min(SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES);
+        if max_memtable < 64 {
+            return Err(StorageError::InvalidOperation(
+                "SurrealKV resource allowance is too small",
+            ));
+        }
+        let memtable_bytes = u64::try_from(max_memtable).map_err(StorageError::backend)? * slots;
+        charge.charge(engine_bytes).map_err(StorageError::backend)?;
+        let receipt = EngineCacheCharge {
+            bytes: engine_bytes,
+            charge,
+        };
+        Self::open_configured(
+            path.as_ref(),
+            engine_bytes - memtable_bytes,
+            max_memtable,
+            Some(receipt),
+        )
+    }
+
+    fn open_configured(
+        path: &Path,
+        cache_bytes: u64,
+        max_memtable: usize,
+        cache_charge: Option<EngineCacheCharge>,
+    ) -> Result<Self, StorageError> {
+        let path = path.to_path_buf();
         std::fs::create_dir_all(&path).map_err(StorageError::Io)?;
 
         let engine_marker = path.join("ENGINE");
         if !engine_marker.exists() {
             write_durable_marker(&engine_marker, b"surrealkv\n")?;
         }
-
-        let cache_bytes = if cache_bytes == 0 {
-            SURREALKV_DEFAULT_CACHE_BYTES
-        } else {
-            cache_bytes
-        };
-        let max_memtable = SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES;
 
         metrics::gauge!("storage.cache_capacity_bytes", "backend" => "surrealkv")
             .set(bitcoin_rs_consensus::primitives::u64_to_f64(cache_bytes));
@@ -447,6 +501,7 @@ impl SurrealKvStore {
             path,
             #[cfg(any(test, feature = "test-seam"))]
             faults: crate::trait_::PersistFaultSlot::default(),
+            _cache_charge: cache_charge,
             guard: None,
         })
     }
@@ -475,30 +530,7 @@ impl SurrealKvStore {
             .begin_with_mode(surrealkv::Mode::ReadWrite)
             .map_err(StorageError::backend)?;
 
-        let mut encoded_bytes = 0usize;
-        for op in batch.into_ops() {
-            match op {
-                BatchOp::Put { cf, key, value } => {
-                    encoded_bytes = encoded_bytes.saturating_add(key.len() + value.len());
-                    let prefixed = prefixed_key(cf, &key);
-                    txn.set(&prefixed, &*value).map_err(StorageError::backend)?;
-                }
-                BatchOp::Delete { cf, key } => {
-                    encoded_bytes = encoded_bytes.saturating_add(key.len());
-                    let prefixed = prefixed_key(cf, &key);
-                    txn.delete(&prefixed).map_err(StorageError::backend)?;
-                }
-                BatchOp::DeleteRange { cf, start, end } => {
-                    encoded_bytes = encoded_bytes
-                        .saturating_add(start.len())
-                        .saturating_add(end.len());
-                    let start_prefixed = prefixed_key(cf, &start);
-                    let end_prefixed = prefixed_key(cf, &end);
-                    txn.delete_range(&start_prefixed, &end_prefixed)
-                        .map_err(StorageError::backend)?;
-                }
-            }
-        }
+        let encoded_bytes = apply_batch_ops(&mut txn, batch)?;
 
         match durability {
             WriteDurability::Default | WriteDurability::Deferred => {
@@ -642,9 +674,44 @@ impl SurrealKvStore {
     }
 
     pub fn engine_cache_bytes(&self) -> u64 {
-        self.configured_cache_capacity
-            .saturating_add(u64::try_from(self.configured_max_memtable_size).unwrap_or(u64::MAX))
+        let memtables = u64::from(LIVE_MEMTABLE_SLOTS);
+        self.configured_cache_capacity.saturating_add(
+            u64::try_from(self.configured_max_memtable_size)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(memtables),
+        )
     }
+}
+
+fn apply_batch_ops(
+    txn: &mut surrealkv::Transaction,
+    batch: BufferedWriteBatch,
+) -> Result<usize, StorageError> {
+    let mut encoded_bytes = 0usize;
+    for op in batch.into_ops() {
+        match op {
+            BatchOp::Put { cf, key, value } => {
+                encoded_bytes = encoded_bytes.saturating_add(key.len() + value.len());
+                let prefixed = prefixed_key(cf, &key);
+                txn.set(&prefixed, &*value).map_err(StorageError::backend)?;
+            }
+            BatchOp::Delete { cf, key } => {
+                encoded_bytes = encoded_bytes.saturating_add(key.len());
+                let prefixed = prefixed_key(cf, &key);
+                txn.delete(&prefixed).map_err(StorageError::backend)?;
+            }
+            BatchOp::DeleteRange { cf, start, end } => {
+                encoded_bytes = encoded_bytes
+                    .saturating_add(start.len())
+                    .saturating_add(end.len());
+                let start_prefixed = prefixed_key(cf, &start);
+                let end_prefixed = prefixed_key(cf, &end);
+                txn.delete_range(&start_prefixed, &end_prefixed)
+                    .map_err(StorageError::backend)?;
+            }
+        }
+    }
+    Ok(encoded_bytes)
 }
 
 impl Drop for SurrealKvStore {
@@ -681,23 +748,7 @@ impl KvStore for SurrealKvStore {
             .tree
             .begin_with_mode(surrealkv::Mode::ReadOnly)
             .map_err(StorageError::backend)?;
-        let prefixed = prefixed_key(cf, key);
-        let end = single_key_successor(&prefixed);
-        let mut iter = txn.range(&prefixed, &end).map_err(StorageError::backend)?;
-        if !iter.seek_first().map_err(StorageError::backend)? || !iter.valid() {
-            return Ok(None);
-        }
-        if iter.key().user_key() != prefixed.as_slice() {
-            return Ok(None);
-        }
-        let val_cow = iter.value_ref().map_err(StorageError::backend)?;
-        if val_cow.len() > max_bytes {
-            return Err(BoundedReadError::Limit {
-                size: val_cow.len(),
-                limit: max_bytes,
-            });
-        }
-        Ok(Some(val_cow.into_owned()))
+        read_bounded_value(&txn, cf, key, max_bytes)
     }
 
     fn iter_prefix<'a>(
@@ -731,54 +782,17 @@ impl KvStore for SurrealKvStore {
         limit: PrefixScanLimit,
     ) -> Result<PrefixScan, StorageError> {
         self.check_open()?;
-        let eff_start = core::cmp::max(start, prefix);
-        let start_key = prefixed_key(cf, eff_start);
-        let end_key = prefix_end(cf, prefix);
-        if start_key >= end_key {
+        let Some(bounds) = prefix_scan_bounds(cf, prefix, start) else {
             return Ok(PrefixScan {
                 rows: Vec::new(),
                 complete: true,
             });
-        }
+        };
         let txn = self
             .tree
             .begin_with_mode(surrealkv::Mode::ReadOnly)
             .map_err(StorageError::backend)?;
-        let mut iter = txn
-            .range(&start_key, &end_key)
-            .map_err(StorageError::backend)?;
-
-        let mut rows = Vec::new();
-        let mut bytes = 0usize;
-        let mut complete = true;
-
-        if iter.seek_first().map_err(StorageError::backend)? {
-            while iter.valid() {
-                let user_key = iter.key().user_key();
-                if user_key.is_empty() || user_key[0] != cf_to_u8(cf) {
-                    break;
-                }
-                let logical_key = &user_key[1..];
-                if !logical_key.starts_with(prefix) {
-                    break;
-                }
-                let val = iter.value().map_err(StorageError::backend)?;
-                let row_bytes = logical_key.len().saturating_add(val.len());
-                let next_bytes = bytes.saturating_add(row_bytes);
-                if rows.len() >= limit.max_rows
-                    || (!rows.is_empty() && next_bytes > limit.max_bytes)
-                {
-                    complete = false;
-                    break;
-                }
-                rows.push((logical_key.to_vec(), val));
-                bytes = next_bytes;
-                if !iter.next().map_err(StorageError::backend)? {
-                    break;
-                }
-            }
-        }
-        Ok(PrefixScan { rows, complete })
+        scan_prefix_range(&txn, cf, prefix, bounds, limit)
     }
 
     fn new_batch(&self) -> BufferedWriteBatch {
@@ -838,30 +852,7 @@ impl KvStore for SurrealKvStore {
             }
         }
 
-        let mut encoded_bytes = 0usize;
-        for op in batch.into_ops() {
-            match op {
-                BatchOp::Put { cf, key, value } => {
-                    encoded_bytes = encoded_bytes.saturating_add(key.len() + value.len());
-                    let prefixed = prefixed_key(cf, &key);
-                    txn.set(&prefixed, &*value).map_err(StorageError::backend)?;
-                }
-                BatchOp::Delete { cf, key } => {
-                    encoded_bytes = encoded_bytes.saturating_add(key.len());
-                    let prefixed = prefixed_key(cf, &key);
-                    txn.delete(&prefixed).map_err(StorageError::backend)?;
-                }
-                BatchOp::DeleteRange { cf, start, end } => {
-                    encoded_bytes = encoded_bytes
-                        .saturating_add(start.len())
-                        .saturating_add(end.len());
-                    let start_prefixed = prefixed_key(cf, &start);
-                    let end_prefixed = prefixed_key(cf, &end);
-                    txn.delete_range(&start_prefixed, &end_prefixed)
-                        .map_err(StorageError::backend)?;
-                }
-            }
-        }
+        let encoded_bytes = apply_batch_ops(&mut txn, batch)?;
 
         txn.set_durability(surrealkv::Durability::Immediate);
         count_write("durable", encoded_bytes);
@@ -933,10 +924,142 @@ pub(crate) struct SurrealKvSnapshot {
     bridge: Arc<BridgeHandle>,
 }
 
+/// Key range of `prefix` at or after `start`; `None` when `start` sorts past `prefix`.
+fn prefix_scan_bounds(cf: ColumnFamily, prefix: &[u8], start: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let start_key = prefixed_key(cf, core::cmp::max(start, prefix));
+    let end_key = prefix_end(cf, prefix);
+    (start_key < end_key).then_some((start_key, end_key))
+}
+
+fn scan_prefix_range(
+    txn: &surrealkv::Transaction,
+    cf: ColumnFamily,
+    prefix: &[u8],
+    (start_key, end_key): (Vec<u8>, Vec<u8>),
+    limit: PrefixScanLimit,
+) -> Result<PrefixScan, StorageError> {
+    let mut iter = txn
+        .range(&start_key, &end_key)
+        .map_err(StorageError::backend)?;
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    let mut complete = true;
+
+    if iter.seek_first().map_err(StorageError::backend)? {
+        while iter.valid() {
+            let user_key = iter.key().user_key();
+            if user_key.is_empty() || user_key[0] != cf_to_u8(cf) {
+                break;
+            }
+            let logical_key = &user_key[1..];
+            if !logical_key.starts_with(prefix) {
+                break;
+            }
+            let val = iter.value().map_err(StorageError::backend)?;
+            let row_bytes = logical_key.len().saturating_add(val.len());
+            let next_bytes = bytes.saturating_add(row_bytes);
+            if rows.len() >= limit.max_rows || (!rows.is_empty() && next_bytes > limit.max_bytes) {
+                complete = false;
+                break;
+            }
+            rows.push((logical_key.to_vec(), val));
+            bytes = next_bytes;
+            if !iter.next().map_err(StorageError::backend)? {
+                break;
+            }
+        }
+    }
+    Ok(PrefixScan { rows, complete })
+}
+
+fn read_bounded_value(
+    txn: &surrealkv::Transaction,
+    cf: ColumnFamily,
+    key: &[u8],
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, BoundedReadError> {
+    let prefixed = prefixed_key(cf, key);
+    let end = single_key_successor(&prefixed);
+    let mut iter = txn.range(&prefixed, &end).map_err(StorageError::backend)?;
+    if !iter.seek_first().map_err(StorageError::backend)?
+        || !iter.valid()
+        || iter.key().user_key() != prefixed.as_slice()
+    {
+        return Ok(None);
+    }
+    let value = iter.value_ref().map_err(StorageError::backend)?;
+    if value.len() > max_bytes {
+        return Err(BoundedReadError::Limit {
+            size: value.len(),
+            limit: max_bytes,
+        });
+    }
+    Ok(Some(value.into_owned()))
+}
+
 impl KvSnapshot for SurrealKvSnapshot {
     fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let prefixed = prefixed_key(cf, key);
         self.txn.get(&prefixed).map_err(StorageError::backend)
+    }
+
+    fn get_bounded(
+        &self,
+        cf: ColumnFamily,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+        read_bounded_value(&self.txn, cf, key, max_bytes)
+    }
+
+    fn first_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<KvPair>, BoundedReadError> {
+        let start = prefixed_key(cf, core::cmp::max(prefix, start));
+        let end = prefix_end(cf, prefix);
+        if start >= end {
+            return Ok(None);
+        }
+        let mut iter = self
+            .txn
+            .range(&start, &end)
+            .map_err(StorageError::backend)?;
+        if !iter.seek_first().map_err(StorageError::backend)? || !iter.valid() {
+            return Ok(None);
+        }
+        let key = &iter.key().user_key()[1..];
+        let value = iter.value_ref().map_err(StorageError::backend)?;
+        crate::error::copy_row_bounded(key, value.as_ref(), max_bytes).map(Some)
+    }
+
+    fn last_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<KvPair>, BoundedReadError> {
+        if start < prefix {
+            return Ok(None);
+        }
+        let lower = prefixed_key(cf, prefix);
+        let mut after_start = prefixed_key(cf, start);
+        after_start.push(0);
+        let end = core::cmp::min(after_start, prefix_end(cf, prefix));
+        let mut iter = self
+            .txn
+            .range(&lower, &end)
+            .map_err(StorageError::backend)?;
+        if !iter.seek_last().map_err(StorageError::backend)? || !iter.valid() {
+            return Ok(None);
+        }
+        let key = &iter.key().user_key()[1..];
+        let value = iter.value_ref().map_err(StorageError::backend)?;
+        crate::error::copy_row_bounded(key, value.as_ref(), max_bytes).map(Some)
     }
 
     fn get_many_sorted(
@@ -1008,50 +1131,13 @@ impl KvSnapshot for SurrealKvSnapshot {
         start: &[u8],
         limit: PrefixScanLimit,
     ) -> Result<PrefixScan, StorageError> {
-        let eff_start = core::cmp::max(start, prefix);
-        let start_key = prefixed_key(cf, eff_start);
-        let end_key = prefix_end(cf, prefix);
-        if start_key >= end_key {
+        let Some(bounds) = prefix_scan_bounds(cf, prefix, start) else {
             return Ok(PrefixScan {
                 rows: Vec::new(),
                 complete: true,
             });
-        }
-        let mut iter = self
-            .txn
-            .range(&start_key, &end_key)
-            .map_err(StorageError::backend)?;
-        let mut rows = Vec::new();
-        let mut bytes = 0usize;
-        let mut complete = true;
-
-        if iter.seek_first().map_err(StorageError::backend)? {
-            while iter.valid() {
-                let user_key = iter.key().user_key();
-                if user_key.is_empty() || user_key[0] != cf_to_u8(cf) {
-                    break;
-                }
-                let logical_key = &user_key[1..];
-                if !logical_key.starts_with(prefix) {
-                    break;
-                }
-                let val = iter.value().map_err(StorageError::backend)?;
-                let row_bytes = logical_key.len().saturating_add(val.len());
-                let next_bytes = bytes.saturating_add(row_bytes);
-                if rows.len() >= limit.max_rows
-                    || (!rows.is_empty() && next_bytes > limit.max_bytes)
-                {
-                    complete = false;
-                    break;
-                }
-                rows.push((logical_key.to_vec(), val));
-                bytes = next_bytes;
-                if !iter.next().map_err(StorageError::backend)? {
-                    break;
-                }
-            }
-        }
-        Ok(PrefixScan { rows, complete })
+        };
+        scan_prefix_range(&self.txn, cf, prefix, bounds, limit)
     }
 }
 
@@ -1141,29 +1227,9 @@ impl Iterator for SurrealKvPagedIter {
 }
 
 #[inline]
-const fn cf_to_u8(cf: ColumnFamily) -> u8 {
-    match cf {
-        ColumnFamily::TxConfirmed => 0,
-        ColumnFamily::TxMempool => 1,
-        ColumnFamily::BlockHeaders => 2,
-        ColumnFamily::Funding => 3,
-        ColumnFamily::Spending => 4,
-        ColumnFamily::Coinstats => 5,
-        ColumnFamily::BlockTree => 6,
-        ColumnFamily::UtxoMeta => 7,
-        ColumnFamily::BlockBodies => 8,
-        ColumnFamily::UndoData => 9,
-        ColumnFamily::ScriptLive => 10,
-        ColumnFamily::Coins => 11,
-        ColumnFamily::PoolLedger => 12,
-        ColumnFamily::IdxMeta => 13,
-        ColumnFamily::TxDir => 14,
-        ColumnFamily::ScriptDict => 15,
-        ColumnFamily::ScriptPost => 16,
-        ColumnFamily::SpendDir => 17,
-        ColumnFamily::ScriptStats => 18,
-        ColumnFamily::Filters => 19,
-    }
+#[expect(clippy::expect_used, reason = "a column family index is below 20")]
+fn cf_to_u8(cf: ColumnFamily) -> u8 {
+    u8::try_from(cf.index()).expect("column family index fits in one byte")
 }
 
 #[inline]
@@ -1212,4 +1278,20 @@ fn count_write(durability: &'static str, encoded_bytes: usize) {
             u64::try_from(encoded_bytes).unwrap_or(u64::MAX),
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES, SurrealKvStore};
+    use crate::test_support::TestResult;
+
+    #[test]
+    fn unbudgeted_store_reports_every_live_memtable() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let cache_bytes = 8 * 1024 * 1024;
+        let store = SurrealKvStore::open_with_cache(dir.path(), cache_bytes)?;
+        let memtable_bytes = u64::try_from(SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES)? * 3;
+        assert_eq!(store.engine_cache_bytes(), cache_bytes + memtable_bytes);
+        Ok(())
+    }
 }

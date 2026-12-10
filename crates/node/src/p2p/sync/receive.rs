@@ -1,7 +1,6 @@
 use super::BlockSync;
 use super::SchedulerState;
 use super::chain::HeaderAdmission;
-use super::chain::SyncChainError;
 use super::peers::is_peer_fault;
 use crate::p2p::block_stager::StagedBlock;
 use crate::p2p::download_window::HedgeBodyRequest;
@@ -11,6 +10,7 @@ use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
 use bitcoin_rs_chain::chain::NodeId;
 use bitcoin_rs_chain::chain::TipSnapshot;
+use bitcoin_rs_consensus::ConsensusError;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::primitives::Header;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
@@ -24,7 +24,6 @@ use std::vec::Vec;
 enum DeliveryOutcome {
     Ignored,
     Processed,
-    RejectedOwner(Hash256),
 }
 
 struct DeliveryContext<'a> {
@@ -388,22 +387,8 @@ impl BlockSync {
                 }
                 outcome
             };
-            match outcome {
-                DeliveryOutcome::Ignored => {}
-                DeliveryOutcome::Processed => processed += 1,
-                DeliveryOutcome::RejectedOwner(hash) => {
-                    processed += 1;
-                    retry_count = retry_count.saturating_add(1);
-                    if let Some(source) = original_source
-                        && self.peer_table.disconnect_source(source)
-                    {
-                        self.scheduler
-                            .lock()
-                            .window
-                            .mark_peer_unresponsive(source, now);
-                        tracing::warn!(peer_addr = ?source.endpoint, %hash, "block sync: peer served mutated block body; disconnecting");
-                    }
-                }
+            if matches!(outcome, DeliveryOutcome::Processed) {
+                processed += 1;
             }
         }
         if retry_count > 0 {
@@ -416,7 +401,7 @@ impl BlockSync {
         scheduler: &mut SchedulerState,
         mut inbound: InboundBlock,
         source: Option<PeerSource>,
-        binding: &Result<(), SyncChainError>,
+        binding: &Result<(), ConsensusError>,
         context: &DeliveryContext<'_>,
         retry_count: &mut u64,
     ) -> DeliveryOutcome {
@@ -493,10 +478,11 @@ impl BlockSync {
                 coinbase_witness_first_bytes = witness_first_bytes,
                 "block sync: body/header binding failed; rejecting delivery"
             );
-            return match window.reject_delivery(hash, source, context.now) {
-                RejectDelivery::ReleasedPending => DeliveryOutcome::RejectedOwner(hash),
-                RejectDelivery::DiscardedUnsolicited => DeliveryOutcome::Processed,
-            };
+            if window.reject_delivery(hash, source, context.now) == RejectDelivery::ReleasedPending
+            {
+                *retry_count = retry_count.saturating_add(1);
+            }
+            return DeliveryOutcome::Processed;
         }
         if let Some(index) = deferred {
             owned_body_fetches.remove(index);

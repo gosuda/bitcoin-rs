@@ -254,6 +254,7 @@ impl AppliedEpoch {
 }
 
 pub use tip_wait::{ActiveTipWait, TipWaitCondition};
+pub(crate) use transition::OwnedTransitionAuthorityGuard;
 pub use transition::{
     StableRead, StableReadGuard, TransitionAuthority, TransitionAuthorityGuard, TransitionDomain,
 };

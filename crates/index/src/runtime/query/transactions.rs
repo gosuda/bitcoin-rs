@@ -1,10 +1,17 @@
 use super::{
-    Arc, Block, BlockTree, DerivedIndexQueryEngine, Hash256, MAX_SERIALIZED_BLOCK_BYTES, OutPoint,
-    QueryBudget, ReadPrefix, Tx, TxIndexScanRow, TxIndexSnapshot, TxPosition, TxPositionValue,
-    TxQueryError, TxUnavailableCause, Txid, deserialize,
+    Arc, BlockTree, ChargedTx, DerivedIndexQueryEngine, Hash256, MAX_SERIALIZED_BLOCK_BYTES,
+    MemoBlock, OutPoint, QueryBudget, ReadPrefix, TxIndexScanRow, TxIndexSnapshot, TxPosition,
+    TxPositionValue, TxQueryError, TxUnavailableCause, Txid,
 };
+use crate::index::BuildCredit;
 use crate::types::positions_are_valid;
-use bitcoin_rs_consensus::primitives::BlockHash;
+use bitcoin_rs_consensus::{
+    MAX_BLOCK_SERIALIZED_SIZE,
+    primitives::{
+        BlockHash,
+        layout::{ParsedBlock, ParsedTransaction},
+    },
+};
 
 impl DerivedIndexQueryEngine {
     pub(super) fn resolve_hash_at_height(
@@ -32,15 +39,53 @@ impl DerivedIndexQueryEngine {
         budget: &mut QueryBudget,
         height: u32,
         hash: Hash256,
-    ) -> Result<Arc<Block>, TxQueryError> {
+    ) -> Result<Arc<MemoBlock>, TxQueryError> {
         if let Some(hit) = budget.memoized_block(height, hash) {
             return Ok(hit);
         }
         budget.reserve_body_read(MAX_SERIALIZED_BLOCK_BYTES)?;
+        let max_body = usize::try_from(MAX_BLOCK_SERIALIZED_SIZE).unwrap_or(usize::MAX);
+        let mut charge = budget.reserve_heap(max_body)?;
         let bytes = self.resolve_block_body_bytes(height, BlockHash::from(hash))?;
         budget.charge_body_bytes(bytes.len())?;
-        let block = Arc::new(Self::verify_block(&bytes, height, hash)?);
-        Ok(budget.memoize_block(height, hash, block))
+        if bytes.capacity() > max_body {
+            return Err(TxQueryError::Unavailable(
+                TxUnavailableCause::BodyBudgetExceeded,
+            ));
+        }
+        let malformed = |_| {
+            TxQueryError::Storage(format!("corrupt serialized block at height {height}").into())
+        };
+        let scratch = ParsedBlock::parse_heap_bound(&bytes).map_err(malformed)?;
+        reserve_decode(&mut charge, bytes.capacity().saturating_add(scratch))?;
+        let parsed = ParsedBlock::parse_exact(&bytes).map_err(malformed)?;
+        reserve_decode(
+            &mut charge,
+            bytes
+                .capacity()
+                .saturating_add(parsed.scratch_heap_bytes())
+                .saturating_add(parsed.materialized_heap_bound()),
+        )?;
+        let block = parsed.materialize();
+        drop(parsed);
+        drop(bytes);
+        if block.block_hash().0 != hash {
+            return Err(TxQueryError::Storage(
+                format!("block identity mismatch at height {height}").into(),
+            ));
+        }
+        let retained = block
+            .retained_heap_bytes()
+            .saturating_add(std::mem::size_of::<MemoBlock>());
+        reserve_decode(&mut charge, retained)?;
+        Ok(budget.memoize_block(
+            height,
+            hash,
+            Arc::new(MemoBlock {
+                block,
+                _charge: charge,
+            }),
+        ))
     }
 
     fn resolve_block_body_bytes(
@@ -64,19 +109,6 @@ impl DerivedIndexQueryEngine {
         }
     }
 
-    fn verify_block(bytes: &[u8], height: u32, hash: Hash256) -> Result<Block, TxQueryError> {
-        let block = deserialize::<Block>(bytes).map_err(|_| {
-            TxQueryError::Storage(format!("corrupt serialized block at height {height}").into())
-        })?;
-        let decoded = block.block_hash().0;
-        if decoded != hash {
-            return Err(TxQueryError::Storage(
-                format!("block identity mismatch at height {height}").into(),
-            ));
-        }
-        Ok(block)
-    }
-
     pub(super) fn validated_positions(value: &[u8]) -> Result<Option<&[TxPosition]>, TxQueryError> {
         if value.is_empty() {
             return Err(TxQueryError::Storage(
@@ -92,13 +124,14 @@ impl DerivedIndexQueryEngine {
         height: u32,
         hash: Hash256,
         position: TxPosition,
-    ) -> Result<Option<Tx>, TxQueryError> {
+    ) -> Result<Option<ChargedTx>, TxQueryError> {
         let Some(body_source) = self.body_source.as_ref() else {
             return Ok(None);
         };
         let byte_len = usize::try_from(position.byte_len())
             .map_err(|_| TxQueryError::Storage("transaction position length overflow".into()))?;
         budget.reserve_body_read(byte_len)?;
+        let mut charge = budget.reserve_heap(byte_len)?;
         let Some(bytes) = body_source.block_body_range(
             height,
             BlockHash::from(hash),
@@ -111,7 +144,27 @@ impl DerivedIndexQueryEngine {
         if bytes.len() != byte_len {
             return Ok(None);
         }
-        Ok(deserialize::<Tx>(&bytes).ok())
+        reserve_decode(
+            &mut charge,
+            bytes
+                .capacity()
+                .saturating_add(ParsedTransaction::parse_heap_bound(bytes.len())),
+        )?;
+        let Ok(parsed) = ParsedTransaction::parse_exact(&bytes) else {
+            return Ok(None);
+        };
+        reserve_decode(
+            &mut charge,
+            bytes
+                .capacity()
+                .saturating_add(parsed.scratch_heap_bytes())
+                .saturating_add(parsed.materialized_heap_bound()),
+        )?;
+        let transaction = parsed.materialize();
+        drop(parsed);
+        drop(bytes);
+        reserve_decode(&mut charge, transaction.retained_heap_bytes())?;
+        Ok(Some((transaction, charge)))
     }
 
     fn transaction_from_full_block(
@@ -120,25 +173,13 @@ impl DerivedIndexQueryEngine {
         height: u32,
         hash: Hash256,
         txid: &Txid,
-    ) -> Result<Option<Tx>, TxQueryError> {
+    ) -> Result<Option<ChargedTx>, TxQueryError> {
         let block = self.resolve_block(budget, height, hash)?;
-        Ok(block
-            .txs
-            .iter()
-            .find(|transaction| transaction.txid() == *txid)
-            .cloned())
-    }
-
-    pub(super) fn transaction_for(
-        &self,
-        snapshot: &dyn TxIndexSnapshot,
-        prefix: &ReadPrefix,
-        budget: &mut QueryBudget,
-        txid: &Txid,
-    ) -> Result<Option<Tx>, TxQueryError> {
-        Ok(self
-            .locate_transaction_for(snapshot, prefix, budget, txid)?
-            .map(|(_, transaction)| transaction))
+        let Some(transaction) = block.txs.iter().find(|tx| tx.txid() == *txid) else {
+            return Ok(None);
+        };
+        let charge = budget.reserve_heap(transaction.retained_heap_bytes())?;
+        Ok(Some((transaction.clone(), charge)))
     }
 
     pub(super) fn locate_transaction_for(
@@ -147,7 +188,7 @@ impl DerivedIndexQueryEngine {
         prefix: &ReadPrefix,
         budget: &mut QueryBudget,
         txid: &Txid,
-    ) -> Result<Option<(u32, Tx)>, TxQueryError> {
+    ) -> Result<Option<(u32, ChargedTx)>, TxQueryError> {
         let limit = budget.next_scan_limit()?;
         let scan = snapshot
             .transaction_rows(txid, limit)
@@ -188,22 +229,22 @@ impl DerivedIndexQueryEngine {
         budget: &mut QueryBudget,
         txid: &Txid,
         row: &TxIndexScanRow,
-    ) -> Result<Option<Tx>, TxQueryError> {
+    ) -> Result<Option<ChargedTx>, TxQueryError> {
         let height = row.row.height();
         let positions = Self::validated_positions(&row.value)?;
         let hash = self.resolve_hash_at_height(height, prefix)?;
         if let Some(positions) = positions {
             let mut needs_full_block = false;
             for &position in positions {
-                let Some(transaction) =
+                let Some(charged) =
                     self.resolve_positioned_transaction(budget, height, hash, position)?
                 else {
                     needs_full_block = true;
                     continue;
                 };
-                let candidate_txid = transaction.txid();
+                let candidate_txid = charged.0.txid();
                 if candidate_txid == *txid {
-                    return Ok(Some(transaction));
+                    return Ok(Some(charged));
                 }
                 needs_full_block =
                     needs_full_block || !candidate_txid.as_bytes().starts_with(&row.row.prefix);
@@ -246,12 +287,23 @@ impl DerivedIndexQueryEngine {
         budget: &mut QueryBudget,
         outpoint: &OutPoint,
     ) -> Result<Option<u64>, TxQueryError> {
-        let tx = self.transaction_for(snapshot, prefix, budget, &outpoint.txid)?;
-        let Some(tx) = tx else {
+        let Some((_, charged)) =
+            self.locate_transaction_for(snapshot, prefix, budget, &outpoint.txid)?
+        else {
             return Ok(None);
         };
         let vout = usize::try_from(outpoint.vout)
             .map_err(|_| TxQueryError::Storage("outpoint vout overflow".into()))?;
-        Ok(tx.outputs.get(vout).map(|o| o.value.to_sat()))
+        Ok(charged.0.outputs.get(vout).map(|o| o.value.to_sat()))
+    }
+}
+
+fn reserve_decode(credit: &mut BuildCredit, bytes: usize) -> Result<(), TxQueryError> {
+    if credit.resize(u64::try_from(bytes).unwrap_or(u64::MAX)) {
+        Ok(())
+    } else {
+        Err(TxQueryError::Unavailable(
+            TxUnavailableCause::NodeBudgetExhausted,
+        ))
     }
 }

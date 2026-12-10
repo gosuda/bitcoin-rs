@@ -94,7 +94,7 @@ The apply owner collects fully verified windows into one epoch:
    - At the end of a window, the budget refuses the `StagedImages` charge for retained undo and dirty coin records (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A non-fatal block failure commits the valid prefix (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner can keep one epoch open across apply passes. It passes the held prefix and newly drained blocks to `SyncChain::connect_window`. The adapter applies only the new suffix. `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner can keep one epoch open across apply passes. It passes the held prefix and newly drained blocks to `SyncEndpoint::connect_window`. The adapter applies only the new suffix. `SyncEndpoint::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncEndpoint::connect_window` and then `SyncEndpoint::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).
@@ -423,7 +423,7 @@ The crash and error points produce exactly these results:
 - The coin statistics change of a batch is the change from the committed coin rows to the coin rows of the batch. A dirty coin record whose key has no engine row (`WIN-04`) has no committed row, so the change skips that read in release builds.
 - The statistics in the row MUST be equal to a full scan of the committed coins at that head.
 - A replay batch rebuilds coin rows below the durable head and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row. Recovery reseeds the listener after replay and rewind. A warm restore can hold both rows already committed at the head and rows supplied by the checkpoint. A cold replay rebuilds the coin rows.
-- Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.
+- Recovery reads the row only after replay and rewind, and only when the restore base differed from the durable head.
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
 - When recovery does not accept the row, or the row is missing or malformed, recovery MUST do a full scan of the coins at the head.
 - An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.

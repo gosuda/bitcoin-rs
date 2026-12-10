@@ -1376,6 +1376,23 @@ mod backend_metrics {
         assert_gauge_eq(&recorder, &cache_capacity("rocksdb"), share);
         Ok(())
     }
+
+    #[test]
+    fn shared_rocksdb_resources_report_the_block_cache_share() -> TestResult {
+        let recorder = LabeledRecorder::default();
+        let bytes = 64 << 20;
+        let charge = bitcoin_rs_storage::budget::ChargeHandle::new(
+            Arc::new(bitcoin_rs_storage::budget::UnboundedBudget),
+            bitcoin_rs_storage::budget::BudgetOwner::EngineCache,
+        );
+        metrics::with_local_recorder(&recorder, || {
+            let Ok(_resources) = bitcoin_rs_storage::RocksDbResources::new(bytes, charge) else {
+                panic!("rocksdb shared resources failed to open")
+            };
+        });
+        assert_gauge_eq(&recorder, &cache_capacity("rocksdb"), bytes - bytes / 4);
+        Ok(())
+    }
 }
 mod batch_range_ordering {
     use std::path::Path;

@@ -21,9 +21,16 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == --mining-latency ]]; then
+  shift
+  script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+  exec python3 "${script_dir}/../e2e/mining_latency.py" "$@"
+fi
+
 usage() {
   printf '%s\n' \
-    'usage: run-p2p-core-interop.sh --bitcoind-command <command> [--bitcoin-rs-command <command>] [--workdir <dir>] [--evidence <path>] [--blocks <n>] [--catchup-blocks <n>] [--timeout-seconds <n>] [--skip-verifier] [--keep]'
+    'usage: run-p2p-core-interop.sh --bitcoind-command <command> [--bitcoin-rs-command <command>] [--workdir <dir>] [--evidence <path>] [--blocks <n>] [--catchup-blocks <n>] [--timeout-seconds <n>] [--skip-verifier] [--keep]' \
+    '       run-p2p-core-interop.sh --mining-latency --bitcoind-command <binary> --bitcoin-rs-command <binary> --candidate-build-receipt <json> --evidence <new path>'
 }
 
 BITCOIND_COMMAND=""

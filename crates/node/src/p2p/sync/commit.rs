@@ -4,13 +4,14 @@ use super::ExpectedApplyCache;
 use super::ExpectedBlockHashes;
 use super::OpenEpoch;
 use super::SchedulerState;
-use super::chain::{WindowApplyDisposition, WindowCommitError};
+use bitcoin_rs_chain::WindowApplyDisposition;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use core::sync::atomic::Ordering;
 use std::time::Instant;
 use std::vec::Vec;
 
 use crate::p2p::block_stager::DrainedBlock;
+use crate::sync::WindowStop;
 
 pub(super) fn restore_split(stopped: usize, chunk_len: usize) -> usize {
     if stopped < chunk_len {
@@ -69,6 +70,7 @@ impl BlockSync {
         &self,
         next_expected_hash: Option<Hash256>,
     ) -> (usize, usize) {
+        let mut open = self.open_epoch.lock();
         if self.chain.closed_for_recovery() {
             metrics::counter!("node.sync.apply_halted_ticks").increment(1);
             return (0, 0);
@@ -90,7 +92,6 @@ impl BlockSync {
             return (0, 0);
         }
         let mut applied_hashes = ExpectedBlockHashes::with_capacity(expected_len);
-        let mut open = self.open_epoch.lock();
         let held = open.blocks.len();
         if held == 0 {
             self.epoch_close_wanted.store(false, Ordering::Release);
@@ -183,10 +184,10 @@ impl BlockSync {
         self.close_open_epoch(&mut self.open_epoch.lock(), reason);
     }
 
-    fn close_open_epoch(&self, open: &mut OpenEpoch, reason: &'static str) {
+    pub(super) fn close_open_epoch(&self, open: &mut OpenEpoch, reason: &'static str) -> bool {
         open.last_connect = None;
         if open.blocks.is_empty() {
-            return;
+            return true;
         }
         log::debug!(
             "block sync: closing the live epoch of {} blocks: {reason}",
@@ -194,10 +195,14 @@ impl BlockSync {
         );
         let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
         match self.chain.close_epoch(&payloads) {
-            Ok(()) => open.blocks.clear(),
+            Ok(()) => {
+                open.blocks.clear();
+                true
+            }
             Err(error) if error.disposition == WindowApplyDisposition::Fatal => {
                 self.note_fatal_settlement(error.applied, &error.source);
                 open.blocks.clear();
+                false
             }
             Err(error) => {
                 open.last_connect = Some(Instant::now());
@@ -206,6 +211,7 @@ impl BlockSync {
                     open.blocks.len(),
                     error.source
                 );
+                false
             }
         }
     }
@@ -229,7 +235,7 @@ impl BlockSync {
     }
     fn handle_commit_window_error(
         &self,
-        error: &WindowCommitError,
+        error: &WindowStop,
         chunk: &[DrainedBlock],
         held: usize,
         applied_hashes: &mut ExpectedBlockHashes,

@@ -12,6 +12,7 @@ use bitcoin_rs_consensus::primitives::{
     TxOut, Txid, Witness, consensus_bytes, deserialize,
 };
 use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError, VerifyFlags};
+use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
 use bitcoin_rs_consensus::{
     BlockView, ConsensusError, ScriptStageTimings, ValidationEngine, verify_block_input_scripts,
 };
@@ -364,8 +365,16 @@ fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchErro
     view.set_resolved(vec![prevouts.iter().cloned().map(Some).collect()]);
     let mut timings = ScriptStageTimings::default();
     let started = Instant::now();
-    verify_block_input_scripts(&mut view, 0, 0, FLAGS, &mut timings, &source, None)
-        .map_err(BenchError::Consensus)?;
+    verify_block_input_scripts(
+        &mut view,
+        0,
+        0,
+        FLAGS,
+        &mut timings,
+        &source,
+        BlockScriptCache::Uncached,
+    )
+    .map_err(BenchError::Consensus)?;
     Ok(started.elapsed())
 }
 

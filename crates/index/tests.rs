@@ -3301,6 +3301,39 @@ mod index_roundtrip {
             Ok(observed)
         }
 
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.captured.get_bounded(cf, key, max_bytes)
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            self.captured
+                .first_prefix_from_bounded(cf, prefix, start, max_bytes)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            self.captured
+                .last_prefix_from_bounded(cf, prefix, start, max_bytes)
+        }
+
         fn iter_prefix<'a>(
             &'a self,
             cf: ColumnFamily,
@@ -6032,6 +6065,34 @@ mod live_handoff {
             Ok(guard.get(&(height, hash.to_le_bytes())).cloned())
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.load_count.fetch_add(1, Ordering::SeqCst);
+            let guard = self.bodies.read();
+            match guard.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
+        }
+
         fn undo_record(
             &self,
             _height: u32,
@@ -7229,6 +7290,36 @@ mod portable_bundle {
             Ok(self.bodies.get(&(height, hash.to_le_bytes())).cloned())
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.probe.reconciling.store(true, Ordering::Release);
+            if !self.serve || height < self.from_height {
+                return Ok(None);
+            }
+            match self.bodies.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
+        }
+
         fn undo_record(
             &self,
             _height: u32,
@@ -7612,7 +7703,8 @@ mod portable_bundle {
 
     fn tx_lookup_rows(store: &RocksDbStore) -> Vec<LogicalTxRow> {
         use bitcoin_rs_index::segment::format::{
-            decode_tx_dir_key, decode_tx_dir_value, decode_tx_ordinal_value, encode_tx_ordinal_key,
+            TX_ORDINAL_VALUE_LEN, decode_tx_dir_key, decode_tx_dir_value, decode_tx_ordinal_value,
+            encode_tx_ordinal_key,
         };
         let mut rows: Vec<LogicalTxRow> = store
             .iter_prefix(ColumnFamily::TxDir, &[])
@@ -7625,9 +7717,10 @@ mod portable_bundle {
                 let (height, offset, len) =
                     decode_tx_dir_value(&value).expect("tx directory value");
                 let row = store
-                    .get(
+                    .get_bounded(
                         ColumnFamily::TxDir,
                         &encode_tx_ordinal_key(generation, ordinal),
+                        TX_ORDINAL_VALUE_LEN,
                     )
                     .expect("read tx ordinal row")
                     .and_then(|value| decode_tx_ordinal_value(&value))
@@ -13120,8 +13213,8 @@ mod support {
 
         use bitcoin_rs_index::{PreparedBatch, PreparedBatchLimits, PreparedBlock};
         use bitcoin_rs_storage::{
-            BatchOp, BufferedWriteBatch, ColumnFamily, KvIter, KvSnapshot, KvStore, PrefixScan,
-            PrefixScanLimit, StorageError, WriteCondition,
+            BatchOp, BoundedReadError, BufferedWriteBatch, ColumnFamily, KvIter, KvPair,
+            KvSnapshot, KvStore, PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
         };
         use parking_lot::RwLock;
 
@@ -13358,6 +13451,55 @@ mod support {
                 Ok(self.cfs[cf.index()].get(key).cloned())
             }
 
+            fn get_bounded(
+                &self,
+                cf: ColumnFamily,
+                key: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+                let value = self.cfs[cf.index()].get(key);
+                if let Some(value) = value.filter(|value| value.len() > max_bytes) {
+                    return Err(BoundedReadError::Limit {
+                        size: value.len(),
+                        limit: max_bytes,
+                    });
+                }
+                Ok(value.cloned())
+            }
+
+            fn first_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<KvPair>, BoundedReadError> {
+                self.cfs[cf.index()]
+                    .range::<[u8], _>((Bound::Included(prefix.max(start)), Bound::Unbounded))
+                    .next()
+                    .filter(|(key, _)| key.starts_with(prefix))
+                    .map(|(key, value)| bounded_memory_row(key, value, max_bytes))
+                    .transpose()
+            }
+
+            fn last_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<KvPair>, BoundedReadError> {
+                if start < prefix {
+                    return Ok(None);
+                }
+                self.cfs[cf.index()]
+                    .range::<[u8], _>((Bound::Included(prefix), Bound::Included(start)))
+                    .rev()
+                    .find(|(key, _)| key.starts_with(prefix))
+                    .map(|(key, value)| bounded_memory_row(key, value, max_bytes))
+                    .transpose()
+            }
+
             fn iter_prefix<'a>(
                 &'a self,
                 cf: ColumnFamily,
@@ -13385,6 +13527,21 @@ mod support {
                     limit,
                 ))
             }
+        }
+
+        fn bounded_memory_row(
+            key: &[u8],
+            value: &[u8],
+            max_bytes: usize,
+        ) -> Result<KvPair, BoundedReadError> {
+            let size = key.len().saturating_add(value.len());
+            if size > max_bytes {
+                return Err(BoundedReadError::Limit {
+                    size,
+                    limit: max_bytes,
+                });
+            }
+            Ok((key.to_vec(), value.to_vec()))
         }
 
         pub(crate) fn single_block_batch(block: PreparedBlock) -> PreparedBatch {

@@ -1,9 +1,10 @@
-use super::connect::{ApplyScope, apply_committed_block_admitted};
+use super::connect::{ApplyScope, apply_block_admitted};
 use super::durable::{stored_body_row, sync_appended_blocks};
 use super::prepare::{parse_block_for_apply, plan_block_transactions, resolve_block_prevouts};
 use super::{
-    BlockProvenance, BlockValidationContext, BlockValidationProof, Chainstate, ConnectOutcome,
-    PreparedApply, ProvenApply, ResolvedUtxoView, WindowApplyDisposition, WindowApplyError,
+    ApplyIntent, BlockProvenance, BlockValidationContext, BlockValidationProof, Chainstate,
+    ConnectOutcome, PreparedApply, ProvenApply, ResolvedUtxoView, WindowApplyDisposition,
+    WindowApplyError,
 };
 use crate::chain::{NodeStatus, TipSnapshot};
 use crate::error::ApplyError;
@@ -23,6 +24,7 @@ pub(super) enum PublishMode<'a> {
 
 pub(super) struct PendingBlockCommit {
     pub outcome: ConnectOutcome,
+    pub body: bytes::Bytes,
     pub undo_record: bitcoin_rs_storage::utxo::contract::UndoRecord,
     pub prev_hash: Hash256,
     pub attestation: Option<bitcoin_rs_storage::ScriptAttestation>,
@@ -61,6 +63,14 @@ impl EpochState {
         self.pending.len()
     }
 
+    pub(super) fn matches_prefix(&self, payloads: &[&BlockImage]) -> bool {
+        payloads.len() >= self.len()
+            && self.pending.iter().zip(payloads).all(|(pending, payload)| {
+                std::ptr::eq(pending.body.as_ref(), payload.bytes().as_ref())
+                    || pending.body == *payload.bytes()
+            })
+    }
+
     pub(super) fn predecessor(
         &self,
         prev_hash: Hash256,
@@ -85,7 +95,7 @@ impl EpochState {
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
         let undo_bytes = pending.undo_record.retained_heap_bytes();
-        self.retained_bytes += pending.outcome.block_bytes.len() + undo_bytes;
+        self.retained_bytes += pending.body.len() + undo_bytes;
         self.undo_bytes += undo_bytes;
         self.pending.push(pending);
     }
@@ -252,6 +262,10 @@ impl EpochState {
         handles: &Chainstate,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let _cpu = handles
+            .validation_cpu
+            .as_ref()
+            .map(|cpu| cpu.acquire_foreground());
         let held = !self.is_empty();
         let result = apply_window_admitted(handles, self, payloads);
         match self.settle(handles, result) {
@@ -448,7 +462,7 @@ fn proved_window<'a, 'h>(
     })
 }
 
-pub(super) fn apply_window_admitted(
+fn apply_window_admitted(
     handles: &Chainstate,
     epoch: &mut EpochState,
     payloads: &[&BlockImage],
@@ -503,14 +517,16 @@ pub(super) fn apply_window_admitted(
             );
         }
         let block_hash = payload.block_hash().0;
-        if let Err(source) = apply_committed_block_admitted(
+        if let Err(source) = apply_block_admitted(
             handles,
             payload,
             proven.next(),
             ApplyScope {
                 provenance: BlockProvenance::Network,
                 staged: workspace.as_ref(),
+                proposal: None,
             },
+            ApplyIntent::Commit,
             PublishMode::Epoch(epoch),
         ) {
             restore_uncommitted_takes(takes.take(), &take_starts, staged);
@@ -648,6 +664,7 @@ pub fn classify_apply_error(error: &ApplyError) -> WindowApplyDisposition {
         | ApplyError::BlockBodyPersistence(_)
         | ApplyError::UndoPersistence(_)
         | ApplyError::WindowWorkspaceIncomplete { .. }
+        | ApplyError::EpochPrefixMismatch
         | ApplyError::CoinStoreRead(_)
         | ApplyError::RecoveryCoinStats(_)
         | ApplyError::RecoveryPublication(_) => Fatal,
@@ -1682,6 +1699,7 @@ mod workspace_guard_tests {
                 raw_txs: None,
                 committed_facts: None,
             },
+            body: bytes::Bytes::new(),
             undo_record: UndoRecord::new(raw),
             prev_hash: Hash256::from_le_bytes(&[0; 32]),
             attestation: None,
@@ -1839,8 +1857,8 @@ mod bip30_presence_tests {
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
     use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
     use bitcoin_rs_storage::{
-        BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
-        PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
+        BoundedReadError, BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore,
+        PersistFault, PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
     };
     use parking_lot::Mutex;
 
@@ -1872,6 +1890,18 @@ mod bip30_presence_tests {
                 self.coin_get_keys.lock().push(key.to_vec());
             }
             self.inner.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+            if cf == ColumnFamily::Coins {
+                self.coin_get_keys.lock().push(key.to_vec());
+            }
+            self.inner.get_bounded(cf, key, max_bytes)
         }
 
         fn iter_prefix<'a>(

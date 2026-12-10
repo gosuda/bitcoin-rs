@@ -13,7 +13,7 @@ use crate::{
     writer::TxIndexWriter,
 };
 
-use bitcoin_rs_consensus::primitives::{Block, Hash256, OutPoint, Tx, Txid, deserialize};
+use bitcoin_rs_consensus::primitives::{Block, Hash256, OutPoint, Tx, Txid};
 
 use crate::capabilities::{
     CapabilityState, CapabilityStatus, DerivedIndexCapabilitySource, derived_index_status,
@@ -62,6 +62,7 @@ mod query;
 mod reconciliation;
 mod rollback;
 mod startup;
+pub use catch_up::REPLAY_BUILD_CAPACITY_BYTES;
 pub use startup::{open_derived_index_store_on_worker, open_derived_index_store_with_scratch};
 
 pub use capability::DerivedIndexCapability;
@@ -88,6 +89,92 @@ impl ScriptLiveOutage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UndoBounds {
+    max_bytes: u64,
+    max_restores: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UndoGap {
+    height: u32,
+    hash: Hash256,
+    bounds: UndoBounds,
+}
+
+struct CapabilityOutages<'a> {
+    runtime: &'a DerivedIndexRuntime,
+    gaps: parking_lot::RwLockReadGuard<'a, [Option<UndoGap>; IndexCapability::ALL.len()]>,
+}
+
+impl CapabilityOutages<'_> {
+    fn tail_undo_gap(&self) -> Option<&UndoGap> {
+        [
+            IndexCapability::ScriptHistory,
+            IndexCapability::CompactFilters,
+        ]
+        .into_iter()
+        .filter_map(|owner| self.gaps[owner.index()].as_ref())
+        .min_by_key(|gap| gap.height)
+    }
+
+    fn forward_gap_for(&self, capability: IndexCapability) -> Option<&UndoGap> {
+        if capability == IndexCapability::ScriptLive {
+            None
+        } else {
+            self.tail_undo_gap()
+        }
+    }
+
+    fn has_own_outage(&self, capability: IndexCapability) -> bool {
+        match capability {
+            IndexCapability::TxLookup => self.runtime.tx_lookup_failure.read().is_some(),
+            IndexCapability::ScriptHistory => self.runtime.script_history_failure.read().is_some(),
+            IndexCapability::ScriptLive => self.runtime.script_live_failure.read().is_some(),
+            IndexCapability::CompactFilters => self.runtime.compact_filter_failure.read().is_some(),
+        }
+    }
+
+    fn serving_block_reason(&self, capability: IndexCapability) -> Option<CompactString> {
+        let failure = match capability {
+            IndexCapability::TxLookup => self.runtime.tx_lookup_failure.read().clone(),
+            IndexCapability::ScriptHistory => self.runtime.script_history_failure.read().clone(),
+            IndexCapability::ScriptLive => self
+                .runtime
+                .script_live_failure
+                .read()
+                .as_ref()
+                .map(ScriptLiveOutage::reason),
+            IndexCapability::CompactFilters => self.runtime.compact_filter_failure.read().clone(),
+        };
+        failure.or_else(|| {
+            self.forward_gap_for(capability).map(|gap| {
+                DerivedIndexWorkerError::UndoUnavailable {
+                    height: gap.height,
+                    hash: gap.hash,
+                }
+                .to_string()
+                .into()
+            })
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum FixtureIndexWork {
+    FactsProjecting(u32),
+    ReplayDispatched,
+    ReplayProjecting,
+    ReplayPrepared,
+    FinalCursorResolved,
+    CaughtUp(IndexWatermarks),
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+type IndexWorkObserver = Box<dyn Fn(FixtureIndexWork) + Send + Sync>;
+
 pub struct DerivedIndexRuntime {
     revision: AtomicU64,
     pub(super) shutdown: AtomicBool,
@@ -98,9 +185,11 @@ pub struct DerivedIndexRuntime {
     compact_filter_failure: RwLock<Option<CompactString>>,
     script_live_failure: RwLock<Option<ScriptLiveOutage>>,
     tx_lookup_failure: RwLock<Option<CompactString>>,
-    undo_gap: RwLock<Option<(u32, Hash256)>>,
+    undo_gaps: RwLock<[Option<UndoGap>; IndexCapability::ALL.len()]>,
     script_history_failure: RwLock<Option<CompactString>>,
     phase: arc_swap::ArcSwap<ReconcilePhase>,
+    #[cfg(any(test, feature = "test-seam"))]
+    index_work_observer: std::sync::OnceLock<IndexWorkObserver>,
 }
 
 impl DerivedIndexRuntime {
@@ -116,10 +205,29 @@ impl DerivedIndexRuntime {
             compact_filter_failure: RwLock::new(None),
             tx_lookup_failure: RwLock::new(None),
             script_live_failure: RwLock::new(None),
-            undo_gap: RwLock::new(None),
+            undo_gaps: RwLock::new([None; IndexCapability::ALL.len()]),
             script_history_failure: RwLock::new(None),
             phase: arc_swap::ArcSwap::from_pointee(ReconcilePhase::FORWARD),
+            #[cfg(any(test, feature = "test-seam"))]
+            index_work_observer: std::sync::OnceLock::new(),
         })
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fixture_observe_index_work(
+        &self,
+        observe: impl Fn(FixtureIndexWork) + Send + Sync + 'static,
+    ) -> bool {
+        self.index_work_observer.set(Box::new(observe)).is_ok()
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    fn fixture_index_work(&self, work: FixtureIndexWork) {
+        if let Some(observe) = self.index_work_observer.get() {
+            observe(work);
+        }
     }
 
     pub(crate) fn publish_phase(&self, phase: ReconcilePhase) {
@@ -147,106 +255,125 @@ impl DerivedIndexRuntime {
         self.failed.store(true, Ordering::Release);
     }
 
-    fn fail_capability<T>(
+    fn fail_capability(
         &self,
-        capability: IndexCapabilities,
-        failure: &RwLock<Option<T>>,
-        value: T,
+        capability: IndexCapability,
         error: &DerivedIndexWorkerError,
-        message: &str,
+        gap: Option<UndoGap>,
     ) {
+        let mut gaps = self.undo_gaps.write();
+        let reason = || error.to_string().into();
+        let (recorded, message) = match capability {
+            IndexCapability::CompactFilters => (
+                Self::record_capability_failure(&self.compact_filter_failure, gap, reason),
+                "compact filter index unavailable; other indexes continue",
+            ),
+            IndexCapability::ScriptLive => (
+                Self::record_capability_failure(&self.script_live_failure, gap, || match error {
+                    DerivedIndexWorkerError::ScriptLiveHistoryPruned => {
+                        ScriptLiveOutage::HistoryPruned
+                    }
+                    _ => ScriptLiveOutage::Failed(reason()),
+                }),
+                "ScriptLive index unavailable; other indexes continue",
+            ),
+            IndexCapability::ScriptHistory => (
+                Self::record_capability_failure(&self.script_history_failure, gap, reason),
+                "ScriptHistory index unavailable; other indexes continue",
+            ),
+            IndexCapability::TxLookup => (
+                Self::record_capability_failure(&self.tx_lookup_failure, gap, reason),
+                "TxLookup paused; other indexes continue",
+            ),
+        };
+        if !recorded {
+            return;
+        }
+        gaps[capability.index()] = gap;
+        drop(gaps);
         tracing::error!(%error, message);
-        *failure.write() = Some(value);
-        self.publish_leg(capability, ReconcileLeg::Forward);
+        self.publish_leg(
+            IndexCapabilities::NONE.insert(capability),
+            ReconcileLeg::Forward,
+        );
         self.wake();
     }
 
+    fn record_capability_failure<T>(
+        failure: &RwLock<Option<T>>,
+        gap: Option<UndoGap>,
+        reason: impl FnOnce() -> T,
+    ) -> bool {
+        let mut failure = failure.write();
+        if gap.is_some() && failure.is_some() {
+            return false;
+        }
+        *failure = Some(reason());
+        true
+    }
+
     pub fn fail_compact_filters(&self, error: &DerivedIndexWorkerError) {
-        self.fail_capability(
-            IndexCapabilities::COMPACT_FILTERS,
-            &self.compact_filter_failure,
-            error.to_string().into(),
-            error,
-            "compact filter index unavailable; other indexes continue",
-        );
+        self.fail_capability(IndexCapability::CompactFilters, error, None);
     }
 
     pub fn fail_script_live(&self, error: &DerivedIndexWorkerError) {
-        let outage = match error {
-            DerivedIndexWorkerError::ScriptLiveHistoryPruned => ScriptLiveOutage::HistoryPruned,
-            other => ScriptLiveOutage::Failed(other.to_string().into()),
-        };
-        self.fail_capability(
-            IndexCapabilities::SCRIPT_LIVE,
-            &self.script_live_failure,
-            outage,
-            error,
-            "ScriptLive index unavailable; other indexes continue",
-        );
+        self.fail_capability(IndexCapability::ScriptLive, error, None);
     }
 
     pub fn fail_script_history(&self, error: &DerivedIndexWorkerError) {
-        self.fail_capability(
-            IndexCapabilities::SCRIPT_HISTORY,
-            &self.script_history_failure,
-            error.to_string().into(),
-            error,
-            "ScriptHistory index unavailable; other indexes continue",
-        );
+        self.fail_capability(IndexCapability::ScriptHistory, error, None);
     }
 
     pub(crate) fn clear_script_live(&self) {
-        self.script_live_failure.write().take();
+        let gaps = self.undo_gaps.read();
+        if gaps[IndexCapability::ScriptLive.index()].is_none() {
+            self.script_live_failure.write().take();
+        }
     }
 
     /// SNP-10: TxLookup fails as one capability, never as the whole runtime.
     pub fn fail_tx_lookup(&self, error: &DerivedIndexWorkerError) {
-        self.fail_capability(
-            IndexCapabilities::TX_LOOKUP,
-            &self.tx_lookup_failure,
-            error.to_string().into(),
-            error,
-            "TxLookup paused; other indexes continue",
-        );
+        self.fail_capability(IndexCapability::TxLookup, error, None);
     }
 
-    pub(crate) fn stop_undo_group(
+    fn capability_outages(&self) -> CapabilityOutages<'_> {
+        CapabilityOutages {
+            runtime: self,
+            gaps: self.undo_gaps.read(),
+        }
+    }
+
+    fn stop_undo_group(
         &self,
         capabilities: IndexCapabilities,
         error: &DerivedIndexWorkerError,
+        gap: UndoGap,
     ) {
-        let filters = capabilities.contains(IndexCapability::CompactFilters);
-        let history = capabilities.contains(IndexCapability::ScriptHistory);
-        let script_live = capabilities.contains(IndexCapability::ScriptLive);
-        if let DerivedIndexWorkerError::UndoUnavailable { height, hash } = error
-            && (filters || history || script_live)
-        {
-            *self.undo_gap.write() = Some((*height, *hash));
-        }
-        if filters {
-            self.fail_compact_filters(error);
-        }
-        if history {
-            self.fail_script_history(error);
-        }
-        if filters || history {
-            self.fail_tx_lookup(error);
-        }
-        if script_live {
-            self.fail_script_live(error);
+        for capability in capabilities.without(IndexCapability::TxLookup).iter() {
+            self.fail_capability(capability, error, Some(gap));
         }
     }
 
-    pub(crate) fn undo_gap(&self) -> Option<(u32, Hash256)> {
-        *self.undo_gap.read()
+    #[cfg(test)]
+    fn undo_gap(&self) -> Option<UndoGap> {
+        self.undo_gaps.read().iter().flatten().next().copied()
     }
 
-    pub(crate) fn clear_undo_group(&self) {
-        self.undo_gap.write().take();
-        self.tx_lookup_failure.write().take();
-        self.script_history_failure.write().take();
-        self.compact_filter_failure.write().take();
-        self.script_live_failure.write().take();
+    fn clear_undo_gap(&self, gap: &UndoGap) {
+        let mut gaps = self.undo_gaps.write();
+        for capability in IndexCapability::ALL {
+            let recorded_gap = &mut gaps[capability.index()];
+            if recorded_gap.as_ref() != Some(gap) {
+                continue;
+            }
+            match capability {
+                IndexCapability::CompactFilters => *self.compact_filter_failure.write() = None,
+                IndexCapability::ScriptLive => *self.script_live_failure.write() = None,
+                IndexCapability::ScriptHistory => *self.script_history_failure.write() = None,
+                IndexCapability::TxLookup => *self.tx_lookup_failure.write() = None,
+            }
+            *recorded_gap = None;
+        }
     }
 
     #[cfg(test)]
@@ -403,9 +530,7 @@ pub const DEFAULT_BATCH_LIMITS: PreparedBatchLimits = PreparedBatchLimits {
 
 pub const DEFAULT_ROLLBACK_REBUILD_CUTOVER: u32 = 100_000;
 
-const IDENTITY_CHUNK_BLOCKS: u32 = 65_536;
-
-const POSITION_PREFETCH_BLOCKS: usize = 65_536;
+const IDENTITY_CHUNK_BLOCKS: u32 = 4_096;
 
 const PREPARE_CHUNK_BLOCKS: usize = 256;
 
@@ -473,7 +598,20 @@ impl DerivedIndexQueryAdapter {
         txid: &Txid,
     ) -> Result<Answer<Option<(u32, Tx)>>, TxQueryError> {
         let engine = self.load_engine()?;
-        engine.transaction_at_answer(txid)
+        let Answer {
+            value,
+            block_hash,
+            height,
+            coverage,
+            verification_state,
+        } = engine.transaction_at_answer(txid)?;
+        Ok(Answer {
+            value: value.map(|(height, (transaction, _charge))| (height, transaction)),
+            block_hash,
+            height,
+            coverage,
+            verification_state,
+        })
     }
 
     pub fn script_history_at_prefix(
@@ -542,11 +680,40 @@ pub struct OpenDerivedIndex {
     pub(crate) writer: Arc<dyn TxIndexWriter>,
     pub(crate) reader: Arc<dyn crate::IndexReader>,
     pub(crate) batch_limits: PreparedBatchLimits,
+    build_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
 }
 
 impl OpenDerivedIndex {
     pub fn writer(&self) -> &dyn TxIndexWriter {
         self.writer.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_build_charge(mut self, charge: bitcoin_rs_storage::budget::ChargeHandle) -> Self {
+        self.build_charge = Some(charge);
+        self
+    }
+
+    #[cfg(feature = "test-seam")]
+    #[must_use]
+    pub fn fixture_query_engine(
+        &self,
+        runtime: Arc<DerivedIndexRuntime>,
+        chain: &bitcoin_rs_chain::Chainstate,
+        enabled: IndexCapabilities,
+    ) -> Arc<DerivedIndexQueryEngine> {
+        Arc::new(DerivedIndexQueryEngine::new(
+            runtime,
+            Arc::clone(&self.reader),
+            chain.block_tree_reader(),
+            chain.applied_tip_reader(),
+            None,
+            query::QueryEngineLive {
+                enabled,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        ))
     }
 }
 
@@ -576,8 +743,14 @@ type UndoCoins = hashbrown::HashMap<([u8; 32], u32), UndoCoin>;
 /// A version 3 undo record names its coins by the inputs of the block. The record
 /// thus stays encoded until `bind_block` gives the parsed block.
 pub(crate) struct UndoScripts {
-    record: Option<(Vec<u8>, Hash256)>,
+    record: Option<BoundedUndoRecord>,
     coins: std::sync::OnceLock<Option<UndoCoins>>,
+}
+
+struct BoundedUndoRecord {
+    bytes: Vec<u8>,
+    hash: Hash256,
+    max_restores: usize,
 }
 
 #[derive(Clone)]
@@ -596,9 +769,13 @@ impl UndoScripts {
         }
     }
 
-    pub(crate) fn from_undo_record(bytes: Vec<u8>, hash: Hash256) -> Self {
+    pub(crate) fn from_undo_record(bytes: Vec<u8>, hash: Hash256, max_restores: usize) -> Self {
         Self {
-            record: Some((bytes, hash)),
+            record: Some(BoundedUndoRecord {
+                bytes,
+                hash,
+                max_restores,
+            }),
             coins: std::sync::OnceLock::new(),
         }
     }
@@ -612,10 +789,16 @@ impl UndoScripts {
         bytes: &[u8],
         hash: Hash256,
         image: &bitcoin_rs_consensus::primitives::BlockImage,
+        max_restores: usize,
     ) -> Option<UndoCoins> {
         let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
-        let batch =
-            bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash, &inputs).ok()?;
+        let batch = bitcoin_rs_storage::utxo::contract::decode_undo_record_bounded(
+            bytes,
+            hash,
+            &inputs,
+            max_restores,
+        )
+        .ok()?;
         let mut coins = hashbrown::HashMap::with_capacity(batch.restores().len());
         for add in batch.restores() {
             coins.insert(
@@ -647,9 +830,11 @@ impl crate::SpentCoins for UndoScripts {
         &self,
         image: &bitcoin_rs_consensus::primitives::BlockImage,
     ) -> Result<(), bitcoin_rs_consensus::ConsensusError> {
-        if let Some((bytes, hash)) = &self.record {
+        if let Some(record) = &self.record {
             bitcoin_rs_consensus::verify_block::check_image_transaction_commitment(image)?;
-            self.coins.get_or_init(|| Self::decode(bytes, *hash, image));
+            self.coins.get_or_init(|| {
+                Self::decode(&record.bytes, record.hash, image, record.max_restores)
+            });
         }
         Ok(())
     }
@@ -730,8 +915,8 @@ struct Worker {
     facts_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     facts_gap: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cpu: Option<Arc<bitcoin_rs_storage::budget::CpuShares>>,
-    buffered_facts:
-        parking_lot::Mutex<hashbrown::HashMap<([u8; 32], u32), bitcoin_rs_storage::CommittedBlock>>,
+    build_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
+    buffered_facts: parking_lot::Mutex<catch_up::FactsBuffer>,
 }
 
 struct PendingForward {
@@ -1474,6 +1659,44 @@ mod query_tests {
         Ok((block, outpoint, ScriptHash::new(&script), spend_txid))
     }
 
+    pub(super) const DECODER_OUTPUT_COUNT: usize = 1 << 16;
+    pub(super) const DECODER_WITNESS_BYTES: usize = 1 << 20;
+    pub(super) const DECODER_ALLOCATION_FLOOR: usize =
+        DECODER_OUTPUT_COUNT * std::mem::size_of::<u64>();
+
+    pub(super) fn enlarge_decoder_body(block: &mut Block) -> Result<(), std::io::Error> {
+        let tx = block
+            .txs
+            .last_mut()
+            .ok_or_else(|| std::io::Error::other("decoder fixture transaction missing"))?;
+        tx.outputs.resize(DECODER_OUTPUT_COUNT, TxOut::default());
+        let mut annex = vec![0x51; DECODER_WITNESS_BYTES];
+        annex[0] = 0x50;
+        let input = tx
+            .inputs
+            .first_mut()
+            .ok_or_else(|| std::io::Error::other("decoder fixture input missing"))?;
+        input.witness = Witness::from_stack(vec![vec![1; 64], annex]);
+        block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
+            .ok_or_else(|| std::io::Error::other("decoder fixture merkle root missing"))?;
+        assert!(block.weight() < bitcoin_rs_consensus::MAX_BLOCK_WEIGHT);
+        Ok(())
+    }
+
+    pub(super) fn decoder_allocation_fixture()
+    -> Result<(DerivedIndexQueryEngine, Arc<SingleBlockBody>), crate::portable::TestError> {
+        let (mut block, _, _, _) = block_with_spending_transaction()?;
+        enlarge_decoder_body(&mut block)?;
+        let fixture = QueryFixture::new(FixtureConfig {
+            block,
+            retain_body: true,
+            scans: Vec::new(),
+            watermark: None,
+            extra_blocks: Vec::new(),
+        })?;
+        Ok((fixture.engine, fixture.body.ok_or("decoder fixture body")?))
+    }
+
     // IDX-03
     #[test]
     fn transaction_rejects_watermark_from_rival_tip() -> Result<(), crate::portable::TestError> {
@@ -1639,6 +1862,8 @@ mod query_tests {
     #[derive(Default)]
     struct RecordingQueryCharge {
         balance: ParkMutex<u64>,
+        receipt_bytes: Option<u64>,
+        receipt_deallocations: ParkMutex<(usize, usize)>,
     }
 
     impl bitcoin_rs_storage::budget::BudgetCharge for RecordingQueryCharge {
@@ -1660,6 +1885,11 @@ mod query_tests {
         }
 
         fn release_bytes(&self, _owner: bitcoin_rs_storage::budget::BudgetOwner, bytes: u64) {
+            if self.receipt_bytes == Some(bytes) {
+                let mut observed = self.receipt_deallocations.lock();
+                observed.0 += 1;
+                observed.1 = crate::allocation_witness::observed_deallocations();
+            }
             let mut balance = self.balance.lock();
             *balance = balance.saturating_sub(bytes);
         }
@@ -1689,6 +1919,359 @@ mod query_tests {
         drop(view);
         let current = *charge.balance.lock();
         assert_eq!(current, 0, "dropping the view returns its charge");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_block_ranges_and_metadata_never_copy_large_locators_or_body_images()
+    -> Result<(), crate::portable::TestError> {
+        use crate::allocation_witness::count_at_least;
+        use bitcoin_rs_consensus::primitives::BlockBodyMetadata;
+        use bitcoin_rs_storage::{
+            BoundedReadError, FlatFileBlockStore, KvStore, MemoryKvStore,
+            block_body::IndexedBlockBodyStore,
+        };
+
+        const BODY_FLOOR: usize = 512 << 10;
+        const LOCATOR_BYTES: usize = 1 << 20;
+
+        let mut block = Network::Regtest.genesis_block();
+        block.txs[0].outputs[0].script_pubkey = Script::from_bytes(vec![0x51; BODY_FLOOR]);
+        block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
+            .ok_or_else(|| std::io::Error::other("block has transactions"))?;
+        let hash = block.block_hash().0;
+        let body = consensus_bytes(&block);
+        let dir = tempfile::tempdir()?;
+        let index = Arc::new(MemoryKvStore::default());
+        let store = IndexedBlockBodyStore::new(
+            Arc::clone(&index),
+            Arc::new(FlatFileBlockStore::open(dir.path())?),
+        );
+        store.persist_block_body(0, hash, &body)?;
+
+        let (range, allocations) = count_at_least(BODY_FLOOR, || {
+            store.load_block_body_range_bounded(0, hash, 80, 4)
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(range, Ok(Some(body[80..84].to_vec())));
+        let (metadata, allocations) =
+            count_at_least(BODY_FLOOR, || store.block_body_metadata_bounded(0, hash));
+        assert_eq!(allocations, 0);
+        assert_eq!(
+            metadata,
+            Ok(Some(BlockBodyMetadata {
+                body_size: body.len(),
+                tx_count: block.txs.len(),
+            }))
+        );
+
+        let key = bitcoin_rs_storage::pruning::block_body_key(0, hash);
+        index.put(
+            bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+            &key,
+            &vec![0; LOCATOR_BYTES],
+        )?;
+
+        let limit = BoundedReadError::Limit {
+            size: LOCATOR_BYTES,
+            limit: 16,
+        };
+        let (range, allocations) = count_at_least(LOCATOR_BYTES, || {
+            store.load_block_body_range_bounded(0, hash, 80, 4)
+        });
+        assert_eq!(
+            allocations, 0,
+            "range must reject the locator before copying it"
+        );
+        assert_eq!(range, Err(limit.clone()));
+        let (metadata, allocations) =
+            count_at_least(LOCATOR_BYTES, || store.block_body_metadata_bounded(0, hash));
+        assert_eq!(
+            allocations, 0,
+            "metadata must reject the locator before copying it"
+        );
+        assert_eq!(metadata, Err(limit));
+        Ok(())
+    }
+
+    #[test]
+    fn internal_positioned_queries_release_receipt_after_transaction_destruction()
+    -> Result<(), crate::portable::TestError> {
+        use crate::allocation_witness::count_deallocations;
+        use bitcoin_rs_storage::block_body::{BlockBodyReadError, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+        use bitcoin_rs_storage::{FlatFileBlockStore, RocksDbStore};
+
+        struct FlatBody(IndexedBlockBodyStore<RocksDbStore>);
+
+        impl BlockBodySource for FlatBody {
+            fn block_body(
+                &self,
+                height: u32,
+                hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+                self.0
+                    .load_block_body_for_verification_bounded(
+                        height,
+                        hash.0,
+                        MAX_SERIALIZED_BLOCK_BYTES,
+                    )
+                    .map_err(|error| BlockBodyReadError::Read(error.to_string()))
+            }
+
+            fn block_body_range(
+                &self,
+                height: u32,
+                hash: BlockHash,
+                offset: u32,
+                len: u32,
+            ) -> Option<Vec<u8>> {
+                self.0
+                    .load_block_body_range_bounded(height, hash.0, offset, len)
+                    .ok()
+                    .flatten()
+            }
+        }
+
+        struct FundingCoin<'a> {
+            outpoint: OutPoint,
+            output: &'a TxOut,
+        }
+
+        impl crate::SpentCoins for FundingCoin<'_> {
+            fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<crate::SpentCoin<'_>> {
+                (txid == self.outpoint.txid.as_bytes() && vout == self.outpoint.vout).then_some(
+                    crate::SpentCoin {
+                        script: self.output.script_pubkey.as_bytes(),
+                        value: self.output.value.to_sat(),
+                        height: 0,
+                        coinbase: true,
+                    },
+                )
+            }
+        }
+
+        const SCRIPT_BYTES: usize = 6_004;
+        let first = Network::Regtest.genesis_block();
+        let (mut block, spent, _, _) = block_with_spending_transaction()?;
+        block.header.prev_blockhash = first.block_hash();
+        block.txs[0].inputs[0].script_sig = Script::from_bytes(vec![0x51, 0x51]);
+        let tx = &mut block.txs[1];
+        tx.outputs[0].script_pubkey = Script::from_bytes(vec![0x51; SCRIPT_BYTES]);
+        let (txid, value) = (tx.txid(), tx.outputs[0].value.to_sat());
+        let charged_bytes = u64::try_from(tx.retained_heap_bytes())?;
+        block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
+            .ok_or_else(|| std::io::Error::other("block has transactions"))?;
+        let raw = consensus_bytes(&block);
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
+        let mut writer = crate::IndexWriter::open(Arc::clone(&index), 1)?;
+        writer.commit_block(0, &consensus_bytes(&first))?;
+        let hash = block.block_hash().0;
+        let prepared = writer.prepare_block_with_spent_scripts(
+            IndexCapabilities::HISTORICAL,
+            1,
+            hash.to_le_bytes(),
+            &raw,
+            &FundingCoin {
+                outpoint: spent,
+                output: &first.txs[0].outputs[0],
+            },
+        )?;
+        let mut batch = PreparedBatch::new(DEFAULT_BATCH_LIMITS);
+        assert!(batch.try_push(prepared).is_ok());
+        writer.commit_forward(batch)?;
+        let bodies = IndexedBlockBodyStore::new(
+            Arc::clone(&index),
+            Arc::new(FlatFileBlockStore::open(temp.path())?),
+        );
+        bodies.persist_block_body(1, hash, &raw)?;
+        let mut tree = BlockTree::new();
+        let _ = tree.insert_header(first.header, NodeStatus::HeaderValid)?;
+        let tip_id = tree.insert_header(block.header, NodeStatus::HeaderValid)?;
+        let tip = tree.node(tip_id)?;
+        let applied = Arc::new(ArcSwapOption::from_pointee(TipSnapshot {
+            tip_id,
+            height: 1,
+            hash,
+            chainwork: tip.chainwork,
+            chain_tx_count: tip.chain_tx_count,
+        }));
+        let charge = Arc::new(RecordingQueryCharge {
+            receipt_bytes: Some(charged_bytes),
+            ..RecordingQueryCharge::default()
+        });
+        let (wake, _receiver) = crossbeam_channel::bounded(1);
+        let engine = DerivedIndexQueryEngine::new(
+            DerivedIndexRuntime::new(wake),
+            Arc::new(crate::Indexer::new(index)),
+            BlockTreeReader::new(Arc::new(RwLock::new(tree))),
+            TipReader::new(applied),
+            Some(Arc::new(FlatBody(bodies))),
+            QueryEngineLive {
+                enabled: IndexCapabilities::HISTORICAL,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        )
+        .with_query_charge(Some(ChargeHandle::new(
+            charge.clone(),
+            BudgetOwner::QueryViews,
+        )));
+
+        let funding = OutPoint::new(txid, 0);
+        let (answer, deallocations) =
+            count_deallocations(SCRIPT_BYTES, || engine.outpoint_value(&funding));
+        assert_eq!(answer?, Some(value));
+        assert_eq!(deallocations, 1, "the indexed transaction owned one script");
+        assert_eq!(*charge.receipt_deallocations.lock(), (1, 1));
+
+        *charge.receipt_deallocations.lock() = (0, 0);
+        let (answer, deallocations) = count_deallocations(SCRIPT_BYTES, || engine.spender(spent));
+        assert_eq!(
+            answer?,
+            Some(SpendingRecord {
+                txid,
+                height: 1,
+                vin: 0,
+            })
+        );
+        assert_eq!(deallocations, 1, "the indexed spender owned one script");
+        assert_eq!(*charge.receipt_deallocations.lock(), (1, 1));
+        Ok(())
+    }
+
+    // BUD-06: a retained witness-heavy wire transaction fits the shared owner through either body path.
+    #[test]
+    fn retained_witness_transaction_fits_query_budget_with_either_body_read()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::block_body::{BlockBodyReadError, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::budget::{BudgetCharge, BudgetError, BudgetOwner, ChargeHandle};
+        use bitcoin_rs_storage::{FlatFileBlockStore, RocksDbStore};
+
+        const CAPACITY: u64 = 64 << 20;
+
+        #[derive(Default)]
+        struct QueryCapacity(ParkMutex<u64>);
+
+        impl BudgetCharge for QueryCapacity {
+            fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+                let mut held = self.0.lock();
+                let next = held
+                    .checked_add(bytes)
+                    .filter(|next| *next <= CAPACITY)
+                    .ok_or(BudgetError::BudgetExhausted)?;
+                *held = next;
+                Ok(())
+            }
+
+            fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
+                Ok(())
+            }
+
+            fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
+                *self.0.lock() -= bytes;
+            }
+
+            fn available_bytes(&self, _: BudgetOwner) -> u64 {
+                CAPACITY - *self.0.lock()
+            }
+        }
+
+        enum RetainedBody {
+            Positioned(Arc<IndexedBlockBodyStore<RocksDbStore>>),
+            WholeBlock(Arc<IndexedBlockBodyStore<RocksDbStore>>),
+        }
+
+        impl BlockBodySource for RetainedBody {
+            fn block_body(
+                &self,
+                height: u32,
+                hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+                let Self::WholeBlock(store) = self else {
+                    return Ok(None);
+                };
+                store
+                    .load_block_body_for_verification_bounded(
+                        height,
+                        hash.0,
+                        usize::try_from(bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE)
+                            .unwrap_or(usize::MAX),
+                    )
+                    .map_err(|error| BlockBodyReadError::Read(error.to_string()))
+            }
+
+            fn block_body_range(
+                &self,
+                height: u32,
+                hash: BlockHash,
+                offset: u32,
+                len: u32,
+            ) -> Option<Vec<u8>> {
+                let Self::Positioned(store) = self else {
+                    return None;
+                };
+                store
+                    .load_block_body_range_bounded(height, hash.0, offset, len)
+                    .ok()
+                    .flatten()
+            }
+        }
+
+        let (mut block, _, _, txid) = block_with_spending_transaction()?;
+        let mut annex = vec![0x51; 3_800_000];
+        annex[0] = 0x50;
+        block.txs[1].inputs[0].witness = Witness::from_stack(vec![vec![1; 64], annex]);
+        assert!(block.weight() < bitcoin_rs_consensus::MAX_BLOCK_WEIGHT);
+        let raw = consensus_bytes(&block);
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
+        let mut writer = crate::IndexWriter::open(Arc::clone(&index), 1)?;
+        let watermark = writer.commit_block(0, &raw)?;
+        let bodies = Arc::new(IndexedBlockBodyStore::new(
+            index.clone(),
+            Arc::new(FlatFileBlockStore::open(temp.path())?),
+        ));
+        bodies.persist_block_body(0, block.block_hash().0, &raw)?;
+        let mut tree = BlockTree::new();
+        let tip_id = tree.insert_header(block.header, NodeStatus::HeaderValid)?;
+        let tip = tree.node(tip_id)?;
+        let applied = Arc::new(ArcSwapOption::from_pointee(TipSnapshot {
+            tip_id,
+            height: watermark.height,
+            hash: block.block_hash().0,
+            chainwork: tip.chainwork,
+            chain_tx_count: tip.chain_tx_count,
+        }));
+        let tree = Arc::new(RwLock::new(tree));
+        let capacity = Arc::new(QueryCapacity::default());
+        let (wake, _receiver) = crossbeam_channel::bounded(1);
+        let runtime = DerivedIndexRuntime::new(wake);
+        for route in [
+            RetainedBody::Positioned(bodies.clone()),
+            RetainedBody::WholeBlock(bodies),
+        ] {
+            let engine = DerivedIndexQueryEngine::new(
+                Arc::clone(&runtime),
+                Arc::new(crate::Indexer::new(Arc::clone(&index))),
+                BlockTreeReader::new(Arc::clone(&tree)),
+                TipReader::new(Arc::clone(&applied)),
+                Some(Arc::new(route)),
+                QueryEngineLive {
+                    enabled: IndexCapabilities::TX_LOOKUP,
+                    generation: Arc::new(Generation::new(1)),
+                    chain_transition: None,
+                },
+            )
+            .with_query_charge(Some(ChargeHandle::new(
+                capacity.clone(),
+                BudgetOwner::QueryViews,
+            )));
+            assert_eq!(engine.transaction(&txid)?.as_ref(), Some(&block.txs[1]));
+            assert_eq!(capacity.available_bytes(BudgetOwner::QueryViews), CAPACITY);
+        }
+
         Ok(())
     }
 
@@ -3583,7 +4166,7 @@ mod query_tests {
         let at = fixture.engine.transaction_at_answer(&txid)?;
         assert_eq!(at.coverage.floor, 1);
         assert_eq!(at.coverage.height, 1);
-        assert_eq!(at.value, None);
+        assert!(at.value.is_none());
         let mut deep_tree = BlockTree::new();
         let deep_genesis_id = deep_tree.insert_header(genesis.header, NodeStatus::HeaderValid)?;
         let floor_watermark = IndexWatermark {
@@ -3751,7 +4334,7 @@ mod query_tests {
             &body_bytes,
             &funding,
         )?;
-        let mut batch = crate::PreparedBatch::new(crate::PreparedBatchLimits {
+        let mut batch = crate::PreparedBatch::new(PreparedBatchLimits {
             max_rows: usize::MAX,
             max_bytes: usize::MAX,
         });
@@ -3943,7 +4526,7 @@ mod query_tests {
                     height: if height == 5 { 4 } else { 1 },
                 },
             )?;
-            let mut batch = crate::PreparedBatch::new(crate::PreparedBatchLimits {
+            let mut batch = crate::PreparedBatch::new(PreparedBatchLimits {
                 max_rows: usize::MAX,
                 max_bytes: usize::MAX,
             });
@@ -4101,7 +4684,7 @@ mod query_tests {
                 funding: &funding,
             },
         )?;
-        let mut batch = crate::PreparedBatch::new(crate::PreparedBatchLimits {
+        let mut batch = crate::PreparedBatch::new(PreparedBatchLimits {
             max_rows: usize::MAX,
             max_bytes: usize::MAX,
         });
@@ -4776,8 +5359,7 @@ mod query_tests {
         let at = engine.transaction_at_answer(&txid_a)?;
         assert!(
             at.value.is_some(),
-            "the answer must come from the capture-time snapshot even though the read rewrote the tail rows, got value {:?}",
-            at.value
+            "the answer must come from the capture-time snapshot even though the read rewrote the tail rows"
         );
         assert_eq!(at.height, 1);
         assert_eq!(at.coverage.height, 1);
@@ -4841,7 +5423,8 @@ mod query_tests {
                     }
                 ))
             ),
-            "a below-floor txid must refuse instead of returning scoped absence: {located:?}"
+            "a below-floor txid must refuse instead of returning scoped absence: {:?}",
+            located.as_ref().err()
         );
 
         let spent = fixture.engine.spender_at_answer(outpoint);
@@ -4898,7 +5481,8 @@ mod query_tests {
                     }
                 ))
             ),
-            "query outside declared coverage must return OutsideCoverage error, got {result:?}"
+            "query outside declared coverage must return OutsideCoverage error, got {:?}",
+            result.as_ref().err()
         );
         Ok(())
     }
@@ -5242,7 +5826,7 @@ mod query_tests {
                 body,
                 &NoSpends,
             )?;
-            let mut batch = crate::PreparedBatch::new(crate::PreparedBatchLimits {
+            let mut batch = crate::PreparedBatch::new(PreparedBatchLimits {
                 max_rows: usize::MAX,
                 max_bytes: usize::MAX,
             });
@@ -6004,7 +6588,8 @@ mod supervisor_tests {
             facts_charge: None,
             facts_gap: None,
             cpu: None,
-            buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+            build_charge: None,
+            buffered_facts: parking_lot::Mutex::default(),
         };
 
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -6060,7 +6645,8 @@ mod supervisor_tests {
             facts_charge: None,
             facts_gap: None,
             cpu: None,
-            buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+            build_charge: None,
+            buffered_facts: parking_lot::Mutex::default(),
         };
 
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -6242,7 +6828,7 @@ mod recovery_tests {
         InMemoryUndoStore, RocksDbStore, StorageError, block_body::BlockBodyStore,
     };
 
-    use hashbrown::{HashMap, HashSet};
+    use hashbrown::HashMap;
 
     use parking_lot::{Mutex, RwLock};
 
@@ -6251,6 +6837,12 @@ mod recovery_tests {
     use super::*;
 
     type BodyMap = HashMap<(u32, [u8; 32]), Vec<u8>>;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UndoReadStage {
+        Probe,
+        Payload,
+    }
 
     #[derive(Debug, thiserror::Error)]
     enum RecoveryTestError {
@@ -6267,8 +6859,10 @@ mod recovery_tests {
     struct MapBodyStore {
         bodies: Mutex<BodyMap>,
         undo: Mutex<BodyMap>,
-        undo_read_failures: Mutex<HashSet<(u32, [u8; 32])>>,
+        undo_read_failures: Mutex<HashMap<(u32, [u8; 32]), UndoReadStage>>,
         stop_on_absent_body: Mutex<Option<Arc<DerivedIndexRuntime>>>,
+        on_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        bounded_body_reads: std::sync::atomic::AtomicU64,
     }
 
     impl BlockBodyStore for MapBodyStore {
@@ -6302,16 +6896,72 @@ mod recovery_tests {
             Ok(body)
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.bounded_body_reads.fetch_add(1, Ordering::Relaxed);
+            let bodies = self.bodies.lock();
+            let body = bodies.get(&(height, hash.to_le_bytes()));
+            if body.is_none()
+                && let Some(runtime) = self.stop_on_absent_body.lock().as_ref()
+            {
+                runtime.request_shutdown();
+            }
+            bounded_fixture_value(body, limit)
+        }
+
         fn undo_record(&self, height: u32, hash: Hash256) -> Result<Option<Vec<u8>>, StorageError> {
             let key = (height, hash.to_le_bytes());
-            if self.undo_read_failures.lock().contains(&key) {
+            if self.undo_read_failures.lock().contains_key(&key) {
                 return Err(StorageError::backend("injected undo read failure"));
             }
             Ok(self.undo.lock().get(&key).cloned())
         }
 
+        fn undo_record_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            let key = (height, hash.to_le_bytes());
+            let stage = if limit == 0 {
+                UndoReadStage::Probe
+            } else {
+                UndoReadStage::Payload
+            };
+            if self.undo_read_failures.lock().get(&key) == Some(&stage) {
+                return Err(bitcoin_rs_storage::BoundedReadError::Storage(
+                    "injected undo read failure".to_owned(),
+                ));
+            }
+            bounded_fixture_value(self.undo.lock().get(&key), limit)
+        }
+
         fn sync(&self) -> Result<(), StorageError> {
+            let on_sync = self.on_sync.lock().take();
+            if let Some(on_sync) = on_sync {
+                on_sync();
+            }
             Ok(())
+        }
+    }
+
+    fn bounded_fixture_value(
+        value: Option<&Vec<u8>>,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+        match value {
+            Some(value) if value.len() > limit => {
+                Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                    size: value.len(),
+                    limit,
+                })
+            }
+            value => Ok(value.cloned()),
         }
     }
 
@@ -6450,6 +7100,8 @@ mod recovery_tests {
                     undo: Mutex::default(),
                     undo_read_failures: Mutex::default(),
                     stop_on_absent_body: Mutex::default(),
+                    on_sync: Mutex::default(),
+                    bounded_body_reads: std::sync::atomic::AtomicU64::default(),
                 }),
                 genesis: genesis_hash,
                 a,
@@ -6623,7 +7275,11 @@ mod recovery_tests {
         );
         assert!(h.runtime.compact_filter_failure.read().is_some());
         assert!(h.runtime.script_history_failure.read().is_some());
-        assert!(h.runtime.tx_lookup_failure.read().is_some());
+        assert!(
+            !h.worker
+                .forward_enabled()
+                .contains(IndexCapability::TxLookup)
+        );
         assert!(!h.runtime.should_stop(), "the worker keeps running");
 
         f.bodies.undo.lock().insert(key, record);
@@ -6634,6 +7290,552 @@ mod recovery_tests {
             "the gap clears once the undo row returns"
         );
         assert_chain_matches_bulk(&h.store, &f, TIP);
+    }
+
+    #[test]
+    fn oversized_undo_pauses_only_the_dependent_group_until_usable() {
+        use bitcoin_rs_storage::{FlatFileBlockStore, block_body::IndexedBlockBodyStore};
+
+        const OVERSIZED: usize = 64 << 10;
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let enabled = IndexCapabilities::TX_LOOKUP;
+        let mut h = Harness::with_enabled(&f, u32::MAX, enabled);
+        let body_dir = tempfile::tempdir().expect("body directory");
+        let files = Arc::new(FlatFileBlockStore::open(body_dir.path()).expect("flat files"));
+        let bodies = Arc::new(IndexedBlockBodyStore::new(Arc::clone(&h.store), files));
+        for height in 0..=3 {
+            let key = f.a_key(height);
+            let hash = Hash256::from_le_bytes(&key.1);
+            bodies
+                .persist_block_body(height, hash, &f.bodies.bodies.lock()[&key])
+                .expect("persist body");
+            if height > 0 {
+                let undo_key = bitcoin_rs_storage::pruning::block_undo_key(height, hash);
+                h.store
+                    .put(
+                        ColumnFamily::UndoData,
+                        &undo_key,
+                        &f.bodies.undo.lock()[&key],
+                    )
+                    .expect("persist undo");
+            }
+        }
+        h.worker.body_store = Some(bodies);
+        let (first, target) = (f.tip(f.a[0]), f.tip(f.a[2]));
+        h.set_tip(&first);
+        h.settle(&mut None);
+        h.assert_at(&first);
+
+        let undo_key = bitcoin_rs_storage::pruning::block_undo_key(1, first.hash);
+        h.store
+            .put(ColumnFamily::UndoData, &undo_key, &vec![0; OVERSIZED])
+            .expect("persist oversized undo");
+        h.worker.enabled = enabled.with_compact_filters(true);
+        h.set_tip(&target);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&first)));
+        let paused = h.watermarks();
+        assert!(paused.compact_filters.is_none_or(|mark| mark.height < 1));
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+        assert_eq!(
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+            Some((1, first.hash))
+        );
+
+        let (action, allocations) = crate::allocation_witness::count_at_least(OVERSIZED, || {
+            h.worker.reconcile_once(&mut None)
+        });
+        assert!(matches!(action, Ok(ReconcileAction::CaughtUp)));
+        assert_eq!(allocations, 0, "recovery does not copy oversized undo");
+        assert_eq!(h.watermarks(), paused);
+
+        for undersized in [&[][..], &[0][..]] {
+            h.store
+                .put(ColumnFamily::UndoData, &undo_key, undersized)
+                .expect("persist undersized undo");
+            assert!(matches!(
+                h.worker.reconcile_once(&mut None),
+                Ok(ReconcileAction::CaughtUp)
+            ));
+            assert_eq!(h.watermarks(), paused);
+            assert!(h.runtime.compact_filter_failure.read().is_some());
+        }
+
+        h.store
+            .put(
+                ColumnFamily::UndoData,
+                &undo_key,
+                &f.bodies.undo.lock()[&f.a_key(1)],
+            )
+            .expect("restore block undo");
+        h.settle(&mut None);
+        h.assert_at(&target);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&target)));
+        assert!(h.runtime.compact_filter_failure.read().is_none());
+        assert!(h.runtime.undo_gap().is_none());
+    }
+
+    #[test]
+    fn obsolete_oversized_undo_does_not_pause_the_replacement_branch() {
+        const OVERSIZED: usize = 64 << 10;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let (a1, b2) = (f.tip(f.a[0]), f.tip(f.b[1]));
+        h.set_tip(&a1);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&a1)));
+        let engine = Arc::new(DerivedIndexQueryEngine::new(
+            Arc::clone(&h.runtime),
+            Arc::new(crate::Indexer::new(Arc::clone(&h.store))),
+            BlockTreeReader::new(Arc::clone(&f.tree)),
+            TipReader::new(Arc::clone(&h.applied_tip)),
+            None,
+            QueryEngineLive {
+                enabled: IndexCapabilities::TX_LOOKUP.with_compact_filters(true),
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        ));
+        let status = DerivedIndexCapability::new(
+            Some(Arc::new(ArcSwap::from_pointee(
+                DerivedIndexLifecycle::Serving(Arc::clone(&engine)),
+            ))),
+            Some(Arc::clone(&h.runtime)),
+            IndexCapabilities::TX_LOOKUP,
+        );
+        let absent_txid = Txid(Hash256::from_le_bytes(&[0; 32]));
+        assert!(matches!(engine.transaction(&absent_txid), Ok(None)));
+        assert!(status.ready_at(a1.height, a1.hash));
+        let key = f.a_key(1);
+        f.bodies.undo.lock().insert(key, vec![0; OVERSIZED]);
+        h.worker.enabled = h.worker.enabled.with_compact_filters(true);
+        h.settle(&mut None);
+        assert!(
+            h.watermarks()
+                .compact_filters
+                .is_none_or(|mark| mark.height < 1)
+        );
+        assert_eq!(
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+            Some((1, a1.hash))
+        );
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&a1)));
+        assert!(matches!(
+            engine.transaction(&absent_txid),
+            Err(TxQueryError::Unavailable(TxUnavailableCause::Other(_)))
+        ));
+        assert!(!status.ready_at(a1.height, a1.hash));
+        assert!(!engine.index_info().expect("TxLookup progress").synced);
+        assert_eq!(
+            status.capability_coverage()[IndexCapability::TxLookup.index()],
+            None
+        );
+        assert!(matches!(
+            status.capability().state,
+            CapabilityState::Failed { .. }
+        ));
+        h.set_tip(&b2);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&b2)));
+        assert_eq!(h.watermarks().compact_filters, Some(at(&b2)));
+        assert!(matches!(engine.transaction(&absent_txid), Ok(None)));
+        assert!(status.ready_at(b2.height, b2.hash));
+        assert!(engine.index_info().expect("TxLookup progress").synced);
+        assert_eq!(f.bodies.undo.lock()[&key].len(), OVERSIZED);
+        let view = crate::segment::SegmentSnapshot::open(h.store.snapshot().expect("snapshot"))
+            .expect("segment view");
+        let old_txid = Txid(Hash256::from_le_bytes(
+            &coinbase_tx(1, 0).compute_txid().to_byte_array(),
+        ));
+        let new_txid = Txid(Hash256::from_le_bytes(
+            &coinbase_tx(2, 1).compute_txid().to_byte_array(),
+        ));
+        assert!(
+            view.tx_answer_for_test(&old_txid)
+                .expect("old transaction lookup")
+                .is_empty()
+        );
+        assert!(
+            view.tx_answer_for_test(&new_txid)
+                .expect("winning transaction lookup")
+                .iter()
+                .map(|(height, _)| *height)
+                .eq([2])
+        );
+    }
+
+    // IDX-07
+    #[test]
+    fn obsolete_script_live_gap_preserves_filter_rollback_outage() {
+        use crate::CompactFilterQuery;
+
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let enabled = IndexCapabilities::SCRIPT_LIVE.with_compact_filters(true);
+        let h = Harness::with_enabled(&f, u32::MAX, enabled);
+        let (a1, a2, a3) = (f.tip(f.a[0]), f.tip(f.a[1]), f.tip(f.a[2]));
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a2)));
+        assert_eq!(h.watermarks().script_live, Some(at(&a2)));
+
+        let rollback_key = f.a_key(2);
+        let rollback_undo = f
+            .bodies
+            .undo
+            .lock()
+            .remove(&rollback_key)
+            .expect("rollback undo");
+        h.set_tip(&a1);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a2)));
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+        f.bodies.undo.lock().insert(rollback_key, rollback_undo);
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a2)));
+
+        f.bodies.undo.lock().remove(&f.a_key(3));
+        h.set_tip(&a3);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a2)));
+        assert_eq!(h.runtime.undo_gap().map(|gap| gap.hash), Some(a3.hash));
+
+        let branch = f.fork_from_a(2, 3);
+        f.persist_branch_undo(&branch);
+        let replacement = f.tip(branch[2]);
+        h.set_tip(&replacement);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&replacement)));
+        let engine = DerivedIndexQueryEngine::new(
+            Arc::clone(&h.runtime),
+            Arc::new(crate::Indexer::new(Arc::clone(&h.store))),
+            BlockTreeReader::new(Arc::clone(&f.tree)),
+            TipReader::new(Arc::clone(&h.applied_tip)),
+            None,
+            QueryEngineLive {
+                enabled,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        );
+        assert!(matches!(
+            engine.block_filter(replacement.hash),
+            Err(TxQueryError::Unavailable(
+                TxUnavailableCause::CompactFilterFailed(_)
+            ))
+        ));
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a2)));
+    }
+
+    // IDX-07
+    #[test]
+    fn restored_undo_preserves_a_later_failure_for_the_same_capability() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let enabled = IndexCapabilities::SCRIPT_LIVE.with_compact_filters(true);
+        let h = Harness::with_enabled(&f, u32::MAX, enabled);
+        let (a1, a2) = (f.tip(f.a[0]), f.tip(f.a[1]));
+        h.set_tip(&a1);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a1)));
+
+        let key = f.a_key(2);
+        let undo = f.bodies.undo.lock().remove(&key).expect("forward undo");
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        assert_eq!(h.runtime.undo_gap().map(|gap| gap.hash), Some(a2.hash));
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+
+        h.runtime
+            .fail_compact_filters(&DerivedIndexWorkerError::UndoUnavailable {
+                height: a2.height,
+                hash: a2.hash,
+            });
+        f.bodies.undo.lock().insert(key, undo);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a2)));
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a1)));
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+    }
+
+    // IDX-07
+    #[test]
+    fn restoring_one_undo_gap_does_not_lose_another_groups_retry() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::SCRIPT_LIVE);
+        let (a1, a2) = (f.tip(f.a[0]), f.tip(f.a[1]));
+        h.set_tip(&a1);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+
+        let first = f.a_key(1);
+        let second = f.a_key(2);
+        let first_undo = f.bodies.undo.lock().remove(&first).expect("first undo");
+        let second_undo = f.bodies.undo.lock().remove(&second).expect("second undo");
+        h.worker.enabled = h.worker.enabled.with_compact_filters(true);
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+        assert!(h.runtime.script_live_failure().is_some());
+
+        f.bodies.undo.lock().insert(second, second_undo);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a2)));
+        assert!(
+            h.watermarks()
+                .compact_filters
+                .is_none_or(|mark| mark.height < 1)
+        );
+
+        f.bodies.undo.lock().insert(first, first_undo);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&a2)));
+    }
+
+    // IDX-07
+    #[test]
+    fn tail_undo_hold_waits_for_each_owner_without_clearing_tx_lookup_outage() {
+        use crate::CompactFilterQuery;
+
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::ALL);
+        let tip = f.tip(f.a[2]);
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::ALL);
+        let absent_txid = Txid(Hash256::from_le_bytes(&[0; 32]));
+        let absent_outpoint = OutPoint::new(absent_txid, 0);
+        let script = ScriptHash::from_script_bytes(&[0x51]);
+        let lost_undo = |height, capability| {
+            let key = f.a_key(height);
+            let hash = Hash256::from_le_bytes(&key.1);
+            let undo = f.bodies.undo.lock().remove(&key).expect("fixture undo");
+            h.runtime.stop_undo_group(
+                IndexCapabilities::NONE.insert(capability),
+                &DerivedIndexWorkerError::UndoUnavailable { height, hash },
+                UndoGap {
+                    height,
+                    hash,
+                    bounds: UndoBounds {
+                        max_bytes: u64::try_from(undo.len()).expect("record length"),
+                        max_restores: 8,
+                    },
+                },
+            );
+            (key, undo)
+        };
+
+        let (live_key, live_undo) = lost_undo(1, IndexCapability::ScriptLive);
+        h.settle(&mut None);
+        assert!(matches!(engine.transaction(&absent_txid), Ok(None)));
+        assert!(matches!(engine.spender(absent_outpoint), Ok(None)));
+        assert!(matches!(engine.block_filter(tip.hash), Ok(Some(_))));
+        assert!(matches!(
+            engine.unspent_outputs(script),
+            Err(TxQueryError::Unavailable(
+                TxUnavailableCause::ScriptLiveUnavailable(_)
+            ))
+        ));
+
+        let (first_key, first_undo) = lost_undo(2, IndexCapability::CompactFilters);
+        let (second_key, second_undo) = lost_undo(3, IndexCapability::ScriptHistory);
+        h.settle(&mut None);
+        assert!(matches!(
+            engine.transaction(&absent_txid),
+            Err(TxQueryError::Unavailable(TxUnavailableCause::Other(_)))
+        ));
+
+        h.runtime.fail_tx_lookup(&DerivedIndexWorkerError::Stopped);
+        f.bodies.undo.lock().insert(first_key, first_undo);
+        h.settle(&mut None);
+        assert!(h.runtime.compact_filter_failure.read().is_none());
+        assert!(matches!(
+            engine.block_filter(tip.hash),
+            Err(TxQueryError::Unavailable(
+                TxUnavailableCause::CompactFilterFailed(_)
+            ))
+        ));
+        assert!(matches!(
+            engine.transaction(&absent_txid),
+            Err(TxQueryError::Unavailable(TxUnavailableCause::Other(_)))
+        ));
+
+        f.bodies.undo.lock().insert(second_key, second_undo);
+        h.settle(&mut None);
+        assert!(matches!(engine.block_filter(tip.hash), Ok(Some(_))));
+        assert!(matches!(engine.spender(absent_outpoint), Ok(None)));
+        assert!(matches!(
+            engine.transaction(&absent_txid),
+            Err(TxQueryError::Unavailable(TxUnavailableCause::Other(_)))
+        ));
+        assert!(!engine.index_info().expect("TxLookup progress").synced);
+
+        f.bodies.undo.lock().insert(live_key, live_undo);
+        h.settle(&mut None);
+        let tip_coinbase = Txid(Hash256::from_le_bytes(
+            &coinbase_tx(tip.height, 0).compute_txid().to_byte_array(),
+        ));
+        assert!(
+            engine
+                .unspent_outputs(script)
+                .expect("restored ScriptLive query")
+                .contains(&ScriptIndexRecord {
+                    txid: tip_coinbase,
+                    height: tip.height,
+                    value: 1,
+                    vout: 0,
+                })
+        );
+    }
+
+    // IDX-07
+    #[test]
+    fn independent_script_live_outage_resets_with_filter_undo_gap_paused() {
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::SCRIPT_LIVE);
+        let (a1, a3) = (f.tip(f.a[0]), f.tip(f.a[2]));
+        h.set_tip(&a1);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+
+        f.bodies.undo.lock().remove(&f.a_key(1));
+        h.worker.enabled = h.worker.enabled.with_compact_filters(true);
+        h.settle(&mut None);
+        let filter_gap = Some((1, a1.hash));
+        assert_eq!(
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+            filter_gap
+        );
+        assert!(h.runtime.compact_filter_failure.read().is_some());
+        let paused_filter = h.watermarks().compact_filters;
+
+        h.retention.reserve(3).commit(3);
+        h.set_tip(&a3);
+        assert!(matches!(
+            h.worker.reconcile_once(&mut None),
+            Ok(ReconcileAction::Stalled)
+        ));
+        assert_eq!(
+            h.runtime.script_live_failure(),
+            Some(ScriptLiveOutage::HistoryPruned)
+        );
+        assert_eq!(h.watermarks().script_live, Some(at(&a1)));
+
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().script_live, None);
+        assert_eq!(
+            h.runtime.script_live_failure(),
+            Some(ScriptLiveOutage::HistoryPruned)
+        );
+        assert_eq!(h.watermarks().compact_filters, paused_filter);
+        assert_eq!(
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+            filter_gap
+        );
+    }
+
+    #[test]
+    fn malformed_undo_retry_charges_before_reading_and_keeps_the_gap_paused() {
+        use crate::allocation_witness::count_at_least;
+
+        const MALFORMED_BYTES: usize = 8 << 10;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let key = f.a_key(1);
+        let original = f.bodies.undo.lock()[&key].clone();
+        let mut malformed = original.clone();
+        malformed.resize(MALFORMED_BYTES, 0);
+        f.bodies.undo.lock().insert(key, malformed);
+        let mut h = Harness::new(&f, u32::MAX);
+        let tip = f.tip(f.a[1]);
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        let paused = h.watermarks();
+        assert!(h.runtime.undo_gap().is_some());
+
+        let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::IndexBuilder,
+        );
+        charge.charge(capacity).expect("occupy the builder budget");
+        h.worker.build_charge = Some(charge.clone());
+        let (action, allocations) =
+            count_at_least(MALFORMED_BYTES, || h.worker.reconcile_once(&mut None));
+        assert!(matches!(action, Ok(ReconcileAction::Stalled)));
+        assert_eq!(allocations, 0, "retry must admit the row before copying it");
+        assert_eq!(h.watermarks(), paused);
+
+        charge.release(capacity);
+        let (action, allocations) =
+            count_at_least(MALFORMED_BYTES, || h.worker.reconcile_once(&mut None));
+        assert!(matches!(action, Ok(ReconcileAction::CaughtUp)));
+        assert_eq!(
+            allocations, 1,
+            "retry reads the in-range malformed row once"
+        );
+        assert_eq!(charge.available(), capacity);
+        assert_eq!(h.watermarks(), paused);
+        assert!(h.runtime.undo_gap().is_some());
+
+        f.bodies.undo.lock().insert(key, original);
+        h.settle(&mut None);
+        h.assert_at(&tip);
+        assert!(h.runtime.undo_gap().is_none());
+    }
+
+    // IDX-07
+    #[test]
+    fn undo_retry_keeps_the_worker_live_on_probe_and_payload_read_errors() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let key = f.a_key(1);
+        let row = f.bodies.undo.lock().remove(&key).expect("valid undo");
+        let size = row.len();
+        let h = Harness::new(&f, u32::MAX);
+        let a2 = f.tip(f.a[1]);
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        let paused = h.watermarks();
+        let hash = f.a[0].1;
+        assert_eq!(
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+            Some((1, hash))
+        );
+        f.bodies.undo.lock().insert(key, row);
+        assert_eq!(
+            f.bodies.undo_record_bounded(1, hash, 0),
+            Err(bitcoin_rs_storage::BoundedReadError::Limit { size, limit: 0 })
+        );
+        for stage in [UndoReadStage::Payload, UndoReadStage::Probe] {
+            f.bodies.undo_read_failures.lock().insert(key, stage);
+            assert!(matches!(
+                h.worker.reconcile_once(&mut None),
+                Ok(ReconcileAction::Stalled)
+            ));
+            assert_eq!(h.watermarks(), paused);
+            assert_eq!(
+                h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+                Some((1, hash))
+            );
+        }
+        f.bodies.undo_read_failures.lock().remove(&key);
+        h.settle(&mut None);
+        assert!(h.runtime.undo_gap().is_none());
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&a2)));
+        assert_eq!(h.watermarks().script_history, Some(at(&a2)));
     }
 
     fn assert_chain_matches_bulk(live: &RocksDbStore, f: &ForkFixture, tip: u32) {
@@ -6712,7 +7914,8 @@ mod recovery_tests {
                 facts_charge: None,
                 facts_gap: None,
                 cpu: None,
-                buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+                build_charge: None,
+                buffered_facts: parking_lot::Mutex::default(),
             };
             Self {
                 _index_dir: index_dir,
@@ -6724,6 +7927,25 @@ mod recovery_tests {
                 retention,
                 worker,
             }
+        }
+
+        fn query_engine(
+            &self,
+            fixture: &ForkFixture,
+            enabled: IndexCapabilities,
+        ) -> Arc<DerivedIndexQueryEngine> {
+            Arc::new(DerivedIndexQueryEngine::new(
+                Arc::clone(&self.runtime),
+                Arc::new(crate::Indexer::new(Arc::clone(&self.store))),
+                BlockTreeReader::new(Arc::clone(&fixture.tree)),
+                TipReader::new(Arc::clone(&self.applied_tip)),
+                None,
+                QueryEngineLive {
+                    enabled,
+                    generation: Arc::new(Generation::new(1)),
+                    chain_transition: None,
+                },
+            ))
         }
 
         fn set_tip(&self, tip: &Arc<TipSnapshot>) {
@@ -6838,16 +8060,257 @@ mod recovery_tests {
             "script_history_failure records the pause of the forward block"
         );
         assert!(
-            h.runtime.tx_lookup_failure.read().is_some(),
-            "tx_lookup_failure records the pause of the forward block"
+            !h.worker
+                .forward_enabled()
+                .contains(IndexCapability::TxLookup)
         );
         assert_eq!(
-            h.runtime.undo_gap(),
+            h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
             Some((1, f.b[0].1)),
             "the gap names the forward block height and hash"
         );
         assert_eq!(h.runtime.phase(), ReconcilePhase::FORWARD);
         assert!(!h.runtime.should_stop());
+    }
+
+    // IDX-07
+    #[test]
+    fn backfill_undo_gap_pauses_published_tail_siblings() {
+        use crate::CompactFilterQuery;
+
+        let fixture = ForkFixture::new(2);
+        let target = fixture.tip(fixture.a[1]);
+        let key = fixture.a_key(1);
+        let enabled = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+        let absent_txid = Txid(Hash256::from_le_bytes(&[0; 32]));
+        let absent_outpoint = OutPoint::new(absent_txid, 0);
+
+        for backfill in [
+            IndexCapability::ScriptHistory,
+            IndexCapability::CompactFilters,
+        ] {
+            fixture.persist_undo();
+            let published = enabled.without(backfill);
+            let mut harness = Harness::with_enabled(&fixture, u32::MAX, published);
+            harness.set_tip(&target);
+            harness.settle(&mut None);
+
+            let undo = fixture
+                .bodies
+                .undo
+                .lock()
+                .remove(&key)
+                .expect("backfill undo");
+            harness.worker.enabled = enabled;
+            harness.settle(&mut None);
+            let watermarks = harness.watermarks();
+            assert!(watermarks.get(backfill).is_none_or(|mark| mark.height < 1));
+            for capability in published.iter() {
+                assert_eq!(watermarks.get(capability), Some(at(&target)));
+            }
+
+            let engine = harness.query_engine(&fixture, enabled);
+            assert!(matches!(
+                engine.spender(absent_outpoint),
+                Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::ScriptHistoryUnavailable(_)
+                ))
+            ));
+            assert!(matches!(
+                engine.block_filter(target.hash),
+                Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::CompactFilterFailed(_)
+                ))
+            ));
+            assert!(!engine.filter_index_info().expect("filter progress").synced);
+
+            fixture.bodies.undo.lock().insert(key, undo);
+            harness.settle(&mut None);
+            assert_eq!(harness.watermarks().get(backfill), Some(at(&target)));
+            assert!(matches!(engine.spender(absent_outpoint), Ok(None)));
+            assert!(matches!(engine.block_filter(target.hash), Ok(Some(_))));
+            assert!(engine.filter_index_info().expect("filter progress").synced);
+        }
+    }
+
+    // IDX-07
+    #[test]
+    fn live_service_does_not_report_aggregate_ready_while_tail_undo_is_missing() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_AND_SCRIPTS);
+        let tip = f.tip(f.a[1]);
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        assert_eq!(h.watermarks().script_live, Some(at(&tip)));
+
+        let key = f.a_key(1);
+        let undo = f
+            .bodies
+            .undo
+            .lock()
+            .remove(&key)
+            .expect("filter backfill undo");
+        h.worker.enabled = IndexCapabilities::ALL;
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        assert_eq!(h.watermarks().script_live, Some(at(&tip)));
+        assert!(
+            h.watermarks()
+                .compact_filters
+                .is_none_or(|mark| mark.height < 1)
+        );
+        let engine = h.query_engine(&f, IndexCapabilities::ALL);
+        let status = DerivedIndexCapability::new(
+            Some(Arc::new(ArcSwap::from_pointee(
+                DerivedIndexLifecycle::Serving(Arc::clone(&engine)),
+            ))),
+            Some(Arc::clone(&h.runtime)),
+            IndexCapabilities::ALL,
+        );
+        assert!(
+            engine
+                .unspent_outputs(ScriptHash::from_script_bytes(&[0x51]))
+                .expect("ScriptLive serves while tail is paused")
+                .iter()
+                .any(|row| row.height == tip.height)
+        );
+        assert!(!status.ready_at(tip.height, tip.hash));
+        assert!(!engine.index_info().expect("TxLookup progress").synced);
+        assert_ne!(status.capability().state, CapabilityState::Ready);
+
+        f.bodies.undo.lock().insert(key, undo);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&tip)));
+        assert!(status.ready_at(tip.height, tip.hash));
+        assert_eq!(status.capability().state, CapabilityState::Ready);
+    }
+
+    // IDX-07
+    #[test]
+    fn retained_forward_gap_allows_tail_rollback_but_blocks_replacement_replay() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let branch = f.fork_from_a(1, 3);
+        f.persist_branch_undo(&branch);
+        let (a1, a2, replacement) = (f.tip(f.a[0]), f.tip(f.a[1]), f.tip(branch[2]));
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.set_tip(&a2);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&a2)));
+
+        let key = f.a_key(1);
+        let undo = f
+            .bodies
+            .undo
+            .lock()
+            .remove(&key)
+            .expect("shared ancestor undo");
+        h.worker.enabled = h.worker.enabled.with_compact_filters(true);
+        h.settle(&mut None);
+        let paused_filters = h.watermarks().compact_filters;
+        assert!(paused_filters.is_none_or(|mark| mark.height < a1.height));
+
+        h.set_tip(&replacement);
+        h.settle(&mut None);
+        assert!(f.bodies.undo.lock().get(&key).is_none());
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&a1)));
+        assert_eq!(h.watermarks().compact_filters, paused_filters);
+        assert!(matches!(
+            h.query_engine(&f, h.worker.enabled)
+                .transaction(&Txid(Hash256::from_le_bytes(&[0; 32]))),
+            Err(TxQueryError::Unavailable(TxUnavailableCause::Other(_)))
+        ));
+
+        f.bodies.undo.lock().insert(key, undo);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&replacement)));
+        assert_eq!(h.watermarks().compact_filters, Some(at(&replacement)));
+    }
+
+    // IDX-07
+    #[test]
+    fn worker_retries_script_history_undo_without_a_wake_at_the_same_tip() {
+        struct AlignedCursor(crate::reconcile::ConsumerCursor);
+
+        impl crate::reconcile::ChainCursorSource for AlignedCursor {
+            fn cursor(&self) -> crate::reconcile::ConsumerCursor {
+                self.0
+            }
+        }
+
+        const QUIET: Duration = Duration::from_millis(20);
+        const WAIT: Duration = Duration::from_secs(3);
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let tip = f.tip(f.a[1]);
+        let mut h = Harness::with_enabled(
+            &f,
+            u32::MAX,
+            IndexCapabilities::TX_LOOKUP.with_compact_filters(true),
+        );
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        assert_eq!(h.watermarks().compact_filters, Some(at(&tip)));
+        assert_eq!(h.watermarks().script_history, None);
+        assert!(h.worker.wake_rx.is_empty());
+
+        let key = f.a_key(1);
+        let undo = f
+            .bodies
+            .undo
+            .lock()
+            .remove(&key)
+            .expect("history backfill undo");
+        h.worker.enabled = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+        h.worker.quiet_period = QUIET;
+        h.worker.shutdown = h.runtime.cancel_reader();
+        h.worker.chain_events = Arc::new(AlignedCursor(crate::reconcile::ConsumerCursor {
+            epoch: 1,
+            sequence: 1,
+            height: tip.height,
+            hash: tip.hash,
+        }));
+        let (observed_tx, observed_rx) = crossbeam_channel::bounded(4);
+        assert!(h.runtime.fixture_observe_index_work(move |work| {
+            if let FixtureIndexWork::CaughtUp(watermarks) = work {
+                let _ = observed_tx.try_send((Instant::now(), watermarks));
+            }
+        }));
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let _ = done_tx.send(h.worker.run());
+        });
+
+        let first_pause = observed_rx.recv_timeout(WAIT);
+        let second_pause = observed_rx.recv_timeout(WAIT);
+        let paused_cursor = h.writer.consumer_cursor();
+        f.bodies.undo.lock().insert(key, undo);
+        let deadline = Instant::now() + WAIT;
+        let resumed = loop {
+            match observed_rx.recv_deadline(deadline) {
+                Ok((_, marks)) if marks.script_history != Some(at(&tip)) => {}
+                result => break result,
+            }
+        };
+        h.runtime.request_shutdown();
+        let worker_result = done_rx.recv_timeout(WAIT).expect("worker shuts down");
+        worker.join().expect("join worker");
+        worker_result.expect("worker reconciliation");
+
+        let (first_at, first) = first_pause.expect("initial pause");
+        let (second_at, second) = second_pause.expect("pause after the registration wake");
+        for paused in [first, second] {
+            assert!(paused.script_history.is_none_or(|mark| mark.height < 1));
+            assert_eq!(paused.compact_filters, Some(at(&tip)));
+        }
+        assert_eq!(paused_cursor.expect("paused consumer cursor"), None);
+        let (_, at_tip) = resumed.expect("undo restoration is retried without a wake");
+        assert_eq!(at_tip.tx_lookup, Some(at(&tip)));
+        assert_eq!(at_tip.script_history, Some(at(&tip)));
+        assert_eq!(at_tip.compact_filters, Some(at(&tip)));
+        assert!(second_at.duration_since(first_at) >= QUIET);
     }
 
     // EVT-04, IDX-07
@@ -7457,19 +8920,8 @@ mod recovery_tests {
             );
             h.set_tip(&a5);
             let mut pending = None;
-            if matches!(undo, Undo::Present) {
-                h.settle(&mut pending);
-            } else {
-                for _ in 0..64 {
-                    match h
-                        .worker
-                        .reconcile_once(&mut pending)
-                        .expect("the pass returns instead of halting")
-                    {
-                        ReconcileAction::CaughtUp | ReconcileAction::Stalled => break,
-                        ReconcileAction::Progressed | ReconcileAction::Buffered => {}
-                    }
-                }
+            h.settle(&mut pending);
+            if !matches!(undo, Undo::Present) {
                 let paused = h.watermarks();
                 assert_eq!(
                     paused.script_live,
@@ -7488,7 +8940,7 @@ mod recovery_tests {
                 );
                 assert!(h.runtime.script_history_failure.read().is_some());
                 assert_eq!(
-                    h.runtime.undo_gap().map(|(height, _)| height),
+                    h.runtime.undo_gap().map(|gap| gap.height),
                     Some(MISSING),
                     "the gap names the missing height"
                 );
@@ -7560,11 +9012,27 @@ mod recovery_tests {
             let mut pending = None;
             assert!(matches!(
                 h.worker.reconcile_once(&mut pending),
-                Err(DerivedIndexWorkerError::Index(_))
+                Err(DerivedIndexWorkerError::Index(
+                    IndexError::BlockTransactionCommitment { height: 3, .. }
+                ))
             ));
             assert_eq!(h.watermarks(), watermarks);
+
+            let undo = f.bodies.undo.lock().remove(&key).expect("fixture undo");
+            f.bodies.bodies.lock().insert(key, original.clone());
+            h.settle(&mut pending);
+            let gap = Some((3, target.hash));
+            assert_eq!(h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)), gap);
+
+            f.bodies.bodies.lock().insert(key, serialize(&block));
+            f.bodies.undo.lock().insert(key, undo);
+            h.settle(&mut pending);
+            assert_eq!(h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)), gap);
+            assert_eq!(h.watermarks(), watermarks);
+
             f.bodies.bodies.lock().insert(key, original);
             h.settle(&mut pending);
+            assert!(h.runtime.undo_gap().is_none());
             assert!(matches!(
                 h.watermarks().selected(capabilities),
                 Ok(Some(mark)) if mark == at(&target)
@@ -7590,7 +9058,7 @@ mod recovery_tests {
             Ok(ReconcileAction::Progressed)
         ));
         assert_eq!(
-            h.runtime.undo_gap().map(|(height, _)| height),
+            h.runtime.undo_gap().map(|gap| gap.height),
             Some(5),
             "the anchor failure at height 5 is the recorded gap"
         );
@@ -7630,6 +9098,54 @@ mod recovery_tests {
         assert_eq!(h.watermarks().script_live, committed);
     }
 
+    // IDX-06, IDX-07
+    #[test]
+    fn corrupt_body_with_missing_undo_surfaces_the_body_failure_not_an_undo_gap() {
+        for mismatched in [false, true] {
+            let f = ForkFixture::new(6);
+            f.persist_undo();
+            let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::SCRIPT_LIVE);
+            h.set_tip(&f.tip(f.a[1]));
+            h.settle(&mut None);
+            let before = h.watermarks();
+
+            let key = f.a_key(3);
+            let body = if mismatched {
+                let branch_key = f.branch_key(&f.b, 3);
+                f.bodies.bodies.lock()[&branch_key].clone()
+            } else {
+                vec![0; 10]
+            };
+            f.bodies.bodies.lock().insert(key, body);
+            f.bodies.undo.lock().remove(&key);
+            h.set_tip(&f.tip(f.a[5]));
+
+            let error = match h.worker.reconcile_once(&mut None) {
+                Err(DerivedIndexWorkerError::Index(error)) => error,
+                other => panic!("a corrupt body must surface its body failure: {other:?}"),
+            };
+            if mismatched {
+                let IndexError::BlockIdentityMismatch {
+                    height,
+                    expected,
+                    actual,
+                } = &error
+                else {
+                    panic!("a mismatched body must fail its identity: {error:?}");
+                };
+                assert_eq!(
+                    (*height, *expected, *actual),
+                    (3, key.1, f.b[2].1.to_le_bytes())
+                );
+            } else {
+                assert!(matches!(error, IndexError::BlockParse(_)), "{error:?}");
+            }
+            assert!(h.runtime.undo_gap().is_none());
+            assert_eq!(h.runtime.script_live_failure(), None);
+            assert_eq!(h.watermarks(), before);
+        }
+    }
+
     // IDX-07
     #[test]
     fn undo_read_failure_is_not_a_missing_undo() {
@@ -7639,7 +9155,10 @@ mod recovery_tests {
         h.set_tip(&f.tip(f.a[1]));
         h.settle(&mut None);
 
-        f.bodies.undo_read_failures.lock().insert(f.a_key(4));
+        f.bodies
+            .undo_read_failures
+            .lock()
+            .insert(f.a_key(4), UndoReadStage::Payload);
         f.bodies.undo.lock().remove(&f.a_key(5));
         h.set_tip(&f.tip(f.a[4]));
 
@@ -7765,7 +9284,8 @@ mod recovery_tests {
                 facts_charge: None,
                 facts_gap: None,
                 cpu: None,
-                buffered_facts: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+                build_charge: None,
+                buffered_facts: parking_lot::Mutex::default(),
             };
             Self {
                 _index_dir: index_dir,
@@ -7909,62 +9429,657 @@ mod recovery_tests {
         Ok(())
     }
 
-    // PRJ-04
+    // IDX-06, PRJ-01, PRJ-02
     #[test]
-    fn buffered_facts_below_index_progress_are_evicted() {
-        use bitcoin_rs_storage::CommittedBlock;
+    fn facts_gap_refuses_wrong_branch_then_matches_retained_replay() {
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let target = f.tip(f.a[1]);
+        let expected = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::ALL);
+        expected.set_tip(&target);
+        expected.settle(&mut None);
+
+        let mut worker = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::ALL);
+        worker.set_tip(&target);
+        let (send, receive) = crossbeam_channel::bounded(3);
+        worker.worker.facts_rx = Some(receive);
+        let mut accepted = committed_chain(&f, &f.a, 0, 2);
+        let wrong_branch = committed_chain(&f, &f.b, 1, 1);
+        for (id, blocks) in [
+            (1, vec![accepted.remove(0)]),
+            (2, wrong_branch),
+            (3, vec![accepted.remove(1)]),
+        ] {
+            send.send(Arc::new(bitcoin_rs_storage::CommittedFacts {
+                commit_id: id,
+                blocks,
+            }))
+            .expect("facts sent");
+        }
+        let missing = f
+            .bodies
+            .bodies
+            .lock()
+            .remove(&f.a_key(1))
+            .expect("first body");
+        f.bodies
+            .bodies
+            .lock()
+            .remove(&f.a_key(2))
+            .expect("facts-covered body");
+        let mut pending = None;
+        for _ in 0..8 {
+            if matches!(
+                worker
+                    .worker
+                    .reconcile_once(&mut pending)
+                    .expect("prefix replay"),
+                ReconcileAction::Stalled
+            ) {
+                break;
+            }
+        }
+        assert_eq!(
+            worker.watermarks().tx_lookup,
+            Some(IndexWatermark {
+                height: 0,
+                hash: f.genesis.to_le_bytes(),
+            })
+        );
+
+        f.bodies.bodies.lock().insert(f.a_key(1), missing);
+        let reads = f.bodies.bounded_body_reads.load(Ordering::Relaxed);
+        worker.settle(&mut pending);
+        assert_eq!(
+            f.bodies.bounded_body_reads.load(Ordering::Relaxed),
+            reads + 1
+        );
+        assert_eq!(worker.watermarks(), expected.watermarks());
+        assert_eq!(
+            generation_rows(&worker.store, 0),
+            generation_rows(&expected.store, 0)
+        );
+        let live_rows = |store: &RocksDbStore| {
+            store
+                .iter_prefix(ColumnFamily::ScriptLive, &[])
+                .expect("live scan")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("live rows")
+        };
+        assert_eq!(live_rows(&worker.store), live_rows(&expected.store));
+    }
+
+    // BUD-04: neither admitted source advances the watermark while foreground owns the only share.
+    #[test]
+    fn foreground_cpu_excludes_index_progress_from_facts_and_replay() {
+        for from_facts in [false, true] {
+            let fixture = ForkFixture::new(2);
+            let target = fixture.tip(fixture.a[1]);
+            let mut harness =
+                Harness::with_enabled(&fixture, u32::MAX, IndexCapabilities::TX_LOOKUP);
+            let cpu = Arc::new(bitcoin_rs_storage::budget::CpuShares::new(1, 1));
+            if from_facts {
+                let (send, receive) = crossbeam_channel::bounded(1);
+                send.send(Arc::new(bitcoin_rs_storage::CommittedFacts {
+                    commit_id: 1,
+                    blocks: committed_chain(&fixture, &fixture.a, 0, 2),
+                }))
+                .expect("facts sent");
+                harness.worker.facts_rx = Some(receive);
+                drop(fixture.take_bodies(2));
+            }
+            harness.worker.cpu = Some(Arc::clone(&cpu));
+            let foreground = cpu.acquire_foreground();
+            harness.set_tip(&target);
+            let mut pending = None;
+            assert!(matches!(
+                harness
+                    .worker
+                    .reconcile_once(&mut pending)
+                    .expect("bounded work"),
+                ReconcileAction::Stalled
+            ));
+            assert_eq!(harness.watermarks().tx_lookup, None);
+            drop(foreground);
+            harness.settle(&mut pending);
+            assert_eq!(harness.watermarks().tx_lookup, Some(at(&target)));
+        }
+    }
+
+    // BUD-04
+    #[test]
+    fn replay_cpu_refusal_commits_only_its_prefix_and_keeps_an_earlier_undo_failure() {
+        use bitcoin_rs_storage::budget::CpuShares;
+        use std::sync::atomic::AtomicUsize;
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single replay worker");
+        for bad_undo in [false, true] {
+            let f = ForkFixture::new(4);
+            f.persist_undo();
+            let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::SCRIPT_LIVE);
+            let (base, prefix, target) = (f.tip(f.a[0]), f.tip(f.a[2]), f.tip(f.a[3]));
+            h.set_tip(&base);
+            h.settle(&mut None);
+            let before = h.watermarks();
+            if bad_undo {
+                f.bodies
+                    .undo
+                    .lock()
+                    .get_mut(&f.a_key(3))
+                    .expect("fixture anchor")[0] = 0xff;
+            }
+            f.bodies
+                .undo_read_failures
+                .lock()
+                .insert(f.a_key(4), UndoReadStage::Payload);
+
+            let cpu = Arc::new(CpuShares::new(1, 1));
+            let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+            let charge = ChargeHandle::new(
+                Arc::new(Ledger {
+                    outstanding: StdMutex::new(0),
+                    capacity,
+                }),
+                BudgetOwner::IndexBuilder,
+            );
+            h.worker.cpu = Some(Arc::clone(&cpu));
+            h.worker.build_charge = Some(charge.clone());
+            let prepared = Arc::new(AtomicUsize::new(0));
+            let competing = Arc::new(Mutex::new(None));
+            assert!(h.runtime.fixture_observe_index_work({
+                let cpu = Arc::clone(&cpu);
+                let prepared = Arc::clone(&prepared);
+                let competing = Arc::clone(&competing);
+                move |work| {
+                    if matches!(work, FixtureIndexWork::ReplayPrepared)
+                        && prepared.fetch_add(1, Ordering::Relaxed) == 1
+                    {
+                        *competing.lock() = cpu.try_acquire_background();
+                    }
+                }
+            }));
+            h.set_tip(&target);
+            let reads = f.bodies.bounded_body_reads.load(Ordering::Relaxed);
+            let mut pending = None;
+            let action = pool.install(|| h.worker.reconcile_once(&mut pending));
+            let contender = competing.lock().take();
+            assert!(
+                contender.is_some(),
+                "a real CPU refusal must follow slot two"
+            );
+            drop(contender);
+            assert_eq!(
+                f.bodies.bounded_body_reads.load(Ordering::Relaxed) - reads,
+                3
+            );
+            assert_eq!(prepared.load(Ordering::Relaxed), 2);
+            assert!(
+                matches!(action, Ok(ReconcileAction::Progressed)),
+                "{action:?}"
+            );
+            assert!(pending.is_none());
+            if bad_undo {
+                assert_eq!(h.watermarks(), before);
+                assert_eq!(
+                    h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+                    Some((3, prefix.hash))
+                );
+                assert!(matches!(
+                    h.runtime.script_live_failure(),
+                    Some(ScriptLiveOutage::Failed(_))
+                ));
+            } else {
+                assert_eq!(h.watermarks().script_live, Some(at(&prefix)));
+                assert!(h.runtime.undo_gap().is_none());
+            }
+            assert_eq!(charge.available(), capacity);
+            assert_eq!(
+                (cpu.foreground_active(), cpu.background_in_flight()),
+                (0, 0)
+            );
+        }
+    }
+
+    // BUD-04
+    #[test]
+    fn shutdown_with_replay_queued_publishes_no_watermark_or_cursor() {
+        use bitcoin_rs_consensus::latch::LatchWriter;
+        use bitcoin_rs_storage::budget::CpuShares;
+        use std::sync::atomic::AtomicUsize;
 
         let f = ForkFixture::new(2);
         let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
-        let (_facts_tx, facts_rx) = crossbeam_channel::bounded(8);
-        h.worker.facts_rx = Some(facts_rx);
+        h.set_tip(&f.tip(f.a[0]));
+        h.settle(&mut None);
+        let before = h.watermarks();
+        let cursor = h.writer.consumer_cursor().expect("initial cursor");
+        h.set_tip(&f.tip(f.a[1]));
+        let cpu = Arc::new(CpuShares::new(1, 1));
+        let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::IndexBuilder,
+        );
+        h.worker.cpu = Some(Arc::clone(&cpu));
+        h.worker.build_charge = Some(charge.clone());
+        let shutdown = Arc::new(LatchWriter::new());
+        h.worker.shutdown = shutdown.reader();
+        let projected = Arc::new(AtomicUsize::new(0));
+        assert!(h.runtime.fixture_observe_index_work({
+            let shutdown = Arc::clone(&shutdown);
+            let projected = Arc::clone(&projected);
+            move |work| match work {
+                FixtureIndexWork::ReplayDispatched => shutdown.trigger(),
+                FixtureIndexWork::ReplayProjecting => {
+                    projected.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }));
 
-        let a2 = f.tip(f.a[1]);
-        let identities = h
-            .worker
-            .collect_target_chain(&a2, 1, 2)
-            .expect("target chain from height one");
-        let stale = CommittedBlock {
-            height: 0,
-            hash: [0x77; 32],
-            parent_hash: [0_u8; 32],
-            header: [0_u8; 80],
-            txs: Vec::new(),
-        };
-        let window = CommittedBlock {
-            height: identities[0].height,
-            hash: identities[0].hash,
-            parent_hash: identities[0].parent_hash,
-            header: [0_u8; 80],
-            txs: Vec::new(),
-        };
-        let stale_key = (stale.hash, stale.height);
-        let window_key = (window.hash, window.height);
-        {
-            let mut guard = h.worker.buffered_facts.lock();
-            guard.insert(stale_key, stale);
-            guard.insert(window_key, window);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single replay worker");
+        let mut pending = None;
+        let action = pool.install(|| h.worker.reconcile_once(&mut pending));
+        assert!(
+            h.worker.shutdown.is_triggered(),
+            "shutdown occurred at dispatch"
+        );
+        assert!(matches!(action, Ok(ReconcileAction::Stalled)), "{action:?}");
+        assert_eq!(projected.load(Ordering::Relaxed), 0);
+        assert!(pending.is_none());
+        assert_eq!(h.watermarks(), before);
+        assert_eq!(h.writer.consumer_cursor().expect("final cursor"), cursor);
+        assert_eq!(charge.available(), capacity);
+        assert_eq!(
+            (cpu.foreground_active(), cpu.background_in_flight()),
+            (0, 0)
+        );
+    }
+
+    // BUD-04
+    #[test]
+    fn shutdown_during_replay_body_sync_does_not_publish_watermark_or_cursor() {
+        use bitcoin_rs_consensus::latch::LatchWriter;
+        use bitcoin_rs_storage::budget::CpuShares;
+
+        struct AlignedCursor(crate::reconcile::ConsumerCursor);
+
+        impl crate::reconcile::ChainCursorSource for AlignedCursor {
+            fn cursor(&self) -> crate::reconcile::ConsumerCursor {
+                self.0
+            }
         }
 
-        let prepared = h
-            .worker
-            .try_prepare_from_facts(&identities, IndexCapabilities::TX_LOOKUP)
-            .expect("facts preparation");
+        let f = ForkFixture::new(2);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let base = f.tip(f.a[0]);
+        let target = f.tip(f.a[1]);
+        h.worker.chain_events = Arc::new(AlignedCursor(crate::reconcile::ConsumerCursor {
+            epoch: 1,
+            sequence: 1,
+            height: base.height,
+            hash: base.hash,
+        }));
+        h.set_tip(&base);
+        h.settle(&mut None);
+        let before = h.watermarks();
+        let cursor = h.writer.consumer_cursor().expect("initial cursor");
+        assert!(cursor.is_some());
+
+        h.worker.chain_events = Arc::new(AlignedCursor(crate::reconcile::ConsumerCursor {
+            epoch: 1,
+            sequence: 2,
+            height: target.height,
+            hash: target.hash,
+        }));
+        h.set_tip(&target);
+        let cpu = Arc::new(CpuShares::new(1, 1));
+        let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::IndexBuilder,
+        );
+        h.worker.cpu = Some(Arc::clone(&cpu));
+        h.worker.build_charge = Some(charge.clone());
+        let shutdown = LatchWriter::new();
+        h.worker.shutdown = shutdown.reader();
+        let mut pending = None;
+        assert!(matches!(
+            h.worker.reconcile_once(&mut pending),
+            Ok(ReconcileAction::Buffered)
+        ));
+        let prepared = pending.take().expect("replay batch");
+        assert!(charge.available() < capacity);
+        let (sync_entered, entered) = crossbeam_channel::bounded(1);
+        let (release_sync, resume) = crossbeam_channel::bounded::<()>(1);
+        *f.bodies.on_sync.lock() = Some(Box::new(move || {
+            let _ = sync_entered.send(());
+            let _ = resume.recv();
+        }));
+        let (sync_reached, result) = std::thread::scope(|scope| {
+            let worker = &h.worker;
+            let commit = scope.spawn(move || worker.sync_and_commit(prepared));
+            let sync_reached = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            shutdown.trigger();
+            drop(release_sync);
+            (sync_reached, commit.join().expect("commit thread"))
+        });
+
+        assert!(sync_reached, "must stop after entering body sync");
+        assert!(
+            !h.runtime.should_stop(),
+            "only the external shutdown latch changed"
+        );
+        assert!(matches!(result, Ok(None)), "{result:?}");
+        assert_eq!(h.watermarks(), before);
+        assert_eq!(h.writer.consumer_cursor().expect("final cursor"), cursor);
+        assert_eq!(charge.available(), capacity);
         assert_eq!(
-            prepared.map(|blocks| blocks.len()),
-            Some(1),
-            "the fact inside the requested window must serve the fast path"
+            (cpu.foreground_active(), cpu.background_in_flight()),
+            (0, 0)
         );
-        let guard = h.worker.buffered_facts.lock();
-        assert!(
-            !guard.contains_key(&stale_key),
-            "facts below the requested height must be evicted instead of accumulating"
+    }
+
+    // BUD-04
+    #[test]
+    fn shutdown_after_final_cursor_read_publishes_no_watermark_or_cursor() {
+        use bitcoin_rs_consensus::latch::LatchWriter;
+        use std::sync::atomic::AtomicUsize;
+
+        struct AlignedCursor(crate::reconcile::ConsumerCursor);
+
+        impl crate::reconcile::ChainCursorSource for AlignedCursor {
+            fn cursor(&self) -> crate::reconcile::ConsumerCursor {
+                self.0
+            }
+        }
+
+        let f = ForkFixture::new(2);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let base = f.tip(f.a[0]);
+        let target = f.tip(f.a[1]);
+        h.worker.chain_events = Arc::new(AlignedCursor(crate::reconcile::ConsumerCursor {
+            epoch: 1,
+            sequence: 1,
+            height: base.height,
+            hash: base.hash,
+        }));
+        h.set_tip(&base);
+        h.settle(&mut None);
+        let before = h.watermarks();
+        let cursor = h.writer.consumer_cursor().expect("initial cursor");
+        let published = crate::reconcile::ConsumerCursor {
+            epoch: 1,
+            sequence: 2,
+            height: target.height,
+            hash: target.hash,
+        };
+        h.worker.chain_events = Arc::new(AlignedCursor(published));
+        h.set_tip(&target);
+        let shutdown = Arc::new(LatchWriter::new());
+        h.worker.shutdown = shutdown.reader();
+        let resolved = Arc::new(AtomicUsize::new(0));
+        assert!(h.runtime.fixture_observe_index_work({
+            let shutdown = Arc::clone(&shutdown);
+            let resolved = Arc::clone(&resolved);
+            move |work| {
+                if matches!(work, FixtureIndexWork::FinalCursorResolved)
+                    && resolved.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    shutdown.trigger();
+                }
+            }
+        }));
+        let mut pending = None;
+        assert!(matches!(
+            h.worker.reconcile_once(&mut pending),
+            Ok(ReconcileAction::Buffered)
+        ));
+        let prepared = pending.take().expect("replay batch");
+        let durable = h
+            .worker
+            .sync_and_commit(prepared)
+            .expect("shutdown after the cursor read is a cutoff, not a failure");
+        assert_eq!(resolved.load(Ordering::Relaxed), 1);
+        assert_eq!(durable, None);
+        assert!(!h.runtime.should_stop(), "only the latch changed");
+        assert_eq!(h.watermarks(), before);
+        assert_eq!(h.writer.consumer_cursor().expect("final cursor"), cursor);
+
+        h.worker.shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
+        h.settle(&mut None);
+        h.assert_at(&target);
+        assert_eq!(
+            h.writer
+                .consumer_cursor()
+                .expect("published cursor")
+                .as_deref(),
+            Some(published.to_bytes().as_slice())
         );
-        assert!(
-            guard.contains_key(&window_key),
-            "a fact stays buffered until admission consumes it"
+    }
+
+    // BUD-04
+    #[test]
+    fn replay_batch_full_drops_unadmitted_blocks_before_body_sync() {
+        use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+
+        let one_block_owned_bytes = |f: &ForkFixture| {
+            let mut h = Harness::with_enabled(f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+            h.set_tip(&f.tip(f.a[0]));
+            h.settle(&mut None);
+            let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+            let charge = ChargeHandle::new(
+                Arc::new(Ledger {
+                    outstanding: StdMutex::new(0),
+                    capacity,
+                }),
+                BudgetOwner::IndexBuilder,
+            );
+            h.worker.build_charge = Some(charge.clone());
+            let owned = Arc::new(StdMutex::new(None));
+            *f.bodies.on_sync.lock() = Some({
+                let owned = Arc::clone(&owned);
+                let charge = charge.clone();
+                Box::new(move || {
+                    *owned.lock().expect("owned lock") = Some(capacity - charge.available())
+                })
+            });
+            h.set_tip(&f.tip(f.a[1]));
+            h.settle(&mut None);
+            assert_eq!(charge.available(), capacity);
+            owned.lock().expect("owned lock").expect("one body sync")
+        };
+        let one_block = one_block_owned_bytes(&ForkFixture::new(2));
+        assert!(one_block > 0);
+
+        let f = ForkFixture::new(4);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let (base, target) = (f.tip(f.a[0]), f.tip(f.a[3]));
+        h.set_tip(&base);
+        h.settle(&mut None);
+        h.worker.batch_limits = PreparedBatchLimits {
+            max_rows: 1,
+            max_bytes: usize::MAX,
+        };
+        let capacity = REPLAY_BUILD_CAPACITY_BYTES;
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::IndexBuilder,
         );
-        drop(guard);
+        h.worker.build_charge = Some(charge.clone());
+        let owned = Arc::new(StdMutex::new(None));
+        *f.bodies.on_sync.lock() = Some({
+            let owned = Arc::clone(&owned);
+            let charge = charge.clone();
+            Box::new(move || {
+                *owned.lock().expect("owned lock") = Some(capacity - charge.available())
+            })
+        });
+        h.set_tip(&target);
+        assert!(matches!(
+            h.worker.reconcile_once(&mut None),
+            Ok(ReconcileAction::Progressed)
+        ));
+        assert_eq!(
+            *owned.lock().expect("owned lock"),
+            Some(one_block),
+            "body sync owns only the admitted block, not the unadmitted tail"
+        );
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&f.tip(f.a[1]))));
+        assert_eq!(charge.available(), capacity);
+        assert!(matches!(
+            h.worker.reconcile_once(&mut None),
+            Ok(ReconcileAction::Progressed)
+        ));
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&f.tip(f.a[2]))));
+        h.settle(&mut None);
+        h.assert_at(&target);
+        assert_eq!(charge.available(), capacity);
+    }
+
+    // IDX-06
+    #[test]
+    fn branch_change_during_body_sync_cannot_commit_prepared_watermark() {
+        let f = ForkFixture::new(2);
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.set_tip(&f.tip(f.a[1]));
+        let mut pending = None;
+        assert!(matches!(
+            h.worker
+                .reconcile_once(&mut pending)
+                .expect("prepare old branch"),
+            ReconcileAction::Buffered
+        ));
+        let replacement = f.tip(f.b[1]);
+        *f.bodies.on_sync.lock() = Some(Box::new({
+            let applied_tip = Arc::clone(&h.applied_tip);
+            let tip = Arc::clone(&replacement);
+            move || applied_tip.store(Some(tip))
+        }));
+        let durable = h
+            .worker
+            .sync_and_commit(pending.take().expect("old-branch batch"))
+            .expect("reorg invalidates the batch, not the worker");
+        assert_eq!(durable, None);
+        assert_eq!(h.watermarks().tx_lookup, None);
+        h.settle(&mut None);
+        h.assert_at(&replacement);
+    }
+
+    use bitcoin_rs_storage::budget::{BudgetCharge, BudgetError, BudgetOwner, ChargeHandle};
+    use std::sync::Mutex as StdMutex;
+
+    struct Ledger {
+        outstanding: StdMutex<u64>,
+        capacity: u64,
+    }
+
+    impl BudgetCharge for Ledger {
+        fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+            let mut outstanding = self.outstanding.lock().expect("ledger lock");
+            let next = outstanding.saturating_add(bytes);
+            if next > self.capacity {
+                return Err(BudgetError::BudgetExhausted);
+            }
+            *outstanding = next;
+            Ok(())
+        }
+        fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
+            Ok(())
+        }
+        fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
+            let mut outstanding = self.outstanding.lock().expect("ledger lock");
+            *outstanding = outstanding.saturating_sub(bytes);
+        }
+        fn available_bytes(&self, _: BudgetOwner) -> u64 {
+            self.capacity - *self.outstanding.lock().expect("ledger lock")
+        }
+    }
+
+    #[test]
+    fn replay_refuses_before_unadmitted_body_copy_or_decode_allocations() {
+        use crate::allocation_witness::count_at_least;
+        use bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE;
+        use bitcoin_rs_consensus::primitives::{
+            BlockImage, consensus_bytes, deserialize, layout::decode_reservation,
+        };
+
+        let floor = super::query_tests::DECODER_ALLOCATION_FLOOR;
+        let f = ForkFixture::new(1);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let parent = f.tip(f.a[0]);
+        h.set_tip(&parent);
+        h.settle(&mut None);
+        let durable = h.watermarks().tx_lookup;
+
+        let height = 2;
+        let (child, _) = mine_block(parent.hash, height, 2, 0);
+        let mut block = deserialize::<bitcoin_rs_consensus::primitives::Block>(&serialize(&child))
+            .expect("decoder fixture block");
+        super::query_tests::enlarge_decoder_body(&mut block).expect("large decoder fixture");
+        let hash = block.block_hash().0;
+        let node = f
+            .tree
+            .write()
+            .insert_header(block.header, NodeStatus::HeaderValid)
+            .expect("decoder fixture header");
+        f.bodies
+            .bodies
+            .lock()
+            .insert((height, hash.to_le_bytes()), consensus_bytes(&block));
+        h.set_tip(&f.tip((node, hash)));
+
+        let raw_limit = usize::try_from(MAX_BLOCK_SERIALIZED_SIZE).expect("body limit fits");
+        let (raw, copy_allocations) = count_at_least(floor, || {
+            f.bodies.load_block_body_bounded(height, hash, raw_limit)
+        });
+        let raw = raw.expect("bounded fixture read").expect("fixture body");
+        assert!(copy_allocations > 0, "fixture body copy must be observable");
+        assert!(decode_reservation(raw.capacity()) > raw_limit);
+        let raw = bitcoin_rs_storage::Bytes::from(raw);
+        let (image, decode_allocations) = count_at_least(floor, || BlockImage::from_raw(raw));
+        assert_eq!(image.expect("valid fixture body").block_hash().0, hash);
+        assert!(decode_allocations > 0, "fixture layouts must be observable");
+
+        for (capacity, allowed_allocations) in [
+            (MAX_BLOCK_SERIALIZED_SIZE - 1, 0),
+            (MAX_BLOCK_SERIALIZED_SIZE, copy_allocations),
+        ] {
+            let charge = ChargeHandle::new(
+                Arc::new(Ledger {
+                    outstanding: StdMutex::new(0),
+                    capacity,
+                }),
+                BudgetOwner::IndexBuilder,
+            );
+            h.worker.build_charge = Some(charge.clone());
+            let mut pending = None;
+            let (refused, observed) =
+                count_at_least(floor, || h.worker.reconcile_once(&mut pending));
+            assert!(matches!(refused, Ok(ReconcileAction::Stalled)));
+            assert_eq!(
+                observed, allowed_allocations,
+                "replay allocated before admission at {capacity} bytes of headroom"
+            );
+            assert!(pending.is_none());
+            assert_eq!(h.watermarks().tx_lookup, durable);
+            assert_eq!(charge.available(), capacity);
+        }
     }
 
     // BUD-06, BUD-07
@@ -7972,37 +10087,6 @@ mod recovery_tests {
     fn buffered_facts_hold_their_charge_while_the_queue_refills() {
         use bitcoin_rs_storage::CommittedBlock;
         use bitcoin_rs_storage::CommittedFacts;
-        use bitcoin_rs_storage::budget::BudgetCharge;
-        use bitcoin_rs_storage::budget::BudgetError;
-        use bitcoin_rs_storage::budget::BudgetOwner;
-        use bitcoin_rs_storage::budget::ChargeHandle;
-        use std::sync::Mutex as StdMutex;
-
-        struct Ledger {
-            outstanding: StdMutex<u64>,
-            capacity: u64,
-        }
-        impl BudgetCharge for Ledger {
-            fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
-                let mut outstanding = self.outstanding.lock().expect("ledger lock");
-                let next = outstanding.saturating_add(bytes);
-                if next > self.capacity {
-                    return Err(BudgetError::BudgetExhausted);
-                }
-                *outstanding = next;
-                Ok(())
-            }
-            fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
-                Ok(())
-            }
-            fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
-                let mut outstanding = self.outstanding.lock().expect("ledger lock");
-                *outstanding = outstanding.saturating_sub(bytes);
-            }
-            fn available_bytes(&self, _: BudgetOwner) -> u64 {
-                self.capacity - *self.outstanding.lock().expect("ledger lock")
-            }
-        }
 
         fn probe_block(height: u32, hash: u8) -> CommittedBlock {
             CommittedBlock {
@@ -8046,29 +10130,38 @@ mod recovery_tests {
             {
                 break;
             }
-            let prepared = h
-                .worker
-                .try_prepare_from_facts(&[], IndexCapabilities::TX_LOOKUP)
-                .expect("facts drain");
-            assert!(prepared.is_none(), "no identities requested");
+            h.worker.drain_facts_into_buffer();
         }
         assert!(
             refused,
             "the sender budget must refuse while buffered facts are retained without a charge"
         );
 
-        let buffered: u64 = h
-            .worker
-            .buffered_facts
-            .lock()
-            .values()
-            .map(|block| block.size_bytes())
-            .sum();
+        assert_eq!(ledger.available_bytes(BudgetOwner::FactsQueue), 0);
+        h.worker.clear_buffered_facts();
         assert_eq!(
             ledger.available_bytes(BudgetOwner::FactsQueue),
-            capacity - buffered,
-            "every retained buffered block must hold a ledger charge"
+            capacity,
+            "dropping the last buffered owner returns its exact queue charge"
         );
+
+        let initial_tip = f.tip(f.a[1]);
+        h.set_tip(&initial_tip);
+        h.worker.build_charge = Some(ChargeHandle::new(
+            Arc::clone(&ledger),
+            BudgetOwner::IndexBuilder,
+        ));
+        assert!(matches!(
+            h.worker
+                .reconcile_once(&mut None)
+                .expect("budget refusal is local"),
+            ReconcileAction::Stalled
+        ));
+        assert_eq!(h.watermarks().tx_lookup, None);
+        assert_eq!(f.bodies.bounded_body_reads.load(Ordering::Relaxed), 0);
+        h.worker.build_charge = None;
+        h.settle(&mut None);
+        h.assert_at(&initial_tip);
     }
 
     // IDX-06
@@ -8111,6 +10204,97 @@ mod recovery_tests {
             }),
             "every facts block must reach the watermark despite the one-row batch limit"
         );
+    }
+
+    // IDX-06, BUD-06
+    #[test]
+    fn uncharged_facts_owner_bytes_are_charged_once_per_batch() {
+        use super::catch_up::facts_build_bytes;
+        use bitcoin_rs_storage::CommittedFacts;
+
+        struct PeakLedger {
+            outstanding: StdMutex<u64>,
+            capacity: u64,
+            peak: StdMutex<u64>,
+            refusals: StdMutex<u32>,
+        }
+
+        impl BudgetCharge for PeakLedger {
+            fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+                let mut outstanding = self.outstanding.lock().expect("ledger lock");
+                let next = outstanding.saturating_add(bytes);
+                if next > self.capacity {
+                    *self.refusals.lock().expect("ledger lock") += 1;
+                    return Err(BudgetError::BudgetExhausted);
+                }
+                *outstanding = next;
+                let mut peak = self.peak.lock().expect("ledger lock");
+                if next > *peak {
+                    *peak = next;
+                }
+                Ok(())
+            }
+
+            fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
+                Ok(())
+            }
+
+            fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
+                let mut outstanding = self.outstanding.lock().expect("ledger lock");
+                *outstanding = outstanding.saturating_sub(bytes);
+            }
+
+            fn available_bytes(&self, _: BudgetOwner) -> u64 {
+                self.capacity
+                    .saturating_sub(*self.outstanding.lock().expect("ledger lock"))
+            }
+        }
+
+        let f = ForkFixture::new(4);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let tip = f.tip(f.a[3]);
+        let blocks = committed_chain(&f, &f.a, 0, 4);
+        f.bodies.bodies.lock().clear();
+        h.set_tip(&tip);
+
+        let facts = Arc::new(CommittedFacts {
+            commit_id: 1,
+            blocks,
+        });
+        let owner_bytes = facts.size_bytes();
+        assert!(owner_bytes > 0, "the facts owner must retain bytes");
+        let projection_bytes: u64 = facts.blocks.iter().map(facts_build_bytes).sum();
+        let capacity = owner_bytes.saturating_add(projection_bytes);
+        let ledger = Arc::new(PeakLedger {
+            outstanding: StdMutex::new(0),
+            capacity,
+            peak: StdMutex::new(0),
+            refusals: StdMutex::new(0),
+        });
+        let budget: Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = ledger.clone();
+        let charge = ChargeHandle::new(budget, BudgetOwner::IndexBuilder);
+        h.worker.build_charge = Some(charge.clone());
+        let (facts_tx, facts_rx) = crossbeam_channel::bounded(1);
+        h.worker.facts_rx = Some(facts_rx);
+        facts_tx.send(facts).expect("facts send");
+
+        let mut pending = None;
+        let mut caught_up = false;
+        for _ in 0..8 {
+            match h.worker.reconcile_once(&mut pending).expect("reconcile") {
+                ReconcileAction::CaughtUp => {
+                    caught_up = true;
+                    break;
+                }
+                ReconcileAction::Stalled => panic!("worker stalled before the facts tip"),
+                ReconcileAction::Progressed | ReconcileAction::Buffered => {}
+            }
+        }
+        assert!(caught_up, "the facts batch must drive the index to the tip");
+        assert_eq!(*ledger.peak.lock().expect("ledger lock"), capacity);
+        assert_eq!(*ledger.refusals.lock().expect("ledger lock"), 0);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        assert_eq!(charge.available(), capacity);
     }
 
     use bitcoin_rs_storage::{ColumnFamily, KvStore};

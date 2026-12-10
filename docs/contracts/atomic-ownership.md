@@ -22,7 +22,7 @@ Owners:
 - **Valid prefix**: The initial sub-sequence of blocks in a window that passed all validation checks before any failure.
 - **Transition**: The ordered collection of coin creations, spends, and metadata changes produced by one block.
 - **Window delta**: The net difference between the UTXO state before a window and after its valid prefix.
-- **Commit authority**: The single component in storage that writes atomic batches and publishes applied epochs.
+- **Commit authority**: The storage role that writes the canonical atomic batch. Chainstate owns exclusive mutation admission and publishes applied epochs after the batch commits.
 - **Applied epoch**: A published chain position identified by block hash, height, and commit identifier.
 - **Projection**: A derived index built from committed facts.
 - **Committed facts**: The immutable records produced at commit time: transaction identities, byte positions, created coins, spent coins with scripts, and block identifiers.
@@ -110,6 +110,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 - A signature cache entry must bind the exact verification inputs.
 - A script-result cache entry must bind the transaction, the resolved prevouts, and the verification flags.
 - Cache eviction must not change validation results.
+- Locally assembled Native mining candidates MAY read existing script results after resolving inputs from the current snapshot.
+- A mining cache read MUST use the block image's exact witness transaction id and the current verification flags.
+- The read MUST NOT consume, insert, or refresh an entry.
+- Current coin availability, maturity, relative locks, value, and sigop checks MUST still run.
+- RPC proposals, non-Native verification, and candidates that need a local UTXO overlay MUST use the full verifier.
 
 ### `SCR-07`: Post-quantum signature opcodes in P2MR leaves
 
@@ -175,7 +180,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 
 ### `CMT-01`: Single commit authority
 
-- One commit authority in storage must own all canonical chain mutations.
+- Chainstate owns canonical mutation ordering and applied publication. Its storage commit authority alone writes the canonical coin and head batch. See `ARCH-07` and `EVT-02`.
 - Independent coin record groups can be installed in parallel under that authority.
 
 ### `CMT-02`: Atomic commit sequence
@@ -404,6 +409,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - Ingress processing must reserve resources before materializing variable-sized data structures.
 - A production receive buffer must reserve its allocation capacity before allocation or growth. A replacement buffer must hold its new receipt while the old buffer and receipt remain live during copying.
 - Partial receive state and every final shared raw-byte clone or slice must keep the backing receipt. Encrypted handshake garbage and its AAD allocation have the same ownership rule before a peer exists.
+- A bounded replay or history read must check the locator width or total row size before it copies bytes out of the engine snapshot. A bounded prefix seek applies this check to its first row too. `KvSnapshot` returns a typed refusal for an oversized row; it does not skip that row or use an unbounded copy.
 
 ### `BUD-02`: Unified accounting model
 
@@ -415,21 +421,22 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 
 ### `BUD-04`: Bounded scheduling domains
 
-- CPU work must use one bounded scheduling domain. The node requests one global Rayon pool at node startup and at offline import, sized to the lower of the available parallelism and 8 threads. If a global pool already exists, the node keeps that pool.
+- Window validation and index preparation share the global Rayon pool. At node startup and at offline import, the node initializes the pool with the lower of the available parallelism and 8 threads. If a global pool already exists, the node keeps it. The node sizes its CPU permit table from the actual pool width.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Offline import reads the archive on the calling thread. It parses each import buffer as one parallel map on the global pool. One pool task hashes the same buffer while the calling thread connects it.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
-- Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
+- The live index worker prepares one body or committed-facts projection per background permit. If permits are in use, it stops at a batch boundary and retries. Offline index builders can use their own allowance.
+- The node does not give permits to queued replay jobs. A replay job takes a permit when it starts one projection and releases it when the projection ends.
 - A tracked coin store whose batch writes a new head computes the coin statistics change before the write (`RCV-19`). For each chunk of up to 4,096 keys, the calling thread reads the committed coin rows. The global pool decodes and hashes the committed and final rows in that chunk. Pool workers do not read storage.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large non-cancellable scans. Cancellable scans do the work on the calling thread.
-- Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
-- Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
-- Blocking storage operations must run on the calling thread. Pool workers may read undo records during parallel projection catch-up.
-- The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
+- Foreground validation acquires a foreground permit. While it waits for a permit, foreground validation does not run Rayon jobs. The permit table limits background work to the non-reserved share. On a one-worker host, a waiting foreground job prevents new background work from starting until the foreground job releases its permit.
+- Bulk scoring holds a background permit when it runs.
+- Blocking body and undo reads run outside the Rayon preparation work.
+- The node does not nest worker pools or build per-input task graphs. These permits bound the named preparation work, not all process CPU activity.
 - Gap: the pool-width test does not check where offline import parses and hashes its buffers. The buffer bound test checks only the live-headroom flush.
 - Gap: no tagged test checks that script dispatch uses the global pool at 16 checks. Batch ordering tests cover both paths without asserting the scheduling domain.
 
-Proof: The node-start and offline-import tests check the pool bound in separate processes. A storage test checks that committed-row reads for the statistics change stay on the calling thread. The [evidence index](evidence-index.md) lists these checks under `BUD-04`. No test checks when or where the statistics decode and hash run.
+Proof: `crates/node/global_pool_tests.rs::node_start_sizes_the_global_rayon_pool_to_the_host_up_to_8_threads` checks the default pool size. `crates/node/offline_pool_tests.rs::offline_import_sizes_the_global_rayon_pool_to_the_host_up_to_8_threads` checks the pool size at offline import in a separate process. `crates/node/global_pool_tests.rs::node_start_preserves_global_rayon_worker_count` checks that startup keeps a pool configured by the caller. `crates/storage/src/coins.rs::committed_reads_of_the_stats_change_run_on_the_calling_thread` checks where the committed reads run. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit. No test checks when or where the statistics decode and hash run.
 
 ### `BUD-05`: Reserved foreground progress
 
@@ -448,7 +455,7 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 - One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch serializes the undo and dirty coin records that the epoch accounts for. The batch is temporary and does not remain allocated after the write returns.
 - The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks for its own charge. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until the epoch that holds it commits. The drained blocks of a live epoch thus count against `StagedImages`. When ingress needs staged-image bytes, the reclaimer evicts staged blocks other than the frontier, requeues them for download, and asks the sync owner to end the live epoch at the end of the current apply pass or on the next sync tick (`SYNC-03`). The commit releases the credits of the epoch blocks. On a loopback sync to height 150,000, this request ended the first live epoch at about 124,000 blocks.
 - The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds. These ceilings are not exhaustive. A non-fatal block failure closes the epoch after committing the valid prefix. The live sync owner can close the epoch after an apply pass or on a sync tick when a `SYNC-03` condition is observed.
-- Gap: Offline import buffers raw corpus blocks without a charge. Before it reads the next block, it compares that block's declared payload length plus the buffered bytes with the live `StagedImages` headroom, capped at 1 GiB. If the sum exceeds the limit, the import submits the nonempty buffer first. An empty buffer admits one block so the import can continue. A buffer that reaches the 1 GiB cap is submitted immediately. The import has no peers, so peer ingress does not use this headroom. Each buffer goes to `SyncChain::connect_window` and then `SyncChain::close_epoch` for the remainder. Internal limits can close more than one epoch per buffer.
+- Gap: An offline import buffers raw corpus blocks without a charge. Before the import reads the next block, it adds the declared payload length to the buffered bytes. It compares the sum with the live `StagedImages` headroom, capped at 1 GiB. If the sum exceeds the limit, the import submits the nonempty buffer first. An empty buffer admits one block to make progress. If the buffer reaches the 1 GiB cap, the import submits it immediately. The import has no peers, so peer ingress does not use this headroom. The import submits each buffer to `SyncEndpoint::connect_and_close_epoch`. Internal limits can close more than one epoch per buffer.
 - Proof: Tagged tests check the epoch charge, release at commit, close on refusal, and batching against changing headroom during offline import. The [evidence index](evidence-index.md) lists these checks under `BUD-06`.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.

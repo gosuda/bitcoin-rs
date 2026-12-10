@@ -8,7 +8,9 @@ use std::time::Instant;
 impl BlockSync {
     pub(super) fn switch_branch_if_outweighed(&self) -> Option<Hash256> {
         let target = self.outweighed_branch_target()?;
-        self.close_epoch_now("branch switch");
+        if !self.close_open_epoch(&mut self.open_epoch.lock(), "branch switch") {
+            return None;
+        }
         let outcome = self.chain.switch_to_branch(
             target,
             &mut |hash| self.scheduler.lock().stager.staged_body(hash),

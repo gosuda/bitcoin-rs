@@ -168,8 +168,8 @@ Owners:
 
 ### `IDX-04`: Selective reset preserves sibling readiness
 
-- A capability watermark can encounter corruption, a missing block body during reorg rollback, or a schema or version mismatch.
-- In those cases, the worker resets only that degraded capability watermark to `None` and backfills it from the active chain.
+- A corrupt capability watermark or a missing body on its rollback path can require a selective reset. The worker clears only the affected capability and backfills it from active history.
+- A foreign row format requires dedicated namespace recreation under `IDX-05`; a selective reset does not convert formats.
 - Surviving sibling capabilities remain ready.
 - Resetting and rebuilding `ScriptHistory` leaves `TxLookup` and `ScriptLive` online and serving while their watermarks match the applied tip.
 - The same rule applies vice versa.
@@ -274,7 +274,7 @@ Owners:
 - Pinned tests in `crates/index/tests.rs` (`index_roundtrip` and `script_history_occurrences` modules) own these cardinalities.
 - `NodeState::open` restores the authenticated checkpoint.
 - It then replays the certified committed suffix from canonical block files and undo records (`docs/contracts/recovery.md`).
-- This replay finishes before `NodeState::start_index_workers()` spawns worker threads in `crates/node/src/run.rs`.
+- `start_node` (`crates/node/src/lifecycle.rs`) calls `NodeState::start_index_workers()` only after replay finishes.
 - Index workers therefore reconcile against a restored active chainstate.
 
 ### `IDX-06`: Reorganization rollback and forward reconciliation
@@ -320,14 +320,10 @@ Owners:
 - Each capability query gates on its own watermark (`IDX-03`).
 - Full history stays not-ready until its watermark and coverage floor satisfy readiness.
 - Undo anchors and admission order:
-  - Preparation of `ScriptHistory`, `ScriptLive`, and `CompactFilters` decodes each undo anchor inside that block's preparation task.
-  - This decoding occurs before the shared read lock of the writer.
-  - The anchor is dropped when rows of that block are prepared.
-  - In-flight preparation tasks on the process-wide rayon pool bound the active anchors, not the window block count.
-  - The pool width is the value installed by the process.
-  - The node requests the smaller of host parallelism and four.
-  - An embedding that initialized the global pool earlier keeps its own pool width.
-  - Without those capabilities, the worker reads no undo record.
+  - The worker reads bounded body and undo bytes before it starts Rayon projection work. `ScriptHistory`, `ScriptLive`, and `CompactFilters` decode the undo anchor for their prepared block. Other capabilities do not read undo.
+  - The node uses the existing Rayon pool and the CPU permit table in `BUD-04`. With no permit, live preparation starts no new work.
+  - The anchor is dropped after its block's rows are prepared.
+  - The `IndexBuilder` owner admits one empty-batch maximum replay independently of ordinary preparation-window targets.
 - Before admitting any block of a window, the worker reads outcomes in height order for anchor failures.
 - The lowest-height anchor failure decides the outcome.
 - A missing or unreadable record follows `IDX-07`.
@@ -336,8 +332,7 @@ Owners:
 - Blocks before a preparation failure are admitted and commit when the batch fills.
 - The failure then surfaces unchanged.
 - Peak resident memory of these stages is unmeasured.
-- A window's bodies (at most 256, or 32 MiB plus one body), its in-flight anchors, prepared rows, and admitted batch are limited independently.
-- This contract claims no total resident bound and no bound that depends on script sizes.
+- Ordinary read-ahead is bounded by count and bytes. The `IndexBuilder` charge covers overlapping raw bytes, decoded structures, undo, and row construction; it does not certify a process resident-memory bound.
 - Proof (all in `crates/index/src/runtime.rs`):
   - forward-group scheduling:
     - `absent_prefix_body_holds_back_only_its_own_group`
@@ -376,7 +371,8 @@ Owners:
 - Sibling indexes and validation continue.
 - The operator restores required history and restarts the node to retry the unavailable capability.
 - An undo read that fails with a storage error is not an absent record.
-- It fails the worker with its own error and resets nothing.
+- A backend read error during a check of a recorded forward undo gap keeps the gap paused. The worker checks the gap again later.
+- A storage error from an undo read during forward replay or rollback stops the worker and does not reset indexes.
 - When `ScriptLive` has no watermark after restoration or reset, the worker uses complete retained-history replay if available, and otherwise reports `Unavailable`.
 - Only the offline snapshot import seeds `ScriptLive` from a verified UTXO artifact (`IDX-13`). The worker does not request artifacts.
 - Each seed batch and watermark stamp use fenced writes (reset, revision, every capability watermark).
@@ -726,23 +722,8 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - **Full-stack crash convergence**: the recovery model across chainstate, checkpoints, block bodies, and derived indexes is normative in [recovery.md](recovery.md) (`RCV-01` to `RCV-04`).
 - A `kill -9` gate that re-applies real block bodies through it is not yet exercised.
 - **Portable bundle cross-process scope**: `crates/index/tests.rs` proves export/restore equality, damage refusal, existing-destination preservation, cancellation, missing-body withhold, restore-below-tip reconciliation, and reset over real RocksDB stores (`IDX-11`).
-- The live Core200/C150/withheld receipts are private external runs, not a repository portable process suite.
-- One scoped live run (`.outline/evidence/snapshot-stage2-live/runs/20261026T200208Z-remaining-1850397/`, binary SHA-256 `9406226483c7ac4c29f822e133a1f36bea82cc2c1078b8f16388a4e5df2`, PASS 64/0, error null, survivors empty) covers four selected cases:
-  - base-200 bundle into same-chain receiver at 202 restores and serves all 202 txid/blockhash/sample queries.
-  - off-chain base refuses with `bundle identity refused` and zero `LOG_RESTORED` while the receiver stays honest at 201 with the bundle base coinbase unserved.
-  - genuine restore at 200 then a Core P2P fork unseats the base to 202 with the old base coinbase gone and new 202 queries reconciled.
-  - valid outer digest with a wrong full txid sharing the 8-byte prefix refuses at the recorded-locator-at-height-88 guard with zero `LOG_RESTORED`.
-- Foreign-format refusal reuses the case-4 PASS (`bundle uses a different index format version`) from run `.outline/evidence/snapshot-stage2-live/runs/20261026T190659Z-remaining-1337602/`.
-- It was NOT_REQUESTED in the scoped run and counts are not combined.
-- Cost is closed as characterization only from `.outline/evidence/snapshot-stage2-live/runs/20261026T192106Z-c150-cost/` (`measurements.json` plus `allocated-supplement.json`).
-- This cost represents one historical height-150,000 pair, not a gain or modern-mainnet claim.
-- Stage 2 closes at the accepted scoped requirements.
-- Stage 3 remains blocked only on qualified v6 occurrence-schema acceptance.
-- Limits remain:
-  - live mid-stream `Stale` export race unobserved
-  - no power-loss campaign (SIGKILL bounds stop at process kill)
-  - completeness checked only against covered bodies the receiver holds (an absent body withholds)
-  - private receipts are not a checked-in portable process suite.
+- Historical private runs covered same-chain restore, off-chain refusal, a live reorg after restore, wrong-full-txid rejection despite a matching prefix, and foreign-format refusal. The case receipt is `.outline/evidence/snapshot-stage2-live/runs/20261026T200208Z-remaining-1850397/` (binary SHA-256 `9406226483c7ac4c29f822e133a1f36bea82cc2c1078b8f16388a4e5df2`). The separate format-refusal receipt is `.outline/evidence/snapshot-stage2-live/runs/20261026T190659Z-remaining-1337602/`. The height-150,000 cost characterization is `.outline/evidence/snapshot-stage2-live/runs/20261026T192106Z-c150-cost/`. These records do not measure the current implementation.
+- Limits: this evidence does not include a live export invalidation race, a power-loss campaign, or proof of bodies absent from the receiver. Private receipts do not substitute for a portable process test or a current performance result.
 
 ## Verification boundaries
 

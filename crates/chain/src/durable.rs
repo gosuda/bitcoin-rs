@@ -566,6 +566,7 @@ fn apply_replayed_gap_block(
                 BlockProvenance::LocalReplay(replay_token)
             },
             staged: None,
+            proposal: None,
         },
         PublishMode::Replay {
             receipt: DurableReceipt::from_head(head),

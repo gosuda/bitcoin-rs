@@ -4,8 +4,10 @@ use std::time::Instant;
 use crate::primitives::{Amount, OutPoint, Sequence, Tx, TxOut, TxView, Wtxid};
 
 use crate::block_view::{BlockView, BlockViewSource};
+use crate::kernel::BlockScriptSource;
 use crate::script::PreparedTransaction;
 use crate::script::VerifyFlags;
+use crate::script_cache::{ScriptExecutionCache, WindowCacheTakes};
 use crate::sigops::transaction_sigop_cost_view;
 use rayon::prelude::*;
 
@@ -324,28 +326,50 @@ pub struct ScriptStageTimings {
     pub parallel_seconds: f64,
 }
 
+pub enum BlockScriptCache<'a> {
+    Uncached,
+    Consume(&'a ScriptExecutionCache),
+    ReadForMining(&'a ScriptExecutionCache),
+}
+
 pub fn verify_block_input_scripts<'tx, 'checks>(
     view: &mut BlockView<'tx>,
     height: u32,
     locktime_cutoff: u32,
     flags: VerifyFlags,
     timings: &mut ScriptStageTimings,
-    script_source: &'checks crate::kernel::BlockScriptSource,
-    script_cache: Option<&crate::script_cache::ScriptExecutionCache>,
+    script_source: &'checks BlockScriptSource,
+    script_cache: BlockScriptCache<'_>,
 ) -> Result<(), ConsensusError>
 where
     'tx: 'checks,
 {
     let prepare_started = Instant::now();
-    let mut takes = script_cache.map(crate::script_cache::WindowCacheTakes::new);
-    let unit = prepare_block_script_checks(
-        view,
-        height,
-        locktime_cutoff,
-        flags,
-        script_source,
-        takes.as_mut(),
-    )?;
+    let unit = match script_cache {
+        BlockScriptCache::Consume(cache) => prepare_block_script_checks(
+            view,
+            height,
+            locktime_cutoff,
+            flags,
+            script_source,
+            Some(&mut WindowCacheTakes::new(cache)),
+        ),
+        BlockScriptCache::ReadForMining(cache)
+            if matches!(script_source, BlockScriptSource::Native) =>
+        {
+            prepare_block_script_checks_with_cache(
+                view,
+                height,
+                locktime_cutoff,
+                flags,
+                script_source,
+                ScriptCacheLookup::ReadForMining(cache),
+            )
+        }
+        BlockScriptCache::Uncached | BlockScriptCache::ReadForMining(_) => {
+            prepare_block_script_checks(view, height, locktime_cutoff, flags, script_source, None)
+        }
+    }?;
     timings.prepare_seconds = prepare_started.elapsed().as_secs_f64();
 
     let unit_slice = core::slice::from_ref(&unit);
@@ -367,26 +391,57 @@ pub struct BatchScriptFailure {
     pub error: ConsensusError,
 }
 
+enum ScriptCacheLookup<'a, 'b> {
+    Uncached,
+    Consume {
+        takes: &'a mut WindowCacheTakes<'b>,
+        wtxids: Vec<Wtxid>,
+    },
+    ReadForMining(&'b ScriptExecutionCache),
+}
+
 pub fn prepare_block_script_checks<'tx, 'checks>(
     view: &mut BlockView<'tx>,
     height: u32,
     locktime_cutoff: u32,
     flags: VerifyFlags,
-    script_source: &'checks crate::kernel::BlockScriptSource,
-    takes: Option<&mut crate::script_cache::WindowCacheTakes<'_>>,
+    script_source: &'checks BlockScriptSource,
+    takes: Option<&mut WindowCacheTakes<'_>>,
 ) -> Result<BlockScriptChecks<'checks>, ConsensusError>
 where
     'tx: 'checks,
 {
-    let wtxids: Vec<Wtxid> = if takes.is_some() {
-        match view.facts().wtxids().map(<[Wtxid]>::to_vec) {
+    let lookup = if let Some(takes) = takes {
+        let wtxids = match view.facts().wtxids().map(<[Wtxid]>::to_vec) {
             Some(wtxids) => wtxids,
             None if view.facts().has_witness() => view.witness_ids().to_vec(),
             None => view.txids().iter().map(|txid| Wtxid(txid.0)).collect(),
-        }
+        };
+        ScriptCacheLookup::Consume { takes, wtxids }
     } else {
-        Vec::new()
+        ScriptCacheLookup::Uncached
     };
+    prepare_block_script_checks_with_cache(
+        view,
+        height,
+        locktime_cutoff,
+        flags,
+        script_source,
+        lookup,
+    )
+}
+
+fn prepare_block_script_checks_with_cache<'tx, 'checks>(
+    view: &mut BlockView<'tx>,
+    height: u32,
+    locktime_cutoff: u32,
+    flags: VerifyFlags,
+    script_source: &'checks BlockScriptSource,
+    lookup: ScriptCacheLookup<'_, '_>,
+) -> Result<BlockScriptChecks<'checks>, ConsensusError>
+where
+    'tx: 'checks,
+{
     let (source, resolved) = view.parts_mut();
     let tx_count = match source {
         BlockViewSource::Txs(txs) => txs.len(),
@@ -398,7 +453,9 @@ where
             actual: resolved.len(),
         });
     }
-    if takes.is_some() && tx_count != wtxids.len() {
+    if let ScriptCacheLookup::Consume { wtxids, .. } = &lookup
+        && tx_count != wtxids.len()
+    {
         return Err(ConsensusError::PrevoutMatrixSize {
             expected: tx_count,
             actual: wtxids.len(),
@@ -407,12 +464,11 @@ where
     let (prepared, checks) = prepare_block_input_checks(
         source,
         resolved,
-        &wtxids,
         height,
         locktime_cutoff,
         flags,
         script_source,
-        takes,
+        lookup,
     );
     Ok(BlockScriptChecks {
         prepared,
@@ -505,12 +561,11 @@ fn first_prepared_error(
 fn prepare_block_input_checks<'b>(
     source: BlockViewSource<'b>,
     resolved: &mut [Vec<Option<TxOut>>],
-    wtxids: &[Wtxid],
     height: u32,
     locktime_cutoff: u32,
     flags: VerifyFlags,
-    script_source: &'b crate::kernel::BlockScriptSource,
-    mut takes: Option<&mut crate::script_cache::WindowCacheTakes<'_>>,
+    script_source: &'b BlockScriptSource,
+    mut lookup: ScriptCacheLookup<'_, '_>,
 ) -> (Vec<PreparedTx<'b>>, Vec<InputCheck>) {
     let tx_count = match source {
         BlockViewSource::Txs(txs) => txs.len(),
@@ -550,10 +605,14 @@ fn prepare_block_input_checks<'b>(
             }
         };
 
-        if takes
-            .as_mut()
-            .is_some_and(|takes| takes.take(wtxids[tx_index], flags))
-        {
+        let hit = match &mut lookup {
+            ScriptCacheLookup::Uncached => false,
+            ScriptCacheLookup::Consume { takes, wtxids } => takes.take(wtxids[tx_index], flags),
+            ScriptCacheLookup::ReadForMining(cache) => {
+                matches!(tx, TxView::View(tx) if cache.contains(tx.wtxid(), flags))
+            }
+        };
+        if hit {
             let post_error = finalize_tx_value_and_sigops(tx, &prep, flags).err();
             let stop_after_tx = post_error.is_some();
             prepared.push(PreparedTx {
@@ -1109,7 +1168,7 @@ mod tests {
             VerifyFlags::MANDATORY,
             &mut ScriptStageTimings::default(),
             &block,
-            None,
+            super::BlockScriptCache::Uncached,
         );
         let units = [prepared_unit(
             &txs,
@@ -1327,7 +1386,7 @@ mod tests {
         let cache = ScriptExecutionCache::new();
         cache.insert(wtxid, flags);
         let parsed = test_block_parse(&txs);
-        let mut view = block_view_for(&txs, resolved);
+        let mut view = block_view_for(&txs, resolved.clone());
         assert!(
             view.facts().wtxids().is_none(),
             "the fixture must carry no precomputed witness ids"
@@ -1336,6 +1395,101 @@ mod tests {
         let hit =
             super::prepare_block_script_checks(&mut view, 0, 0, flags, &parsed, Some(&mut takes))?;
         assert!(super::verify_prepared_units(core::slice::from_ref(&hit)).is_ok());
+        let image = |txs| {
+            crate::primitives::BlockImage::from_local(Block {
+                header: Header {
+                    version: 1,
+                    bits: CompactTarget::from_consensus(0x2000_ffff),
+                    ..Header::default()
+                },
+                txs,
+            })
+        };
+        let alternate_txs = {
+            let mut alternate_txs = txs.clone();
+            alternate_txs[1].inputs[0].witness = Witness::from_stack(vec![vec![0x52]]);
+            alternate_txs
+        };
+        assert_eq!(txs[1].txid(), alternate_txs[1].txid());
+        assert_ne!(wtxid, alternate_txs[1].wtxid());
+        let original = image(txs);
+        let changed = image(alternate_txs);
+        let native = crate::kernel::BlockScriptSource::Native;
+        let verify = |image: &crate::primitives::BlockImage,
+                      source: &crate::kernel::BlockScriptSource,
+                      flags,
+                      cache: super::BlockScriptCache<'_>| {
+            let facts = crate::block_view::BlockFacts::from_image(image);
+            let mut view = crate::block_view::BlockView::from_image(image, facts);
+            view.set_resolved(resolved.clone());
+            super::verify_block_input_scripts(
+                &mut view,
+                0,
+                0,
+                flags,
+                &mut ScriptStageTimings::default(),
+                source,
+                cache,
+            )
+        };
+        assert!(matches!(
+            verify(
+                &original,
+                &native,
+                flags,
+                super::BlockScriptCache::ReadForMining(&cache)
+            ),
+            Err(ConsensusError::Script {
+                input_index: 0,
+                engine: ScriptEngine::Native,
+                ..
+            })
+        ));
+        cache.insert(wtxid, flags);
+        assert_eq!(
+            verify(
+                &original,
+                &native,
+                flags,
+                super::BlockScriptCache::ReadForMining(&cache)
+            ),
+            Ok(())
+        );
+        for (image, flags) in [(&changed, flags), (&original, VerifyFlags::P2SH)] {
+            assert!(matches!(
+                verify(
+                    image,
+                    &native,
+                    flags,
+                    super::BlockScriptCache::ReadForMining(&cache)
+                ),
+                Err(ConsensusError::Script {
+                    input_index: 0,
+                    engine: ScriptEngine::Native,
+                    ..
+                })
+            ));
+        }
+        #[cfg(feature = "kernel")]
+        {
+            let kernel =
+                crate::kernel::BlockParse::parse(original.bytes(), ValidationEngine::Kernel)?
+                    .into_script_source();
+            assert!(matches!(
+                verify(
+                    &original,
+                    &kernel,
+                    flags,
+                    super::BlockScriptCache::ReadForMining(&cache)
+                ),
+                Err(ConsensusError::Script {
+                    input_index: 0,
+                    engine: ScriptEngine::Kernel,
+                    ..
+                })
+            ));
+        }
+        assert!(cache.take(wtxid, flags));
         Ok(())
     }
 
@@ -1568,7 +1722,7 @@ mod tests {
                 VerifyFlags::MANDATORY,
                 &mut ScriptStageTimings::default(),
                 &test_block_parse(&txs),
-                None,
+                super::BlockScriptCache::Uncached,
             );
             match expect {
                 Expect::Accepted => assert_eq!(result, Ok(()), "{label}"),

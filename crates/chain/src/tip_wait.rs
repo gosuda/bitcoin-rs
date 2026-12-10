@@ -27,6 +27,7 @@ impl ActiveTipWait for Chainstate {
                 || cancellation.is_triggered()
                 || deadline.is_some_and(|end| Instant::now() >= end)
         };
+        let stable = self.chain_transition.stable_read();
         let settled_transition = || loop {
             if stopped() {
                 return None;
@@ -35,7 +36,7 @@ impl ActiveTipWait for Chainstate {
                 end.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(50))
             });
-            if let Some(guard) = self.chain_transition.try_lock_for(remaining) {
+            if let Some(guard) = stable.try_lock_for(remaining) {
                 return Some(guard);
             }
         };
@@ -412,6 +413,34 @@ mod tests {
             drop(transition);
             waiter.join().expect("waiter");
         }
+    }
+
+    // ARCH-07
+    #[test]
+    fn matched_tip_wait_takes_a_stable_read_but_a_cancelled_wait_does_not() {
+        let owner = owner();
+        let expected = owner.applied_tip.load_full().expect("genesis");
+        let stable = owner.chain_transition.stable_read();
+        let stop = LatchWriter::new();
+        stop.trigger();
+        {
+            let _transition = owner.chain_transition.lock();
+            let cancelled = owner
+                .wait_for_tip(TipWaitCondition::Height(0), None, &stop.reader())
+                .expect("durable tip");
+            assert_eq!(cancelled.hash, expected.hash);
+        }
+        assert_eq!(stable.lock_acquisitions(), 0);
+
+        let settled = owner
+            .wait_for_tip(
+                TipWaitCondition::Height(0),
+                None,
+                &LatchReader::fixture_never(),
+            )
+            .expect("settled tip");
+        assert_eq!(settled.hash, expected.hash);
+        assert_eq!(stable.lock_acquisitions(), 1);
     }
 
     #[test]

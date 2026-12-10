@@ -50,9 +50,9 @@ The peer thread never applies a block. It builds an `InboundBlock`, sends it on 
 
 ## Apply and durable commit
 
-Live sync can hold one epoch, its chain transition, and its mempool generation fence across apply passes. Each pass gives `SyncChain::connect_window` the held prefix and the newly drained blocks. The adapter applies only the new suffix and runs followers for each committed outcome. `SyncChain::close_epoch` commits the remaining prefix and releases the transition and fence.
+Live sync can hold one epoch, its chain transition, and its mempool generation fence across apply passes. Each pass gives `SyncEndpoint::connect_window` the held prefix and the newly drained blocks. The adapter applies only the new suffix and runs followers for each committed outcome. `SyncEndpoint::close_epoch` commits the remaining prefix and releases the transition and fence.
 
-Offline import uses the same transition protocol with another epoch owner: it passes each buffer to one `SyncChain::connect_window` call and then `SyncChain::close_epoch`; internal limits can commit multiple epochs for one buffer.
+Offline import uses the same transition protocol. It calls `SyncEndpoint::connect_window` once per buffer. It then calls `SyncEndpoint::close_epoch` for any blocks that are not yet durable. Internal limits can commit more than one epoch per buffer.
 
 Inside chainstate, each block is applied with `PublishMode::Epoch`:
 

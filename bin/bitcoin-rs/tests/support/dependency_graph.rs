@@ -206,6 +206,16 @@ impl WorkspaceGraph {
         let mut checked_edges = 0_usize;
         for (name, edges) in &self.layer_deps {
             let layer = approved_layer(name);
+            if name == CHAINSTATE_CRATE {
+                for dep in edges
+                    .iter()
+                    .filter(|dep| matches!(dep.as_str(), NODE_CRATE | MEMPOOL_CRATE))
+                {
+                    violations.push(format!(
+                        "chain transition owner `{CHAINSTATE_CRATE}` must not depend on follower `{dep}`"
+                    ));
+                }
+            }
             for dep in edges {
                 let dep_layer = approved_layer(dep);
                 if dep_layer > layer {

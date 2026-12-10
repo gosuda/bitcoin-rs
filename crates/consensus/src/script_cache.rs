@@ -52,6 +52,10 @@ impl ScriptExecutionCache {
         inner.queue.push_back((key, generation));
     }
 
+    pub(crate) fn contains(&self, wtxid: Wtxid, flags: VerifyFlags) -> bool {
+        self.inner.lock().live.contains_key(&(wtxid, flags.bits()))
+    }
+
     pub fn take(&self, wtxid: Wtxid, flags: VerifyFlags) -> bool {
         self.inner
             .lock()

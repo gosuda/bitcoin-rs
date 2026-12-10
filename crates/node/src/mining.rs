@@ -1,4 +1,4 @@
-use crate::chain_effects::{ChainFollowers, ConnectMutationError};
+use crate::chain_effects::ChainFollowers;
 use alloc::sync::Arc;
 use bitcoin_rs_chain::ApplyError;
 use bitcoin_rs_chain::Chainstate;
@@ -8,6 +8,7 @@ use bitcoin_rs_chain::chain::StableRead;
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_chain::chain::signalling_deployments;
 use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader};
+use bitcoin_rs_chain::mutation::{BlockSubmission, ConnectFailure};
 use bitcoin_rs_mempool::MempoolMiningSnapshot;
 use bitcoin_rs_mempool::MempoolReader;
 use bitcoin_rs_mempool::MutationResult;
@@ -60,6 +61,26 @@ struct AccountedBlock {
     _layout_credit: BlockMemoryCredit,
 }
 
+impl AccountedBlock {
+    fn encode(memory: &Arc<BlockMemory>, block: Block) -> Result<Self, MiningControlError> {
+        let mut credit = memory
+            .try_reserve(
+                bitcoin_rs_consensus::primitives::layout::decode_reservation(block.total_size()),
+            )
+            .map_err(mining_memory_refusal)?;
+        let image = BlockImage::from_local(block)
+            .with_owned_backing(|bytes| credit.split_off(bytes))
+            .map_err(mining_memory_refusal)?;
+        credit
+            .retain(image.retained_heap_bytes())
+            .map_err(mining_memory_refusal)?;
+        Ok(Self {
+            image,
+            _layout_credit: credit,
+        })
+    }
+}
+
 pub struct MiningCoordinator {
     chainstate: Arc<Chainstate>,
     block_memory: Arc<BlockMemory>,
@@ -100,6 +121,7 @@ impl MiningCoordinator {
                 block_tree,
                 network,
                 chainstate: Arc::clone(&chainstate),
+                block_memory: Arc::clone(&block_memory),
             }),
             coinbase_script,
             coinbase_reserve,
@@ -220,82 +242,33 @@ impl MiningCoordinator {
         })
     }
 
-    fn encode_local(&self, block: Block) -> Result<AccountedBlock, MiningControlError> {
-        let mut credit = self
-            .block_memory
-            .try_reserve(
-                bitcoin_rs_consensus::primitives::layout::decode_reservation(block.total_size()),
-            )
-            .map_err(mining_memory_refusal)?;
-        let image = BlockImage::from_local(block)
-            .with_owned_backing(|bytes| credit.split_off(bytes))
-            .map_err(mining_memory_refusal)?;
-        credit
-            .retain(image.retained_heap_bytes())
-            .map_err(mining_memory_refusal)?;
-        Ok(AccountedBlock {
-            image,
-            _layout_credit: credit,
-        })
-    }
-
     fn submit(
         &self,
         payload: &AccountedBlock,
         generation: Option<coordinator::GenerationKey>,
     ) -> Result<BlockValidationResult, MiningControlError> {
-        let payload = &payload.image;
-        let block_hash: Hash256 = payload.block_hash().into();
-        let lock = match self.chainstate.lock_transition() {
-            Ok(lock) => lock,
-            Err(error) => return map_apply_error(error),
-        };
-        if generation.is_none()
-            && matches!(
-                self.known_block_result(block_hash),
-                Some(BlockValidationResult::Duplicate)
-            )
+        let still_current = generation.map(|key| move || self.service.live_generation_key() == key);
+        match self
+            .chainstate
+            .submit_block(&payload.image, &self.followers, still_current)
         {
-            return Ok(BlockValidationResult::Duplicate);
-        }
-
-        let mempool_change = match self.followers.begin_mempool_change() {
-            Ok(change) => change,
-            Err(error) => return map_apply_error(error),
-        };
-        let transition = lock.into_transition();
-        if generation.is_some_and(|key| self.service.live_generation_key() != key) {
-            if let Err(error) =
-                ChainFollowers::finish_transition(&self.chainstate, transition, mempool_change)
-            {
-                return map_apply_error(error);
-            }
-            return Err(coordinator::generation_race());
-        }
-        match self.followers.apply_connect_in_transition(
-            &self.chainstate,
-            transition,
-            mempool_change,
-            payload,
-        ) {
-            Ok(_) => Ok(BlockValidationResult::Accepted),
-            Err(ConnectMutationError::CommittedButSettlementFailed { outcome, source }) => {
-                tracing::error!(
-                    committed = %outcome.hash,
-                    %source,
-                    "submitblock committed but node settlement failed; retry is forbidden"
+            Ok(BlockSubmission::Committed(_)) => Ok(BlockValidationResult::Accepted),
+            Ok(BlockSubmission::Duplicate) => Ok(BlockValidationResult::Duplicate),
+            Err(error) if error.applied != 0 => {
+                log::error!(
+                    "submitblock committed but follower settlement failed; retry is forbidden: {error}"
                 );
                 Ok(BlockValidationResult::Accepted)
             }
-            Err(ConnectMutationError::CommittedButMempoolSettlementRefused { outcome, source }) => {
-                tracing::error!(
-                    committed = %outcome.hash,
-                    %source,
-                    "submitblock committed but mempool settlement was refused; retry is forbidden"
-                );
-                Ok(BlockValidationResult::Accepted)
-            }
-            Err(ConnectMutationError::NotCommitted(error)) => map_apply_error(error),
+            Err(error) => match *error.source {
+                ConnectFailure::Apply(source) | ConnectFailure::Settlement(source) => {
+                    map_apply_error(source)
+                }
+                ConnectFailure::Superseded => Err(coordinator::generation_race()),
+                ConnectFailure::Follower(source) => Err(MiningControlError::Failed(
+                    CompactString::from(source.to_string()),
+                )),
+            },
         }
     }
 }
@@ -451,15 +424,30 @@ struct ChainContextAdapter {
     block_tree: BlockTreeReader,
     network: Network,
     chainstate: Arc<Chainstate>,
+    block_memory: Arc<BlockMemory>,
 }
 
 impl ChainContextSource for ChainContextAdapter {
     fn validate_candidate(&self, candidate: &Candidate) -> Result<(), MiningControlError> {
+        let transactions = core::iter::once(&candidate.coinbase)
+            .chain(candidate.transactions.iter().map(|tx| tx.tx.as_ref()));
+        let count = candidate.transactions.len().saturating_add(1);
+        let scratch = transactions.fold(
+            count.saturating_mul(
+                size_of::<bitcoin_rs_consensus::primitives::Tx>() + size_of::<Hash256>(),
+            ),
+            |bytes, transaction| bytes.saturating_add(transaction.retained_heap_bytes()),
+        );
+        let _materialization = self
+            .block_memory
+            .try_reserve(scratch)
+            .map_err(mining_memory_refusal)?;
         let block = candidate
             .into_unsolved_block()
             .map_err(|error| MiningControlError::Failed(CompactString::from(error.to_string())))?;
+        let payload = AccountedBlock::encode(&self.block_memory, block)?;
         self.chainstate
-            .validate_block(&BlockImage::from_local(block))
+            .validate_mining_candidate(&payload.image)
             .map_err(|error| test_block_validity_error(&error))
     }
 
@@ -515,8 +503,15 @@ impl MiningControl for MiningCoordinator {
     ) -> Result<BlockTemplateResult, MiningControlError> {
         match request.mode {
             BlockTemplateMode::Proposal(block) => {
-                let payload = BlockImage::from_local(block);
-                Ok(BlockTemplateResult::Proposal(self.propose(&payload)?))
+                if let Some(known) = self.known_block_result(block.block_hash().into()) {
+                    return Ok(BlockTemplateResult::Proposal(known));
+                }
+                let _materialization = self
+                    .block_memory
+                    .try_reserve(block.retained_heap_bytes())
+                    .map_err(mining_memory_refusal)?;
+                let payload = AccountedBlock::encode(&self.block_memory, block)?;
+                Ok(BlockTemplateResult::Proposal(self.propose(&payload.image)?))
             }
             BlockTemplateMode::Template => {
                 self.refuse_while_quarantined()?;
@@ -568,30 +563,18 @@ impl MiningControl for MiningCoordinator {
         payload: BlockImage,
     ) -> Result<BlockValidationResult, MiningControlError> {
         let block_hash: Hash256 = payload.block_hash().into();
-        {
-            let _transition = match self.chainstate.lock_transition() {
-                Ok(lock) => lock,
-                Err(error) => return map_apply_error(error),
-            };
-            if matches!(
-                self.known_block_result(block_hash),
-                Some(BlockValidationResult::Duplicate)
-            ) {
-                return Ok(BlockValidationResult::Duplicate);
-            }
+        match self.chainstate.committed_submission(block_hash) {
+            Ok(false) => {}
+            Ok(true) => return Ok(BlockValidationResult::Duplicate),
+            Err(error) => return map_apply_error(error),
         }
         let payload = match self.account_image(payload) {
             Ok(accounted) => accounted,
             Err(refusal) => {
-                let _transition = match self.chainstate.lock_transition() {
-                    Ok(lock) => lock,
+                match self.chainstate.committed_submission(block_hash) {
+                    Ok(false) => {}
+                    Ok(true) => return Ok(BlockValidationResult::Duplicate),
                     Err(error) => return map_apply_error(error),
-                };
-                if matches!(
-                    self.known_block_result(block_hash),
-                    Some(BlockValidationResult::Duplicate)
-                ) {
-                    return Ok(BlockValidationResult::Duplicate);
                 }
                 return Err(refusal);
             }
@@ -613,7 +596,7 @@ impl MiningControl for MiningCoordinator {
             let mut trial = payload.image.materialize();
             if self.fill_uncommitted_witness(&mut trial) {
                 drop(payload);
-                let filled = self.encode_local(trial)?;
+                let filled = AccountedBlock::encode(&self.block_memory, trial)?;
                 return self.submit(&filled, None);
             }
         }
@@ -708,7 +691,7 @@ impl MiningControl for MiningCoordinator {
                     MiningControlError::Failed(CompactString::from(error.to_string()))
                 })?;
                 if matches!(request.selection, GenerateSelection::Ordered(_)) {
-                    let payload = self.encode_local(block)?;
+                    let payload = AccountedBlock::encode(&self.block_memory, block)?;
                     self.chainstate
                         .validate_block(&payload.image)
                         .map_err(|error| test_block_validity_error(&error))?;
@@ -733,7 +716,7 @@ impl MiningControl for MiningCoordinator {
                     MiningControlError::Failed(CompactString::from(error.to_string()))
                 })?;
                 let hash = block.block_hash();
-                let payload = self.encode_local(block)?;
+                let payload = AccountedBlock::encode(&self.block_memory, block)?;
                 let hex = bitcoin_rs_consensus::primitives::hex::hex_encode(payload.image.bytes());
                 if generation.is_some_and(|key| self.service.live_generation_key() != key) {
                     continue;
@@ -792,6 +775,9 @@ fn map_apply_error(error: ApplyError) -> Result<BlockValidationResult, MiningCon
 }
 
 fn test_block_validity_error(error: &ApplyError) -> MiningControlError {
+    if matches!(error, ApplyError::ConcurrentChainChange) {
+        return coordinator::generation_race();
+    }
     match bip22_reject_reason(error) {
         Ok(reason) => MiningControlError::Rejected(CompactString::from(format!(
             "TestBlockValidity failed: {reason}"
@@ -868,6 +854,7 @@ fn bip22_reject_reason(error: &ApplyError) -> Result<CompactString, MiningContro
         | ApplyError::DisconnectOffDurableHead { .. }
         | ApplyError::DurableHeadGapUnrecoverable { .. }
         | ApplyError::WindowWorkspaceIncomplete { .. }
+        | ApplyError::EpochPrefixMismatch
         | ApplyError::RecoveryPublication(_)
         | ApplyError::RecoveryCoinStats(_)
         | ApplyError::CoinStoreRead(_)
@@ -1311,6 +1298,54 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn proposal_reports_committed_duplicate_without_image_headroom()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::budget::BudgetOwner;
+        use bitcoin_rs_wire::mining::{
+            BlockTemplateMode, BlockTemplateRequest, BlockTemplateResult, GenerateRequest,
+            MiningControl, solve_block,
+        };
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let mut candidate = mining
+            .service
+            .assemble_fresh_for_generation(mining.service.live_generation_key(), &[0x51])?
+            .into_unsolved_block()?;
+        solve_block(&mut candidate, GenerateRequest::DEFAULT_MAX_TRIES)?;
+        let propose = |block| {
+            mining.get_block_template(BlockTemplateRequest {
+                mode: BlockTemplateMode::Proposal(block),
+                capabilities: Vec::new(),
+                rules: Vec::new(),
+                long_poll_id: None,
+                coinbase_budget: None,
+            })
+        };
+        assert!(matches!(
+            propose(candidate.clone())?,
+            BlockTemplateResult::Proposal(BlockValidationResult::Accepted)
+        ));
+
+        let memory = state.block_memory();
+        let budget = state.budget();
+        let baseline = budget.charged_bytes(BudgetOwner::StagedImages);
+        let pressure =
+            memory.try_reserve(memory.ledger().capacity() - usize::try_from(baseline)?)?;
+        assert!(matches!(
+            propose(candidate),
+            Err(MiningControlError::Unavailable(_))
+        ));
+        assert!(matches!(
+            propose(Network::Regtest.genesis_block())?,
+            BlockTemplateResult::Proposal(BlockValidationResult::Duplicate)
+        ));
+        drop(pressure);
+        assert_eq!(budget.charged_bytes(BudgetOwner::StagedImages), baseline);
+        Ok(())
+    }
+
     // API-15, API-18, BUD-02, BUD-03, BUD-07, SYNC-03, SYNC-05
     #[test]
     fn local_submission_budget_refusal_preserves_state_and_duplicate_results()
@@ -1440,7 +1475,7 @@ mod tests {
             .assemble_fresh_for_generation(generation, &[0x51])?
             .into_unsolved_block()?;
         solve_block(&mut stale, GenerateRequest::DEFAULT_MAX_TRIES)?;
-        let stale = mining.encode_local(stale)?;
+        let stale = super::AccountedBlock::encode(&mining.block_memory, stale)?;
         let request = || GenerateRequest {
             payout: vec![0x52],
             count: 1,
@@ -1509,7 +1544,7 @@ mod tests {
             .assemble_fresh_for_generation(generation, &[0x51])?
             .into_unsolved_block()?;
         solve_block(&mut candidate, GenerateRequest::DEFAULT_MAX_TRIES)?;
-        let payload = mining.encode_local(candidate)?;
+        let payload = super::AccountedBlock::encode(&mining.block_memory, candidate)?;
         let gateway = state.mempool_gateway();
         let before_gate = gateway
             .stable_generation()
@@ -1562,6 +1597,91 @@ mod tests {
         Ok(())
     }
 
+    // API-11, API-30, SYNC-05
+    #[test]
+    fn submission_rechecks_fee_generation_after_admission()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin_rs_chain::ConnectOutcome;
+        use bitcoin_rs_chain::mutation::{ConnectFailure, ConnectObserver};
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_mempool::{ChainChangeGuard, MempoolError};
+        use bitcoin_rs_wire::mining::{GenerateRequest, solve_block};
+
+        struct FeeBeforeAdmission<'a> {
+            followers: &'a crate::chain_effects::ChainFollowers,
+            gateway: &'a bitcoin_rs_mempool::MempoolGateway,
+            prioritised: Txid,
+        }
+
+        impl ConnectObserver for FeeBeforeAdmission<'_> {
+            type Change = Option<ChainChangeGuard>;
+            type Error = MempoolError;
+
+            fn begin(&self) -> Result<Self::Change, ApplyError> {
+                let prioritised = self.gateway.prioritise(self.prioritised, 900);
+                assert!(
+                    prioritised.is_ok(),
+                    "fee delta before admission: {prioritised:?}"
+                );
+                self.followers.begin_mempool_change()
+            }
+
+            fn connected(
+                &self,
+                block: &BlockImage,
+                outcome: &ConnectOutcome,
+            ) -> Result<(), Self::Error> {
+                self.followers.on_connect(block, outcome)
+            }
+
+            fn finish(&self, change: Self::Change) -> Result<(), ApplyError> {
+                crate::chain_effects::ChainFollowers::finish_mempool_change(change)
+            }
+        }
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let generation = mining.service.live_generation_key();
+        let mut candidate = mining
+            .service
+            .assemble_fresh_for_generation(generation, &[0x51])?
+            .into_unsolved_block()?;
+        solve_block(&mut candidate, GenerateRequest::DEFAULT_MAX_TRIES)?;
+        let payload = super::AccountedBlock::encode(&mining.block_memory, candidate)?;
+        let gateway = state.mempool_gateway();
+        let before_gate = gateway
+            .stable_generation()
+            .ok_or(crate::test_support::TestError::Missing("open admission"))?;
+        let before_tip = state
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash);
+        let prioritised = Txid::from(Hash256::from_le_bytes(&[92; 32]));
+        let observer = FeeBeforeAdmission {
+            followers: &mining.followers,
+            gateway: &gateway,
+            prioritised,
+        };
+        let result = state.chainstate().submit_block(
+            &payload.image,
+            &observer,
+            Some(|| mining.service.live_generation_key() == generation),
+        );
+        assert!(matches!(result, Err(error) if error.applied == 0
+            && matches!(*error.source, ConnectFailure::Superseded)));
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            before_tip
+        );
+        assert_eq!(gateway.stable_generation(), Some(before_gate + 2));
+        assert!(matches!(gateway.prioritised_transactions().as_slice(),
+            [entry] if entry.txid == prioritised && entry.fee_delta == 900));
+        assert_ne!(mining.service.live_generation_key(), generation);
+        Ok(())
+    }
+
     // API-30, MPS-03, SYNC-05
     #[test]
     fn fresh_submission_commits_after_fee_changes_past_generation_check()
@@ -1597,7 +1717,7 @@ mod tests {
             .assemble_fresh_for_generation(generation, &[0x51])?
             .into_unsolved_block()?;
         solve_block(&mut candidate, GenerateRequest::DEFAULT_MAX_TRIES)?;
-        let payload = mining.encode_local(candidate)?;
+        let payload = super::AccountedBlock::encode(&mining.block_memory, candidate)?;
         let expected_hash = Hash256::from(payload.image.block_hash());
         let before_head = durable
             .load()?
