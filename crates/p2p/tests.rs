@@ -2304,7 +2304,7 @@ mod listener_ban {
         let listener_shutdown = shutdown.reader();
         let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
 
-        let mut client = match connect_with_retry(addr.into(), Duration::from_secs(1)) {
+        let mut client = match connect_with_retry(addr.into(), Duration::from_secs(5)) {
             Ok(client) => client,
             Err(error) => {
                 shutdown.trigger();
@@ -2313,7 +2313,7 @@ mod listener_ban {
             }
         };
 
-        wait_for_disconnect(&mut client, Duration::from_secs(1))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
         assert!(peer_table.is_empty());
 
         shutdown.trigger();
@@ -2343,12 +2343,98 @@ mod listener_ban {
         let listener_shutdown = shutdown.reader();
         let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
 
-        let mut client = connect_with_retry(addr.into(), Duration::from_secs(1))?;
-        wait_for_disconnect(&mut client, Duration::from_secs(1))?;
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
         assert!(peer_table.is_empty());
 
         shutdown.trigger();
         join_listener(handle)?;
+        Ok(())
+    }
+
+    #[test]
+    fn inbound_ban_drops_connection_after_delayed_accept() -> Result<(), TestError> {
+        let listener = bind_listener(
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 0))
+                .socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+        )?;
+        let addr = listener.local_addr()?;
+
+        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let peer_table = Arc::new(PeerTable::new());
+        let banned = Arc::new(RwLock::new(vec![ban(IpSubnet::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            8,
+        )?)]));
+        let shared = wiring(
+            Arc::clone(&peer_table),
+            banned,
+            Arc::new(AtomicBool::new(true)),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+        );
+
+        let listener_shutdown = shutdown.reader();
+        let (serve_tx, serve_rx) = std::sync::mpsc::channel();
+        let _releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
+            let _ = serve_tx.send(handle);
+        });
+
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        assert!(peer_table.is_empty());
+
+        let handle = serve_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| {
+                io::Error::other(format!("delayed serve thread never started: {error}"))
+            })?;
+        shutdown.trigger();
+        join_listener(handle)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn network_inactive_drops_inbound_after_delayed_accept() -> Result<(), TestError> {
+        let listener = bind_listener(
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 0))
+                .socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+        )?;
+        let addr = listener.local_addr()?;
+
+        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let peer_table = Arc::new(PeerTable::new());
+        let shared = wiring(
+            Arc::clone(&peer_table),
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(AtomicBool::new(false)),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+        );
+
+        let listener_shutdown = shutdown.reader();
+        let (serve_tx, serve_rx) = std::sync::mpsc::channel();
+        let _releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
+            let _ = serve_tx.send(handle);
+        });
+
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        assert!(peer_table.is_empty());
+
+        let handle = serve_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| {
+                io::Error::other(format!("delayed serve thread never started: {error}"))
+            })?;
+        shutdown.trigger();
+        join_listener(handle)?;
+
         Ok(())
     }
 
