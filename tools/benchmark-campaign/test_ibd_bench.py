@@ -47,12 +47,17 @@ _CHATTY_NODE = '''import http.server, json, sys
 args = sys.argv[1:]
 assert "--v2transport=false" in args
 rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
-sys.stdout.write("x" * (4 << 20))
-sys.stdout.flush()
+if CHATTER_BYTES:
+    sys.stdout.write("x" * CHATTER_BYTES)
+    sys.stdout.flush()
 
 class Rpc(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
+        if REJECT_FIRST_AUTH and not getattr(self.server, "auth_rejected", False):
+            self.server.auth_rejected = True
+            self.send_error(401, "private RPC challenge")
+            return
         body = json.dumps({"result": {"blocks": 0, "bestblockhash": TIP}, "error": None}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -676,6 +681,30 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         self.assertIn("RuntimeError", stderr.getvalue())
         self.assertNotIn(str(rpc_error), stderr.getvalue())
 
+    def test_rpc_authentication_rejection_cannot_recover_by_retrying(self) -> None:
+        corpus = ArchiveCorpus(
+            network="regtest", magic=bytes.fromhex("fabfb5da"), genesis_hash_le=b"",
+            blocks_by_hash_le={}, ordered_hashes_le=[], headers_by_height={},
+            ordered_hashes_by_height={}, heights_by_hash_le={}, start_height=0,
+            stop_height=0, stop_hash_hex="ab" * 32, total_payload_bytes=0, total_txs=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / "reject-first-rpc"
+            node.write_text(
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n"
+                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = True\n{_CHATTY_NODE}",
+                encoding="utf-8",
+            )
+            node.chmod(0o700)
+            with self.assertRaises(ContractError) as rejected:
+                _run_binary_p2p_arm(
+                    node, corpus, dbcache_mb=16, backend="rocksdb", txindex=False,
+                    scriptindex="off", blockfilterindex=False, engine=None,
+                    seed_datadir=None, timeout_s=20.0,
+                )
+            self.assertIsInstance(rejected.exception.__cause__, PermissionError)
+            self.assertNotIn("private RPC challenge", str(rejected.exception))
+
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
         genesis_hash = double_sha256(genesis)
@@ -697,7 +726,9 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp) / "chatty-node"
             node.write_text(
-                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n" + _CHATTY_NODE, encoding="utf-8"
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n"
+                f"CHATTER_BYTES = 4 << 20\nREJECT_FIRST_AUTH = False\n{_CHATTY_NODE}",
+                encoding="utf-8",
             )
             node.chmod(0o700)
             run = _run_binary_p2p_arm(

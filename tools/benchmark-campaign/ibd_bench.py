@@ -856,6 +856,8 @@ def _run_binary_p2p_arm(
                                 break
                     except ContractError:
                         raise
+                    except PermissionError as error:
+                        raise ContractError("RPC authentication rejected") from error
                     except Exception as error:
                         last_rpc_error = error
                     time.sleep(0.05)
