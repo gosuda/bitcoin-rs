@@ -25,7 +25,7 @@ for height in "${heights[@]}"; do
     continue
   fi
 
-  hash="$(curl -fsSL "https://blockstream.info/api/block-height/${height}")"
+  hash="$(curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block-height/${height}")"
   if [[ ! "${hash}" =~ ^[0-9a-fA-F]{64}$ ]]; then
     printf 'Invalid block hash for height %s\n' "${height}" >&2
     exit 1
@@ -36,7 +36,7 @@ for height in "${heights[@]}"; do
   fi
 
   if [[ ! -s "${bin_path}" ]]; then
-    curl -fsSL "https://blockstream.info/api/block/${hash}/raw" > "${tmp_dir}/block.bin"
+    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block/${hash}/raw" > "${tmp_dir}/block.bin"
     if [[ ! -s "${tmp_dir}/block.bin" ]]; then
       printf 'Empty block response for height %s\n' "${height}" >&2
       exit 1
@@ -45,7 +45,7 @@ for height in "${heights[@]}"; do
   fi
 
   if [[ ! -s "${txids_path}" ]]; then
-    curl -fsSL "https://blockstream.info/api/block/${hash}/txids" \
+    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block/${hash}/txids" \
       | python3 -c '
 import json
 import re
