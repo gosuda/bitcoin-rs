@@ -51,7 +51,7 @@ pub(crate) enum LocalVerdict {
 }
 
 impl LocalVerdict {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ConsensusInvalid => "consensus-invalid",
             Self::OperatorInvalidated => "operator-invalidated",
@@ -761,7 +761,17 @@ impl Monitor {
                     settings,
                     local_error: Some(describe(&error)),
                     local: None,
-                    references: Vec::new(),
+                    references: self
+                        .references
+                        .iter()
+                        .map(|endpoint| {
+                            ReferenceReport::inconclusive(
+                                endpoint.name().to_owned(),
+                                None,
+                                "the local node could not be read".to_owned(),
+                            )
+                        })
+                        .collect(),
                     quarantine: None,
                 };
             }
@@ -1564,6 +1574,61 @@ mod tests {
         );
         assert_eq!(quarantine_calls(&local), 0);
         drop(reference);
+        Ok(())
+    }
+
+    // CORE-08
+    #[test]
+    fn a_failed_local_observation_reports_every_reference_as_inconclusive() -> Result<(), TestError>
+    {
+        let mut local = Model::new(chain(11, 0, 10));
+        local
+            .overrides
+            .push(("getblockchaininfo", "bestblockhash", json!("malformed")));
+        let local = FakeNode::start(local)?;
+        let references = [
+            FakeNode::start(Model::new(chain(11, 0, 10)))?,
+            FakeNode::start(Model::new(chain(11, 0, 10)))?,
+        ];
+        let report = poll_once(&local, &[&references[0], &references[1]], SETTINGS)?.json();
+        assert_eq!(
+            report.get("status").and_then(|status| status.as_str()),
+            Some("inconclusive")
+        );
+        let local = report.get("local");
+        assert!(
+            local.is_some_and(|local| { local.get("error").is_some_and(|error| error.is_str()) })
+        );
+        assert!(local.is_some_and(|local| {
+            local.get("quarantined").is_none() && local.get("unsaved_record").is_none()
+        }));
+        assert!(
+            report
+                .get("quarantine")
+                .is_some_and(|quarantine| quarantine.is_null())
+        );
+        let rows = report
+            .get("references")
+            .and_then(|value| value.as_array())
+            .unwrap_or_else(|| panic!("missing reference reports: {report}"));
+        assert_eq!(rows.len(), references.len());
+        for (row, reference) in rows.iter().zip(&references) {
+            assert_eq!(
+                row.get("name").and_then(|value| value.as_str()),
+                Some(reference.address.to_string().as_str())
+            );
+            assert_eq!(
+                row.get("status").and_then(|value| value.as_str()),
+                Some("inconclusive")
+            );
+            assert!(row.get("node").is_some_and(|node| node.is_null()));
+            assert!(
+                row.get("findings")
+                    .and_then(|value| value.as_array())
+                    .is_some_and(|findings| findings.is_empty())
+            );
+            assert!(reference.with(|model| model.calls.is_empty()));
+        }
         Ok(())
     }
 
