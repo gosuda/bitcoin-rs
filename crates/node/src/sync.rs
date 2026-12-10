@@ -828,6 +828,10 @@ mod tests {
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
                     ),
+                    consensus_quarantine:
+                        bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                            Network::Regtest,
+                        ),
                 });
             handles.apply_block(&BlockImage::from_local(genesis))?;
             for block in &main {
@@ -1518,6 +1522,10 @@ mod tests {
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
                     ),
+                    consensus_quarantine:
+                        bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                            Network::Regtest,
+                        ),
                 });
             handles.apply_block(&BlockImage::from_local(genesis))?;
             for block in &blocks {
@@ -1737,6 +1745,9 @@ mod tests {
                 retention: MandatoryRetention::new(Arc::clone(&retention)),
                 window_limits: bitcoin_rs_chain::default_window_limits_source(),
                 history: HistoryAccess::new(retention, RetentionBudget::from_blocks(288)),
+                consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                    Network::Regtest,
+                ),
             }));
             handles
                 .apply_block(&BlockImage::from_local(genesis))
