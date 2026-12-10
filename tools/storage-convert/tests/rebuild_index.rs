@@ -868,6 +868,36 @@ fn rebuild_index_refuses_a_block_without_its_undo_row() -> TestResult {
     Ok(())
 }
 
+// IDX-05
+#[test]
+fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    let mut blocks = crossing_chain();
+    let block = &mut blocks[2];
+    let mut body: bitcoin::Block = bitcoin::consensus::deserialize(&block.body)
+        .map_err(|error| TestError::Assertion(format!("fixture block must decode: {error}")))?;
+    body.txdata[1].output[0].value = Amount::from_sat(28_999);
+    block.body = bitcoin::consensus::serialize(&body);
+    let refs = blocks.iter().collect::<Vec<_>>();
+    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+    write_block_records(&datadir, &refs)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid transaction commitment"),
+        "refusal must identify the invalid commitment: {stderr}"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
+    Ok(())
+}
+
 // PRJ-09
 #[test]
 fn rebuild_index_refuses_a_truncated_block_record() -> TestResult {

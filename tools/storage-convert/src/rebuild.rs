@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::segment::Coverage;
 use bitcoin_rs_index::segment::bulk_builder::BulkSegmentBuilder;
@@ -583,6 +584,13 @@ fn committed_block(
             computed: hex(&computed),
         });
     }
+    check_image_transaction_commitment(&image).map_err(|source| {
+        ConvertError::BlockTransactionCommitment {
+            height: record.height,
+            hash: hex(hash),
+            source,
+        }
+    })?;
     let mut prevouts = load_undo_prevouts(store, record.height, *hash, &image)?;
     let txs = (0..image.tx_count())
         .map(|index| tx_facts(&image, index, record.height, hash, &mut prevouts))
