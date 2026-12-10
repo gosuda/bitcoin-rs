@@ -6,19 +6,22 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 ## The apply window
 
-The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip. Live sync can keep the same epoch open across apply passes.
+The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip.
 
 At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records.
 
-An epoch commits when its retained block+undo+dirty-coin bytes reach the epoch byte limit, when a staged-image charge for undo+dirty records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+Live sync can keep one epoch open across apply passes. Only builds of the chain tests with `prevout-prefetch` can compare bounded cache hints with ordered demand reads. A hint cannot replace a dirty record or suppress a required read.
+
+An epoch commits when, at the end of a window, its retained block, undo, and dirty coin bytes reach 1 GiB or the staged-image charge for undo and dirty coin records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records and closes mutation admission until recovery. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
 dirty coin records  --CoinStore::dirty_delta-->  final coin delta
-dirty coin records vs committed rows  --global pool (tracked store writing a new head)-->  coin statistics change
-undo rows + body locator rows + attestation + final coin delta + coin statistics row (tracked store writing a new head) + head
-  --commit_prefix--> durable batch, then cache and listener updates, then receipt
+dirty coin records vs committed rows read by the committing thread
+  --global pool decodes and hashes each chunk (tracked store writing a new head)--> coin statistics change
+undo rows + body locator rows + block-file maximum heights + attestation + final coin delta + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then clean cache and any statistics listener update, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 

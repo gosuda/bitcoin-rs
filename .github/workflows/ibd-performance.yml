@@ -1,0 +1,78 @@
+name: IBD performance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/ibd-performance.yml
+      - bin/bitcoin-rs/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - scripts/ci-setup.sh
+      - docs/benchmarks/**
+      - docs/contracts/ibd-performance.md
+      - scripts/ci-ibd.sh
+      - tools/benchmark-campaign/**
+      - tools/benchmark-support/**
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: IBD evidence stage
+        type: choice
+        options: [check, smoke, measure]
+        default: check
+      baseline_run_id:
+        description: Optional workflow run ID with a matched measure artifact
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ibd-performance-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.stage || 'check' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ibd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      TMPDIR: /var/tmp
+      IBD_OUTPUT_DIR: target/benchmarks/ibd
+      IBD_STAGE: ${{ inputs.stage || 'check' }}
+      IBD_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci-setup.sh apt
+      - name: Download baseline evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.stage == 'measure' && inputs.baseline_run_id != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ibd-measure
+          path: target/benchmarks/ibd-baseline
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ github.token }}
+      - name: Run IBD stage
+        run: |
+          if [[ "$IBD_STAGE" == measure && -n "$IBD_BASELINE_RUN_ID" ]]; then
+            scripts/ci-ibd.sh measure target/benchmarks/ibd-baseline/measure.json
+          else
+            scripts/ci-ibd.sh "$IBD_STAGE"
+          fi
+      - name: Upload IBD evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.stage != 'check'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ibd-${{ inputs.stage }}
+          path: target/benchmarks/ibd/
+          if-no-files-found: ignore
+          retention-days: 14

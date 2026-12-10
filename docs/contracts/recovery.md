@@ -94,7 +94,7 @@ The apply owner collects fully verified windows into one epoch:
    - At the end of a window, the budget refuses the `StagedImages` charge for retained undo and dirty coin records (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A non-fatal block failure commits the valid prefix (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner can keep one epoch open across apply passes. It passes the held prefix and newly drained blocks to `SyncChain::connect_window`. The adapter applies only the new suffix. `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).
@@ -154,9 +154,9 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch byte limit is a close threshold at the end of a window. The `StagedImages` charge for retained undo and dirty coin records is a separate close condition (`BUD-06`).
+- The epoch byte limit is a close threshold at the end of a window. Refusal of the `StagedImages` charge for retained undo and dirty coin records also closes the epoch at the end of that window (`BUD-06`).
 - If the budget refuses a window reservation while the epoch holds verified blocks, the transition commits the verified prefix and retries the window once from its first unapplied block (`BUD-07`).
-- A permanent validation failure at block j commits the epoch through block j-1 before the node marks block j invalid (`WIN-08`).
+- A non-fatal block failure commits the valid prefix. For a permanent validation failure at block j, the transition commits through block j-1 before it marks block j invalid (`WIN-08`).
 - A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
@@ -302,7 +302,7 @@ The crash and error points produce exactly these results:
 - Checkpoints do not write a standalone UTXO snapshot file; coins reside directly in the cloned `coins` column family in the engine image.
 - No code path treats a checkpoint as chainstate authority.
 - State restoration uses the accepted checkpoint plus its certified committed suffix replayed from canonical block files and undo records.
-- Before replay, `install_engine_checkpoint` walks the checkpoint image and target engine in key order. It validates each image coin key and installs only missing rows. It preserves rows already in the target, observes its prune floor for body and undo rows, and never changes the live durable head.
+- `install_engine_checkpoint` compares checkpoint and live engine rows in key order. It copies only missing rows from the `UndoData`, `BlockBodies`, and `Coins` families. It validates each image coin key. It skips undo and body locator rows below the prune line and leaves the durable head unchanged.
 - Proof: `memory_kv::tests::checkpoint_propagates_image_sync_failure` proves that an image-file synchronization failure returns an error. `checkpoint::tests::engine_image::a_published_engine_image_restores_with_its_engine` proves image restoration. `checkpoint::tests::engine_image::runtime_rejects_a_missing_checkpoint_image` proves missing-image refusal. `state::tests::recovery::missing_checkpoint_replays_durable_head_chain_at_startup` proves that startup refusal preserves newer committed state. These tests do not prove directory synchronization for each backend.
 
 ### `RCV-11`: Owner-local schema versions
@@ -311,7 +311,7 @@ The crash and error points produce exactly these results:
 - `CURRENT_SCHEMA` increments only when the durable root format changes.
 - The fee estimator carries its own estimator-owned version.
 - The P2P discovery store its own discovery-owned version.
-- The index carries its own durability marker (`[0x00, b'V']`, currently row-format 6) with full-reset rebuild on mismatch.
+- The index carries its own durability marker (`[0x00, b'V']`, currently row-format 11) with full-reset rebuild on mismatch.
 - None of these increment `CURRENT_SCHEMA`.
 - A missing or unknown owner-local version never fails node startup.
 - The affected owner degrades to a typed, logged state and rebuilds from canonical or seeded data.
@@ -416,13 +416,14 @@ The crash and error points produce exactly these results:
 - The coin statistics row is derived data. It is not a chain authority.
 - When the node tracks coin statistics, a batch that writes a new durable head MUST write one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
 - The row holds a format version, the `commit_id` of its head, and the coin statistics at that head.
-- The coin statistics change of a batch is the change from the committed coin rows to the coin rows of the batch. A dirty coin record whose key has no engine row (`WIN-04`) has no committed row, so the change does not read one.
+- The coin statistics change of a batch is the change from the committed coin rows to the coin rows of the batch. A dirty coin record whose key has no engine row (`WIN-04`) has no committed row, so the change skips that read in release builds.
 - The statistics in the row MUST be equal to a full scan of the committed coins at that head.
-- A replay batch writes coin rows that the engine already holds and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row.
+- A replay batch rebuilds coin rows below the durable head and keeps the head. A coin rewind keeps the head. These batches MUST NOT write the row. Recovery reseeds the listener after replay and rewind. A warm restore can hold both rows already committed at the head and rows supplied by the checkpoint. A cold replay rebuilds the coin rows.
 - Recovery reads the row only after replay and rewind, and only when the restored state is not at the durable head.
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
-- When recovery does not accept the row, or the row is missing or unreadable, recovery MUST do a full scan of the coins at the head.
+- When recovery does not accept the row, or the row is missing or malformed, recovery MUST do a full scan of the coins at the head.
 - An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
+- Proof: `crates/storage/src/utxo/stats/coin_stats.rs::coin_stats_row_is_accepted_only_for_its_own_head` checks row acceptance against the head. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` and `crates/chain/src/window.rs::reopened_coin_stats_equal_a_full_scan_at_the_durable_head` compare the live and reopened statistics with a full scan. `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. No test starts from a datadir written by an older binary that did not write the row.
 
 ### `RCV-17`: Trusted state snapshot export
 

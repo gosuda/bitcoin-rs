@@ -1002,9 +1002,9 @@ mod tests {
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
         }
 
-        // BUD-04
+        // RCV-19
         #[test]
-        fn permuted_block_deltas_fold_to_the_sequential_statistics(
+        fn partial_stats_changes_combine_in_any_order(
             (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)
                 .prop_flat_map(|lives| (Just(lives), Just((0..6).collect::<Vec<usize>>()).prop_shuffle())),
         ) {

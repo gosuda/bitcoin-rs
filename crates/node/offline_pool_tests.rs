@@ -1,7 +1,3 @@
-//! The global rayon pool is configured once per process, so this regression
-//! owns its binary. It runs the offline import before any other test can
-//! configure the pool, and pins the bound through a full import.
-
 mod offline_import_fixture;
 
 use bitcoin_rs_node::{Network, NodeConfig};
@@ -19,7 +15,7 @@ fn offline_import_bounds_the_global_rayon_pool_before_certification() {
         parent = block.block_hash();
         blocks.push(block);
     }
-    let (corpus, manifest) = offline_import_fixture::frame_archive(&blocks);
+    let (corpus, manifest) = offline_import_fixture::frame_archive(&blocks, 0);
     let dir = tempfile::tempdir().expect("tempdir");
     let (corpus_path, manifest_path) =
         offline_import_fixture::write_archive(dir.path(), &corpus, &manifest);

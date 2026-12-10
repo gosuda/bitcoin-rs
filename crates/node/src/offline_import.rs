@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_consensus::primitives::BlockImage;
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use bytes::Bytes;
 use sha2::Digest as _;
 
@@ -163,6 +163,8 @@ pub enum OfflineImportError {
     AppliedTipHeightMismatch,
     #[error("applied tip hash does not match the manifest entry")]
     AppliedTipHashMismatch,
+    #[error("first archive block at height {height} does not extend the certified applied tip")]
+    ArchiveStartParentMismatch { height: u32 },
     #[error("applied tip overflow")]
     AppliedTipOverflow,
     #[error("tip height does not fit")]
@@ -405,7 +407,7 @@ pub fn run_offline_import(
     let data_dir = config.data_dir.clone();
     let expected_magic = config.network.magic();
     let node = crate::state::NodeState::open(config, None)?;
-    let skip = determine_resume_skip(&manifest_doc, &node.chainstate(), &data_dir)?;
+    let (skip, starting_parent) = determine_resume(&manifest_doc, &node.chainstate(), &data_dir)?;
     let sync = node.sync();
     import_corpus_archive(
         CorpusImportTask {
@@ -413,6 +415,7 @@ pub fn run_offline_import(
             manifest: &manifest_doc,
             expected_magic,
             skip,
+            starting_parent,
         },
         &node,
         |batch| connect_batch(sync.chain.as_ref(), batch),
@@ -447,16 +450,20 @@ fn validate_offline_import_config_and_manifest(
     Ok(manifest_doc)
 }
 
-fn determine_resume_skip(
+fn determine_resume(
     manifest_doc: &Manifest,
     chainstate: &bitcoin_rs_chain::Chainstate,
     data_dir: &Path,
-) -> Result<usize, OfflineImportError> {
+) -> Result<(usize, Option<Hash256>), OfflineImportError> {
     let already = chainstate.applied_tip_snapshot();
     let skip = match already.as_ref() {
         None => 0usize,
         Some(tip) => {
             let height = tip.height;
+            if manifest_doc.start_height.checked_sub(1) == Some(height) {
+                require_full_validation_provenance(data_dir, tip)?;
+                return Ok((0, Some(tip.hash)));
+            }
             let entry_index = block_index_for_height(manifest_doc.start_height, height)?;
             let entry = manifest_doc
                 .blocks
@@ -479,7 +486,7 @@ fn determine_resume_skip(
             }
         }
     };
-    Ok(skip)
+    Ok((skip, None))
 }
 
 #[derive(Clone, Copy)]
@@ -488,6 +495,7 @@ struct CorpusImportTask<'a> {
     manifest: &'a Manifest,
     expected_magic: [u8; 4],
     skip: usize,
+    starting_parent: Option<Hash256>,
 }
 
 fn import_corpus_archive(
@@ -501,13 +509,19 @@ fn import_corpus_archive(
     let mut total: u64 = 0;
     let mut records = Vec::new();
     let mut buffered = 0_usize;
+    let mut starting_parent = task.starting_parent;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
         if !records.is_empty() {
             let room = usize::try_from(node.staged_image_headroom())
                 .unwrap_or(usize::MAX)
                 .min(ceiling);
             if buffered.saturating_add(entry.payload_length) > room {
-                hash_and_apply_batch(&records, &mut hasher, &mut apply_batch)?;
+                hash_and_apply_batch(
+                    &records,
+                    starting_parent.take(),
+                    &mut hasher,
+                    &mut apply_batch,
+                )?;
                 records.clear();
                 buffered = 0;
             }
@@ -521,7 +535,7 @@ fn import_corpus_archive(
         let record = match read {
             Ok(record) => record,
             Err(error) => {
-                parse_records(&records)?;
+                parse_records(&records, starting_parent)?;
                 return Err(error);
             }
         };
@@ -533,13 +547,23 @@ fn import_corpus_archive(
         buffered = buffered.saturating_add(record.payload.len());
         records.push(record);
         if buffered >= ceiling {
-            hash_and_apply_batch(&records, &mut hasher, &mut apply_batch)?;
+            hash_and_apply_batch(
+                &records,
+                starting_parent.take(),
+                &mut hasher,
+                &mut apply_batch,
+            )?;
             records.clear();
             buffered = 0;
         }
     }
     if !records.is_empty() {
-        hash_and_apply_batch(&records, &mut hasher, &mut apply_batch)?;
+        hash_and_apply_batch(
+            &records,
+            starting_parent.take(),
+            &mut hasher,
+            &mut apply_batch,
+        )?;
         records.clear();
     }
     let trailing = {
@@ -569,7 +593,10 @@ struct FramedRecord {
     payload: Bytes,
 }
 
-fn parse_records(records: &[FramedRecord]) -> Result<Vec<BlockImage>, OfflineImportError> {
+fn parse_records(
+    records: &[FramedRecord],
+    starting_parent: Option<Hash256>,
+) -> Result<Vec<BlockImage>, OfflineImportError> {
     use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
     let parsed: Vec<_> = records
         .par_iter()
@@ -578,17 +605,28 @@ fn parse_records(records: &[FramedRecord]) -> Result<Vec<BlockImage>, OfflineImp
     records
         .iter()
         .zip(parsed)
-        .map(|(record, parsed)| {
-            parsed.map_err(|decode_error| OfflineImportError::BlockDecode {
+        .enumerate()
+        .map(|(index, (record, parsed))| {
+            let payload = parsed.map_err(|decode_error| OfflineImportError::BlockDecode {
                 height: record.height,
                 decode_error,
-            })
+            })?;
+            if index == 0
+                && let Some(parent) = starting_parent
+                && Hash256::from(payload.header().prev_blockhash) != parent
+            {
+                return Err(OfflineImportError::ArchiveStartParentMismatch {
+                    height: record.height,
+                });
+            }
+            Ok(payload)
         })
         .collect()
 }
 
 fn hash_and_apply_batch(
     records: &[FramedRecord],
+    starting_parent: Option<Hash256>,
     hasher: &mut sha2::Sha256,
     apply_batch: &mut impl FnMut(&mut Vec<BlockImage>) -> Result<(), OfflineImportError>,
 ) -> Result<(), OfflineImportError> {
@@ -599,7 +637,7 @@ fn hash_and_apply_batch(
                 hasher.update(&record.payload);
             }
         });
-        let mut payloads = parse_records(records)?;
+        let mut payloads = parse_records(records, starting_parent)?;
         apply_batch(&mut payloads)
     })
 }
@@ -675,14 +713,7 @@ fn connect_batch(
     batch: &mut Vec<BlockImage>,
 ) -> Result<(), OfflineImportError> {
     let epoch: Vec<&BlockImage> = batch.iter().collect();
-    let closed = match chain.connect_window(&epoch) {
-        Ok(durable) => chain.close_epoch(&epoch[durable..]).map_err(|mut error| {
-            error.applied += durable;
-            error
-        }),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = closed {
+    if let Err(error) = crate::sync::connect_and_close_epoch(chain, &epoch) {
         let source = Box::new(error.source);
         if error.settlement_refused
             || error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal
@@ -1419,15 +1450,15 @@ mod tests {
         assert!(refuse_stale_persisted_indexes(stray.path()).is_err());
     }
 
-    struct BlockArchive {
+    struct ArchiveFixture {
         blocks: Vec<bitcoin_rs_consensus::primitives::Block>,
         corpus: Vec<u8>,
         manifest: Vec<u8>,
         stop_hash: String,
     }
 
-    fn two_block_archive() -> BlockArchive {
-        block_archive(regtest_chain(2, None))
+    fn two_block_archive() -> ArchiveFixture {
+        archive_fixture(regtest_chain(2, None), 0)
     }
 
     fn regtest_chain(
@@ -1455,14 +1486,17 @@ mod tests {
         blocks
     }
 
-    fn block_archive(blocks: Vec<bitcoin_rs_consensus::primitives::Block>) -> BlockArchive {
+    fn archive_fixture(
+        blocks: Vec<bitcoin_rs_consensus::primitives::Block>,
+        start_height: u32,
+    ) -> ArchiveFixture {
         let stop_hash = blocks
             .last()
-            .expect("archive has blocks")
+            .expect("archive not empty")
             .block_hash()
             .to_string();
-        let (corpus, manifest) = offline_import_fixture::frame_archive(&blocks);
-        BlockArchive {
+        let (corpus, manifest) = offline_import_fixture::frame_archive(&blocks, start_height);
+        ArchiveFixture {
             blocks,
             corpus,
             manifest,
@@ -1481,7 +1515,7 @@ mod tests {
 
     fn write_archive_fixture(
         dir: &std::path::Path,
-        archive: &BlockArchive,
+        archive: &ArchiveFixture,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
         offline_import_fixture::write_archive(dir, &archive.corpus, &archive.manifest)
     }
@@ -1620,6 +1654,51 @@ mod tests {
     }
 
     #[test]
+    fn offline_import_binds_a_suffix_to_the_certified_predecessor() {
+        use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node");
+        let seed = two_block_archive();
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &seed);
+        let seed_state = dir.path().join("seed-state.json");
+        run_offline_import(
+            offline_import_config(&data_dir),
+            &corpus,
+            &manifest,
+            &seed_state,
+        )
+        .expect("certify seed at height 1");
+
+        let state = dir.path().join("suffix-state.json");
+        let wrong =
+            mined_regtest_child_at(seed.blocks[0].block_hash(), 2).expect("mine wrong child");
+        let (corpus, manifest) =
+            write_archive_fixture(dir.path(), &archive_fixture(vec![wrong], 2));
+        assert!(matches!(
+            run_offline_import(offline_import_config(&data_dir), &corpus, &manifest, &state),
+            Err(OfflineImportError::ArchiveStartParentMismatch { height: 2 })
+        ));
+        assert!(!state.exists());
+        assert_eq!(
+            read_full_validation_provenance(&data_dir)
+                .expect("seed provenance")
+                .height,
+            1
+        );
+
+        let child =
+            mined_regtest_child_at(seed.blocks[1].block_hash(), 2).expect("mine next block");
+        let suffix = archive_fixture(vec![child], 2);
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &suffix);
+        run_offline_import(offline_import_config(&data_dir), &corpus, &manifest, &state)
+            .expect("import suffix");
+        let record = read_full_validation_provenance(&data_dir).expect("suffix provenance");
+        assert_eq!(record.height, 2);
+        assert_eq!(record.tip_hash, suffix.stop_hash);
+    }
+
+    #[test]
     fn offline_import_refuses_tip_without_provenance() {
         let archive = two_block_archive();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1749,8 +1828,7 @@ mod tests {
     // WIN-08
     #[test]
     fn offline_import_stops_at_an_invalid_block_inside_a_buffer_and_keeps_its_prefix() {
-        let blocks = regtest_chain(7, Some(4));
-        let archive = block_archive(blocks.clone());
+        let archive = archive_fixture(regtest_chain(7, Some(4)), 0);
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().join("node");
         let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
@@ -1767,7 +1845,7 @@ mod tests {
         };
         assert_eq!(
             hash,
-            blocks[4].block_hash(),
+            archive.blocks[4].block_hash(),
             "the import names the invalid block"
         );
         assert!(
@@ -1787,7 +1865,7 @@ mod tests {
         assert!(!state.exists(), "a failed import certifies nothing");
         assert_eq!(
             reopened_tip(&data_dir),
-            (3, blocks[3].block_hash().0),
+            (3, archive.blocks[3].block_hash().0),
             "the blocks before the invalid block stay durable"
         );
         let resume = run_offline_import(
@@ -1808,7 +1886,7 @@ mod tests {
 
     #[test]
     fn offline_import_commits_a_buffer_as_one_live_window() {
-        let archive = block_archive(regtest_chain(7, None));
+        let archive = archive_fixture(regtest_chain(7, None), 0);
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().join("node");
         let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
@@ -1865,7 +1943,7 @@ mod tests {
         use bitcoin_rs_consensus::primitives::Network;
         use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
 
-        let archive = block_archive(regtest_chain(7, None));
+        let archive = archive_fixture(regtest_chain(7, None), 0);
         let dir = tempfile::tempdir().expect("tempdir");
         let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
         let manifest_doc = read_manifest(&manifest).expect("parse manifest");
@@ -1889,6 +1967,7 @@ mod tests {
                 manifest: &manifest_doc,
                 expected_magic: Network::Regtest.magic(),
                 skip: 0,
+                starting_parent: None,
             },
             &node,
             |batch| {

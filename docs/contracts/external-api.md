@@ -239,8 +239,9 @@ wallet interoperability remain unverified.
 - Declared Core deviation, not a consensus change: native CSV and Segwit use historical BIP9 on mainnet/testnet3.
 - Native Taproot uses a fixed height.
 - `testdummy` is not configured.
-- Fixed regtest heights and Segwit on testnet4/signet differ from Core 31.1.
-- Historical script flags report native validation flags including BIP16 exceptions, not Core retroactive WITNESS/TAPROOT flags.
+- Regtest activation heights are the Core 31.1 regtest defaults ([FLG-02](validation-default.md#flg-02-regtest-activation-heights)).
+- Segwit on testnet4 and signet reports height 0. Core 31.1 reports height 1.
+- Script flags are the block validation flags of [FLG-01](validation-default.md#flg-01-bitcoin-core-311-block-script-flags).
 - Full deployment parity remains open.
 - Unknown RPC hashes return `-5`.
 - Malformed hashes return `-8`.
