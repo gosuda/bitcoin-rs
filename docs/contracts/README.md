@@ -19,7 +19,7 @@
 - [p2p-wire.md](p2p-wire.md): `P2P-01`–`P2P-11`.
 - [pool.md](pool.md): `POOL-01`–`POOL-10`.
 - [qa-corpus.md](qa-corpus.md): `QAC-01`–`QAC-05`.
-- [recovery.md](recovery.md): `RCV-01`–`RCV-16`.
+- [recovery.md](recovery.md): `RCV-01`–`RCV-16`, `RCV-19`.
 - [reference-set.md](reference-set.md): `REF-01`–`REF-04`, `REF-06`–`REF-07`.
 - [storage-footprint.md](storage-footprint.md): `FP-01`–`FP-04`.
 - [synchronization.md](synchronization.md): `CONV-1`, `SYNC-01`–`SYNC-07`.

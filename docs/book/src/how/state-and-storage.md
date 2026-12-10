@@ -28,24 +28,24 @@ Block bodies do not go through the key-value store. `FlatFileBlockStore` appends
 
 `DurableHead` carries the commit id, height, tip hash, cumulative transaction count, body extent, and undo extent. It is one versioned, CRC-framed row in `UtxoMeta`.
 
-A connect commits in this order:
+A connect stages blocks in an epoch first and commits the epoch only at close, in this order:
 
-1. Consensus gates pass before any write.
-2. The undo row is persisted and the body appended.
-3. The applied header tip advances and the window workspace builds the block's coin effects (`WindowWorkspace`, `WindowDelta`).
-4. Block files are synced.
-5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
-6. The batch receipt returns. Only then does `CoinStore::install_committed` update the byte-bounded `CoinCache`, and chainstate publishes the tip.
+1. Consensus gates pass before any write, including before a block body is appended.
+2. Per verified block, staging only: the body is appended to the flat block file, the undo record is retained in the epoch, the applied header tip advances only as the staged workspace tip, and the block's coin effects accumulate in `WindowWorkspace`. No undo row, body locator, or coin row is durable yet.
+3. At each window end, `WindowWorkspace::build_flush_delta` builds the final `WindowDelta` for the valid prefix, and `CoinStore::stage` folds its records into the epoch's dirty coin records. The body files are not synced and the epoch is not published yet.
+4. At epoch close, block files are synced first, so every body extent the batch is about to certify is durable.
+5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, the coin statistics row when the store tracks coin statistics and the batch writes a new head, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
+6. Only after the batch receipt does `CoinStore::install_committed` update the byte-bounded `CoinCache` and, when the batch wrote a coin statistics row, the coin statistics listener. Chainstate then publishes each committed tip in order.
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch; its undo and dirty coin bytes count toward the staged-image budget, while its retained body, undo, and dirty coin bytes count toward `EPOCH_MAX_BYTES`; it commits as one head commit when that charge is refused, its retained bytes reach `EPOCH_MAX_BYTES`, its age reaches `EPOCH_MAX_AGE`, a non-fatal block failure occurs, or its owner ends it; the ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`.
+Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch, and the epoch closes for one head commit when any of these triggers fires: retained block, undo, and dirty coin bytes reach `EPOCH_MAX_BYTES`; a `StagedImages` charge for undo and dirty coin records is refused (the epoch does not charge block images again); the epoch reaches `EPOCH_MAX_AGE` (600 seconds); a non-fatal block failure commits the valid prefix; or the owner closes the epoch. The byte and age ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`. A fatal storage or state failure abandons the epoch and its dirty records.
 
 ## Undo and the atomic batch
 
 Undo records are keyed by `(height, block_hash)`, never by height alone. A rollback applies the inverse under a durable disconnect marker, rewinds coin statistics, and completes the marker; the inverse commits in the same atomic batch as the head advance.
 
-The engine resolves an outstanding batch to the prior root or the wholly proposed root, never a mixture. When a prefix fails at block j, the committed prefix before j stands and the failed block is not applied. An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome. The [recovery contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) owns the exact frame layout and commit rules.
+The engine resolves an outstanding batch to the prior root or the wholly proposed root, never a mixture. When a non-fatal failure at block j ends window application, the valid prefix through j-1 is committed, and block j or later blocks in that attempt are not applied, installed, or published. A fatal storage/state failure instead abandons the uncommitted epoch and its dirty records (staged coins, retained undo, and uncommitted body locators), leaving the durable head and coins at the last committed state. An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome. The [recovery contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) owns the exact frame layout and commit rules.
 
 ## Recovery on open
 

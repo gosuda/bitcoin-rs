@@ -830,8 +830,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
         .cloned()
         .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
         .collect();
-    let mut transition = chain.begin_transition()?;
-    let mut epoch = transition.open_epoch();
+    let mut epoch = chain.hold_epoch()?;
     for window in [&images[..window_a.len()], &images[window_a.len()..]] {
         let refs: Vec<_> = window.iter().collect();
         let committed = epoch
@@ -856,7 +855,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
             .arm_persist_fault(PersistFault::KillBeforeSync);
     }
     epoch
-        .close()
+        .commit()
         .map_err(|error| TestError::message(format!("{error:?}")))?;
     Err(TestError::message(
         "the epoch commit returned instead of holding or killing the process",
@@ -1168,8 +1167,7 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
         state.publish_checkpoint()?;
         let chainstate = state.chainstate();
         let error = {
-            let mut transition = chainstate.begin_transition()?;
-            let mut epoch = transition.open_epoch();
+            let mut epoch = chainstate.hold_epoch()?;
             let refs: Vec<_> = epoch_blocks.iter().collect();
             if !epoch
                 .connect_window(&refs)
@@ -1182,7 +1180,7 @@ fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> R
                 .commit_authority()
                 .store()
                 .arm_persist_fault(fault);
-            epoch.close().err().ok_or_else(|| {
+            epoch.commit().err().ok_or_else(|| {
                 TestError::message(format!("{context}: the faulted batch committed"))
             })?
         };
@@ -1362,8 +1360,7 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
     let (window_a, window_b) = (images(&vector.window_a), images(&vector.window_b));
     let chainstate = state.chainstate();
     let error = {
-        let mut transition = chainstate.begin_transition()?;
-        let mut epoch = transition.open_epoch();
+        let mut epoch = chainstate.hold_epoch()?;
         if !epoch
             .connect_window(&window_a.iter().collect::<Vec<_>>())
             .map_err(|error| TestError::message(format!("{error:?}")))?

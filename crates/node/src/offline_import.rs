@@ -220,7 +220,7 @@ pub enum OfflineImportError {
         hash: bitcoin_rs_consensus::primitives::BlockHash,
         connect_error: Box<crate::p2p::sync::chain::SyncChainError>,
     },
-    #[error("settlement failed after the window connected: {source}")]
+    #[error("import window settlement failed: {source}")]
     SettleFailed {
         #[source]
         source: Box<crate::p2p::sync::chain::SyncChainError>,
@@ -492,10 +492,7 @@ fn import_corpus_archive(
     node: &crate::state::NodeState,
     chain: &dyn crate::p2p::sync::chain::SyncChain,
 ) -> Result<(), OfflineImportError> {
-    let epoch_bytes = usize::try_from(node.staged_image_headroom())
-        .unwrap_or(usize::MAX)
-        .min(bitcoin_rs_chain::EpochLimits::ceilings().max_bytes);
-    let ceiling = u64::try_from(epoch_bytes).unwrap_or(u64::MAX);
+    let ceiling = bitcoin_rs_chain::EpochLimits::ceilings().max_bytes;
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
@@ -503,10 +500,10 @@ fn import_corpus_archive(
     let mut buffered = 0_usize;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
         if !payloads.is_empty() {
-            let room = node.staged_image_headroom().min(ceiling);
-            let admitted = u64::try_from(buffered).unwrap_or(u64::MAX);
-            let coming = u64::try_from(entry.payload_length).unwrap_or(u64::MAX);
-            if admitted.saturating_add(coming) > room {
+            let room = usize::try_from(node.staged_image_headroom())
+                .unwrap_or(usize::MAX)
+                .min(ceiling);
+            if buffered.saturating_add(entry.payload_length) > room {
                 connect_batch(chain, &mut payloads)?;
                 buffered = 0;
             }
@@ -528,10 +525,6 @@ fn import_corpus_archive(
                 })?;
         buffered = buffered.saturating_add(payload.bytes().len());
         payloads.push(payload);
-        if buffered >= epoch_bytes {
-            connect_batch(chain, &mut payloads)?;
-            buffered = 0;
-        }
     }
     if !payloads.is_empty() {
         connect_batch(chain, &mut payloads)?;
@@ -629,8 +622,18 @@ fn connect_batch(
     batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
 ) -> Result<(), OfflineImportError> {
     let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
-    if let Err(error) = chain.commit_window(&epoch) {
+    let closed = match chain.connect_window(&epoch) {
+        Ok(durable) => chain.close_epoch(&epoch[durable..]).map_err(|mut error| {
+            error.applied += durable;
+            error
+        }),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = closed {
         let source = Box::new(error.source);
+        if error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal {
+            return Err(OfflineImportError::SettleFailed { source });
+        }
         return Err(match epoch.get(error.applied) {
             Some(blocker) => OfflineImportError::ConnectFailed {
                 hash: blocker.block_hash(),
@@ -1810,57 +1813,67 @@ mod tests {
         );
     }
 
-    struct SettleRefusingChain(std::sync::Arc<dyn crate::p2p::sync::chain::SyncChain>);
+    struct SettleRefusingChain {
+        chain: std::sync::Arc<dyn crate::p2p::sync::chain::SyncChain>,
+        unapplied_suffix: usize,
+    }
 
     impl crate::p2p::sync::chain::SyncChain for SettleRefusingChain {
         fn network(&self) -> bitcoin_rs_consensus::primitives::Network {
-            self.0.network()
+            self.chain.network()
         }
 
         fn block_tree(
             &self,
         ) -> parking_lot::RwLockReadGuard<'_, bitcoin_rs_chain::chain::BlockTree> {
-            self.0.block_tree()
+            self.chain.block_tree()
         }
 
         fn chain_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
-            self.0.chain_tip()
+            self.chain.chain_tip()
         }
 
-        fn applied_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
-            self.0.applied_tip()
+        fn connected_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.chain.connected_tip()
         }
 
         fn bootstrap_genesis(&self) {
-            self.0.bootstrap_genesis();
+            self.chain.bootstrap_genesis();
         }
 
         fn admit_headers(
             &self,
             headers: &[bitcoin_rs_consensus::primitives::Header],
         ) -> crate::p2p::sync::chain::HeaderAdmission {
-            self.0.admit_headers(headers)
+            self.chain.admit_headers(headers)
         }
 
         fn check_body_binding(
             &self,
             block: &bitcoin_rs_consensus::primitives::BlockImage,
         ) -> Result<(), crate::p2p::sync::chain::SyncChainError> {
-            self.0.check_body_binding(block)
+            self.chain.check_body_binding(block)
         }
 
-        fn commit_window(
+        fn connect_window(
             &self,
             payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
         ) -> Result<usize, crate::p2p::sync::chain::WindowCommitError> {
-            let applied = self.0.commit_window(payloads)?;
+            self.chain
+                .connect_window(&payloads[..payloads.len() - self.unapplied_suffix])
+        }
+
+        fn close_epoch(
+            &self,
+            payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+        ) -> Result<(), crate::p2p::sync::chain::WindowCommitError> {
+            let prefix = &payloads[..payloads.len() - self.unapplied_suffix];
+            self.chain.close_epoch(prefix)?;
             Err(crate::p2p::sync::chain::WindowCommitError {
-                applied,
+                applied: prefix.len(),
                 disposition: crate::p2p::sync::chain::WindowApplyDisposition::Fatal,
                 invalidated: Box::default(),
-                source: crate::p2p::sync::chain::SyncChainError::Message(
-                    "scripted settlement refusal".to_owned(),
-                ),
+                source: bitcoin_rs_chain::ApplyError::Shutdown.into(),
             })
         }
 
@@ -1873,36 +1886,52 @@ mod tests {
                 -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
             connected_body: &mut dyn FnMut(bitcoin_rs_consensus::primitives::Hash256),
         ) -> Result<(), crate::p2p::sync::chain::ReorgError> {
-            self.0.switch_to_branch(target, staged_body, connected_body)
+            self.chain
+                .switch_to_branch(target, staged_body, connected_body)
         }
     }
 
     #[test]
-    fn offline_import_names_no_blocker_when_settlement_fails_after_the_window_connected() {
+    fn offline_import_preserves_the_fatal_cause_with_or_without_an_unapplied_suffix() {
         let blocks = regtest_chain(3, None);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let node =
-            crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
-                .expect("open node");
-        let chain = SettleRefusingChain(std::sync::Arc::clone(&node.sync().chain));
-        let mut batch: Vec<_> = blocks
-            .iter()
-            .cloned()
-            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
-            .collect();
-        let error = connect_batch(&chain, &mut batch)
-            .expect_err("a settlement refusal must stop the import");
-        assert!(
-            matches!(error, OfflineImportError::SettleFailed { .. }),
-            "a failure after every block connected names no blocker, got {error:?}"
-        );
-        assert_eq!(
-            node.chainstate()
-                .applied_tip_snapshot()
-                .map(|tip| (tip.height, tip.hash)),
-            Some((2, blocks[2].block_hash().0)),
-            "every block of the window is durable"
-        );
+        for (unapplied_suffix, expected_tip) in [
+            (0, (2, blocks[2].block_hash().0)),
+            (1, (1, blocks[1].block_hash().0)),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let node = crate::state::NodeState::open(
+                offline_import_config(&dir.path().join("node")),
+                None,
+            )
+            .expect("open node");
+            let chain = SettleRefusingChain {
+                chain: std::sync::Arc::clone(&node.sync().chain),
+                unapplied_suffix,
+            };
+            let mut batch: Vec<_> = blocks
+                .iter()
+                .cloned()
+                .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+                .collect();
+            let error = connect_batch(&chain, &mut batch)
+                .expect_err("a fatal settlement must stop the import");
+            let OfflineImportError::SettleFailed { source } = error else {
+                panic!("fatal settlement with {unapplied_suffix} unapplied blocks: {error:?}");
+            };
+            assert!(matches!(
+                *source,
+                crate::p2p::sync::chain::SyncChainError::Apply(
+                    bitcoin_rs_chain::ApplyError::Shutdown
+                )
+            ));
+            assert_eq!(
+                node.chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| (tip.height, tip.hash)),
+                Some(expected_tip),
+                "only the applied prefix is durable"
+            );
+        }
     }
 
     struct RecordingChain {
@@ -1925,8 +1954,8 @@ mod tests {
             self.inner.chain_tip()
         }
 
-        fn applied_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
-            self.inner.applied_tip()
+        fn connected_tip(&self) -> Option<std::sync::Arc<bitcoin_rs_chain::chain::TipSnapshot>> {
+            self.inner.connected_tip()
         }
 
         fn bootstrap_genesis(&self) {
@@ -1947,7 +1976,7 @@ mod tests {
             self.inner.check_body_binding(block)
         }
 
-        fn commit_window(
+        fn connect_window(
             &self,
             payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
         ) -> Result<usize, crate::p2p::sync::chain::WindowCommitError> {
@@ -1955,7 +1984,14 @@ mod tests {
                 .lock()
                 .expect("record batch")
                 .push(payloads.iter().map(|image| image.bytes().len()).sum());
-            self.inner.commit_window(payloads)
+            self.inner.connect_window(payloads)
+        }
+
+        fn close_epoch(
+            &self,
+            payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+        ) -> Result<(), crate::p2p::sync::chain::WindowCommitError> {
+            self.inner.close_epoch(payloads)
         }
 
         fn switch_to_branch(

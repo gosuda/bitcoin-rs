@@ -131,7 +131,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
 - An output that is created and spent inside one epoch must not enter the persistent coin store.
-- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when the read of its writer found no record in the dirty coin records or the engine.
+- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when one of these is true:
+  - The read of its writer found no record in the dirty coin records or the engine.
+  - A non-coinbase transaction of the window created the key, and the window read no record for it. Only a coinbase transaction can repeat a txid, so Bitcoin Core adds the outputs of a non-coinbase transaction as fresh (`AddCoins`).
 
 ### `WIN-05`: Packed coin record coalescing
 
@@ -150,8 +152,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-08`: Partial window prefix commitment
 
-- If block j of a window fails validation, the engine can commit the valid prefix that ends at block j-1.
-- The engine must commit the open epoch through block j-1 before it marks block j.
+- If block j of a window has a non-fatal failure, the engine can commit the valid prefix that ends at block j-1.
+- For a non-fatal failure of block j, the engine must commit the open epoch through block j-1 before it marks block j.
+- A fatal storage or state failure must abandon the epoch, discard speculative and dirty state, close mutation admission, and commit no prefix.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
 ### `CMT-01`: Single commit authority
@@ -162,11 +165,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `CMT-02`: Atomic commit sequence
 
 - The commit protocol must execute in this exact sequence:
-  1. Verify each window and merge its valid prefix into the dirty coin records of the open epoch.
+  1. Verify each window. Staging accumulates ordered transitions and undo records. At flush, `WindowWorkspace` builds the final `WindowDelta` for the valid prefix. `CoinStore::stage` folds its records into the dirty coin records of the open epoch.
   2. Append the block bytes to persistent files.
   3. At epoch close, flush and synchronize the referenced block files and directory entries.
-  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head.
-  5. Mark the committed coin records clean in the resident coin cache.
+  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head. Add the coin-statistics row only for a tracked coin store whose batch writes a new head.
+  5. Mark the committed coin records clean in the resident coin cache. Add the listener update only when the batch wrote that row.
   6. Publish the applied epoch.
 
 ### `CMT-03`: Durability before publication
@@ -392,9 +395,10 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
-- Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
+- Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- UTXO statistics MuHash lanes run on the global pool for large batches.
+- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch only for a tracked coin store whose batch writes a new head, as required by `RCV-19`. The map runs before the batch is written.
+- A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
@@ -414,10 +418,10 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 
 ### `BUD-06`: Unified retained memory budget
 
-- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch re-serializes the already-charged undo and dirty bytes into one transient write; it holds no retained allocation after the write returns.
-- The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until its apply pass ends.
-- The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds.
-- Gap: an offline import buffers raw corpus blocks without a charge. The buffer admits each block only when the block fits the live `StagedImages` headroom, capped at 1 GiB; one block is always admitted to keep progress. The import has no peers, so no live image ingress uses this headroom at the same time.
+- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch serializes the already charged undo and dirty coin bytes into one temporary write. It retains no allocation after the write returns.
+- The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks for its own charge. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until the epoch that holds it commits. The drained blocks of a live epoch thus count against `StagedImages`. When ingress needs staged-image bytes, the reclaimer evicts staged blocks other than the frontier, requeues them for download, and asks the sync owner to end the live epoch at the end of the current apply pass or on the next sync tick (`SYNC-03`). The commit releases the credits of the epoch blocks. On a loopback sync to height 150,000, this request ended the first live epoch at about 124,000 blocks.
+- The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds. These ceilings are not exhaustive. A non-fatal block failure closes the epoch after committing the valid prefix. The live sync owner can close the epoch after an apply pass or on a sync tick when a `SYNC-03` condition is observed.
+- Gap: an offline import buffers raw corpus blocks without a charge. Before each block, the import compares the buffered bytes plus the next block with the current `StagedImages` headroom, capped at 1 GiB. If the sum exceeds the limit, it sends the buffer to chainstate before it reads the next block. An empty buffer always admits one block to ensure progress. The import has no peers, so no live image ingress uses this headroom at the same time. Each buffer goes to one `SyncChain::connect_window` call, followed by `SyncChain::close_epoch` for the remainder. `connect_window` can close multiple epochs at internal limits before the final close.
 - Proof: `crates/chain/src/lib.rs::the_epoch_charges_its_dirty_records_and_closes_when_the_charge_is_refused` checks the epoch charge, its release at commit, and the close on refusal under a fixed cap.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.
