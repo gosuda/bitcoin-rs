@@ -475,60 +475,84 @@ fn parse_cli(raw_args: &[String]) -> HarnessArgs {
     args
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WindowSpanKind {
-    TransitionHeld,
-    EpochCommit,
-}
+static TRANSITION_HELD_NS: ParkingMutex<Vec<u64>> = ParkingMutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug)]
-struct WindowSpan {
-    kind: WindowSpanKind,
-    duration_ns: u64,
-    blocks: Option<u64>,
+struct EpochCommit {
+    blocks: u64,
+    commit_ns: u64,
 }
 
-static WINDOW_SPANS: ParkingMutex<Vec<WindowSpan>> = ParkingMutex::new(Vec::new());
+static EPOCH_COMMITS: ParkingMutex<Vec<EpochCommit>> = ParkingMutex::new(Vec::new());
 
-struct WindowSpanSubscriber;
+struct EpochCommitLogger;
 
-impl WindowSpanSubscriber {
+impl EpochCommitLogger {
+    const MESSAGE: &'static str = "durable_head: epoch commit ";
+
+    fn parse(text: &str) -> Option<EpochCommit> {
+        let fields = text.strip_prefix(Self::MESSAGE)?;
+        let field = |name: &str| {
+            fields
+                .split_ascii_whitespace()
+                .filter_map(|part| part.split_once('='))
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+        };
+        Some(EpochCommit {
+            blocks: field("blocks")?,
+            commit_ns: field("commit_us")?.saturating_mul(1_000),
+        })
+    }
+}
+
+impl log::Log for EpochCommitLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Debug && metadata.target() == "bitcoin_rs_chain::window"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if let Some(commit) = Self::parse(&record.args().to_string()) {
+            EPOCH_COMMITS.lock().push(commit);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+struct TransitionHeldSubscriber;
+
+impl TransitionHeldSubscriber {
     fn watches(metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.is_event()
-            && (metadata.fields().field("transition_held_us").is_some()
-                || metadata.fields().field("commit_us").is_some())
+        metadata.is_event() && metadata.fields().field("transition_held_us").is_some()
     }
 }
 
 #[derive(Default)]
-struct WindowSpanVisitor {
+struct TransitionHeldVisitor {
     transition_held_us: Option<u128>,
-    commit_us: Option<u128>,
-    blocks: Option<u64>,
 }
 
-impl tracing::field::Visit for WindowSpanVisitor {
+impl tracing::field::Visit for TransitionHeldVisitor {
     fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        match field.name() {
-            "blocks" => self.blocks = Some(value),
-            "transition_held_us" => self.transition_held_us = Some(u128::from(value)),
-            "commit_us" => self.commit_us = Some(u128::from(value)),
-            _ => {}
+        if field.name() == "transition_held_us" {
+            self.transition_held_us = Some(u128::from(value));
         }
     }
 
     fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
-        match field.name() {
-            "transition_held_us" => self.transition_held_us = Some(value),
-            "commit_us" => self.commit_us = Some(value),
-            _ => {}
+        if field.name() == "transition_held_us" {
+            self.transition_held_us = Some(value);
         }
     }
 }
 
-impl tracing::Subscriber for WindowSpanSubscriber {
+impl tracing::Subscriber for TransitionHeldSubscriber {
     fn register_callsite(
         &self,
         metadata: &'static tracing::Metadata<'static>,
@@ -553,24 +577,13 @@ impl tracing::Subscriber for WindowSpanSubscriber {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = WindowSpanVisitor::default();
+        let mut visitor = TransitionHeldVisitor::default();
         event.record(&mut visitor);
-        let micros_to_nanos =
-            |micros: u128| u64::try_from(micros.saturating_mul(1_000)).unwrap_or(u64::MAX);
-        let span = match (visitor.transition_held_us, visitor.commit_us) {
-            (Some(micros), None) => WindowSpan {
-                kind: WindowSpanKind::TransitionHeld,
-                duration_ns: micros_to_nanos(micros),
-                blocks: None,
-            },
-            (None, Some(micros)) => WindowSpan {
-                kind: WindowSpanKind::EpochCommit,
-                duration_ns: micros_to_nanos(micros),
-                blocks: visitor.blocks,
-            },
-            _ => return,
-        };
-        WINDOW_SPANS.lock().push(span);
+        if let Some(micros) = visitor.transition_held_us {
+            TRANSITION_HELD_NS
+                .lock()
+                .push(u64::try_from(micros.saturating_mul(1_000)).unwrap_or(u64::MAX));
+        }
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -591,7 +604,8 @@ impl MetricBag {
         self.counters.lock().clear();
         self.gauges.lock().clear();
         self.histograms.lock().clear();
-        WINDOW_SPANS.lock().clear();
+        TRANSITION_HELD_NS.lock().clear();
+        EPOCH_COMMITS.lock().clear();
         self.recording.store(true, Ordering::SeqCst);
     }
 
@@ -605,7 +619,8 @@ impl MetricBag {
             counters: self.counters.lock().clone(),
             gauges: self.gauges.lock().clone(),
             histograms: self.histograms.lock().clone(),
-            spans: std::mem::take(&mut *WINDOW_SPANS.lock()),
+            transition_held_ns: std::mem::take(&mut *TRANSITION_HELD_NS.lock()),
+            epoch_commits: std::mem::take(&mut *EPOCH_COMMITS.lock()),
         }
     }
 }
@@ -759,7 +774,8 @@ struct MetricSnapshot {
     counters: BTreeMap<String, u64>,
     gauges: BTreeMap<String, f64>,
     histograms: BTreeMap<String, Vec<u64>>,
-    spans: Vec<WindowSpan>,
+    transition_held_ns: Vec<u64>,
+    epoch_commits: Vec<EpochCommit>,
 }
 
 impl MetricSnapshot {
@@ -784,19 +800,12 @@ impl MetricSnapshot {
         sonic_rs::to_value(&out).unwrap()
     }
 
-    fn span_values(&self, kind: WindowSpanKind) -> Vec<u64> {
-        self.spans
-            .iter()
-            .filter(|s| s.kind == kind)
-            .map(|s| s.duration_ns)
-            .collect()
+    fn epoch_commit_ns(&self) -> impl Iterator<Item = u64> + '_ {
+        self.epoch_commits.iter().map(|commit| commit.commit_ns)
     }
 
     fn epoch_commit_blocks(&self) -> impl Iterator<Item = u64> + '_ {
-        self.spans
-            .iter()
-            .filter(|s| s.kind == WindowSpanKind::EpochCommit)
-            .filter_map(|s| s.blocks)
+        self.epoch_commits.iter().map(|commit| commit.blocks)
     }
 }
 
@@ -2207,8 +2216,8 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
     let mut all_epoch_commit_times = Vec::new();
     let mut all_epoch_commit_blocks = Vec::new();
     for u in &units {
-        all_transition_held.extend(u.metrics.span_values(WindowSpanKind::TransitionHeld));
-        all_epoch_commit_times.extend(u.metrics.span_values(WindowSpanKind::EpochCommit));
+        all_transition_held.extend_from_slice(&u.metrics.transition_held_ns);
+        all_epoch_commit_times.extend(u.metrics.epoch_commit_ns());
         all_epoch_commit_blocks.extend(u.metrics.epoch_commit_blocks());
     }
 
@@ -2482,8 +2491,11 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_cli(&raw_args);
 
-    let _ = tracing::subscriber::set_global_default(WindowSpanSubscriber);
+    let _ = tracing::subscriber::set_global_default(TransitionHeldSubscriber);
     let _ = metrics::set_global_recorder(&GlobalMetricsRecorder);
+    if log::set_logger(&EpochCommitLogger).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
 
     let mut mount = temp_dir_mount();
     if args.mode != BenchMode::Smoke && !args.allow_volatile_tmp {
