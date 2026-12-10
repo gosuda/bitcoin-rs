@@ -742,7 +742,7 @@ mod tests {
         use bitcoin_rs_consensus::primitives::Hash256;
         use bytes::Bytes;
 
-        use super::super::{KEYS, Node, OUTPUTS, Op, Record, Undo};
+        use super::super::{Batch, Coins, KEYS, Node, OUTPUTS, Op, Record, Row, Undo};
         use super::{Step, WriteThrough, block, key};
         use crate::durable_head::DurableHead;
         use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
@@ -890,6 +890,33 @@ mod tests {
                 }
             }
 
+            fn disconnect(&mut self, tip: usize, undo: &Undo, model_batch: Batch) {
+                let before: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.close(tip);
+                let closed: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.restore(undo);
+                self.close(tip - 1);
+                for (key, model_row) in model_batch.into_iter().enumerate() {
+                    let persisted = self.engine_row(key);
+                    if model_row.is_some() || before[key] != closed[key] || closed[key] != persisted
+                    {
+                        assert_eq!(
+                            model_row,
+                            Some(persisted.map_or(Row::Delete, Row::Put)),
+                            "merged disconnect row of {key}"
+                        );
+                    }
+                }
+            }
+
+            fn engine_row(&self, key: usize) -> Option<Record> {
+                let row = self
+                    .store
+                    .get(ColumnFamily::Coins, coin_key(key).as_bytes())
+                    .unwrap_or_else(|error| panic!("engine read: {error}"));
+                decode(row.as_deref())
+            }
+
             fn assert_matches(&self, node: &Node) {
                 for key in 0..KEYS {
                     assert_eq!(self.read(key), node.view.read(key), "view read of {key}");
@@ -902,12 +929,8 @@ mod tests {
                         node.view.published(key),
                         "committed read of {key}"
                     );
-                    let row = self
-                        .store
-                        .get(ColumnFamily::Coins, coin_key(key).as_bytes())
-                        .unwrap_or_else(|error| panic!("engine read: {error}"));
                     assert_eq!(
-                        decode(row.as_deref()),
+                        self.engine_row(key),
                         node.view.engine[key],
                         "engine row of {key}"
                     );
@@ -957,11 +980,14 @@ mod tests {
                         if node.tip == 0 {
                             continue;
                         }
-                        let undo = oracle.undo[oracle.undo.len() - 1].clone();
-                        production.close(node.tip);
-                        production.restore(&undo);
-                        production.close(node.tip - 1);
-                        assert!(node.disconnect().is_ok());
+                        let tip = node.tip;
+                        let Some(undo) = oracle.undo.last() else {
+                            panic!("non-genesis tip has no undo");
+                        };
+                        let batch = node
+                            .disconnect()
+                            .unwrap_or_else(|error| panic!("model disconnect: {error}"));
+                        production.disconnect(tip, undo, batch);
                         oracle.disconnect();
                     }
                 }
