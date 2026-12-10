@@ -979,7 +979,8 @@ mod tests {
             let sequence = target.read().sequence_number();
             let chain = AncestorReads {
                 calls: std::sync::atomic::AtomicUsize::new(0),
-                expire_at: None,
+                entered: None,
+                release: Mutex::new(None),
             };
             let mut attempts = 0;
             let error = restore_family(&members, &target, &chain, Instant::now(), &mut attempts)
@@ -2373,19 +2374,24 @@ mod tests {
         Ok(())
     }
 
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     struct AncestorReads {
         calls: std::sync::atomic::AtomicUsize,
-        expire_at: Option<Instant>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl AdmissionChain for AncestorReads {
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(deadline) = self.expire_at {
-                while Instant::now() < deadline {
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                }
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(());
+            }
+            let guard = self.release.lock();
+            if let Some(release) = guard.as_ref() {
+                let _ = release.recv_timeout(HANG_GUARD);
             }
             Some(ChainAdmissionSnapshot::default())
         }
@@ -2447,14 +2453,33 @@ mod tests {
             .iter()
             .map(|row| (row.txid, row))
             .collect();
-        let expires = Instant::now() + Duration::from_secs(1);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let chain = AncestorReads {
             calls: std::sync::atomic::AtomicUsize::new(0),
-            expire_at: Some(expires),
+            entered: Some(entered_tx),
+            release: Mutex::new(Some(release_rx)),
         };
-        let error = build_restore_graph(&snapshot, &positions, &chain, expires)
-            .err()
-            .ok_or("deadline must stop graph construction")?;
+        let expiry = std::sync::OnceLock::<Instant>::new();
+        let error =
+            std::thread::scope(|scope| -> Result<io::Error, crate::test_error::TestError> {
+                let runner = scope.spawn(|| {
+                    let expires = Instant::now() + Duration::from_millis(100);
+                    let _ = expiry.set(expires);
+                    build_restore_graph(&snapshot, &positions, &chain, expires)
+                });
+                entered_rx.recv_timeout(HANG_GUARD)?;
+                let expires = *expiry
+                    .get()
+                    .ok_or("runner shares its expiry before signaling entry")?;
+                std::thread::sleep(expires.saturating_duration_since(Instant::now()));
+                let _ = release_tx.send(());
+                Ok(runner
+                    .join()
+                    .map_err(|_| "runner thread panicked")?
+                    .err()
+                    .ok_or("deadline must stop graph construction")?)
+            })?;
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(chain.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
