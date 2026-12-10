@@ -290,7 +290,7 @@ impl PreparedAdmission {
                 &chain,
                 height,
                 request.locktime_cutoff,
-                VerifyFlags::STANDARD,
+                VerifyFlags::STANDARD.union(request.next_block_script_flags),
                 self.engine,
                 Some(&signature_cache),
             )
@@ -984,8 +984,11 @@ impl MempoolGateway {
         engine: ValidationEngine,
     ) -> PreparedAdmission {
         let policy = pool.policy_snapshot();
-        let standard_result =
-            crate::standardness::is_standard_tx(&request.tx, &policy.standardness);
+        let standard_result = crate::standardness::is_standard_tx(
+            &request.tx,
+            &policy.standardness,
+            request.next_block_script_flags,
+        );
         let already_known = pool.contains_txid(&request.tx.txid());
         let oversize = matches!(
             standard_result,
@@ -1051,6 +1054,7 @@ impl MempoolGateway {
         let fact = crate::standardness::evaluate_one(
             pool,
             &policy.standardness,
+            request.next_block_script_flags,
             &request.tx,
             &prevouts,
             context,
@@ -1568,9 +1572,10 @@ impl MempoolGateway {
         let hold = error
             == AdmitError::Policy(crate::standardness::AcceptanceRejectReason::MissingInputs)
             && crate::admission::can_hold_orphan(
-                pool,
                 &request.tx,
+                crate::admission::has_unspendable_input(pool, &request.tx),
                 &pool.policy_snapshot().standardness,
+                request.next_block_script_flags,
             );
         let mut lifecycle = self.lifecycle.lock();
         if hold {

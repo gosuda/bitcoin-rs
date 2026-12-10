@@ -679,7 +679,17 @@ and signing in external processes.
    `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer has
    the same author as the verifier and shares its `fn-dsa-comm` crate, so it is
    not an independent check.
-2. Not established.
+2. Established. The evidence is only the blocks in the process test file
+   `bin/bitcoin-rs/tests/bip360_p2mr.rs`. Their P2MR spends use ML-DSA-44,
+   SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1
+   accepts each block that the profile accepts. One of these blocks is built
+   from a bitcoin-rs block template. Core connects a block with a forged
+   ML-DSA-44 signature. Core and the default profile also accept block
+   proposals with a forged ML-DSA-44 signature and with a forged
+   SLH-DSA-SHA2-128s signature. The profile refuses these blocks. No block in
+   the file has a Falcon-512 spend.
+   Core does not know witness version 2, so this result does not check the
+   post-quantum rules (see item 1).
 3. There is no activation boundary to test. Regtest node tests cover
    reorganization and restart under the profile. A heavier branch whose first
    block has a forged post-quantum signature in a P2MR leaf stops the
@@ -688,15 +698,28 @@ and signing in external processes.
    receive connect events only for the restored blocks of the old branch. The
    default profile accepts the same branch. With the default profile, the node
    accepts a P2MR spend that the profile refuses. No test covers a branch in
-   which valid blocks connect before the block with the forged signature.
+   which valid blocks connect before the block with the forged signature. In the
+   process test file, the default profile and the default build accept each
+   block that Core connects.
 4. Established for startup. Only the native engine enforces the profile.
    Startup refuses the profile with the `kernel` engine, on each network
    other than regtest, and in a build without the post-quantum verifiers.
 5. Partly established. Regtest node tests cover block validation and restart
-   for P2MR spends, and block validation for a post-quantum signed spend.
-   Mempool admission refuses P2MR spends as non-standard. Block template
-   assembly does not apply this rule itself. The mining and wallet paths are
-   not covered.
+   for P2MR spends, and block validation for a post-quantum signed spend. They
+   also cover admission and mining of P2MR and post-quantum signed spends. The
+   process test file covers these paths with node processes:
+   - Two tests restart the node after blocks with post-quantum signed spends.
+   - One test sends ML-DSA-44 and SLH-DSA-SHA2-128s signed spends with
+     `sendrawtransaction` and mines them from `getblocktemplate`. After a
+     restart, the node has the same tip, the two spent outputs stay spent, and
+     the two new outputs are present.
+   - The same test refuses a forged ML-DSA-44 signature at admission. It does
+     not send a forged SLH-DSA-SHA2-128s signature.
+   - The default profile and Core refuse the valid ML-DSA-44 spend with the
+     same reply, `bad-txns-nonstandard-inputs`.
+
+   No process test sends a Falcon-512 spend or sends a spend over the
+   peer-to-peer network. The wallet path is not covered.
 6. Partly established. One host measured the script validation time and the
    peak memory of full blocks
    ([measurement](#measured-script-validation-of-full-blocks-on-one-host)).

@@ -40,15 +40,15 @@ The order is deliberate: cheap facts first, scripts last, and the caller fee cap
 
 1. Already in the pool returns `txn-already-in-mempool` before any resolution.
 2. Missing inputs covers a coinbase transaction, an unresolved outpoint, and an invalid mempool outpoint: `missing-inputs` (`POL-07`).
-3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs:96`).
+3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes, and, under the regtest `bip360-p2mr-pqsig` profile, P2MR outputs), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs:101`).
 4. Dust outputs are refused unless the base and modified fees are both zero, the ephemeral dust case.
-5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, and taproot shape (`standardness.rs:105`, `POL-07`).
+5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, taproot shape, and, under the regtest `bip360-p2mr-pqsig` profile, P2MR shape (`standardness.rs:114`, `POL-07`).
 6. Sigop cost above 16,000 is `too-many-sigops`. The gateway computes BIP141 cost from copied resolved outputs; a caller-supplied count never reaches an entry (`POL-04`).
 7. Minimum fee compares the modified fee with the required fee at `min_fee_sat_per_kvb(now)`: `min relay fee not met`.
 8. Caller maximum fee compares the base fee with `CFeeRate::GetFee(vsize)`: `max-fee-exceeded`.
 9. BIP68 finality evaluates relative locks at tip plus one: `non-BIP68-final`.
 10. Consensus non-script checks run inside `verify_policy`, including coinbase maturity over the prevout metadata. A failure is `consensus-verification-failed` at the submission boundary.
-11. Scripts execute with `VerifyFlags::STANDARD`; failure is `script-verify-flag-failed`. A witness-strippable failure is scoped to the witness so a later valid-witness version is not blocked (`crates/mempool/src/gateway.rs:264`).
+11. Scripts execute with `VerifyFlags::STANDARD` together with the next-block script flags; failure is `script-verify-flag-failed`. A witness-strippable failure is scoped to the witness so a later valid-witness version is not blocked (`crates/mempool/src/gateway.rs:273`).
 12. Graph policy (replacement or TRUC) is captured before verification, then verified with the scripts and committed under the fence.
 13. Ephemeral spends are checked after graph policy: `missing-ephemeral-spends`.
 
