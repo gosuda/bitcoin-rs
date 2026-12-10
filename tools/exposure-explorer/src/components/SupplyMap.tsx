@@ -58,6 +58,8 @@ export function SupplyMap({ segments, total, onViewRows }: SupplyMapProps) {
   const [hovered, setHovered] = useState<SegmentId | null>(null);
   const [pinned, setPinned] = useState<SegmentId | null>(null);
   const tiled = useMemo(() => tileSegments(segments), [segments]);
+  const active = hovered ?? pinned;
+  const activeTileSegment = tiled.some(({ segment }) => segment.id === active) ? active : null;
   const visibleSegments = segments.filter((segment) => segment.total.sats > 0n);
   const satsPerTile = total.sats / BigInt(TILE_COUNT);
   const label = visibleSegments
@@ -73,7 +75,7 @@ export function SupplyMap({ segments, total, onViewRows }: SupplyMapProps) {
         <h2 id="map-title">The UTXO set in {formatInteger(BigInt(TILE_COUNT))} tiles</h2>
         <p className="mono">1 tile = 0.1% ≈ {formatBtcWhole(satsPerTile)} BTC</p>
       </div>
-      <TileGrid tiled={tiled} active={hovered ?? pinned} label={label} />
+      <TileGrid tiled={tiled} active={activeTileSegment} label={label} />
       <ul className="ledger">
         {visibleSegments.map((segment) => (
           <li

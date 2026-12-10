@@ -26,6 +26,7 @@ import type { Totals } from '../types/census';
 import type { SegmentId } from '../lib/story';
 
 const MIN_HEADED_BRANCH_SHARE = 0.04;
+const ALL_FILTERS: FilterState = { level: 'ALL', scriptType: 'ALL', source: 'ALL' };
 
 interface ExposureTreemapProps {
   rows: readonly CensusRow[];
@@ -225,25 +226,20 @@ export function ExposureTreemap({
       const p = params as {
         data?: { scriptType?: ScriptType; level?: ExposureLevel; source?: DisclosureSource };
       };
-      const clickedType = p.data?.scriptType;
-      if (!clickedType) {
+      const { scriptType, level, source } = p.data ?? {};
+      if (!scriptType) {
         return;
       }
-      const clickedLevel = p.data?.level;
-      const clickedSource = p.data?.source;
-      onFilterChange({
-        scriptType: filter.scriptType === clickedType ? 'ALL' : clickedType,
-        level: clickedLevel
-          ? filter.level === clickedLevel
-            ? 'ALL'
-            : clickedLevel
-          : filter.level,
-        source: clickedSource
-          ? filter.source === clickedSource
-            ? 'ALL'
-            : clickedSource
-          : filter.source,
-      });
+      if (!level || !source) {
+        onFilterChange({
+          ...filter,
+          scriptType: filter.scriptType === scriptType ? 'ALL' : scriptType,
+        });
+        return;
+      }
+      const sameLeaf =
+        filter.scriptType === scriptType && filter.level === level && filter.source === source;
+      onFilterChange(sameLeaf ? ALL_FILTERS : { scriptType, level, source });
     };
 
     chart.off('click');
@@ -360,7 +356,7 @@ export function ExposureTreemap({
           <button
             type="button"
             className="btn-ghost"
-            onClick={() => onFilterChange({ level: 'ALL', scriptType: 'ALL', source: 'ALL' })}
+            onClick={() => onFilterChange(ALL_FILTERS)}
           >
             Reset Filters
           </button>
