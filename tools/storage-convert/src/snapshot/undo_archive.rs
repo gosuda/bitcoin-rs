@@ -204,7 +204,7 @@ mod tests {
         Ok(out)
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn undo_archive_reads_back_its_records_in_height_order() -> Result<(), BootstrapError> {
         let bytes = archive(&[(1, [1; 32], b"one"), (2, [2; 32], b"two")], &[]);
@@ -216,7 +216,7 @@ mod tests {
         Ok(())
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn undo_archive_refuses_order_gaps_headers_and_trailing_bytes() {
         let swapped = archive(&[(2, [2; 32], b"two"), (1, [1; 32], b"one")], &[]);
@@ -252,7 +252,7 @@ mod tests {
         ));
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn undo_archive_refuses_a_record_length_above_its_bound_before_reading_the_body() {
         let mut oversized = archive(&[], &[]);

@@ -211,7 +211,7 @@ mod tests {
         }
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn canonical_manifest_round_trips_and_has_one_encoding() -> Result<(), BootstrapError> {
         let manifest = sample();
@@ -222,7 +222,7 @@ mod tests {
         Ok(())
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn whitespace_reordering_and_unknown_fields_are_refused() -> Result<(), BootstrapError> {
         let bytes = sample().to_canonical_bytes()?;

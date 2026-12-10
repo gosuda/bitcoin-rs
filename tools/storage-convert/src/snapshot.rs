@@ -211,7 +211,7 @@ mod tests {
         Ok((staging, chunks, checkpoints, generation, image))
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn publishing_syncs_the_staging_tree_before_the_rename() -> Result<(), BootstrapError> {
         let parent = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
@@ -245,7 +245,7 @@ mod tests {
         Ok(())
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn a_child_directory_sync_failure_stops_the_publish_before_the_rename()
     -> Result<(), BootstrapError> {

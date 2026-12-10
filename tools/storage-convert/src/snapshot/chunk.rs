@@ -361,7 +361,7 @@ mod tests {
 
     const C: u64 = 8;
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn chunk_lengths_follow_the_cut_rule_at_the_boundaries() {
         assert_eq!(chunk_lengths(C - 1, C), vec![C - 1]);
@@ -377,7 +377,7 @@ mod tests {
         writer.finish().map_err(BootstrapError::io(dir))
     }
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn written_chunks_read_back_and_damage_is_named() -> Result<(), BootstrapError> {
         let dir = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
