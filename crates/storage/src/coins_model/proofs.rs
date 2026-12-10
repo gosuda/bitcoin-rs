@@ -68,6 +68,7 @@ fn any_valid_write(view: &CoinView, key: usize) -> (Option<Record>, Write) {
     (next, write)
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn a_creation_over_a_confirmed_miss_is_fresh() {
@@ -85,6 +86,7 @@ fn a_creation_over_a_confirmed_miss_is_fresh() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn a_creation_over_an_existing_entry_is_not_fresh() {
@@ -102,6 +104,7 @@ fn a_creation_over_an_existing_entry_is_not_fresh() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn spending_a_fresh_entry_removes_it_without_a_row() {
@@ -124,6 +127,7 @@ fn spending_a_fresh_entry_removes_it_without_a_row() {
     assert_eq!(view.engine[key], None);
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn spending_a_non_fresh_coin_leaves_a_dirty_tombstone() {
@@ -147,6 +151,7 @@ fn spending_a_non_fresh_coin_leaves_a_dirty_tombstone() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn a_bip30_overwrite_is_never_fresh() {
@@ -163,6 +168,7 @@ fn a_bip30_overwrite_is_never_fresh() {
     );
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
@@ -182,6 +188,7 @@ fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
     }
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn a_valid_write_keeps_the_view_consistent_and_the_engine_unchanged() {
@@ -199,6 +206,7 @@ fn a_valid_write_keeps_the_view_consistent_and_the_engine_unchanged() {
     }
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn a_fill_keeps_the_view_consistent_and_every_read_unchanged() {
@@ -214,6 +222,7 @@ fn a_fill_keeps_the_view_consistent_and_every_read_unchanged() {
     }
 }
 
+// RCV-03
 #[kani::proof]
 #[kani::unwind(4)]
 fn an_evict_keeps_the_view_consistent_and_every_read_unchanged() {

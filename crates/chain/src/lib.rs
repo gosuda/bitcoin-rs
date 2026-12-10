@@ -791,6 +791,8 @@ pub struct Chainstate {
     pub(crate) facts: Arc<FactsGate>,
     pub(crate) retention: bitcoin_rs_storage::MandatoryRetention,
     pub(crate) epoch_limits: EpochLimits,
+    #[cfg(all(test, feature = "prevout-prefetch"))]
+    pub(crate) prevout_prefetch_lanes: usize,
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
@@ -1039,6 +1041,8 @@ impl Chainstate {
             facts: Arc::new(FactsGate::default()),
             retention: parts.retention,
             epoch_limits: EpochLimits::ceilings(),
+            #[cfg(all(test, feature = "prevout-prefetch"))]
+            prevout_prefetch_lanes: 0,
             prevout_charge: None,
             history: parts.history,
             ibd,
@@ -1502,6 +1506,8 @@ impl Chainstate {
             facts: Arc::new(FactsGate::default()),
             retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
             epoch_limits: EpochLimits::ceilings(),
+            #[cfg(all(test, feature = "prevout-prefetch"))]
+            prevout_prefetch_lanes: 0,
             prevout_charge: None,
             history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                 retention,
@@ -2188,6 +2194,82 @@ mod test_fixtures {
     use parking_lot::{Mutex, RwLock};
 
     use crate::{ApplyError, Chainstate, TipStagedHook};
+
+    #[cfg(feature = "prevout-prefetch")]
+    #[derive(Clone, Default)]
+    pub(crate) struct PrefetchMeasurements([Arc<std::sync::atomic::AtomicU64>; 6]);
+
+    #[cfg(feature = "prevout-prefetch")]
+    impl PrefetchMeasurements {
+        const NAMES: [&str; 6] = [
+            "storage.coins.backend_read_groups",
+            "storage.coins.rocksdb_group_read_calls",
+            "storage.coins.backend_requested_keys",
+            "storage.coins.batch_cache_hits",
+            "storage.coins.backend_value_bytes",
+            "node.window.external_prevout_nanoseconds",
+        ];
+
+        pub(crate) fn install() -> Self {
+            let recorder = Self::default();
+            assert!(metrics::set_global_recorder(recorder.clone()).is_ok());
+            recorder
+        }
+
+        pub(crate) fn sample(&self) -> [u64; 6] {
+            self.0
+                .each_ref()
+                .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    #[cfg(feature = "prevout-prefetch")]
+    impl metrics::Recorder for PrefetchMeasurements {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            Self::NAMES
+                .iter()
+                .position(|name| *name == key.name())
+                .map_or_else(metrics::Counter::noop, |index| {
+                    metrics::Counter::from_arc(self.0[index].clone())
+                })
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
 
     pub(crate) fn handles(network: Network, utxo: Arc<UtxoSet>) -> Chainstate {
         Chainstate::new(
@@ -7028,6 +7110,152 @@ mod tests {
             }
         }
 
+        // SYNC-03, WIN-01
+        #[cfg(feature = "prevout-prefetch")]
+        #[test]
+        #[ignore = "matched RocksDB window timings"]
+        fn rocksdb_window_prevout_comparison() -> TestResult {
+            use crate::test_fixtures::{PrefetchMeasurements, handles_with_store};
+            use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+            use bitcoin_rs_storage::{KvStore, RocksDbStore};
+
+            const BLOCKS: u32 = 32;
+            const EXTERNAL_PER_BLOCK: u32 = 48;
+            const CHILD_DIR_ENV: &str = "BITCOIN_RS_PREVOUT_COMPARISON_CHILD_DIR";
+
+            let (_, test_name) = concat!(module_path!(), "::rocksdb_window_prevout_comparison")
+                .split_once("::")
+                .ok_or(TestError::Missing("comparison test name"))?;
+            let child_args = ["--ignored", "--exact", test_name, "--nocapture"];
+            let has_child_args = std::env::args_os()
+                .skip(1)
+                .eq(child_args.map(std::ffi::OsString::from));
+            let dir = match (has_child_args, std::env::var_os(CHILD_DIR_ENV)) {
+                (true, Some(dir)) => std::path::PathBuf::from(dir),
+                _ => {
+                    let dir = tempfile::tempdir()?;
+                    let status = std::process::Command::new(std::env::current_exe()?)
+                        .args(child_args)
+                        .env(CHILD_DIR_ENV, dir.path())
+                        .status()?;
+                    assert!(status.success(), "comparison child exited with {status}");
+                    assert!(
+                        dir.path().join("completed").try_exists()?,
+                        "the comparison child did not complete"
+                    );
+                    return Ok(());
+                }
+            };
+
+            let measurements = PrefetchMeasurements::install();
+            let seed = Arc::new(RocksDbStore::open(dir.join("seed"))?);
+            let seed_chain =
+                handles_with_store(Network::Regtest, Arc::new(UtxoSet::new()), seed.clone());
+            let genesis = Network::Regtest.genesis_block();
+            let mut parent = genesis.block_hash();
+            let mut cross_block = None;
+            let mut blocks = Vec::new();
+            let mut keys = Vec::new();
+            for height in 1..=BLOCKS {
+                let mut block = mined_child(parent, height)?;
+                for index in 0..EXTERNAL_PER_BLOCK {
+                    let serial = (height - 1) * EXTERNAL_PER_BLOCK + index;
+                    let owner = spend_of(genesis.txs[0].txid(), u64::from(serial) + 1).txid();
+                    insert_engine_coin(&seed_chain, owner)?;
+                    keys.push(CoinKey(owner.0.to_le_bytes()));
+                    block.txs.push(spend_of(owner, 40_000));
+                }
+                if let Some(previous) = cross_block {
+                    block.txs.push(spend_of(previous, 30_000));
+                }
+                cross_block = Some(block.txs[1].txid());
+                remine(&mut block)?;
+                parent = block.block_hash();
+                blocks.push(block);
+            }
+            let expected_hashes: Vec<_> = blocks.iter().map(|block| block.block_hash().0).collect();
+            let block_refs: Vec<_> = blocks.iter().collect();
+            let payloads = dump_payloads(&blocks);
+            let images: Vec<_> = payloads.iter().collect();
+            let mut expected_coins = None;
+            let mut baseline_cold_reads = None;
+            for repetition in 0..3 {
+                for warm in [false, true] {
+                    let modes = [0, 1, 2].map(|slot| ([0, 1, 4][(slot + repetition) % 3], 64));
+                    let constrained = (repetition == 0 && !warm).then_some((4, 16));
+                    for (lanes, budget_mib) in modes.into_iter().chain(constrained) {
+                        let path =
+                            dir.join(format!("run-{repetition}-{warm}-{lanes}-{budget_mib}"));
+                        seed.checkpoint(&path)?;
+                        let store = Arc::new(RocksDbStore::open(path)?);
+                        let mut chain =
+                            handles_with_store(Network::Regtest, Arc::new(UtxoSet::new()), store);
+                        chain.prevout_prefetch_lanes = lanes;
+                        let budget = Arc::new(BoundedCharge::new(budget_mib << 20));
+                        chain.set_prevout_charge(ChargeHandle::new(
+                            budget.clone(),
+                            BudgetOwner::StagedImages,
+                        ));
+                        seed_genesis(&chain)?;
+                        commit_genesis_head(&chain)?;
+                        apply_headers(&chain, &block_refs)?;
+                        if warm {
+                            assert!(chain.coins.multi_get(&keys)?.iter().all(Option::is_some));
+                        }
+                        let before = measurements.sample();
+                        let started = std::time::Instant::now();
+                        let outcomes = chain.apply_window(&images)?;
+                        let elapsed = started.elapsed();
+                        let after = measurements.sample();
+                        assert_eq!(*budget.current.lock(), 0);
+                        let staged_peak = *budget.peak.lock();
+                        let [
+                            read_groups,
+                            read_calls,
+                            requested_keys,
+                            hits,
+                            bytes,
+                            wait_ns,
+                        ] = std::array::from_fn(|i| after[i] - before[i]);
+                        assert!(read_calls >= read_groups);
+                        if !warm {
+                            assert!(read_groups > 0 && bytes > 0);
+                            let read_counts =
+                                (read_groups, read_calls, requested_keys, hits, bytes);
+                            if lanes == 0 {
+                                baseline_cold_reads = Some(read_counts);
+                            }
+                            if budget_mib == 16 {
+                                assert_eq!(Some(read_counts), baseline_cold_reads);
+                            }
+                        }
+                        assert_eq!(
+                            outcomes.iter().map(|o| o.hash).collect::<Vec<_>>(),
+                            expected_hashes
+                        );
+                        let head = chain
+                            .durable_head
+                            .load()?
+                            .ok_or(TestError::Missing("durable head"))?;
+                        assert_eq!((head.height, head.tip), (BLOCKS, parent.0));
+                        let coins = coin_scan(&chain)?;
+                        assert_eq!(
+                            coins.len(),
+                            usize::try_from(BLOCKS * (EXTERNAL_PER_BLOCK + 1))?
+                        );
+                        assert_eq!(expected_coins.get_or_insert_with(|| coins.clone()), &coins);
+                        eprintln!(
+                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_calls={read_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
+                            keys.len(),
+                            elapsed.as_micros()
+                        );
+                    }
+                }
+            }
+            std::fs::write(dir.join("completed"), [])?;
+            Ok(())
+        }
+
         fn bip30_tail_fixture()
         -> TestResult<(Block, Block, Vec<bitcoin_rs_consensus::primitives::Txid>)> {
             let genesis = Network::Regtest.genesis_block();
@@ -7062,6 +7290,46 @@ mod tests {
             }
             apply_headers(&chain, &[b1, b2])?;
             Ok(chain)
+        }
+
+        // SYNC-03, SYNC-04, WIN-08
+        #[cfg(feature = "prevout-prefetch")]
+        #[test]
+        fn prevout_hints_and_budget_refusal_preserve_the_bip30_failure_prefix() -> TestResult {
+            use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+
+            let (b1, b2, funding) = bip30_tail_fixture()?;
+            let payloads = dump_payloads(&[b1.clone(), b2.clone()]);
+            let refs = payloads.iter().collect::<Vec<_>>();
+            let mut reference = None;
+            for (lanes, capacity) in [(0, 64 << 20), (4, 64 << 20), (4, 1 << 20)] {
+                let mut chain = bip30_tail_chain(&b1, &b2, &funding)?;
+                let budget = Arc::new(BoundedCharge::new(capacity));
+                chain.prevout_prefetch_lanes = lanes;
+                chain.set_prevout_charge(ChargeHandle::new(
+                    budget.clone(),
+                    BudgetOwner::StagedImages,
+                ));
+                let error = chain
+                    .apply_window(&refs)
+                    .err()
+                    .ok_or(TestError::Missing("BIP30 failure"))?;
+                assert!(matches!(
+                    *error.source,
+                    ApplyError::Consensus(ConsensusError::Bip { .. })
+                ));
+                assert_eq!(error.disposition, crate::WindowApplyDisposition::Permanent);
+                assert!(error.invalidated.contains(&b2.block_hash().0));
+                let head = chain
+                    .durable_head
+                    .load()?
+                    .ok_or(TestError::Missing("valid prefix"))?;
+                assert_eq!((head.height, head.tip), (1, b1.block_hash().0));
+                assert_eq!(*budget.current.lock(), 0);
+                let coins = coin_scan(&chain)?;
+                assert_eq!(reference.get_or_insert_with(|| coins.clone()), &coins);
+            }
+            Ok(())
         }
 
         // BUD-06, WIN-07
