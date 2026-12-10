@@ -370,6 +370,17 @@ impl TxPosition {
     }
 
     #[must_use]
+    pub const fn try_new(offset: u32, byte_len: u32) -> Option<Self> {
+        if offset > U24_MAX || byte_len > U24_MAX {
+            return None;
+        }
+        Some(Self {
+            offset: encode_u24_le(offset),
+            len: encode_u24_le(byte_len),
+        })
+    }
+
+    #[must_use]
     pub const fn offset(self) -> u32 {
         decode_u24_le(self.offset)
     }
