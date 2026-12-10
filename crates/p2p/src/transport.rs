@@ -71,6 +71,22 @@ impl RecvTransport {
         }
     }
 
+    pub(crate) fn received_len(&self) -> usize {
+        match self {
+            Self::V1(receiver) => receiver.received_len(),
+            Self::V2(reader) => reader.received_len(),
+        }
+    }
+
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        match self {
+            Self::V1(receiver) => receiver.memory(),
+            Self::V2(reader) => reader.memory(),
+        }
+    }
+
     pub(crate) fn bind_memory(
         &mut self,
         memory: &std::sync::Arc<crate::inbound::block_memory::BlockMemory>,
@@ -101,16 +117,31 @@ impl RecvTransport {
     /// rejects the delivery.
     /// A `block` frame refused for image budget is also `None`, after
     /// `account` sees its real command, payload, and wire size.
+    #[cfg(test)]
     pub(crate) fn read_message<R: Read>(
+        &mut self,
+        reader: &mut R,
+        magic: Magic,
+        account: impl FnMut(&str, &[u8], usize),
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_or_drop(reader, magic, account, check, admit, |_, _| {})
+    }
+
+    pub(crate) fn read_message_or_drop<R: Read>(
         &mut self,
         reader: &mut R,
         magic: Magic,
         mut account: impl FnMut(&str, &[u8], usize),
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         match self {
-            Self::V1(receiver) => receiver.read_message_with(reader, magic, account, check, admit),
+            Self::V1(receiver) => {
+                receiver.read_message_or_drop(reader, magic, account, check, admit, on_drop)
+            }
             Self::V2(packets) => {
                 let contents = match packets.read_contents_with_transfer(reader) {
                     Err(TransportError::BudgetDrop {
@@ -120,6 +151,7 @@ impl RecvTransport {
                     }) => {
                         account(&command, &payload, wire_len);
                         check(&command, &payload)?;
+                        on_drop(&command, &payload);
                         return Ok(None);
                     }
                     contents => contents.map_err(transport_error)?,
@@ -201,6 +233,14 @@ pub(crate) fn establish<S: Read + Write>(
                     send: SendTransport::V2(Box::new(send)),
                     protocol: TransportProtocol::V2 { session_id },
                 });
+            }
+            Err(TransportError::Io(error))
+                if crate::inbound::block_memory::IngressRefusal::ReceivePressure
+                    .is_cause_of(&error) =>
+            {
+                if let Some(memory) = handshake.memory() {
+                    crate::inbound::block_memory::wait_receive_release(memory, deadline);
+                }
             }
             Err(error) if is_poll_timeout(&error) => {}
             Err(error) => return Err(transport_error(error)),

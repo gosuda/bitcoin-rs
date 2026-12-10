@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const STAGED_IMAGE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES: u64 = 5 * STAGED_IMAGE_BUDGET_BYTES;
 pub const FACTS_QUEUE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const INDEX_BUILDER_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const QUERY_VIEW_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
@@ -57,7 +58,7 @@ impl BudgetCaps {
 
     #[must_use]
     pub const fn receive_cap(self) -> u64 {
-        let ceiling = 64 * 1024 * 1024;
+        let ceiling = FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES / 8;
         let proportional = self.staged_images / 8;
         if proportional < ceiling {
             proportional
@@ -1462,6 +1463,11 @@ mod tests {
                 67_108_864,
                 (67_108_864, 469_762_048, 402_653_184),
             ),
+            (
+                2_684_354_560,
+                67_108_864,
+                (335_544_320, 2_348_810_240, 2_281_701_376),
+            ),
             (4_096, 1_024, (512, 3_584, 2_560)),
             (20_000, 64_000, (2_500, 17_500, 2_500)),
             (8, 64, (1, 7, 1)),
@@ -1481,7 +1487,7 @@ mod tests {
             let model = budget_model::ingress_partition(
                 u32::try_from(staged).unwrap_or(u32::MAX),
                 u32::try_from(foreground).unwrap_or(u32::MAX),
-                64 * 1024 * 1024,
+                320 * 1024 * 1024,
             );
             assert_eq!(
                 actual,

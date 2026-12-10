@@ -499,6 +499,20 @@ impl V1Receiver {
         self.body.is_some()
     }
 
+    pub(crate) fn received_len(&self) -> usize {
+        self.header_filled
+            + self
+                .body
+                .as_ref()
+                .map_or(0, |body| HEADER_LEN + body.payload.len())
+    }
+
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        self.memory.as_ref()
+    }
+
     pub(crate) fn bind_memory(
         &mut self,
         memory: &std::sync::Arc<crate::inbound::block_memory::BlockMemory>,
@@ -537,9 +551,21 @@ impl V1Receiver {
         &mut self,
         reader: &mut R,
         expected_magic: Magic,
+        account: impl FnMut(&str, &[u8], usize),
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_or_drop(reader, expected_magic, account, check, admit, |_, _| {})
+    }
+
+    pub(crate) fn read_message_or_drop<R: Read>(
+        &mut self,
+        reader: &mut R,
+        expected_magic: Magic,
         mut account: impl FnMut(&str, &[u8], usize),
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         let mut body = if let Some(body) = self.body.take() {
             body
@@ -568,6 +594,7 @@ impl V1Receiver {
         );
         check(&body.command, &body.payload)?;
         if body.command == "block" && !body.payload.transfer_to_image() {
+            on_drop(&body.command, &body.payload);
             return Ok(None);
         }
         admit(&body.command, &body.payload)?;

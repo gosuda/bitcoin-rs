@@ -224,6 +224,9 @@ impl NodeState {
                 .index_builder
                 .max(bitcoin_rs_index::runtime::REPLAY_BUILD_CAPACITY_BYTES);
         }
+        if config.p2p.fast_sync {
+            caps.staged_images = crate::budget::FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES;
+        }
         let workers = u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX);
         let budget = Arc::new(crate::budget::NodeBudget::new(caps, workers));
         let shared_rocksdb =

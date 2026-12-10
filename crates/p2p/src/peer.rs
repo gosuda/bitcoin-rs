@@ -223,6 +223,7 @@ pub struct Peer<S> {
     pub(crate) deferred_inbound: Option<Message>,
     pub(crate) pending_getdata: Vec<Inventory>,
     pub(crate) pending_notfound: Vec<Inventory>,
+    pub(crate) dropped_block: Option<DroppedBlock>,
     pub(crate) net_trace: Option<crate::net_trace::NetTrace>,
     /// Per-message byte accounting for this connection, when the connection
     /// has any: the same [`PeerCounters`] the `CountingStream` counts
@@ -264,6 +265,7 @@ impl<S> Peer<S> {
             deferred_inbound: None,
             pending_getdata: Vec::new(),
             pending_notfound: Vec::new(),
+            dropped_block: None,
             net_trace: None,
             counters: None,
             recv: negotiated.recv,
@@ -338,6 +340,16 @@ impl<S> Peer<S> {
         self.remote_features.get(id).map(Vec::as_slice)
     }
 
+    pub(crate) fn received_len(&self) -> usize {
+        self.recv.received_len()
+    }
+
+    pub(crate) fn wait_receive_release(&self, deadline: std::time::Instant) {
+        if let Some(memory) = self.recv.memory() {
+            crate::inbound::block_memory::wait_receive_release(memory, deadline);
+        }
+    }
+
     #[must_use]
     pub(crate) fn has_parked_getdata(&self) -> bool {
         !self.pending_getdata.is_empty() || !self.pending_notfound.is_empty()
@@ -400,10 +412,19 @@ impl<S: Read> Peer<S> {
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_admitted_or_drop(check, admit, |_, _| {})
+    }
+
+    fn read_message_admitted_or_drop(
+        &mut self,
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         let net_trace = self.net_trace.as_ref();
         let counters = self.counters.as_ref();
         self.recv
-            .read_message(
+            .read_message_or_drop(
                 &mut self.stream,
                 self.magic,
                 |command, payload, wire_len| {
@@ -414,6 +435,7 @@ impl<S: Read> Peer<S> {
                 },
                 check,
                 admit,
+                on_drop,
             )
             .map_err(PeerError::inbound)
     }
@@ -438,17 +460,11 @@ impl<S: Read> Peer<S> {
             );
         }
         let mut credit = None;
-        let Some((message, raw)) = self.read_message_admitted(
+        let dropped_block = std::cell::Cell::new(None);
+        let result = self.read_message_admitted_or_drop(
             |_, _| Ok(()),
             |command, payload| {
                 if crate::inbound::block_memory::expands_on_decode(command) {
-                    if cancelled() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "decode cancelled",
-                        )
-                        .into());
-                    }
                     let bound =
                         bitcoin_rs_consensus::primitives::layout::decode_reservation(payload.len());
                     let distinct = if command == "block" {
@@ -456,13 +472,34 @@ impl<S: Read> Peer<S> {
                     } else {
                         bound
                     };
-                    credit = Some(memory.try_reserve_decode(distinct)?);
+                    credit = Some(
+                        memory
+                            .reserve_peer_decode(distinct, &cancelled)
+                            .inspect_err(|_| {
+                                dropped_block.set(DroppedBlock::from_payload(command, payload));
+                            })?,
+                    );
                 }
                 Ok(())
             },
-        )?
-        else {
-            return Ok(None);
+            |command, payload| {
+                dropped_block.set(DroppedBlock::from_payload(command, payload));
+            },
+        );
+        let (message, raw) = match result {
+            Ok(Some(received)) => received,
+            Ok(None) => {
+                self.dropped_block = dropped_block.get();
+                return Ok(None);
+            }
+            Err(PeerError::Io(error))
+                if crate::inbound::block_memory::IngressRefusal::DecodePressure
+                    .is_cause_of(&error) =>
+            {
+                self.dropped_block = dropped_block.get();
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
         match (&message, credit.as_mut()) {
             (Message::Block(payload), Some(credit)) => {
@@ -474,6 +511,36 @@ impl<S: Read> Peer<S> {
             _ => {}
         }
         Ok(Some((message, raw, credit)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DroppedBlock {
+    Body(Inventory),
+    Transactions(bitcoin::BlockHash),
+}
+
+impl DroppedBlock {
+    fn from_payload(command: &str, payload: &[u8]) -> Option<Self> {
+        use bitcoin::hashes::Hash as _;
+
+        match command {
+            "block" | "cmpctblock" => {
+                let header = payload.get(..bitcoin_rs_consensus::primitives::Header::LEN)?;
+                let hash =
+                    bitcoin::BlockHash::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(header));
+                let item = if command == "block" {
+                    Inventory::WitnessBlock(hash)
+                } else {
+                    Inventory::CompactBlock(hash)
+                };
+                Some(Self::Body(item))
+            }
+            "blocktxn" => Some(Self::Transactions(bitcoin::BlockHash::from_byte_array(
+                payload.first_chunk::<32>().copied()?,
+            ))),
+            _ => None,
+        }
     }
 }
 
