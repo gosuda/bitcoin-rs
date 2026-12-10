@@ -29,3 +29,7 @@ node-surrealkv	bitcoin-rs-node	native	--no-default-features --features surrealkv
 node-mdbx	bitcoin-rs-node	native	--no-default-features --features mdbx --all-targets
 consensus-usdt	bitcoin-rs-consensus	pure	--features usdt --lib
 consensus-usdt-tests	bitcoin-rs-consensus	native	--features usdt --all-targets
+consensus-p2mr-pqsig	bitcoin-rs-consensus	pure	--no-default-features --features p2mr-pqsig --lib
+consensus-p2mr-pqsig-tests	bitcoin-rs-consensus	native	--no-default-features --features p2mr-pqsig --all-targets
+node-p2mr-pqsig	bitcoin-rs-node	native	--no-default-features --features zmq,p2mr-pqsig --all-targets
+bin-p2mr-pqsig	bitcoin-rs	native	--no-default-features --features zmq,p2mr-pqsig

@@ -155,7 +155,7 @@ Commit details:
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
 - The epoch byte limit is a close threshold at the end of a window. Refusal of the `StagedImages` charge for retained undo and dirty coin records also closes the epoch at the end of that window (`BUD-06`).
-- If the budget refuses a window reservation while an epoch is open, the transition commits the verified prefix and retries the unapplied blocks once (`BUD-07`).
+- If the budget refuses a window reservation while the epoch holds verified blocks, the transition commits the verified prefix and retries the window once from its first unapplied block (`BUD-07`).
 - A non-fatal block failure commits the valid prefix. For a permanent validation failure at block j, the transition commits through block j-1 before it marks block j invalid (`WIN-08`).
 - A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
@@ -288,7 +288,7 @@ The crash and error points produce exactly these results:
 - `CURRENT_SCHEMA` covers only authoritative chainstate bytes.
 - Estimator-only, discovery-only, and index-only format evolution keep `CURRENT_SCHEMA` unchanged.
 - Each store carries its own owner-local version.
-- A corrupt, missing, or unknown owner-local version never fails authoritative startup.
+- A corrupt, missing, or unknown owner-local version never fails authoritative startup. The `RULE_PROFILE` identity record is the only exception (`RCV-11`).
 - The estimator degrades to insufficient data.
 - Discovery degrades to seeded or empty with reseed/rebuild status.
 - An affected index capability reports unavailable or rebuilding through the existing `CapabilityState` vocabulary.
@@ -305,7 +305,7 @@ The crash and error points produce exactly these results:
 - Checkpoints do not write a standalone UTXO snapshot file; coins reside directly in the cloned `coins` column family in the engine image.
 - No code path treats a checkpoint as chainstate authority.
 - State restoration uses the accepted checkpoint plus its certified committed suffix replayed from canonical block files and undo records.
-- `install_engine_checkpoint` compares checkpoint and live engine rows in key order. It copies only missing rows from the `UndoData`, `BlockBodies`, and `Coins` families. It skips undo and body locator rows below the prune line and leaves the durable head unchanged.
+- `install_engine_checkpoint` compares checkpoint and live engine rows in key order. It copies only missing rows from the `UndoData`, `BlockBodies`, and `Coins` families. It validates each image coin key. It skips undo and body locator rows below the prune line and leaves the durable head unchanged.
 - Proof: `memory_kv::tests::checkpoint_propagates_image_sync_failure` proves that an image-file synchronization failure returns an error. `checkpoint::tests::engine_image::a_published_engine_image_restores_with_its_engine` proves image restoration. `checkpoint::tests::engine_image::runtime_rejects_a_missing_checkpoint_image` proves missing-image refusal. `state::tests::recovery::missing_checkpoint_replays_durable_head_chain_at_startup` proves that startup refusal preserves newer committed state. These tests do not prove directory synchronization for each backend.
 
 ### `RCV-11`: Owner-local schema versions
@@ -318,6 +318,7 @@ The crash and error points produce exactly these results:
 - None of these increment `CURRENT_SCHEMA`.
 - A missing or unknown owner-local version never fails node startup.
 - The affected owner degrades to a typed, logged state and rebuilds from canonical or seeded data.
+- Exception: `RULE_PROFILE` records the consensus rule profile of the datadir ([db-migration.md](../policies/db-migration.md#rule-profile-marker)). It is an identity record, not a rebuildable store. In a datadir that has `CURRENT_SCHEMA`, a missing file means the default profile. In that datadir, unknown bytes or a recorded profile that differs from the configured profile fail startup before any store opens. A new empty regtest datadir with the `bip360-p2mr-pqsig` profile gets the file after `CURRENT_SCHEMA` and before any store opens. On each other network, startup refuses that profile before it opens the datadir.
 
 ### `RCV-12`: Recovery evidence warning and marker ordering
 

@@ -651,6 +651,7 @@ fn copy_independent_files(
         "peers.dat",
         "mempool-snapshot.dat",
         "fee-estimator-history.dat",
+        "RULE_PROFILE",
     ];
 
     for dir_name in independent_dirs {

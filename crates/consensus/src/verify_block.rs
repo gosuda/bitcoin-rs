@@ -29,6 +29,61 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
+pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr-pqsig";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleProfile {
+    bip360_p2mr: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ExperimentProfileError {
+    #[error("the {BIP360_P2MR_PROFILE_NAME} rule profile runs only on regtest, not on {network}")]
+    Network { network: &'static str },
+    #[error(
+        "the {BIP360_P2MR_PROFILE_NAME} rule profile needs the post-quantum signature verifiers: this build has none (enable the `p2mr-pqsig` feature)"
+    )]
+    VerifiersNotBuilt,
+}
+
+impl RuleProfile {
+    pub const BITCOIN: Self = Self { bip360_p2mr: false };
+
+    pub const fn bip360_p2mr(network: Network) -> Result<Self, ExperimentProfileError> {
+        match network {
+            Network::Regtest if crate::script::Verifiers::built().is_some() => {
+                Ok(Self { bip360_p2mr: true })
+            }
+            Network::Regtest => Err(ExperimentProfileError::VerifiersNotBuilt),
+            Network::Mainnet | Network::Testnet3 | Network::Testnet4 | Network::Signet => {
+                Err(ExperimentProfileError::Network {
+                    network: network.identity_name(),
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn enforces_bip360_p2mr(self) -> bool {
+        self.bip360_p2mr
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        if self.bip360_p2mr {
+            BIP360_P2MR_PROFILE_NAME
+        } else {
+            "bitcoin"
+        }
+    }
+}
+
+impl core::fmt::Display for RuleProfile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 const BIP16_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
     0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
     0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -67,6 +122,7 @@ fn script_flag_exception(
 #[must_use]
 pub fn verify_flags(
     network: Network,
+    rule_profile: RuleProfile,
     height: u32,
     block_hash: Hash256,
     softfork_state: SoftforkState,
@@ -89,6 +145,11 @@ pub fn verify_flags(
     }
     if softfork_state.segwit_active {
         flags = flags.union(VerifyFlags::NULLDUMMY);
+    }
+    if rule_profile.enforces_bip360_p2mr() {
+        flags = flags
+            .union(VerifyFlags::P2MR)
+            .union(VerifyFlags::P2MR_PQSIG);
     }
     flags
 }
@@ -789,7 +850,7 @@ mod tests {
     };
 
     use super::{
-        BlockRuleContext, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
+        BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
         check_block_body_binding, compute_merkle_root, is_sixty_four_byte_mutation,
         merkle_root_and_mutation, merkle_root_and_mutation_borrowed, merkle_root_spine,
         verify_block_non_contextual, verify_block_rules, verify_block_rules_precomputed,
@@ -1248,7 +1309,7 @@ mod tests {
         ];
         for (network, height, hash, softforks, expected) in cases {
             assert_eq!(
-                verify_flags(network, height, hash, softforks),
+                verify_flags(network, RuleProfile::BITCOIN, height, hash, softforks),
                 core_flags(expected),
                 "{network:?} at {height}"
             );
@@ -1279,6 +1340,7 @@ mod tests {
         let ordinary = Hash256::from_le_bytes(&[0x11; 32]);
         let pre_segwit = verify_flags(
             Network::Mainnet,
+            RuleProfile::BITCOIN,
             400_000,
             ordinary,
             SoftforkState {
@@ -1288,6 +1350,7 @@ mod tests {
         );
         let pre_taproot = verify_flags(
             Network::Testnet3,
+            RuleProfile::BITCOIN,
             1_000_000,
             ordinary,
             SoftforkState {
@@ -1320,6 +1383,62 @@ mod tests {
                 prepared.verify_input(0, flags, None),
                 Err(ScriptError::Invalid { code }),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bip360_p2mr_profile_exists_only_on_regtest() {
+        for network in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+        ] {
+            assert_eq!(
+                RuleProfile::bip360_p2mr(network),
+                Err(super::ExperimentProfileError::Network {
+                    network: network.identity_name(),
+                }),
+                "{network:?} must refuse the experiment"
+            );
+        }
+    }
+
+    // SCR-07
+    #[cfg(not(feature = "p2mr-pqsig"))]
+    #[test]
+    fn a_build_without_the_verifiers_refuses_the_bip360_p2mr_profile() {
+        assert_eq!(
+            RuleProfile::bip360_p2mr(Network::Regtest),
+            Err(super::ExperimentProfileError::VerifiersNotBuilt)
+        );
+    }
+
+    // SCR-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn only_the_bip360_p2mr_profile_adds_p2mr_and_its_signatures_from_genesis() {
+        let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest must accept the experiment");
+        };
+        let state = SoftforkState {
+            csv_active: true,
+            segwit_active: true,
+        };
+        let hash = Hash256::from_le_bytes(&[0x22; 32]);
+        for height in [0, 1, 431, 1_000_000] {
+            let bitcoin = verify_flags(Network::Regtest, RuleProfile::BITCOIN, height, hash, state);
+            let enforced = verify_flags(Network::Regtest, experiment, height, hash, state);
+            assert!(!bitcoin.contains(VerifyFlags::P2MR), "height {height}");
+            assert!(
+                !bitcoin.contains(VerifyFlags::P2MR_PQSIG),
+                "height {height}"
+            );
+            assert_eq!(
+                enforced,
+                bitcoin.union(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG)),
+                "height {height}"
             );
         }
     }
