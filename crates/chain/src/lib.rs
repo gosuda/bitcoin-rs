@@ -3361,6 +3361,18 @@ mod tests {
                 self.inner.get(cf, key)
             }
 
+            fn get_bounded(
+                &self,
+                cf: ColumnFamily,
+                key: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+                if cf == ColumnFamily::Coins && self.source.poisoned_keys.lock().contains(key) {
+                    return Err(PoisonedStore::injected().into());
+                }
+                self.inner.get_bounded(cf, key, max_bytes)
+            }
+
             fn iter_prefix<'a>(
                 &'a self,
                 cf: ColumnFamily,
@@ -3410,6 +3422,18 @@ mod tests {
                     return Err(Self::injected());
                 }
                 self.inner.get(cf, key)
+            }
+
+            fn get_bounded(
+                &self,
+                cf: ColumnFamily,
+                key: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+                if cf == ColumnFamily::Coins && self.poisoned_keys.lock().contains(key) {
+                    return Err(Self::injected().into());
+                }
+                self.inner.get_bounded(cf, key, max_bytes)
             }
 
             fn iter_prefix<'a>(
@@ -4301,7 +4325,9 @@ mod tests {
         #[test]
         fn proposal_emits_completed_validation_timings() -> TestResult {
             let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-            seed_genesis(&handles)?;
+            handles.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                Network::Regtest.genesis_block(),
+            ))?;
             let block = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
             let fields = ProfileFields::default();
             let payload = bitcoin_rs_consensus::primitives::BlockImage::from_local(block);
@@ -4326,7 +4352,9 @@ mod tests {
         #[test]
         fn rejected_header_emits_only_completed_validation_timings() -> TestResult {
             let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-            seed_genesis(&handles)?;
+            handles.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                Network::Regtest.genesis_block(),
+            ))?;
             let genesis = Network::Regtest.genesis_block();
             let mut block = mined_child(genesis.block_hash(), 1)?;
             block.header.time = genesis.header.time;
@@ -4348,7 +4376,9 @@ mod tests {
         #[test]
         fn rejected_spend_keeps_resolution_and_dispatch_timings() -> TestResult {
             let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-            seed_genesis(&handles)?;
+            handles.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                Network::Regtest.genesis_block(),
+            ))?;
             let genesis = Network::Regtest.genesis_block();
             let mut block = mined_child(genesis.block_hash(), 1)?;
             let mut spend = block.txs[0].clone();
@@ -5130,7 +5160,9 @@ mod tests {
         #[test]
         fn proposal_intent_rejects_non_final_coinbase_parity() -> TestResult {
             let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-            seed_genesis(&handles)?;
+            handles.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                Network::Regtest.genesis_block(),
+            ))?;
             let tip = handles
                 .applied_tip_snapshot()
                 .ok_or(TestError::Missing("tip"))?;

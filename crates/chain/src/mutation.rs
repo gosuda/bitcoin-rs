@@ -90,7 +90,7 @@ impl Chainstate {
         still_current: Option<impl FnOnce() -> bool>,
     ) -> ConnectResult<BlockSubmission, O::Error> {
         let transition = self.begin_foreground_transition().map_err(uncommitted)?;
-        if still_current.is_none() && self.is_committed_block(payload.block_hash().0) {
+        if self.is_committed_block(payload.block_hash().0) {
             return Ok(BlockSubmission::Duplicate);
         }
         let change = observer.begin().map_err(uncommitted)?;
@@ -301,6 +301,13 @@ mod tests {
         assert!(matches!(committed, BlockSubmission::Committed(outcome)
             if outcome.hash == block.block_hash().0 && outcome.height == 1));
         assert_eq!(fence.delivered.load(Ordering::SeqCst), 1);
+        let head = chain.durable_head.load()?;
+        assert!(matches!(
+            chain.submit_block(&block, &fence, Some(|| true)),
+            Ok(BlockSubmission::Duplicate)
+        ));
+        assert_eq!(fence.delivered.load(Ordering::SeqCst), 1);
+        assert_eq!(chain.durable_head.load()?, head);
         Ok(())
     }
 

@@ -477,6 +477,18 @@ mod tests {
                 self.inner.get(cf, key)
             }
 
+            fn get_bounded(
+                &self,
+                cf: ColumnFamily,
+                key: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+                if cf == ColumnFamily::Coins {
+                    self.coin_gets.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get_bounded(cf, key, max_bytes)
+            }
+
             fn iter_prefix<'a>(
                 &'a self,
                 cf: ColumnFamily,
@@ -1394,7 +1406,9 @@ mod tests {
                                 Network::Regtest,
                                 Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
                             );
-                            seed_genesis(&chain)?;
+                            chain.apply_block(&BlockImage::from_local(
+                                Network::Regtest.genesis_block(),
+                            ))?;
                             let parent = apply_regtest_chain_to_height(&chain, height - 1)?;
                             let funding = OutPoint::new(coinbase(1).txid(), 0);
                             let funding_before = chain.utxo_reader().get(&funding)?;

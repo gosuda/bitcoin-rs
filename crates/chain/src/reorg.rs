@@ -50,7 +50,13 @@ where
         }
     };
     if let Err(source) = observer.begin() {
-        return Err(ReorgError::Unavailable(Box::new(source)));
+        return settle_reorg_transition(
+            transition,
+            observer,
+            Err(ReorgError::Unavailable(Box::new(source))),
+            &mut settle,
+        )
+        .map(|()| InvalidationOutcome::default());
     }
     let mut invalidated = InvalidationOutcome::default();
     let outcome = (|| {
@@ -464,7 +470,12 @@ where
 
         let transition = lock.into_transition();
         if let Err(source) = observer.begin() {
-            return Err(ReorgError::Unavailable(Box::new(source)));
+            return settle_reorg_transition(
+                transition,
+                observer,
+                Err(ReorgError::Unavailable(Box::new(source))),
+                &mut settle,
+            );
         }
         let (progress, outcome) = execute_streamed_plan(
             &transition,
@@ -959,9 +970,12 @@ where
 mod tests {
     use super::*;
 
+    use crate::chain::regtest_fixture::{mined_regtest_child_at, mined_regtest_child_at_time};
+    use crate::test_fixtures::{TestError, TestResult, apply_headers, handles};
     use bitcoin_rs_consensus::primitives::Network;
     use bitcoin_rs_storage::utxo::UtxoSet;
 
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     struct NoopObserver;
@@ -997,5 +1011,93 @@ mod tests {
             handles.begin_transition(),
             Err(ApplyError::Shutdown)
         ));
+    }
+
+    #[derive(Default)]
+    struct RefusingObserver {
+        settlements: Vec<bool>,
+    }
+
+    impl ReorgObserver for RefusingObserver {
+        fn begin(&mut self) -> Result<(), ApplyError> {
+            Err(ApplyError::Shutdown)
+        }
+
+        fn disconnected(&mut self, _: &DisconnectOutcome) {}
+
+        fn connected(&mut self, _: &BlockImage, _: &ConnectOutcome) {}
+
+        fn reconsider_disconnected(&mut self, _: &BlockImage) {}
+    }
+
+    fn record_settlement(
+        observer: &mut RefusingObserver,
+        outcome: core::result::Result<(), ReorgError>,
+    ) -> core::result::Result<(), ReorgError> {
+        observer
+            .settlements
+            .push(matches!(outcome, Err(ReorgError::Unavailable(_))));
+        outcome
+    }
+
+    #[test]
+    fn refused_observer_begin_settles_the_invalidation_transition() -> TestResult {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let block = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(block.clone()))?;
+        let tip_before = chain.applied_tip_snapshot().map(|tip| tip.hash);
+        let mut observer = RefusingObserver::default();
+        let result = invalidate_block(
+            &chain,
+            &mut observer,
+            Hash256::from(block.block_hash()),
+            record_settlement,
+        );
+        assert!(matches!(result, Err(ReorgError::Unavailable(_))));
+        assert_eq!(observer.settlements, [true]);
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), tip_before);
+        assert!(!chain.is_closed_for_recovery());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_observer_begin_settles_the_branch_switch_transition() -> TestResult {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at(genesis_hash, 1)?;
+        let fork_first = mined_regtest_child_at_time(genesis_hash, genesis_time + 2, 1)?;
+        let fork_first_hash = fork_first.block_hash();
+        let fork_second = mined_regtest_child_at_time(fork_first_hash, genesis_time + 3, 2)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        apply_headers(&chain, &[&fork_first, &fork_second])?;
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(Hash256::from(fork_second.block_hash()))
+            .ok_or(TestError::Missing("fork tip header"))?;
+        let mut bodies = HashMap::new();
+        for block in [&applied, &fork_first, &fork_second] {
+            let payload = BlockImage::from_local(block.clone());
+            bodies.insert(Hash256::from(block.block_hash()), payload);
+        }
+        let tip_before = chain.applied_tip_snapshot().map(|tip| tip.hash);
+        let mut observer = RefusingObserver::default();
+        let result = switch_to_branch(
+            &chain,
+            target,
+            |hash| bodies.get(&hash).cloned(),
+            &mut observer,
+            record_settlement,
+        );
+        assert!(matches!(result, Err(ReorgError::Unavailable(_))));
+        assert_eq!(observer.settlements, [true]);
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), tip_before);
+        assert!(!chain.is_closed_for_recovery());
+        Ok(())
     }
 }
