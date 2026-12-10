@@ -210,9 +210,10 @@ below):
 | `node.apply_block.script_resolution_seconds` | `tracing::debug!("script_verify: profile")` field `script_resolution_us` |
 | `node.apply_block.script_prepare_seconds` | `"script_verify: profile"` field `script_prepare_us` |
 | `node.apply_block.script_parallel_seconds` | `"script_verify: profile"` field `script_parallel_us` |
-| `node.durable_head.group_sync_seconds` | `tracing::debug!("durable_head: group commit")` field `sync_us` |
-| `node.durable_head.group_commit_seconds` | `"durable_head: group commit"` field `commit_us` |
-| `node.durable_head.group_blocks` | `"durable_head: group commit"` field `blocks` |
+| `node.durable_head.group_sync_seconds` | `tracing::debug!("durable_head: epoch commit")` field `sync_us` |
+| `node.durable_head.group_commit_seconds` | `"durable_head: epoch commit"` field `commit_us` |
+| `node.durable_head.group_blocks` | `"durable_head: epoch commit"` field `blocks` |
+| `node.durable_head.group_flushes` | `node.durable_head.epoch_commits` |
 | `node.window.checks_seconds` | `tracing::debug!("prove_window: profile")` field `checks_us` |
 | `node.utxo.listener.event_batches_seconds` | `tracing::debug!("utxo listener: event batches")` field `listener_us` |
 | `mempool_observer_leg_failed_total{leg}` | aggregate `node.mempool.observer_failures_total`; leg identity remains on `tracing::warn!(leg = *name, "mempool observer leg panicked; later legs continue")` |
@@ -237,9 +238,11 @@ before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
 `spend_checks_us` times one walk over the transactions of the block. This walk
 does the sigop, coinbase maturity, and BIP68 checks. When the block skips script
-verification, the walk also does the input and value checks of each transaction.
-Thus, for such a block, `node.apply_block.script_verify_seconds` and the
-`script_verify_us` field do not include the input and value checks.
+verification, the same walk also does the non-script input checks, including
+each non-coinbase transaction's input/output balance check. Thus, for such a
+block, `node.apply_block.script_verify_seconds` and the `script_verify_us`
+field exclude those walk checks. The coinbase value check is separate:
+`check_coinbase_value` runs later, untimed, after `build_block_changes_checked`.
 
 ## Evidence and checks
 

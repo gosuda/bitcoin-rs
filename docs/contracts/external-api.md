@@ -537,14 +537,14 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - Context-free checks run in Core `CheckBlock` order: merkle root and mutation, size limits, coinbase placement, transaction checks, then legacy sigops.
 - Witness malleation and block weight run after them, in Core `ContextualCheckBlock` order.
 - Owner: `verify_block_rules_precomputed` in `crates/consensus/src/verify_block.rs`.
-- The spend checks of a connected block run rule by rule over all transactions of the block, not transaction by transaction.
+- `SpendChecks::walk` walks the transactions of a connected block once. When the block skips script verification, the non-script input, value, and locktime checks of each non-coinbase transaction run inline, and an inline failure returns before any sigop, maturity, or sequence failure held from an earlier transaction.
 - Owner: `SpendChecks::check` in `crates/chain/src/connect.rs`.
-- The order is:
+- Subject to that inline return, the check precedence is:
   1. The input and value checks of each transaction. Script verification does these checks when it runs. When the block skips script verification, `SpendChecks` does them.
   2. The block sigop cost.
   3. Coinbase maturity.
   4. BIP68 sequence locks.
-  5. The block value totals and the coinbase amount (`bad-cb-amount`).
+  5. After a successful walk, the block value totals and the coinbase amount (`bad-cb-amount`) are checked.
 - In one rule, the first failing transaction names the reason.
 - Core checks these rules transaction by transaction. Thus a block that fails more than one of these rules can have a different reason than in Core. The order does not change which blocks are valid.
 - Proof: `several_failing_spend_checks_report_one_fixed_first_failure` in `crates/chain/src/connect.rs` checks this order on the direct, proposal, window, and assume-valid paths.
