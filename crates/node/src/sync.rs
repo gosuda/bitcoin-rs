@@ -2,8 +2,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::p2p::sync::chain::{
-    HeaderAdmission, HistoricalAdvance, ReorgError, SyncChain, SyncChainError,
-    WindowApplyDisposition, WindowCommitError,
+    HeaderAdmission, ReorgError, SyncChain, SyncChainError, WindowApplyDisposition,
+    WindowCommitError,
 };
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header, Network};
 use bitcoin_rs_p2p::{InboundHeaders, PeerTable};
@@ -12,7 +12,6 @@ use crossbeam_channel::Receiver;
 pub use crate::p2p::sync::{BlockSync, default_sync_budget};
 
 struct NodeSyncChain {
-    assumeutxo: Option<Arc<bitcoin_rs_chain::AssumeUtxoManager>>,
     handles: Arc<bitcoin_rs_chain::Chainstate>,
     block_tree: bitcoin_rs_chain::chain::BlockTreeReader,
     followers: crate::chain_effects::ChainFollowers,
@@ -27,16 +26,7 @@ pub struct BlockSyncInputs {
     pub inbound_headers_rx: Receiver<InboundHeaders>,
     pub inbound_blocks_rx: Receiver<bitcoin_rs_p2p::InboundBlock>,
     pub ibd: Arc<bitcoin_rs_chain::chain::InitialBlockDownload>,
-    pub assumeutxo: Option<Arc<bitcoin_rs_chain::AssumeUtxoManager>>,
     pub budget: Arc<crate::budget::NodeBudget>,
-}
-
-fn with_historical_background_permit<T>(
-    budget: &crate::budget::NodeBudget,
-    validate: impl FnOnce() -> T,
-) -> T {
-    let _permit = budget.cpu().try_acquire_background();
-    validate()
 }
 
 #[must_use]
@@ -44,7 +34,6 @@ pub fn block_sync(inputs: BlockSyncInputs) -> BlockSync {
     let block_tree = inputs.handles.block_tree_reader();
     BlockSync::new(
         Arc::new(NodeSyncChain {
-            assumeutxo: inputs.assumeutxo,
             handles: Arc::clone(&inputs.handles),
             block_tree,
             followers: inputs.followers,
@@ -142,37 +131,8 @@ pub(crate) fn fixture_insert_header_node(
 }
 
 impl SyncChain for NodeSyncChain {
-    fn historical_base(&self) -> Option<Hash256> {
-        match self.handles.role() {
-            bitcoin_rs_chain::assumeutxo::ChainstateRole::AssumedActive { base_hash, .. } => {
-                Some(base_hash)
-            }
-            _ => None,
-        }
-    }
-
     fn closed_for_recovery(&self) -> bool {
         self.handles.is_closed_for_recovery()
-    }
-
-    fn advance_historical(&self) -> Result<HistoricalAdvance, SyncChainError> {
-        let Some(manager) = &self.assumeutxo else {
-            return Ok(HistoricalAdvance::Complete);
-        };
-        manager.advance_historical().map_err(|error| {
-            self.handles.fail_closed_for_recovery();
-            SyncChainError::from(error)
-        })
-    }
-
-    fn connect_historical(&self, payload: &BlockImage) -> Result<(), SyncChainError> {
-        let manager = self
-            .assumeutxo
-            .as_ref()
-            .ok_or("historical validation is not configured")?;
-        with_historical_background_permit(&self.budget, || manager.step_historical(payload))
-            .map(|_| ())
-            .map_err(SyncChainError::from)
     }
 
     fn network(&self) -> Network {
@@ -422,7 +382,6 @@ mod tests {
             block_tree: handles.block_tree_reader(),
             handles: Arc::clone(&handles),
             followers: followers.clone(),
-            assumeutxo: None,
             budget: sync_unit_test_budget(),
         };
         adapter.bootstrap_genesis();
@@ -868,7 +827,10 @@ mod tests {
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
                     ),
-                    role: bitcoin_rs_chain::ChainstateRole::Ordinary,
+                    consensus_quarantine:
+                        bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                            Network::Regtest,
+                        ),
                 });
             handles.apply_block(&BlockImage::from_local(genesis))?;
             for block in &main {
@@ -897,7 +859,6 @@ mod tests {
                 block_tree: handles.block_tree_reader(),
                 handles: Arc::clone(&handles),
                 followers,
-                assumeutxo: None,
                 budget: super::sync_unit_test_budget(),
             };
             let applied_tip = handles.applied_tip_reader();
@@ -995,7 +956,6 @@ mod tests {
                 block_tree: handles.block_tree_reader(),
                 handles: Arc::clone(&handles),
                 followers,
-                assumeutxo: None,
                 budget: super::sync_unit_test_budget(),
             };
             let applied_tip = handles.applied_tip_reader();
@@ -1086,7 +1046,6 @@ mod tests {
                 block_tree: handles.block_tree_reader(),
                 handles: Arc::clone(&handles),
                 followers: crate::chain_effects::ChainFollowers::noop(),
-                assumeutxo: None,
                 budget: super::sync_unit_test_budget(),
             };
             let old_tip_hash = Hash256::from_le_bytes(main[100].block_hash().as_bytes());
@@ -1561,7 +1520,10 @@ mod tests {
                         retention,
                         bitcoin_rs_storage::pruning::RetentionBudget::from_blocks(288),
                     ),
-                    role: bitcoin_rs_chain::ChainstateRole::Ordinary,
+                    consensus_quarantine:
+                        bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                            Network::Regtest,
+                        ),
                 });
             handles.apply_block(&BlockImage::from_local(genesis))?;
             for block in &blocks {
@@ -1675,7 +1637,6 @@ mod tests {
                 block_tree: handles.block_tree_reader(),
                 handles: Arc::clone(&handles),
                 followers: crate::chain_effects::ChainFollowers::noop(),
-                assumeutxo: None,
                 budget: super::sync_unit_test_budget(),
             };
             let headers = |heights: std::ops::RangeInclusive<u32>| -> Vec<Header> {
@@ -1732,7 +1693,7 @@ mod tests {
         fn failing_commit_chain(
             depth: u32,
         ) -> Result<(Arc<bitcoin_rs_chain::Chainstate>, Vec<Block>), TestError> {
-            use bitcoin_rs_chain::{Chainstate, ChainstateParts, ChainstateRole, ValidationMode};
+            use bitcoin_rs_chain::{Chainstate, ChainstateParts, ValidationMode};
 
             let genesis = Network::Regtest.genesis_block();
             let mut tree = BlockTree::new();
@@ -1780,7 +1741,9 @@ mod tests {
                 retention: MandatoryRetention::new(Arc::clone(&retention)),
                 window_limits: bitcoin_rs_chain::default_window_limits_source(),
                 history: HistoryAccess::new(retention, RetentionBudget::from_blocks(288)),
-                role: ChainstateRole::Ordinary,
+                consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                    Network::Regtest,
+                ),
             }));
             handles
                 .apply_block(&BlockImage::from_local(genesis))
@@ -1809,7 +1772,6 @@ mod tests {
                 inbound_headers_rx,
                 inbound_blocks_rx,
                 ibd,
-                assumeutxo: None,
                 budget: super::sync_unit_test_budget(),
             }));
 
@@ -1890,25 +1852,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn with_historical_background_permit_holds_one_permit_during_closure() {
-        let budget = crate::budget::NodeBudget::from_chainstate_cache_budget(
-            split_chainstate_cache_budget(16),
-            4,
-        );
-        let cpu = budget.cpu();
-        let observed =
-            super::with_historical_background_permit(&budget, || cpu.background_in_flight());
-        assert_eq!(
-            observed, 1,
-            "historical validation must hold one background CPU permit"
-        );
-        assert_eq!(
-            cpu.background_in_flight(),
-            0,
-            "the permit releases on return"
-        );
-    }
     // SYNC-04
     #[test]
     fn fatal_window_settlement_closes_the_chain_for_recovery() -> Result<(), TestError> {
@@ -2126,7 +2069,6 @@ mod tests {
             block_tree: handles.block_tree_reader(),
             handles: Arc::clone(&handles),
             followers: followers.clone(),
-            assumeutxo: None,
             budget: sync_unit_test_budget(),
         });
         adapter.bootstrap_genesis();

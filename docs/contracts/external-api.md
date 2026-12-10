@@ -1,6 +1,6 @@
 # External API contract
 
-`API-01`–`API-38` govern RPC, REST, Esplora and ZMQ under the
+`API-01`–`API-40` govern RPC, REST, Esplora and ZMQ under the
 [contracts precedence rule](README.md). The clauses below own each behavior.
 [Verification boundaries](#verification-boundaries) distinguish current coverage from unverified comparisons.
 
@@ -32,7 +32,7 @@ wallet interoperability remain unverified.
 
 - Parameter type and coercion rules follow the pinned Core 31.1 contract.
 - Named and positional forms, declared JSON-RPC 1 and 2 envelopes, notifications, authentication, and error ordering also follow that contract.
-- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, `loadtxoutset`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
+- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
 - The server validates the envelope before dispatch (`crates/wire/src/server.rs::handle_single_json`, mirroring `src/rpc/request.cpp`).
 - A non-null `jsonrpc` field MUST be a string `"1.0"` (accepted legacy) or `"2.0"`.
 - `params` MUST be an array, object, or `null`.
@@ -255,6 +255,7 @@ wallet interoperability remain unverified.
 - No generic JSON-RPC error handler spans the dialects.
 - Formats are `json` (`application/json`), `hex` (`text/plain`), and `bin` (`application/octet-stream`).
 - A disabled gateway or unknown path returns 404.
+- While a consensus quarantine is set, an enabled gateway answers every request with the `API-39` refusal.
 - Malformed parameters return 400.
 - Unknown hashes are handled per route: headers return an empty 200, spent outputs return 404, and deployment queries return 400.
 - `/rest/getutxos` GET URI input and POST binary or hex input share one authoritative UTXO and mempool lookup.
@@ -691,50 +692,15 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Handler state is O(requested outputs).
 - It never scans or clones the full mempool.
 
-### `API-33`: Core snapshot import, export and lifecycle reporting
+### `API-33`: Core snapshot export and chainstate reporting
 
-- `loadtxoutset(path)` synchronously reads an unmodified Core v2 `dumptxoutset` file.
-- Positional `[path]` and named `{ "path": path }` are accepted.
-- Relative paths resolve below the datadir.
-- Input MUST be a regular file.
-- The shared UTXO codec applies finite resource limits.
-- It resolves height, commitment, and cumulative transaction count only from the compiled network anchor matching the header base hash.
-- The decoded state MUST reproduce `hash_serialized_3` (a parsed header is not authentication).
-- One file import per node may materialize at a time.
-- Portable RPC import holds the one-file permit and rejects an existing activation before opening/decoding.
-- Activation publishes the snapshot-base checkpoint and removes no operator file.
-- Activation requires an empty mempool and retains operator fee prioritisation.
-- Orphan reconsideration policy, bounds, and settlement are owned by `MPL-04` in `mempool-mutations.md`.
-- Activation runs through `AssumeUtxoManager` with consumer reconciliation and a lifecycle-protected admission recheck.
-- Success certifies the durable snapshot anchor plus consumer settlement.
-- Settlement failure closes admission for recovery and is an error even if the anchor committed.
-- Headers through the base MUST be known.
-- The installation boundary, under chain-transition exclusion, rejects invalid bases and bases outside best-work header ancestry before publishing the lifecycle record.
-- The installation boundary also rejects repeated activation, missing headers, and an existing full-revalidation requirement.
-- It also rejects a base without strictly greater cumulative work than the settled tip.
-- Height alone does not rank branches; equal work is refused (no Core block-availability tie-breaker parity).
-- Checkpoints stay internal recovery artifacts and are not accepted as import input.
-- Result: `coins_loaded` (unspent outputs, not txid records), `tip_hash`, `base_height`, and UTF-8 display of the absolute input `path`.
-- The path is rendered before activation; non-UTF-8 bytes are replaced only in this display.
-- Path and open failures return `-8`.
-- Malformed codec and trust failures return `-22`.
-- Read-I/O, lifecycle, storage, or settlement failures return `-32603` (explicit deviations, not a full parity claim).
-- A file repeating txid groups returns `-22`.
-- Core 31.1 accepts it (`coins_loaded` 400, 200 unique outputs; `ARCH-07b`).
-- `getchainstates()` attempts lifecycle exclusion before capturing both roles.
-- When activation or historical lifecycle work owns it, the query reports typed unavailability (`-32603`) instead of waiting or inventing a partial set.
-- This availability deviation differs from Core: Core can report prior committed roles while staging.
-- Ordinary active-chain transition exclusion can still wait.
-- Successful reports share one capture owner under lifecycle plus active exclusion.
+- This node does not implement `loadtxoutset`.
+- `getchainstates()` reads the published applied tip once and reports the canonical chainstate from that tip. It does not enter write admission or take chain-transition exclusion.
+- Proof: `snapshot::tests::reports_canonical_tip_when_apply_admission_is_closed` in `crates/node/src/snapshot.rs` verifies the published height and hash after write admission closes.
 - `headers` is the best admitted header height.
-- The historical role (when present) is first, and the active role is last.
-- Each role reports `blocks`, `bestblockhash`, `validated`, and `verificationprogress` when a known cumulative count permits the transaction-based estimate.
-- Unknown progress is omitted, never rendered as a height fraction.
-- The historical role holds genesis-validated coins (`validated: true`).
-- The assumed active role reports false until finalization.
-- `snapshot_blockhash` identifies the compiled base for snapshot-derived active roles.
-- Core difficulty and cache-allocation fields are omitted.
-- State and progress survive restart via the durable head plus checkpoint and replay.
+- The chainstate reports `blocks`, `bestblockhash`, `validated`, and `verificationprogress` when a known cumulative count permits the transaction-based estimate.
+- Unknown progress is omitted. The snapshot base, Core difficulty and cache-allocation fields are omitted.
+
 - `dumptxoutset(path, "latest")` writes the applied tip UTXO set as an unmodified Core v2 snapshot.
 - Positional `[path, type]` and named `{ "path": path, "type": "latest" }` are accepted.
 - The registry marks it `Deviation`: only `"latest"` is served.
@@ -771,7 +737,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Interrupted export or full blocking quota returns `-1`.
 - Error `-32603` covers no-rename platform, closed admission, missing applied tip, unestablished chain tx count, concurrent export, and encode/write/length/sync failure.
 - Export evidence needs the pinned Core 31.1 `bitcoind`.
-- Test `e2e/tests/assumeutxo.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
+- Test `e2e/tests/snapshot_export.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
 - The test loads the export into a fresh Core node.
 - The test fails (does not skip) when the binary is missing or its digest differs per `crates/wire/core-compat.toml` (`scripts/install-bitcoind.sh`).
 - This covers regtest height-200 only; there is no mainnet memory, throughput, or commit-blocking claim.
@@ -779,7 +745,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 ### `API-34`: Active-tip waits
 
 - `waitfornewblock`, `waitforblock`, and `waitforblockheight` observe the Chainstate-owned durable applied tip through `chain::ActiveTipWait`.
-- Header-only admission, mempool changes, and historical AssumeUTXO replay do not publish the active tip.
+- Header-only admission and mempool changes do not publish the active tip.
 - No mining capability is required.
 - New-block waits compare hashes including the optional Core `current_tip`.
 - Block waits require the target to equal the current tip.
@@ -914,6 +880,34 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - The check applies to the request head. It does not modify body bytes.
 - Accepted field text retains UTF-8 and horizontal tab support. Header lines can end with LF.
 - Proof: `server::tests::bare_carriage_returns_in_request_heads_are_rejected` checks malformed request lines and header fields through the reader and HTTP response. `server::tests::request_head_validation_preserves_field_text_and_binary_body` checks accepted field text, LF header lines, partial reads, and unchanged binary body bytes.
+
+### `API-39`: Consensus quarantine surfaces
+
+- Owners: `crates/wire/src/handlers/quarantine.rs` (RPC), `MiningCoordinator` in `crates/node/src/mining.rs` (mining refusal), `respond` in `crates/wire/src/esplora.rs` (Esplora refusal), and `route` and `route_post` in `crates/wire/src/rest.rs` (REST refusal). Chainstate owns the state (`ARCH-09`), and storage owns the record (`RCV-16`).
+- `getconsensusquarantine`, `setconsensusquarantine`, and `clearconsensusquarantine` are `Extension` rows. They are JSON-RPC methods, so they use the one RPC credential (`API-08`). The public listener never routes JSON-RPC (`RpcSurface::Public`).
+- `getconsensusquarantine` takes no argument. It returns these fields. `quarantined` is a boolean. `record` is null, or it holds `source`, `reason`, `set_at`, `blockhash`, `height`, and `detail`. `unsaved_record` is null, or it holds the reason the write of `record` failed. `unreadable_record` is null, or it holds the reason the startup read failed. `rejections` is the bounded record of `ARCH-09`, newest verdict first, then the newest operational failure first. Each rejection has `hash`, `height`, `parent`, `category` (`consensus-invalid`, `operator-invalidated`, or `operational-failure`), `reason`, and `time`.
+- `setconsensusquarantine` takes `source`, `reason`, `blockhash` (optional), `height` (optional), and `detail` (optional), by position or by name. `clearconsensusquarantine` takes `reason`, and the node log records it. Both return the status object plus `changed`. A set cleans the text of its evidence (`RCV-16`) and then quarantines the node, so a report with unclean text still quarantines it. A set changes nothing and answers `-8` when `blockhash` is not 64 hex digits or `height` is not a `u32`. A set without `source` or `reason` changes nothing and answers `-32602`. A clear with a reason outside the `RCV-16` limits changes nothing and answers `-8`, so the node stays quarantined. A set closes the gates before it writes the record. A set that passes the `blockhash`, `height`, `source`, and `reason` checks answers only after all work that holds the clear guard (`ARCH-09`) ends. That work is each pool block submission, each generated block submission, each payout call, and each pool reconcile page. This holds also for a set that finds the node already quarantined. The wait has no upper bound. A block submission holds its guard while it waits for the chain transition lock, and a long window apply can hold that lock. A payout call or a reconcile page holds its guard while it waits for the ledger writer lock. While the set waits, the node is quarantined and each refusal applies. If an operator clears the quarantine while a set waits, new guards can start, and the set waits for them too. When the write fails, the set answers `-32603` and the node stays quarantined. When no readable record is on disk, the node writes the held record again. It does so at each maintenance tick and at teardown (`RCV-16`). The next set also writes it. A set while quarantined answers `changed: false` and keeps the state, and the node logs the evidence of that later set. With a readable record, the answer holds the first record. After startup opened an unreadable record, the answer has `record: null` and the `unreadable_record` reason. A clear while no quarantine is set answers `changed: false`.
+- `getblockchaininfo` adds `is_consensus_quarantined` beside `is_closed_for_recovery`. The `chain.consensus_quarantine` gauge is 0 when the quarantine is clear and 1 while it is set. The gauge is 2 while the node holds the record in memory only (`unsaved_record`). When the metrics listener is enabled, the node publishes the gauge when the recorder starts and at each change.
+- While the quarantine is set, the node MUST NOT issue a block template or produce a block locally. The one exception is a pool block submission or a generated block submission that holds the clear guard before the quarantine is set. It commits, and the set answers after the commit. Template mode of `getblocktemplate`, `generatetoaddress`, and `generateblock` (also with `submit=false`) answer `-32603`. This is the operational refusal class of `API-30`. The coordinator checks again after template assembly, so a parked long poll does not return a template after a set. A `generate` call with `submit=false` checks again after it solves the block, so a set during the solve returns no block. No test lands a set inside that solve, because no seam reaches it. Proposal mode stays available, because it only validates.
+- Operator `submitblock` stays available and the node processes the block like a block from a peer. The quarantine contains local production, not block receipt. Thus a block that an external miner built from a template served before the set can still reach the chain through `submitblock`. The node does not answer `inconclusive` (`API-19`), because it does not refuse the block. Blocks found through the local pool use `MiningControl::submit_pool_block`, which the coordinator refuses (`POOL-10`).
+- A call to `preparepayoutbatch`, `getpayoutrequest`, `recordpayoutreceipt`, or `cancelpayoutbatch` that starts while the quarantine is set answers `-32603` and changes nothing (`POOL-10`). A call that holds the clear guard before the quarantine is set finishes its ledger write, and the set answers after it. The other pool RPCs stay available.
+- While the quarantine is set, every `/api` and `/esplora` request answers 503 with `Content-Type: application/json` and the body `{"error":"consensus-quarantine","message":...}`. This includes all GET routes, the backend bulk POST routes, and `/esplora/block-template`. The only exception is transaction broadcast (`POST /tx` on either dialect). A broadcast only submits a transaction to the mempool, and P2P transaction relay continues. A rejected broadcast can name a missing input or a conflict. Thus it shows some UTXO and mempool state that `/rest/getutxos` withholds. The node accepts that disclosure to keep broadcast working.
+- While the quarantine is set, an enabled Core REST gateway (`API-03`) answers every `/rest` request with the same 503 refusal. This holds for GET and POST, on every listener surface. REST is an unauthenticated chain read dialect like Esplora, and `/rest/getutxos` is an economic read. A disabled gateway still answers 404.
+- These continue while the quarantine is set: P2P, header sync, block download, block apply, `invalidateblock`, and ZMQ notifications. Authenticated diagnostics such as `getblock`, `getblockheader`, and `getchaintips` also continue.
+- ZMQ notifications (`API-04`) are an exemption. The operator turns them on with a `[notifications]` endpoint, and the endpoint configuration does not limit who subscribes. They push only the chain and mempool changes that the node applies or admits. They give no template, produce no block, and answer no request. An external monitor or other subscriber can use them to follow the node while the quarantine is set. A gate would also open gaps in streams that subscribers check by sequence number. No test pins this exemption: `crates/wire/src/zmq.rs` and `crates/node/src/chain_effects.rs` read no quarantine state.
+- A quarantine does not prove a consensus fault. The node never follows a reference chain. A restart does not clear a quarantine whose record is written. A quarantine that the node holds in memory only (`unsaved_record`) is lost at restart, so the operator MUST set it again.
+- Proof: `handlers::quarantine::tests::quarantine_rpcs_keep_the_first_record_report_it_and_clear_once` checks the RPC rows, the bounds, and `getblockchaininfo`. `handlers::mining::tests::a_quarantine_refusal_is_an_operational_error` checks the `-32603` answer. `quarantine::tests::a_set_returns_only_after_every_clear_guard_is_dropped` checks that a set waits for a held guard. `quarantine::tests::a_set_that_finds_the_node_quarantined_waits_for_every_clear_guard` checks that a second set waits for the held guard too. `mining::tests::a_set_waits_for_a_pool_block_submission_in_progress` and `mining::tests::a_set_waits_for_a_generated_block_submission_in_progress` park a block inside its commit. They check that a set answers only after the block commits. `handlers::pool::tests::a_set_waits_for_a_payout_batch_preparation_in_progress`, `handlers::pool::tests::a_set_waits_for_a_payout_request_export_in_progress`, `handlers::pool::tests::a_set_waits_for_a_payout_receipt_in_progress`, and `handlers::pool::tests::a_set_waits_for_a_payout_cancellation_in_progress` park each payout call in its ledger write. They check the same wait. `pool::tests::a_set_waits_for_the_reconcile_page_in_progress` parks a reconcile page at its ledger commit. It checks the same wait. `mining::tests::consensus_quarantine_refuses_local_production_but_applies_an_operator_block` checks the mining refusals, a block prepared before the set, and operator `submitblock`. `mining::coordination::a_long_poll_parked_before_a_quarantine_is_refused_when_it_wakes` checks that a long poll parked before the set gets the refusal and not a template. `esplora::tests::consensus_quarantine_withholds_chain_reads_on_both_dialects_and_keeps_broadcast` checks the Esplora refusal. `rest::tests::consensus_quarantine_withholds_every_rest_read_and_keeps_a_disabled_gateway_absent` checks the REST refusal. `metrics::tests::consensus_quarantine_gauge_publishes_the_state_at_metrics_start_and_at_each_change` checks the gauge values 0, 1, and 2, at metrics start and after each change. `handlers::quarantine::tests::a_set_with_unclean_text_quarantines_with_cleaned_evidence_and_a_missing_reason_changes_nothing` checks the cleaned text and the refusal of a set without a reason. `handlers::pool::tests::the_payout_flow_is_refused_while_a_consensus_quarantine_is_set` checks the payout refusals. `lifecycle::tests::teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered` checks the write at teardown.
+- Proof gap: no test checks that a guard that starts after a clear keeps a waiting set waiting.
+
+### `API-40`: `getchaintips` status
+
+- Owner: `getchaintips` in `crates/wire/src/handlers/chain.rs`.
+- The applied tip is `active`. A tip in an invalid subtree is `invalid`.
+- A non-active tip is `valid-fork` when two conditions hold. The node connected it at least once, so its chain transaction count is known. Its branch leaves the applied chain strictly below the applied tip.
+- Every other tip is `headers-only`. This includes a validated block that extends the applied tip. The node records the count of a block when it applies the block, before it publishes the block as the applied tip. Such a block extends the applied chain, and it is not a fork.
+- The node never reports `valid-headers`. It cannot tell a branch with all bodies stored from a branch with missing bodies without a walk of the branch. Thus it reports the weaker `headers-only`, never the stronger status.
+- After restart, a side branch that connected before the restart is `headers-only` until it connects again. The exception is a branch whose chain transaction count the restored block tree carries.
+- Proof: `getchaintips_tests::getchaintips_reports_a_connected_side_branch_as_valid_fork_and_an_unconnected_one_as_headers_only` and `getchaintips_tests::a_branch_left_behind_by_a_reorg_is_reported_as_a_valid_fork` check the `valid-fork` status. `getchaintips_tests::a_validated_block_staged_above_the_applied_tip_is_headers_only` checks a block that extends the applied tip.
 
 ## RPC differential testing and in-process embedding status
 

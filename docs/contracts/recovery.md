@@ -15,9 +15,6 @@ A cold rebuild executes the scripts of every block in every validation mode.
 A replayed gap above an accepted checkpoint inherits the base script verdicts.
 That replay prepares spends from its undo records.
 Every other persisted component is derived and reconciles to it.
-For an AssumeUTXO historical role, the durable head MAY name a complete historical checkpoint in the isolated `assumeutxo-historical-checkpoints` namespace.
-Startup restores that checkpoint before replaying any remaining certified historical suffix.
-Startup ignores an unreferenced generation.
 
 Owners:
 - Authoritative durable root and ordered commit protocol (`crates/chain/src/connect.rs`, `disconnect.rs`, `durable.rs`).
@@ -58,7 +55,6 @@ struct DurableHead {
     chain_tx_count: u64,
     body_extent: Option<BodyExtent { file_no: u32, offset: u64 }>,
     undo_extent: Option<(u32, Hash256)>,
-    assumeutxo: AssumeUtxoDiskStatus,
 }
 ```
 
@@ -73,67 +69,6 @@ struct DurableHead {
 - No chainstate journal exists; coins and the durable head commit together in the engine store.
 - `commit_id` is strictly monotonic on disconnect as well as on connect.
 - A reorg lowers `height`, never `commit_id`.
-- AssumeUTXO activation and historical checkpoint updates use the same transition reservation.
-- Activation publishes the snapshot-base checkpoint in the checkpoint root. It writes no immutable coin or header snapshot archive.
-- The manager holds a required persistent data directory.
-- Activation checkpoint writes, full-revalidation marker checks, and historical checkpoint maintenance always use the data directory.
-- The required path guarantees a directory was supplied, not filesystem health.
-- Missing or corrupt files fail at use.
-- Activation publishes the snapshot-base checkpoint directly in the checkpoint root and writes no `coins.dat` or `headers.dat` snapshot archive.
-- Activation then commits the pinned base, count, and lifecycle in the head.
-- An unreferenced import is an orphan, never a checkpoint or activation authority.
-- Interrupted activation recovery MUST sync orphan checkpoint deletions in the checkpoint root before it clears the activation marker. A sync failure MUST retain the marker for retry.
-- Historical updates advance `commit_id` without changing the active tip.
-- Each new candidate body is synced and referenced as pending before validation.
-- Its locator becomes visible to derived readers only with the validated undo/progress batch.
-- An unresolved pending check is reconstructed and completed during startup, before service admission.
-- Startup completes this check even if the preceding process could not persist its terminal failure.
-- Discarding an intermediate intent could forget a consensus failure whose `Failed` receipt was lost, below the base as well.
-- When the durable head names a historical checkpoint, startup restores its UTXO, CoinStats, and applied tip.
-- Startup then replays only the validated archive suffix.
-- Checkpoint publication and its durable-head reference are ordered so an unreferenced generation is ignored after a crash.
-- Publication retains older historical generations until the durable-head batch accepts the replacement.
-- Startup opens the generation named by that head directly, even when `CURRENT` leads it.
-- Cleanup runs only after head commit.
-- A missing or corrupt named checkpoint fails closed rather than attaching an unverified height to empty coins.
-- Without an accepted checkpoint, reconstruction can still delay startup by the full historical prefix.
-- Already archived blocks replay without another pending/archive write.
-- Snapshot activation refuses while the full-revalidation marker is present.
-- Refusal includes a recheck under transition exclusion before committing its anchor.
-- The marker and pre-activation head remain intact on refusal.
-- Snapshot recovery validates the root network pin.
-- Snapshot recovery restores a compatible engine checkpoint. Active recovery requires no immutable snapshot archive (`coins.dat`/`headers.dat`).
-- Snapshot recovery replays the root-certified foreground suffix.
-- A full-revalidation marker still overrides incremental recovery.
-- No pre-activation journal exists to extend a snapshot jump; the legacy journal marker directory is only read for a leftover full-revalidation marker.
-- Historical coins are restored from the head-accepted checkpoint.
-- Retained bodies supply only the remaining suffix.
-- Durable archive progress never pretends to be a recovered coin set.
-- Finalized history supplies ordinary undo/reorg behavior.
-- A disconnect below the base clears the snapshot anchor in its head batch.
-- These bytes use datadir schema epoch 4; older datadirs are refused without offline conversion.
-- A checkpoint exactly at the pinned snapshot base MUST match its commitment and transaction count.
-- The checkpoint MUST contain no coin created above that base height.
-- Recovery checks an engine checkpoint at the pinned base with `hash_serialized_3_snapshot(snapshot, Some(pinned.height))`.
-- The recovery helper `publish_snapshot_base_checkpoint` streams engine `Coins` rows through `CoinCommitment::from_rows`.
-- That helper bounds coin heights by `pinned.height`. It checks the commitment before publishing the checkpoint.
-- Neither recovery path rebuilds a resident `UtxoSet` to check the pinned commitment.
-- Activation has a separate path in `assumeutxo.rs`. Its persist closure rescans installed coins with `CoinStore::commitment(pinned.height, None)`.
-- That activation rescan supplies the checkpoint statistics. It does not replace the recovery helpers above.
-- Valid file checksums do not waive this rule.
-- Ordinary and historical checkpoints share the same generation and manifest-digest reference and manifest/artifact verification.
-- The ordinary owner selects that reference through `CURRENT`.
-- Historical recovery uses the durable head reference directly, even when `CURRENT` is ahead.
-- Historical publication explicitly retains generations until the new reference commits.
-- Retirement runs after that commit and again at startup after the accepted generation has been validated.
-- Retirement uses the same cleanup routine without a second durable cleanup record.
-- After `Finalized` commits, the historical namespace recognized generations, staging files and `CURRENT` are removed.
-- Startup retries this cleanup for a committed `Finalized` head.
-- Cleanup failures are warnings, not recovery failures.
-- Ordinary checkpoints and unknown files are preserved.
-- Proof: `crates/chain/src/assumeutxo.rs` covers commitment verification, isolated replay, terminal-write failures, and role guards.
-- Proof: `crates/chain/src/assumeutxo.rs` (`tests::recovery`) covers real-storage restart, process-kill boundaries, and lost failure receipts.
-- The tests also cover root-preserving archive replay, checkpoint pin binding, pruning, and below-base reorg restart.
 
 ## Clauses
 
@@ -182,9 +117,6 @@ Script attestation rules:
 - A `Full` startup over a head below `Full` writes the revalidation marker and executes the cold rebuild path.
 - When the datadir is pruned, that startup stops instead with resync instructions.
 - A cold rebuild that reaches the stored head writes `Full`.
-- A second `node:script-attestation-suffix` row folds only commits made above a pending AssumeUTXO base.
-- The suffix row starts at `Full` when the base installs; an absent row, or a row naming another `commit_id`, reads as `Unattested`.
-- A finalized AssumeUTXO replay attests the head `Full` when the head is the validated base or the suffix row is `Full`; otherwise the stored level remains.
 - An `AssumeValid` startup never raises an attestation level.
 - The attestation rows do not change the head encoding, preserving schema epoch compatibility.
 
@@ -276,6 +208,7 @@ The crash and error points produce exactly these results:
 | Reorg stage 2: reconnect | Apply the new branch using ordinary connect; each connect advances `CommitId`. |
 | Index watermark commit failure | The failure does not block ordinary chain progress; the affected capability reconciles from canonical data. |
 | Incompatible `CURRENT_SCHEMA` | `incompatible_schema` error at open with migration guidance; existing datadirs stay untouched. |
+| Epoch 6 legacy AssumeUTXO status | Refused states leave the head untouched. After canonical recovery and attestation checks, finalized metadata retires through one guarded v4 head write (RCV-09). A crash during this write leaves either the intact finalized legacy head or the retired canonical head. With the same verified checkpoint and attestation, restart can retry retirement or open the canonical head, respectively. |
 
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
@@ -324,11 +257,13 @@ The crash and error points produce exactly these results:
 
 ### `RCV-09`: Fresh replay and schema refusal
 
-- The changed durable format requires a `CURRENT_SCHEMA` increment for the authoritative chainstate bytes.
-- The node MUST keep no translator, legacy reader, or in-place converter.
-- The one approved exception is the version-1 checkpoint header artifact (see "Checkpoint header artifact and side branches").
+- An incompatible change to authoritative chainstate bytes requires a `CURRENT_SCHEMA` increment.
+- Except for the same-schema exceptions below, the node MUST keep no translator, legacy reader, or in-place converter.
+- The version-1 checkpoint header artifact is an approved exception (see "Checkpoint header artifact and side branches").
 - An incompatible datadir returns `incompatible_schema` at open.
-- Existing operator datadirs stay untouched.
+- Rejected authoritative data is not reset or upgraded in place.
+- Epoch 6 durable-head frame v4 keeps its length and checksum algorithm. The checksum covers the status area. The guarded retirement write recomputes the checksum in the same frame. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
+- As a same-schema admission exception, a finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
 - A fresh replay uses a separately named directory with explicit resync instructions.
 - `CURRENT_SCHEMA` covers only authoritative chainstate bytes.
 - Estimator-only, discovery-only, and index-only format evolution keep `CURRENT_SCHEMA` unchanged.
@@ -432,6 +367,24 @@ The crash and error points produce exactly these results:
 - Core v31.1 reconstructs interrupted branch state the same way.
 - `Chainstate::ReplayBlocks` reads the two persisted heads, rolls restored coins back to the fork point, replays the active chain forward, and flushes the result (`bitcoin-core/src/validation.cpp`).
 - An interrupted disconnect is replayed, never deleted.
+
+### `RCV-16`: Consensus quarantine record
+
+- The storage-owned recovery evidence module (`crates/storage/src/recovery_evidence.rs`) owns the `consensus-quarantine.json` codec and its read, write, and clear protocol. Chainstate is its only caller (`ARCH-09`).
+- The record is owner-local (`RCV-11`). `CURRENT_SCHEMA` does not cover it, and `tools/storage-convert` has no step for it.
+- A set MUST put the state in quarantine first. It then writes the record with the atomic write, rename, and directory-sync protocol. A write MUST NOT replace a record that is present, readable or not. When the record on disk is the record being written, the write only syncs the directory again. Thus a retry after a failed directory sync completes the protocol.
+- A clear MUST rename the record to `consensus-quarantine.cleared.json` and sync the directory before the state changes. That one slot keeps the last cleared record as evidence. A later clear replaces it. A clear that finds no record still syncs the directory.
+- If the rename succeeds and the directory sync fails, the clear answers with the failure and the state stays quarantined in memory. The record is then already moved aside, so `unsaved_record` is empty and nothing retries the clear. A restart opens clear if the rename reached the disk. If a crash lost the rename, the restart reads the record again and opens quarantined. The operator MUST repeat the clear until it answers without an error.
+- When the write fails and no different readable record is on disk, the state stays quarantined and holds the record in memory only. The same holds when the record is on disk but its directory sync failed, because the node cannot know that the record is durable. The node logs the failure and the evidence at error level. The set answers with the failure, and `getconsensusquarantine` reports it as `unsaved_record` (`API-39`).
+- A restart loses a quarantine that is not written. Thus the node writes the held record again at each tick of the chainstate maintenance worker and once more at teardown. A killed process gets no teardown write. If the teardown write fails, the node logs the evidence at error level, and the operator MUST set the quarantine again after the restart. The operator MUST also repeat a set until it answers without an error.
+- A later set while the record is not written writes the held record again, and it keeps the first evidence. A clear removes the quarantine in the same way as for a written record.
+- When the write fails and a different readable record is on disk, chainstate keeps the state quarantined and shows that record. It logs the evidence of the set that it did not record. Thus a failed set never leaves a clear state in memory.
+- Startup MUST read the record before mining, RPC, or Esplora start. A missing file is clear. A record MUST open the node quarantined when it is corrupt, larger than `MAX_FILE_BYTES`, of an unknown format, or of another network. The reason MUST name the failure: the read error, or a record that is corrupt, of an unknown format, or of another network. The record MUST NOT fail startup, and startup MUST NOT clear it.
+- The reader reads only the current file. It never falls back to a `.prev` file. Thus a corrupt record never reads as clear, and a cleared record never comes back.
+- A restart does not clear a quarantine whose record is written. Only an operator clear removes it. A quarantine that is held in memory only does not survive a restart.
+- Field limits: `source` is 1 to 64 bytes, `reason` is 1 to 512 bytes, and `detail` is at most 1024 bytes. No field holds a control character. `block_hash` is 64 lowercase hex digits. The read and the write check these limits. A set cleans the text of its evidence before it writes. It cuts `source`, `reason`, and `detail` at the limit on a character boundary, and it replaces each control character with a space. It gives an empty `source` or `reason` the text `unspecified`. Thus a report with unclean text still quarantines the node. A set does not repair `block_hash`: the RPC refuses a malformed `blockhash` before any state changes (`API-39`).
+- Proof: `recovery_evidence::tests::consensus_quarantine_record_survives_reopen_until_cleared`, `unreadable_consensus_quarantine_record_never_reads_as_clear`, and `consensus_quarantine_evidence_is_bounded` check the codec. `quarantine::tests::a_set_refused_by_a_record_already_on_disk_publishes_that_record` checks the re-read after a failed set. `quarantine::tests::a_set_whose_record_cannot_be_written_still_quarantines_the_node` checks that a failed write leaves the node quarantined. `quarantine::tests::the_next_set_writes_the_held_record_and_keeps_its_evidence` checks the retry. `quarantine::tests::a_clear_ends_a_quarantine_whose_record_was_never_written` checks the clear. `quarantine::tests::retry_unsaved_keeps_the_quarantine_until_the_fault_clears_and_then_writes_the_record` checks the retry of the held record and its survival of a restart. `maintenance::tests::maintenance_writes_an_unsaved_quarantine_record_once_the_fault_clears` checks the retry at the maintenance tick. `lifecycle::tests::teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered` checks the last write at teardown through the node lifecycle owner. `lifecycle::tests::a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it` checks the `-32603` answer, the `unsaved_record` field, the refusal of a template, and the retry through the node lifecycle owner. `lifecycle::tests::consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable` checks teardown, reopen, a refused first template, a durable clear, and a corrupt record through the node lifecycle owner. `recovery_evidence::tests::cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged` and `quarantine::tests::a_set_with_unclean_text_still_quarantines_with_cleaned_evidence` check the cleaning. `recovery_evidence::tests::the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot` and `quarantine::tests::a_failed_write_adopts_a_different_record_on_disk_but_not_its_own_unsynced_record` check the repeated write and the classification of a failed write.
+- Proof gap: the module injects a directory-sync failure only for the marker. No test makes the directory sync fail for the quarantine record. Thus no test observes the repeated directory sync or a clear whose directory sync fails. No test takes a real write through the case of a record that is on disk but not synced.
 
 ### Checkpoint header artifact and side branches
 

@@ -156,11 +156,6 @@ impl WindowGroup {
             }
         }
         let next_head = bitcoin_rs_storage::DurableHead {
-            assumeutxo: prior
-                .as_ref()
-                .map_or(crate::AssumeUtxoDiskStatus::Uninitialized, |head| {
-                    head.assumeutxo
-                }),
             commit_id: prior.as_ref().map_or(1, |head| head.commit_id + 1),
             height: last.outcome.height,
             tip: last.outcome.hash,
@@ -404,23 +399,22 @@ pub(super) fn apply_window_admitted(
             Ok(_) => {}
             Err(source) => {
                 let disposition = classify_apply_error(&source);
-                if disposition == WindowApplyDisposition::Fatal {
-                    restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
-                    group.abandon();
-                    return Err(WindowApplyError {
-                        applied: committed.len(),
-                        committed,
-                        source: Box::new(source),
-                        disposition: WindowApplyDisposition::Fatal,
-                        invalidated: Box::default(),
-                    });
-                }
                 let (invalidated, disposition) = if disposition == WindowApplyDisposition::Permanent
                 {
                     invalidate_permanent_failure(handles, block_hash)
                 } else {
                     (Box::default(), disposition)
                 };
+                handles.record_block_rejection(
+                    block_hash,
+                    Some(payload.header().prev_blockhash.into()),
+                    if disposition == WindowApplyDisposition::Permanent {
+                        crate::quarantine::RejectionCategory::ConsensusInvalid
+                    } else {
+                        crate::quarantine::RejectionCategory::OperationalFailure
+                    },
+                    source.to_string(),
+                );
                 if disposition == WindowApplyDisposition::Fatal {
                     restore_uncommitted_takes(takes.take(), &take_starts, committed.len());
                     group.abandon();
@@ -597,11 +591,7 @@ pub fn classify_apply_error(error: &ApplyError) -> WindowApplyDisposition {
         | ApplyError::DisconnectBodyMismatch { .. }
         | ApplyError::DisconnectOffDurableHead { .. }
         | ApplyError::CoinStatsRewind(_)
-        | ApplyError::DisconnectBelowSnapshotBase { .. }
-        | ApplyError::PruneDuringHistoricalValidation { .. }
-        | ApplyError::ConnectPastHistoricalTarget { .. }
-        | ApplyError::StagedBudgetExhausted
-        | ApplyError::HistoricalTargetHashMismatch { .. } => Operational,
+        | ApplyError::StagedBudgetExhausted => Operational,
     }
 }
 
@@ -1425,7 +1415,6 @@ mod workspace_guard_tests {
             .commit_prefix(AcceptedPrefix {
                 expected_head: None,
                 next_head: DurableHead {
-                    assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: Hash256::from(genesis.block_hash()),

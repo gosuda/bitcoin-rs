@@ -3,6 +3,7 @@ use super::chain::HeaderAdmission;
 use super::chain::SyncChainError;
 use super::peers::is_peer_fault;
 use crate::p2p::block_stager::StagedBlock;
+use crate::p2p::download_window::AnsweredRequest;
 use crate::p2p::download_window::INBOUND_BLOCK_STAGE_CHUNK;
 use crate::p2p::download_window::RejectDelivery;
 use bitcoin_rs_chain::chain::BlockTree;
@@ -23,7 +24,7 @@ use std::vec::Vec;
 #[derive(Clone, Copy)]
 enum DeliveryCredit {
     Duplicate,
-    Delivery(Option<u32>),
+    Delivery(Option<AnsweredRequest>),
 }
 
 type StagedDelivery = (Hash256, Option<PeerSource>, StagedBlock);
@@ -124,9 +125,6 @@ impl BlockSync {
             {
                 continue;
             }
-            let Some(inbound) = self.receive_historical(inbound) else {
-                continue;
-            };
             if !*saw_block {
                 *next_expected_hash = self.next_expected_block_hash();
                 *apply_head_check = next_expected_hash
@@ -310,7 +308,7 @@ impl BlockSync {
         blocks: &mut Vec<InboundBlock>,
         next_expected_hash: Option<Hash256>,
     ) -> usize {
-        self.prune_blocks_behind_applied_tip(blocks);
+        let pruned = self.prune_blocks_behind_applied_tip(blocks);
         let admission_plan = self.plan_block_admissions(blocks);
         let binding_results = self.check_body_bindings(blocks, &admission_plan);
         let now = Instant::now();
@@ -339,6 +337,17 @@ impl BlockSync {
             &mut retry_count,
         );
         self.deliver_peer_credits(&delivery_credits, now);
+        for (hash, source) in pruned {
+            if let Some(source) = source {
+                self.peer_table.with_current(source, || {
+                    let mut scheduler = self.scheduler.lock();
+                    scheduler.body_unavailable.clear(source, hash);
+                    scheduler
+                        .window
+                        .credit_duplicate_delivery(hash, source, now);
+                });
+            }
+        }
         self.process_reject_deliveries(reject_deliveries, now, &mut retry_count);
 
         if retry_count > 0 {
@@ -347,24 +356,34 @@ impl BlockSync {
         staged_count
     }
 
-    fn prune_blocks_behind_applied_tip(&self, blocks: &mut Vec<InboundBlock>) {
-        if let Some(applied_tip) = self.chain.applied_tip() {
-            let tree = self.chain.block_tree();
-            let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
-            blocks.retain(|inbound| {
-                let hash = Hash256::from(inbound.payload().block_hash());
-                let Some(node_id) = tree.lookup(hash) else {
-                    return true;
-                };
-                let Ok(node) = tree.node(node_id) else {
-                    return true;
-                };
-                node.height > applied_tip.height
-                    || indexed_tip.is_none_or(|tip_id| {
-                        tree.node_at_height_from(tip_id, node.height) != Some(node_id)
-                    })
-            });
-        }
+    fn prune_blocks_behind_applied_tip(
+        &self,
+        blocks: &mut Vec<InboundBlock>,
+    ) -> Vec<(Hash256, Option<PeerSource>)> {
+        let Some(applied_tip) = self.chain.applied_tip() else {
+            return Vec::new();
+        };
+        let tree = self.chain.block_tree();
+        let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
+        let mut pruned = Vec::new();
+        blocks.retain(|inbound| {
+            let hash = Hash256::from(inbound.payload().block_hash());
+            let Some(node_id) = tree.lookup(hash) else {
+                return true;
+            };
+            let Ok(node) = tree.node(node_id) else {
+                return true;
+            };
+            let keep = node.height > applied_tip.height
+                || indexed_tip.is_none_or(|tip_id| {
+                    tree.node_at_height_from(tip_id, node.height) != Some(node_id)
+                });
+            if !keep {
+                pruned.push((hash, inbound.source));
+            }
+            keep
+        });
+        pruned
     }
 
     fn plan_block_admissions(&self, blocks: &mut Vec<InboundBlock>) -> Vec<BodyAdmission> {
@@ -571,12 +590,12 @@ impl BlockSync {
                     }
                 }
                 StagedBlock::Memory { bytes, dropped } => {
-                    let pending_height = window.mark_received_from(hash, bytes, None, now);
+                    let answered = window.mark_received_from(hash, bytes, None, now);
                     if let Some(source_peer) = source_peer {
                         delivery_credits.push((
                             hash,
                             source_peer,
-                            DeliveryCredit::Delivery(pending_height),
+                            DeliveryCredit::Delivery(answered),
                         ));
                     }
                     for (dropped_hash, height) in dropped.into_iter().zip(dropped_heights) {
@@ -616,13 +635,13 @@ impl BlockSync {
                         DeliveryCredit::Duplicate => {
                             scheduler
                                 .window
-                                .credit_duplicate_delivery(*hash, source_peer);
+                                .credit_duplicate_delivery(*hash, source_peer, now);
                         }
-                        DeliveryCredit::Delivery(pending_height) => {
+                        DeliveryCredit::Delivery(answered) => {
                             scheduler.window.credit_delivery_from(
                                 *hash,
                                 source_peer,
-                                pending_height,
+                                answered,
                                 now,
                             );
                         }
@@ -707,15 +726,7 @@ impl BlockSync {
                 scheduler.window.requeue_for_retry(hash, height, now);
             }
         }
-        let mut freed = progress.released_bytes;
-        let consumed = freed.max(progress.evicted_bytes);
-        if consumed < bytes {
-            let remaining = usize::try_from(bytes - consumed).unwrap_or(usize::MAX);
-            let mut historical = self.historical.lock();
-            freed =
-                freed.saturating_add(historical.evict_for_reclaim(remaining, now, &tree, charged));
-        }
-        freed
+        progress.released_bytes
     }
 }
 

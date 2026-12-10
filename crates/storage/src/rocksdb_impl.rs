@@ -2,9 +2,9 @@ use crate::batch::{BatchOp, BufferedWriteBatch};
 use bytes::Bytes;
 use rust_rocksdb::checkpoint::Checkpoint;
 use rust_rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, Direction, FlushOptions,
-    IngestExternalFileOptions, IteratorMode, Options, PrefixRange, ReadOptions, SstFileWriter,
-    WriteBatch as RocksWriteBatch, WriteOptions,
+    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Direction, FlushOptions, IngestExternalFileOptions, IteratorMode, Options, PrefixRange,
+    ReadOptions, SstFileWriter, WriteBatch as RocksWriteBatch, WriteOptions,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{ColumnFamily, KvSnapshot, KvStore, StorageError, WriteCondition};
 
 const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
-const COINS_BLOCK_SIZE: usize = 64 * 1024;
+const POINT_READ_BLOCK_SIZE: usize = 64 * 1024;
 pub const ROCKSDB_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const LEGACY_COLUMN_FAMILIES: [&str; 1] = ["coin_records"];
 const FILTER_BITS_PER_KEY: f64 = 10.0;
@@ -26,21 +26,53 @@ const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
     }
 }
 
-const fn block_size(cf: ColumnFamily) -> usize {
-    match cf {
-        ColumnFamily::Coins => COINS_BLOCK_SIZE,
-        _ => DEFAULT_BLOCK_SIZE,
-    }
+const fn point_read(cf: ColumnFamily) -> bool {
+    matches!(
+        cf,
+        ColumnFamily::Coins
+            | ColumnFamily::ScriptLive
+            | ColumnFamily::IdxMeta
+            | ColumnFamily::TxDir
+            | ColumnFamily::ScriptDict
+            | ColumnFamily::ScriptPost
+            | ColumnFamily::SpendDir
+            | ColumnFamily::ScriptStats
+            | ColumnFamily::Filters
+    )
+}
+
+const fn partitioned(cf: ColumnFamily) -> bool {
+    matches!(
+        cf,
+        ColumnFamily::ScriptLive
+            | ColumnFamily::IdxMeta
+            | ColumnFamily::TxDir
+            | ColumnFamily::ScriptDict
+            | ColumnFamily::ScriptPost
+            | ColumnFamily::SpendDir
+            | ColumnFamily::ScriptStats
+            | ColumnFamily::Filters
+    )
 }
 
 /// The table format of every SST file, from a flush, a compaction, or `ingest_sorted`.
 ///
 /// A flush writes a Bloom filter. Each other file gets a Ribbon filter with the false
 /// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
-fn table_options(block_size: usize) -> BlockBasedOptions {
+fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
     let mut table_options = BlockBasedOptions::default();
-    table_options.set_block_size(block_size);
+    table_options.set_block_size(if point_read(cf) {
+        POINT_READ_BLOCK_SIZE
+    } else {
+        DEFAULT_BLOCK_SIZE
+    });
+    if partitioned(cf) {
+        table_options.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+        table_options.set_partition_filters(true);
+    }
     table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
+    table_options.set_block_cache(cache);
+    table_options.set_cache_index_and_filter_blocks(true);
     table_options
 }
 
@@ -111,28 +143,26 @@ impl RocksDbStore {
         db_options.set_atomic_flush(false);
 
         let cache = Cache::new_lru_cache(cache_bytes);
-        let cf_options_for = |block_size: usize| {
-            let mut table_options = table_options(block_size);
-            table_options.set_block_cache(&cache);
-            table_options.set_cache_index_and_filter_blocks(true);
-            let mut cf_options = Options::default();
-            cf_options.set_compression_type(DBCompressionType::Lz4);
-            cf_options.set_write_buffer_size(WRITE_BUFFER_SIZE);
-            cf_options.set_block_based_table_factory(&table_options);
-            cf_options
+        let sst_options_for = |cf: ColumnFamily| {
+            let mut options = Options::default();
+            options.set_compression_type(DBCompressionType::Lz4);
+            options.set_write_buffer_size(WRITE_BUFFER_SIZE);
+            options.set_block_based_table_factory(&table_options(cf, &cache));
+            options
         };
-        let default_cf_options = cf_options_for(DEFAULT_BLOCK_SIZE);
 
         let on_disk = rust_rocksdb::DB::list_cf(&db_options, path.as_ref()).unwrap_or_default();
         let legacy = LEGACY_COLUMN_FAMILIES
             .iter()
             .filter(|name| on_disk.iter().any(|found| found == *name))
-            .map(|name| ColumnFamilyDescriptor::new(*name, default_cf_options.clone()));
+            .map(|name| {
+                ColumnFamilyDescriptor::new(*name, sst_options_for(ColumnFamily::UndoData))
+            });
         let descriptors = ColumnFamily::ALL
             .iter()
             .copied()
             .map(|cf| {
-                let mut options = cf_options_for(block_size(cf));
+                let mut options = sst_options_for(cf);
                 options.set_bottommost_compression_type(bottommost_compression(cf));
                 ColumnFamilyDescriptor::new(cf.name(), options)
             })
@@ -409,7 +439,7 @@ impl KvStore for RocksDbStore {
         let mut writer_opts = Options::default();
         writer_opts.set_compression_type(DBCompressionType::Lz4);
         writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
-        writer_opts.set_block_based_table_factory(&table_options(block_size(cf)));
+        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
 
         let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
         let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);

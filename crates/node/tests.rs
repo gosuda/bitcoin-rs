@@ -780,6 +780,11 @@ p2p_noban = ["192.0.2.99/24", "::1"]
     }
 
     #[test]
+    fn retired_startup_snapshot_manifest_is_not_a_toml_setting() {
+        assert!(toml::from_str::<UserConfig>(r#"assumeutxo_manifest = "snapshot.json""#).is_err());
+    }
+
+    #[test]
     fn index_bundle_is_an_explicit_one_shot_request() -> Result<()> {
         let indexes = resolve(&[])?.indexes;
         assert_eq!((indexes.bundle_import, indexes.bundle_export), (None, None));
@@ -924,18 +929,6 @@ mod embed {
         ))?;
 
         assert_embedded_node_readiness(&node, seed_tip_hash, first_block_hash, &first_block_bytes)?;
-
-        let before_import = node.snapshot();
-        let summary = node.chainstates_summary()?;
-        assert!(summary.active_chainstate.validated);
-        assert!(summary.historical_chainstate.is_none());
-        let invalid_snapshot = dir.path().join("invalid-snapshot.dat");
-        std::fs::write(&invalid_snapshot, b"not a UTXO snapshot")?;
-        assert!(matches!(
-            block_on(node.import_manifest(&invalid_snapshot)),
-            Err(NodeError::Snapshot(_))
-        ));
-        assert_eq!(node.snapshot(), before_import);
 
         assert_broadcast_and_lookups(&node)?;
 
@@ -1432,7 +1425,6 @@ mod lease_registration_215 {
             inbound_headers_rx: headers_rx,
             inbound_blocks_rx: blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -2465,10 +2457,11 @@ mod mining {
         use super::support::{
             HIGH_FEE_SATS, LATE_FEE_SATS, LOW_FEE_SATS, PRIORITY_DELTA_SATS, PRIORITY_SEED_BLOCKS,
             PROMPT, PendingPoll, REGTEST_SUBSIDY_SATS, admit_to_mempool, advance_mempool_sequence,
-            coordinator, current_tip, expect_template, live_long_poll_id, mined_child,
-            open_at_genesis, priority_fixture, regtest_mining, rpc_handler, seed_coinbase_spend_at,
-            template_request, to_lower_hex, txid_strings,
+            await_parked, coordinator, current_tip, expect_template, live_long_poll_id,
+            mined_child, open_at_genesis, priority_fixture, regtest_mining, rpc_handler,
+            seed_coinbase_spend_at, template_request, to_lower_hex, txid_strings,
         };
+        use bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence;
         use sonic_rs::{JsonValueTrait as _, json};
 
         #[test]
@@ -3091,6 +3084,42 @@ mod mining {
                 "an ordinary admission must carry the priority component forward"
             );
             assert_eq!(after.long_poll_id, live_long_poll_id(&fx.state)?);
+            Ok(())
+        }
+
+        // API-39
+        #[test]
+        fn a_long_poll_parked_before_a_quarantine_is_refused_when_it_wakes() -> Result<()> {
+            let fx = priority_fixture()?;
+            let waited = fx.template()?.long_poll_id;
+            let mining = Arc::clone(&fx.wired.mining);
+            let chainstate = fx.state.chainstate();
+            let poll = PendingPoll::spawn(
+                move || chainstate.request_shutdown(),
+                move || {
+                    mining.get_block_template(template_request(Some(CompactString::from(waited))))
+                },
+            );
+            await_parked(fx.mining(), &poll)?;
+
+            fx.state
+                .chainstate()
+                .set_consensus_quarantine(ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                })
+                .map_err(|error| TestError::message(error.to_string()))?;
+            fx.admit_late()?;
+
+            let outcome = poll.collect(PROMPT)?;
+            assert_eq!(
+                outcome.err(),
+                Some(MiningControlError::Quarantined),
+                "the woken waiter must be refused, not handed a template built after the set"
+            );
             Ok(())
         }
 
@@ -6017,7 +6046,6 @@ mod overhaul_durable_head {
                 .block_position(1, hash_of(1))?
                 .ok_or_else(|| TestError::message("family lost its own locator"))?;
             let old_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 1,
                 tip: hash_of(1),
@@ -6045,7 +6073,6 @@ mod overhaul_durable_head {
                 .block_position(2, hash_of(2))?
                 .ok_or_else(|| TestError::message("family lost its own locator"))?;
             let new_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 2,
                 height: 2,
                 tip: hash_of(2),
@@ -6094,7 +6121,6 @@ mod overhaul_durable_head {
                 .persist_block_body(1, hash_of(1), b"committed-body")?;
             family.bodies.sync()?;
             let committed = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 1,
                 tip: hash_of(1),
@@ -6118,7 +6144,6 @@ mod overhaul_durable_head {
                 .map_err(|error| TestError::message(error.to_string()))?;
 
             let parent = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: committed.commit_id + 1,
                 height: 0,
                 tip: Hash256::from_le_bytes(&[0_u8; 32]),
@@ -7620,7 +7645,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -7688,7 +7712,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd: handles.ibd_latch(),
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
@@ -7834,7 +7857,6 @@ mod sync_smoke {
             inbound_headers_rx,
             inbound_blocks_rx,
             ibd,
-            assumeutxo: None,
             budget: Arc::new(
                 bitcoin_rs_node::budget::NodeBudget::from_chainstate_cache_budget(
                     bitcoin_rs_storage::split_chainstate_cache_budget(16),
