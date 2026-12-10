@@ -4,19 +4,38 @@ use bitcoin_rs_consensus::primitives::{ConsensusDecode, Hash256, OutPoint, TxOut
 use bitcoin_rs_storage::utxo::contract::{UndoBatch, UndoCodecError, UtxoAdd};
 
 const LEGACY_UNDO_FORMAT_VERSION: u8 = 1;
+const SPENT_ONLY_UNDO_FORMAT_VERSION: u8 = 2;
 
+/// Reads a retired undo record. Version 1 holds restored coins and created
+/// outpoints. Version 2 holds restored coins only. Both store each outpoint and each
+/// output in full.
 pub(crate) fn decode_legacy_undo_record(
     bytes: &[u8],
     expected_hash: Hash256,
+) -> Result<UndoBatch, UndoCodecError> {
+    decode_retired_undo_record(bytes, expected_hash, LEGACY_UNDO_FORMAT_VERSION)
+}
+
+pub(crate) fn decode_spent_only_undo_record(
+    bytes: &[u8],
+    expected_hash: Hash256,
+) -> Result<UndoBatch, UndoCodecError> {
+    decode_retired_undo_record(bytes, expected_hash, SPENT_ONLY_UNDO_FORMAT_VERSION)
+}
+
+fn decode_retired_undo_record(
+    bytes: &[u8],
+    expected_hash: Hash256,
+    expected_version: u8,
 ) -> Result<UndoBatch, UndoCodecError> {
     const MIN_RESTORE_BYTES: usize = 36 + 9 + 1 + 4;
     const MIN_REMOVE_BYTES: usize = 36;
     let mut cursor = Cursor::new(bytes);
     let version = cursor.take_array::<1>()?[0];
-    if version != LEGACY_UNDO_FORMAT_VERSION {
+    if version != expected_version {
         return Err(UndoCodecError::UnsupportedVersion {
             found: version,
-            expected: LEGACY_UNDO_FORMAT_VERSION,
+            expected: expected_version,
         });
     }
     let found = Hash256::from_le_bytes(&cursor.take_array::<32>()?);
@@ -41,12 +60,15 @@ pub(crate) fn decode_legacy_undo_record(
         let height = cursor.take_u32()?;
         restores.push(UtxoAdd::new(outpoint, txout, coinbase, height));
     }
-    let remove_count = cursor.take_count(MIN_REMOVE_BYTES)?;
-    let mut removes = Vec::with_capacity(bounded_capacity(remove_count));
-    for _ in 0..remove_count {
-        let outpoint = cursor.take_outpoint()?;
-        reject_duplicate(&mut seen, outpoint)?;
-        removes.push(outpoint);
+    let mut removes = Vec::new();
+    if expected_version == LEGACY_UNDO_FORMAT_VERSION {
+        let remove_count = cursor.take_count(MIN_REMOVE_BYTES)?;
+        removes.reserve(bounded_capacity(remove_count));
+        for _ in 0..remove_count {
+            let outpoint = cursor.take_outpoint()?;
+            reject_duplicate(&mut seen, outpoint)?;
+            removes.push(outpoint);
+        }
     }
     let trailing = cursor.remaining();
     if trailing != 0 {

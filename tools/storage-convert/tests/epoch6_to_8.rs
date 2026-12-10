@@ -111,8 +111,8 @@ fn epoch6_blocks_are_recoded_and_every_position_follows_its_body() -> TestResult
         path_str(&to)?,
     ])?)?;
 
-    assert_eq!((report.source_epoch, report.target_epoch), (6, 7));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (6, 8));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
     assert_eq!(report.recoded_block_files.len(), 2);
     let second = &report.recoded_block_files[1];
     assert_eq!(second.path, "blocks/blk00001.dat");
@@ -366,7 +366,7 @@ fn epoch6_body_position_that_names_no_source_record_keeps_its_bytes() -> TestRes
         path_str(&to)?,
     ])?)?;
 
-    assert_eq!((report.source_epoch, report.target_epoch), (6, 7));
+    assert_eq!((report.source_epoch, report.target_epoch), (6, 8));
     assert_eq!(report.recoded_block_files[0].unframed_source_bytes, 60);
     let converted = RocksDbStore::open(to.join("chainstate"))?;
     let (key, value) = written.row_after_unframed_bytes;

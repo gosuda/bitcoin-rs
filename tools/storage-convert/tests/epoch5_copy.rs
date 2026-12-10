@@ -63,9 +63,9 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
     }
 
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
+    if dest_schema != "8\n" {
         return Err(TestError::Assertion(format!(
-            "expected destination CURRENT_SCHEMA '7\\n', got '{dest_schema}'"
+            "expected destination CURRENT_SCHEMA '8\\n', got '{dest_schema}'"
         )));
     }
 
@@ -112,9 +112,9 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
             report.source_epoch
         )));
     }
-    if report.target_epoch != 7 {
+    if report.target_epoch != 8 {
         return Err(TestError::Assertion(format!(
-            "expected report target_epoch 7, got {}",
+            "expected report target_epoch 8, got {}",
             report.target_epoch
         )));
     }
@@ -195,9 +195,9 @@ fn epoch5_rocksdb_empty_key_empty_value_row_copies_exactly() -> TestResult<()> {
     }
 
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
+    if dest_schema != "8\n" {
         return Err(TestError::Assertion(format!(
-            "expected destination CURRENT_SCHEMA '7\\n', got '{dest_schema}'"
+            "expected destination CURRENT_SCHEMA '8\\n', got '{dest_schema}'"
         )));
     }
 

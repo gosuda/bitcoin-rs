@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::segment::Coverage;
 use bitcoin_rs_index::segment::bulk_builder::BulkSegmentBuilder;
@@ -592,7 +593,14 @@ fn committed_block(
             computed: hex(&computed),
         });
     }
-    let mut prevouts = load_undo_prevouts(store, record.height, *hash)?;
+    check_image_transaction_commitment(&image).map_err(|source| {
+        ConvertError::BlockTransactionCommitment {
+            height: record.height,
+            hash: hex(hash),
+            source,
+        }
+    })?;
+    let mut prevouts = load_undo_prevouts(store, record.height, *hash, &image)?;
     let txs = (0..image.tx_count())
         .map(|index| tx_facts(&image, index, record.height, hash, &mut prevouts))
         .collect::<Result<Vec<_>, _>>()?;
@@ -709,6 +717,7 @@ fn load_undo_prevouts(
     store: Option<&dyn KvStore>,
     height: u32,
     hash: [u8; 32],
+    image: &BlockImage,
 ) -> Result<PrevoutMap, ConvertError> {
     let mut prevouts = PrevoutMap::new();
     let Some(store) = store else {
@@ -719,7 +728,8 @@ fn load_undo_prevouts(
     else {
         return Ok(prevouts);
     };
-    let batch = decode_undo_record(&bytes, block_hash).map_err(|source| {
+    let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
+    let batch = decode_undo_record(&bytes, block_hash, &inputs).map_err(|source| {
         ConvertError::UnreadableUndoRow {
             height,
             hash: hex(&hash),
