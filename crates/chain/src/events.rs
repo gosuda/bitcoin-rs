@@ -181,8 +181,9 @@ impl ChainEventPublisher {
     }
 
     pub fn record(&self, kind: HintKind, height: u32, hash: Hash256) -> ChainEventHint {
+        let mut snapshot = self.snapshot.write();
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.snapshot.write() = ChainSnapshot {
+        *snapshot = ChainSnapshot {
             epoch: self.epoch,
             sequence,
             tip_hash: hash,
@@ -460,5 +461,71 @@ mod tests {
         assert_eq!(event.epoch, 7);
         assert_eq!(event.sequence, 42);
         assert_eq!(publisher.snapshot().sequence, 42);
+    }
+
+    // EVT-01
+    #[expect(clippy::expect_used)]
+    #[test]
+    fn concurrent_records_allocate_sequences_in_write_order() {
+        let publisher = ChainEventPublisher::detached(7);
+        let hash_a = Hash256::from_le_bytes(&[1; 32]);
+        let hash_b = Hash256::from_le_bytes(&[2; 32]);
+
+        // A allocates a sequence while holding the publish lock, then stalls.
+        // B's full record must block without allocating or publishing.
+        let a_guard = publisher.snapshot.write();
+        let seq_a = publisher.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(seq_a, 1, "the first allocation starts the epoch sequence");
+        let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = b_started_tx.send(());
+                let hint = publisher.record(HintKind::Connected, 11, hash_b);
+                let _ = b_done_tx.send(hint.sequence);
+            });
+            b_started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("B must attempt its record");
+            assert!(
+                b_done_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "B must stay blocked while A holds the publish lock"
+            );
+            assert_eq!(
+                publisher.sequence.load(Ordering::SeqCst),
+                seq_a,
+                "B must not allocate while A holds the publish lock"
+            );
+
+            // A publishes under the held lock; the intermediate snapshot
+            // shows exactly A's record.
+            *a_guard = ChainSnapshot {
+                epoch: 7,
+                sequence: seq_a,
+                tip_hash: hash_a,
+                tip_height: 10,
+            };
+            drop(a_guard);
+            let after_a = publisher.snapshot();
+            assert_eq!(after_a.sequence, seq_a);
+            assert_eq!(after_a.tip_hash, hash_a);
+            assert_eq!(after_a.tip_height, 10);
+
+            // B proceeds once A releases, allocating the next sequence.
+            let seq_b = b_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("B must publish after A releases");
+            assert_eq!(seq_b, seq_a + 1);
+        });
+        let final_ = publisher.snapshot();
+        assert_eq!(final_.sequence, seq_a + 1);
+        assert_eq!(final_.tip_hash, hash_b);
+        assert_eq!(final_.tip_height, 11);
+        assert!(
+            final_.sequence > seq_a,
+            "the snapshot sequence advances monotonically across the interleaving"
+        );
     }
 }
