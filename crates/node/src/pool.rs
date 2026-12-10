@@ -26,6 +26,7 @@ pub(crate) struct PoolService {
     chain: Arc<ledger::NodeChainView>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
+    v1_listener: Option<std::net::TcpListener>,
     v1: Option<Server>,
     #[cfg(feature = "pool-sv2")]
     v2: Option<sv2::Sv2Service>,
@@ -136,6 +137,7 @@ impl PoolService {
             chain,
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
+            v1_listener: None,
             v1: None,
             #[cfg(feature = "pool-sv2")]
             v2: None,
@@ -177,16 +179,11 @@ impl PoolService {
             let mut config = ServerConfig::new(difficulty_debug);
             config.max_connections = usize::try_from(self.config.max_connections)?;
             config.max_connections_per_ip = usize::try_from(self.config.max_connections_per_ip)?;
-            self.v1 = Some(Server::bind_with_limiter(
-                bind,
-                config,
-                ServerDeps {
-                    pool: Arc::clone(&self.core),
-                    accounts: self.host.clone(),
-                    observer: None,
-                },
-                Arc::clone(&limiter),
-            )?);
+            let server_deps = ServerDeps { pool: Arc::clone(&self.core), accounts: self.host.clone(), observer: None };
+            self.v1 = Some(match self.v1_listener.take() {
+                Some(listener) => Server::bind_with_limiter_on_listener(listener, config, server_deps, Arc::clone(&limiter))?,
+                None => Server::bind_with_limiter(bind, config, server_deps, Arc::clone(&limiter))?,
+            });
         }
         #[cfg(feature = "pool-sv2")]
         if self.config.sv2_bind.is_some() {
@@ -1320,7 +1317,10 @@ mod tests {
         let pool_datadir = directory.path().join("pool");
         let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = probe.local_addr()?.port();
-        drop(probe);
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the held probe must deny a thief the port it guards"
+        );
         let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, port)?;
         let state = crate::state::NodeState::open(config, None)?;
         let fake = Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
@@ -1329,6 +1329,7 @@ mod tests {
         let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
             panic!("enabled pool must prepare a service");
         };
+        service.v1_listener = Some(probe);
         service.start()?;
         assert!(service.core.current_job().is_none());
         assert!(service.core.is_quarantined());
@@ -1341,10 +1342,7 @@ mod tests {
     fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
         let directory = tempfile::tempdir()?;
         let pool_datadir = directory.path().join("pool");
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
-        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, port)?;
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 48121)?;
         let state = crate::state::NodeState::open(config, None)?;
         let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
             Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
