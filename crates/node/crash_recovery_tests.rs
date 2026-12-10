@@ -341,6 +341,9 @@ fn crash_recovery_subprocess_worker() -> Result<()> {
         "window-commit" => {
             run_window_commit_worker(&state, &data_dir)?;
         }
+        "epoch-open" | "epoch-before-batch" | "epoch-after-batch" => {
+            run_epoch_worker(&state, &data_dir, &scenario)?;
+        }
         other => {
             return Err(TestError::message(format!(
                 "unknown crash scenario {other}"
@@ -811,5 +814,154 @@ fn sigkill_during_window_commit_restarts_to_sequential_prefix() -> Result<()> {
         coin_records(&oracle, &touched)?,
         "restarted coins must equal sequential execution of the durable prefix"
     );
+    Ok(())
+}
+
+struct EpochCommitUntilKilled {
+    marker: PathBuf,
+    after_batch: bool,
+}
+
+impl EpochCommitUntilKilled {
+    fn hold(&self) -> core::result::Result<(), bitcoin_rs_storage::CommitError> {
+        std::fs::write(&self.marker, b"epoch-commit").map_err(|error| {
+            bitcoin_rs_storage::CommitError::Storage(bitcoin_rs_storage::StorageError::backend(
+                error.to_string(),
+            ))
+        })?;
+        loop {
+            std::thread::sleep(Duration::from_mins(1));
+        }
+    }
+}
+
+impl bitcoin_rs_storage::commit::CommitFault for EpochCommitUntilKilled {
+    fn before_commit(
+        &self,
+        _prefix: &bitcoin_rs_storage::commit::AcceptedPrefix,
+    ) -> core::result::Result<(), bitcoin_rs_storage::CommitError> {
+        if self.after_batch {
+            return Ok(());
+        }
+        self.hold()
+    }
+
+    fn after_commit(
+        &self,
+        _prefix: &bitcoin_rs_storage::commit::AcceptedPrefix,
+        _receipt: &bitcoin_rs_storage::DurableReceipt,
+    ) {
+        if self.after_batch {
+            let _ = self.hold();
+        }
+    }
+}
+
+fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Result<()> {
+    let (prefix, window_a, window_b) = window_commit_blocks()?;
+    state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+        Network::Regtest.genesis_block(),
+    ))?;
+    for block in &prefix {
+        state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            block.clone(),
+        ))?;
+    }
+    let chain = state.chainstate();
+    let marker = data_dir.join("crash-test-ready");
+    if scenario != "epoch-open" {
+        chain.set_commit_fault(std::sync::Arc::new(EpochCommitUntilKilled {
+            marker: marker.clone(),
+            after_batch: scenario == "epoch-after-batch",
+        }));
+    }
+    let images: Vec<_> = window_a
+        .iter()
+        .chain(&window_b)
+        .cloned()
+        .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+        .collect();
+    let mut epoch = chain.hold_epoch()?;
+    for window in [&images[..window_a.len()], &images[window_a.len()..]] {
+        let refs: Vec<_> = window.iter().collect();
+        let committed = epoch
+            .connect_window(&refs)
+            .map_err(|error| TestError::message(format!("{error:?}")))?;
+        if !committed.is_empty() {
+            return Err(TestError::message("the epoch committed before its close"));
+        }
+    }
+    if scenario == "epoch-open" {
+        std::fs::write(&marker, b"epoch-open")?;
+        loop {
+            std::thread::sleep(Duration::from_mins(1));
+        }
+    }
+    epoch
+        .commit()
+        .map_err(|error| TestError::message(format!("{error:?}")))?;
+    Err(TestError::message(
+        "the epoch commit returned instead of holding",
+    ))
+}
+
+fn coin_family(state: &NodeState) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(state
+        .coins()
+        .store()
+        .iter_prefix(ColumnFamily::Coins, &[])?
+        .collect::<core::result::Result<Vec<_>, _>>()?)
+}
+
+// RCV-03, RCV-04, SYNC-02
+#[test]
+fn sigkill_around_an_epoch_commit_restarts_at_the_old_or_the_new_head() -> Result<()> {
+    let (prefix, window_a, window_b) = window_commit_blocks()?;
+    for (scenario, durable_blocks) in [
+        ("epoch-open", 0_usize),
+        ("epoch-before-batch", 0),
+        ("epoch-after-batch", window_a.len() + window_b.len()),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join(format!("{scenario}-node"));
+        spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120))?;
+
+        let resumed = NodeState::open(crash_config(scenario, data_dir), None)?;
+        let oracle = NodeState::open(
+            crash_config(scenario, temp.path().join("oracle-node")),
+            None,
+        )?;
+        oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            Network::Regtest.genesis_block(),
+        ))?;
+        let durable: Vec<&Block> = prefix
+            .iter()
+            .chain(&window_a)
+            .chain(&window_b)
+            .take(prefix.len() + durable_blocks)
+            .collect();
+        for block in &durable {
+            oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                (*block).clone(),
+            ))?;
+        }
+        let expected = durable
+            .last()
+            .ok_or_else(|| std::io::Error::other("the durable prefix has blocks"))?;
+        let resumed_tip = resumed
+            .chainstate()
+            .applied_tip_snapshot()
+            .ok_or_else(|| std::io::Error::other("restarted node has no applied tip"))?;
+        assert_eq!(
+            (resumed_tip.height, resumed_tip.hash),
+            (u32::try_from(durable.len())?, expected.block_hash().0),
+            "scenario {scenario} restarts at the head its last durable batch names"
+        );
+        assert_eq!(
+            coin_family(&resumed)?,
+            coin_family(&oracle)?,
+            "scenario {scenario}: restarted coins equal sequential execution to that head"
+        );
+    }
     Ok(())
 }
