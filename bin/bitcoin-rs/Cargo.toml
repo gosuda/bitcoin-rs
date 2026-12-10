@@ -36,6 +36,8 @@ tempfile.workspace = true
 bitcoin.workspace = true
 bitcoin-rs-wire = { workspace = true }
 bitcoin-rs-e2e.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true
@@ -46,6 +48,7 @@ usdt = ["bitcoin-rs-consensus/usdt"]
 
 default = ["zmq"]
 kernel = ["bitcoin-rs-node/kernel"]
+p2mr-pqsig = ["bitcoin-rs-node/p2mr-pqsig"]
 zmq = ["bitcoin-rs-node/zmq"]
 silent-payments = ["bitcoin-rs-node/silent-payments"]
 pool = ["bitcoin-rs-node/pool"]

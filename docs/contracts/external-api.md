@@ -230,6 +230,8 @@ wallet interoperability remain unverified.
 - BIP9 `status`, `since`, and signalling describe the queried block.
 - `status_next` describes its successor.
 - Script flags describe the queried block.
+- With the regtest `bip360-p2mr-pqsig` rule profile, `script_flags` also lists `P2MR` and `P2MR_PQSIG` in sorted position. These are bitcoin-rs names; Bitcoin Core has no such flags. The `deployments` object does not change.
+- With the default rule profile, the response does not change.
 - Unavailable optional fields are omitted, never rendered null.
 - Header-chain lookups reuse the height index.
 - An off-header-chain BIP9 query captures at most 2,000,000 ancestor IDs once (at most 8 MB).

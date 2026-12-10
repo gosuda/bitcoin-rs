@@ -3913,6 +3913,1254 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "p2mr-pqsig")]
+    mod bip360_p2mr_experiment {
+        use super::*;
+        use crate::state::open::NodeOpenError;
+        use crate::test_support::TestError;
+        use bitcoin::hashes::{Hash as _, sha256d};
+        use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+        use bitcoin_rs_chain::ApplyError;
+        use bitcoin_rs_chain::chain::NodeId;
+        use bitcoin_rs_consensus::primitives::{
+            Amount, Block, BlockImage, CompactTarget, Header, OutPoint, Script, Sequence, Tx, TxIn,
+            TxOut, Witness,
+        };
+        use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError};
+        use bitcoin_rs_consensus::{ConsensusError, ScriptEngine};
+
+        const OP_TRUE: u8 = 0x51;
+        const OP_2: u8 = 0x52;
+        const OP_RETURN: u8 = 0x6a;
+        const P2MR_CONTROL_BYTE: u8 = 0xc1;
+        const P2MR_OUTPUT_SATS: u64 = 1_000_000_000;
+        const SPEND_FEE_SATS: u64 = 10_000;
+
+        struct Spends {
+            two_leaf: OutPoint,
+            depth_zero: OutPoint,
+            after_restart: OutPoint,
+            control: Vec<u8>,
+            wrong_control: Vec<u8>,
+        }
+
+        impl Spends {
+            fn valid(&self, outpoint: OutPoint) -> Tx {
+                spend(outpoint, vec![vec![OP_TRUE], self.control.clone()])
+            }
+
+            fn wrong_path(&self, outpoint: OutPoint) -> Tx {
+                spend(outpoint, vec![vec![OP_TRUE], self.wrong_control.clone()])
+            }
+
+            fn depth_zero(&self) -> Tx {
+                spend(
+                    self.depth_zero,
+                    vec![vec![OP_RETURN], vec![P2MR_CONTROL_BYTE]],
+                )
+            }
+        }
+
+        struct Observed {
+            tip: Option<Arc<TipSnapshot>>,
+            utxo_hash: Hash256,
+            coin_stats: (Vec<u8>, u32, u64, u64, u64, u64),
+            durable_head: Option<bitcoin_rs_storage::DurableHead>,
+            block_log_len: usize,
+        }
+
+        fn observe(state: &NodeState) -> Result<Observed, TestError> {
+            Ok(Observed {
+                tip: state.chainstate().applied_tip_snapshot(),
+                utxo_hash: utxo_hash(state)?,
+                coin_stats: {
+                    let stats = state.chainstate().coin_stats_handle().snapshot();
+                    (
+                        stats.muhash.finalize().to_vec(),
+                        stats.height,
+                        stats.total_amount,
+                        stats.bogo_size,
+                        stats.tx_count,
+                        stats.utxo_count,
+                    )
+                },
+                durable_head: state.storage.durable_head().load()?,
+                block_log_len: state.block_log_reader().read().len(),
+            })
+        }
+
+        fn assert_unchanged(before: &Observed, after: &Observed) {
+            assert_same_chain(before, after);
+            assert_eq!(after.durable_head, before.durable_head);
+            assert_eq!(after.block_log_len, before.block_log_len);
+        }
+
+        fn assert_same_chain(before: &Observed, after: &Observed) {
+            assert_eq!(after.tip, before.tip);
+            assert_eq!(after.utxo_hash, before.utxo_hash);
+            assert_eq!(after.coin_stats, before.coin_stats);
+            assert_eq!(
+                after.durable_head.map(|head| (head.height, head.tip)),
+                before.durable_head.map(|head| (head.height, head.tip))
+            );
+        }
+
+        fn utxo_hash(state: &NodeState) -> Result<Hash256, TestError> {
+            Ok(state
+                .chainstate()
+                .utxo_reader()
+                .with_stable_view(|view| view.hash_serialized_3())??)
+        }
+
+        fn config(dir: &std::path::Path, experiment: bool) -> crate::NodeConfig {
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.join("node");
+            config.p2p.listen.clear();
+            config.validation.bip360_p2mr_experiment = experiment;
+            config
+        }
+
+        fn tap_leaf(script: &[u8]) -> TapLeafHash {
+            TapLeafHash::from_script(bitcoin::Script::from_bytes(script), LeafVersion::TapScript)
+        }
+
+        fn p2mr_output(root: TapNodeHash) -> TxOut {
+            let mut script = vec![OP_2, 0x20];
+            script.extend_from_slice(&root.to_byte_array());
+            TxOut {
+                value: Amount::from_sat(P2MR_OUTPUT_SATS),
+                script_pubkey: Script::from_bytes(script),
+            }
+        }
+
+        fn spend(previous_output: OutPoint, witness: Vec<Vec<u8>>) -> Tx {
+            Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output,
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::from(witness),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(P2MR_OUTPUT_SATS - SPEND_FEE_SATS),
+                    script_pubkey: Script::from_bytes(vec![OP_TRUE]),
+                }],
+            }
+        }
+
+        fn witness_merkle_root(mut level: Vec<[u8; 32]>) -> [u8; 32] {
+            while level.len() > 1 {
+                if level.len() % 2 == 1
+                    && let Some(last) = level.last().copied()
+                {
+                    level.push(last);
+                }
+                level = level
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| sha256d::Hash::hash(&pair.concat()).to_byte_array())
+                    .collect();
+            }
+            level.first().copied().unwrap_or([0; 32])
+        }
+
+        fn block(
+            prev: Hash256,
+            height: u32,
+            branch: u32,
+            txs: Vec<Tx>,
+        ) -> Result<Block, TestError> {
+            let mut coinbase = regtest_fixture::coinbase(height);
+            for output in &mut coinbase.outputs {
+                output.script_pubkey = Script::from_bytes(vec![OP_TRUE]);
+            }
+            if txs
+                .iter()
+                .any(|tx| tx.inputs.iter().any(|input| !input.witness.is_empty()))
+            {
+                let reserved = [0_u8; 32];
+                coinbase.inputs[0].witness = Witness::from(vec![reserved.to_vec()]);
+                let leaves = std::iter::once([0_u8; 32])
+                    .chain(txs.iter().map(|tx| *tx.wtxid().as_bytes()))
+                    .collect();
+                let root = witness_merkle_root(leaves);
+                let commitment = sha256d::Hash::hash(&[root, reserved].concat());
+                let mut script = vec![OP_RETURN, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+                script.extend_from_slice(&commitment.to_byte_array());
+                coinbase.outputs.push(TxOut {
+                    value: Amount::from_sat(0),
+                    script_pubkey: Script::from_bytes(script),
+                });
+            }
+            let mut block = Block {
+                header: Header {
+                    version: 4,
+                    prev_blockhash: BlockHash::from(prev),
+                    merkle_root: Hash256::default(),
+                    time: regtest_fixture::genesis_time() + height + branch * 10_000,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 0,
+                },
+                txs: std::iter::once(coinbase).chain(txs).collect(),
+            };
+            block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
+                .ok_or(TestError::Missing("block merkle root"))?;
+            regtest_fixture::mine_block_to_declared_target(&mut block)?;
+            Ok(block)
+        }
+
+        fn hash_of(block: &Block) -> Hash256 {
+            Hash256::from(block.block_hash())
+        }
+
+        fn apply(state: &NodeState, block: &Block) -> Result<TipSnapshot, TestError> {
+            Ok(state.apply_block(&BlockImage::from_local(block.clone()))?)
+        }
+
+        fn funded_prefix() -> Result<(Vec<Block>, Spends), TestError> {
+            let genesis = hash_of(&crate::Network::Regtest.genesis_block());
+            let first = block(genesis, 1, 0, Vec::new())?;
+            let mut blocks = vec![first];
+            for height in 2..=101 {
+                let parent = blocks
+                    .last()
+                    .map(hash_of)
+                    .ok_or(TestError::Missing("parent"))?;
+                blocks.push(block(parent, height, 0, Vec::new())?);
+            }
+            let spent_leaf = tap_leaf(&[OP_TRUE]);
+            let sibling_leaf = tap_leaf(&[OP_2]);
+            let depth_zero_leaf = tap_leaf(&[OP_RETURN]);
+            let two_leaf_root =
+                TapNodeHash::from_node_hashes(spent_leaf.into(), sibling_leaf.into());
+            let funding = Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(blocks[0].txs[0].txid(), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![
+                    p2mr_output(two_leaf_root),
+                    p2mr_output(depth_zero_leaf.into()),
+                    p2mr_output(two_leaf_root),
+                ],
+            };
+            let two_leaf = OutPoint::new(funding.txid(), 0);
+            let depth_zero = OutPoint::new(funding.txid(), 1);
+            let after_restart = OutPoint::new(funding.txid(), 2);
+            let parent = blocks
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("parent"))?;
+            blocks.push(block(parent, 102, 0, vec![funding])?);
+
+            let mut control = vec![P2MR_CONTROL_BYTE];
+            control.extend_from_slice(&sibling_leaf.to_byte_array());
+            let mut wrong_control = control.clone();
+            wrong_control[1] ^= 0x01;
+            Ok((
+                blocks,
+                Spends {
+                    two_leaf,
+                    depth_zero,
+                    after_restart,
+                    control,
+                    wrong_control,
+                },
+            ))
+        }
+
+        fn open_with(config: crate::NodeConfig, blocks: &[Block]) -> Result<NodeState, TestError> {
+            let state = NodeState::open(config, None)?;
+            apply(&state, &crate::Network::Regtest.genesis_block())?;
+            for block in blocks {
+                apply(&state, block)?;
+            }
+            Ok(state)
+        }
+
+        fn coin_exists(state: &NodeState, outpoint: &OutPoint) -> Result<bool, TestError> {
+            Ok(state
+                .chainstate()
+                .utxo_reader()
+                .get_entry(outpoint)?
+                .is_some())
+        }
+
+        fn node_id(state: &NodeState, hash: Hash256) -> Result<NodeId, TestError> {
+            state
+                .chainstate()
+                .block_tree_reader()
+                .read()
+                .lookup(hash)
+                .ok_or(TestError::Missing("block in the header tree"))
+        }
+
+        fn switch_to(
+            state: &NodeState,
+            fork_parent: Hash256,
+            branch: &[Block],
+        ) -> Result<(), TestError> {
+            switch_to_recording(state, fork_parent, branch, &mut Vec::new())
+        }
+
+        fn switch_to_recording(
+            state: &NodeState,
+            fork_parent: Hash256,
+            branch: &[Block],
+            connected: &mut Vec<Hash256>,
+        ) -> Result<(), TestError> {
+            let mut parent = node_id(state, fork_parent)?;
+            let mut bodies = HashMap::new();
+            for block in branch {
+                let hash = hash_of(block);
+                let known = state.chainstate().block_tree_reader().read().lookup(hash);
+                parent = match known {
+                    Some(id) => id,
+                    None => crate::sync::fixture_insert_header_node(
+                        &state.chainstate(),
+                        parent,
+                        block.header,
+                        bitcoin_rs_chain::chain::node::NodeStatus::HeaderValid,
+                    )?,
+                };
+                bodies.insert(hash, BlockImage::from_local(block.clone()));
+            }
+            crate::reorg::switch_to_branch(
+                &state.chainstate(),
+                &state.chain_followers(),
+                parent,
+                |hash| bodies.get(&hash).cloned(),
+                |hash| connected.push(hash),
+            )?;
+            Ok(())
+        }
+
+        fn assert_p2mr_mismatch(error: &ApplyError) {
+            let expected = ScriptError::Invalid {
+                code: ScriptErrCode::WitnessProgramMismatch,
+            }
+            .to_string();
+            match error {
+                ApplyError::Consensus(ConsensusError::Script {
+                    input_index: 0,
+                    reason,
+                    engine: ScriptEngine::Native,
+                }) => assert_eq!(reason, &expected),
+                other => panic!("expected the P2MR script failure, got {other:?}"),
+            }
+        }
+
+        fn assert_wrong_path_refused(outcome: Result<TipSnapshot, TestError>) {
+            match outcome {
+                Err(TestError::Connect(error)) => match *error {
+                    crate::ConnectMutationError::NotCommitted(error) => {
+                        assert_p2mr_mismatch(&error);
+                    }
+                    other => panic!("expected the P2MR script failure, got {other:?}"),
+                },
+                other => panic!("the wrong Merkle path must be refused, got {other:?}"),
+            }
+        }
+
+        // RCV-09, RCV-11
+        #[test]
+        fn the_experiment_enforces_p2mr_across_connect_restart_and_reorg() -> Result<(), TestError>
+        {
+            let dir = tempfile::tempdir()?;
+            let (prefix, spends) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let state = open_with(config(dir.path(), true), &prefix)?;
+
+            let wrong_path = block(tip_102, 103, 0, vec![spends.wrong_path(spends.two_leaf)])?;
+            let before = observe(&state)?;
+            match state
+                .chainstate()
+                .validate_block(&BlockImage::from_local(wrong_path.clone()))
+            {
+                Err(error) => assert_p2mr_mismatch(&error),
+                Ok(()) => panic!("a block proposal with a wrong Merkle path must be refused"),
+            }
+            assert_unchanged(&before, &observe(&state)?);
+            assert_wrong_path_refused(apply(&state, &wrong_path));
+            assert_unchanged(&before, &observe(&state)?);
+            assert_eq!(
+                state.undo_store().load_undo(103, hash_of(&wrong_path))?,
+                None
+            );
+            assert!(coin_exists(&state, &spends.two_leaf)?);
+
+            let window_wrong_path =
+                block(tip_102, 103, 3, vec![spends.wrong_path(spends.two_leaf)])?;
+            state
+                .chainstate()
+                .admit_headers(&[window_wrong_path.header])?;
+            let window_wrong_path = BlockImage::from_local(window_wrong_path);
+            match state.chainstate().apply_window(&[&window_wrong_path]) {
+                Err(error) => {
+                    assert_eq!(error.applied, 0);
+                    assert_eq!(
+                        error.disposition,
+                        bitcoin_rs_chain::WindowApplyDisposition::Permanent
+                    );
+                    assert_p2mr_mismatch(&error.source);
+                }
+                Ok(outcomes) => {
+                    panic!("the window must refuse the wrong Merkle path: {outcomes:?}")
+                }
+            }
+            assert_unchanged(&before, &observe(&state)?);
+
+            let spent = block(
+                tip_102,
+                103,
+                0,
+                vec![spends.valid(spends.two_leaf), spends.depth_zero()],
+            )?;
+            assert_eq!(apply(&state, &spent)?.hash, hash_of(&spent));
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(!coin_exists(&state, &spends.depth_zero)?);
+            let mut branch_a = vec![spent];
+            for height in 104..=105 {
+                let parent = branch_a
+                    .last()
+                    .map(hash_of)
+                    .ok_or(TestError::Missing("parent"))?;
+                let next = block(parent, height, 0, Vec::new())?;
+                apply(&state, &next)?;
+                branch_a.push(next);
+            }
+            let restarted_tip = state.chainstate().applied_tip_snapshot();
+            let restarted_utxo = utxo_hash(&state)?;
+            drop(state);
+
+            let state = NodeState::open(config(dir.path(), true), None)?;
+            assert_eq!(
+                state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                restarted_tip.map(|tip| tip.hash)
+            );
+            assert_eq!(utxo_hash(&state)?, restarted_utxo);
+            let parent = branch_a
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("parent"))?;
+            let wrong_after_restart = block(
+                parent,
+                106,
+                0,
+                vec![spends.wrong_path(spends.after_restart)],
+            )?;
+            let before = observe(&state)?;
+            assert_wrong_path_refused(apply(&state, &wrong_after_restart));
+            assert_unchanged(&before, &observe(&state)?);
+            let after_restart = block(parent, 106, 0, vec![spends.valid(spends.after_restart)])?;
+            apply(&state, &after_restart)?;
+            assert!(!coin_exists(&state, &spends.after_restart)?);
+            branch_a.push(after_restart);
+
+            let mut invalid_branch = vec![block(
+                tip_102,
+                103,
+                2,
+                vec![spends.wrong_path(spends.two_leaf)],
+            )?];
+            for height in 104..=107 {
+                let parent = invalid_branch
+                    .last()
+                    .map(hash_of)
+                    .ok_or(TestError::Missing("parent"))?;
+                invalid_branch.push(block(parent, height, 2, Vec::new())?);
+            }
+            let before = observe(&state)?;
+            let invalid_hash = invalid_branch
+                .first()
+                .map(hash_of)
+                .ok_or(TestError::Missing("invalid branch"))?;
+            match switch_to(&state, tip_102, &invalid_branch) {
+                Err(TestError::Reorg(bitcoin_rs_chain::reorg::ReorgError::ConnectFailed {
+                    hash,
+                    source,
+                    disposition,
+                    ..
+                })) => {
+                    assert_eq!(hash, invalid_hash);
+                    assert_eq!(
+                        disposition,
+                        bitcoin_rs_chain::WindowApplyDisposition::Permanent
+                    );
+                    assert_p2mr_mismatch(&source);
+                }
+                other => panic!("the reorg must stop at the wrong Merkle path, got {other:?}"),
+            }
+            assert_same_chain(&before, &observe(&state)?);
+
+            let mut branch_b = Vec::new();
+            for height in 103..=107 {
+                let parent = branch_b.last().map_or(tip_102, hash_of);
+                branch_b.push(block(parent, height, 1, Vec::new())?);
+            }
+            switch_to(&state, tip_102, &branch_b)?;
+            assert_eq!(
+                state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                branch_b.last().map(hash_of)
+            );
+            assert!(coin_exists(&state, &spends.two_leaf)?);
+            assert!(coin_exists(&state, &spends.depth_zero)?);
+
+            for height in 107..=108 {
+                let parent = branch_a
+                    .last()
+                    .map(hash_of)
+                    .ok_or(TestError::Missing("parent"))?;
+                branch_a.push(block(parent, height, 0, Vec::new())?);
+            }
+            switch_to(&state, tip_102, &branch_a)?;
+            assert_eq!(
+                state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                branch_a.last().map(hash_of)
+            );
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(!coin_exists(&state, &spends.depth_zero)?);
+
+            let reference_dir = tempfile::tempdir()?;
+            let linear: Vec<Block> = prefix.iter().chain(&branch_a).cloned().collect();
+            let reference = open_with(config(reference_dir.path(), true), &linear)?;
+            assert_eq!(utxo_hash(&state)?, utxo_hash(&reference)?);
+            drop(state);
+
+            let refused = NodeState::open(config(dir.path(), false), None);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(NodeOpenError::DataDir(
+                        bitcoin_rs_chain::events::DataDirError::RuleProfileMismatch {
+                            recorded: "bip360-p2mr-pqsig",
+                            configured: "bitcoin",
+                            ..
+                        }
+                    ))
+                ),
+                "an experiment datadir must refuse the default rules: {:?}",
+                refused.err()
+            );
+            Ok(())
+        }
+
+        fn assert_pq_sig_failure(error: &ApplyError) {
+            let expected = ScriptError::Invalid {
+                code: ScriptErrCode::PqSig,
+            }
+            .to_string();
+            match error {
+                ApplyError::Consensus(ConsensusError::Script {
+                    input_index: 0,
+                    reason,
+                    engine: ScriptEngine::Native,
+                }) => assert_eq!(reason, &expected),
+                other => panic!("expected the post-quantum signature failure, got {other:?}"),
+            }
+        }
+
+        fn block_log_hashes(state: &NodeState) -> Vec<BlockHash> {
+            state
+                .block_log_reader()
+                .read()
+                .iter()
+                .map(|record| record.hash)
+                .collect()
+        }
+
+        // SCR-07, SYNC-04
+        #[test]
+        fn a_heavier_branch_with_a_forged_post_quantum_signature_leaves_the_old_tip()
+        -> Result<(), TestError> {
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x42; 32]),
+            );
+            let leaf = ml_dsa_leaf(&signer.verifying_key().encode())?;
+            let sibling = tap_leaf(&[OP_2]);
+            let mut control = vec![P2MR_CONTROL_BYTE];
+            control.extend_from_slice(&sibling.to_byte_array());
+            let pq_output = p2mr_output(TapNodeHash::from_node_hashes(
+                tap_leaf(&leaf).into(),
+                sibling.into(),
+            ));
+            let (prefix, _) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let funding = Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(prefix[1].txs[0].txid(), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![pq_output.clone()],
+            };
+            let pq_coin = OutPoint::new(funding.txid(), 0);
+            let funded = block(tip_102, 103, 0, vec![funding])?;
+            let funded_hash = hash_of(&funded);
+            let sighash = ml_dsa_sighash(&spend(pq_coin, Vec::new()), &pq_output, &leaf)?;
+            let signature = signer
+                .sign_deterministic(&sighash, &[])
+                .map_err(|_| TestError::Missing("ML-DSA signature"))?
+                .encode()
+                .to_vec();
+            let mut forged_signature = signature.clone();
+            forged_signature[1_000] ^= 0x01;
+            let signed = spend(pq_coin, vec![signature, leaf.clone(), control.clone()]);
+            let forged = spend(pq_coin, vec![forged_signature, leaf, control]);
+            let spent_output = OutPoint::new(signed.txid(), 0);
+
+            let old_104 = block(funded_hash, 104, 0, vec![signed])?;
+            let old_105 = block(hash_of(&old_104), 105, 0, Vec::new())?;
+            let old_branch = [funded.clone(), old_104, old_105];
+            let mut heavier = vec![block(funded_hash, 104, 1, vec![forged.clone()])?];
+            for height in 105..=106 {
+                let parent = heavier
+                    .last()
+                    .map(hash_of)
+                    .ok_or(TestError::Missing("parent"))?;
+                heavier.push(block(parent, height, 1, Vec::new())?);
+            }
+            let heavier_hashes: Vec<Hash256> = heavier.iter().map(hash_of).collect();
+            let forged_hash = heavier_hashes[0];
+
+            let dir = tempfile::tempdir()?;
+            let state = open_with(config(dir.path(), true), &prefix)?;
+            for block in &old_branch {
+                apply(&state, block)?;
+            }
+            let before = observe(&state)?;
+            let log_before = block_log_hashes(&state);
+            let mempool_before = state.mempool().read().len();
+            let mut announced = Vec::new();
+            match switch_to_recording(&state, funded_hash, &heavier, &mut announced) {
+                Err(TestError::Reorg(bitcoin_rs_chain::reorg::ReorgError::ConnectFailed {
+                    disconnected,
+                    connected,
+                    hash,
+                    source,
+                    disposition,
+                    invalidated,
+                    ..
+                })) => {
+                    assert_eq!((disconnected, connected), (2, 0));
+                    assert_eq!(hash, forged_hash);
+                    assert_eq!(
+                        disposition,
+                        bitcoin_rs_chain::WindowApplyDisposition::Permanent
+                    );
+                    assert_pq_sig_failure(&source);
+                    for hash in &heavier_hashes {
+                        assert!(invalidated.contains(hash), "{hash:?} stays valid");
+                    }
+                }
+                other => panic!("the reorg must stop at the forged signature, got {other:?}"),
+            }
+            assert_same_chain(&before, &observe(&state)?);
+            assert_eq!(
+                announced,
+                old_branch[1..].iter().map(hash_of).collect::<Vec<_>>()
+            );
+            assert_eq!(block_log_hashes(&state), log_before);
+            assert_eq!(state.mempool().read().len(), mempool_before);
+            assert_eq!(state.undo_store().load_undo(104, forged_hash)?, None);
+            assert!(!coin_exists(&state, &pq_coin)?);
+            assert!(coin_exists(&state, &spent_output)?);
+            for block in [&heavier[0], &heavier[2]] {
+                assert!(!coin_exists(
+                    &state,
+                    &OutPoint::new(block.txs[0].txid(), 0)
+                )?);
+            }
+            assert!(!state.mempool().read().contains_txid(&forged.txid()));
+            drop(state);
+
+            let default_dir = tempfile::tempdir()?;
+            let default_state = open_with(config(default_dir.path(), false), &prefix)?;
+            for block in &old_branch {
+                apply(&default_state, block)?;
+            }
+            switch_to(&default_state, funded_hash, &heavier)?;
+            assert_eq!(
+                default_state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                heavier_hashes.last().copied()
+            );
+            assert!(!coin_exists(&default_state, &pq_coin)?);
+            Ok(())
+        }
+
+        // RCV-09, RCV-11
+        #[test]
+        fn default_regtest_still_connects_a_wrong_p2mr_path() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let (prefix, spends) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let state = open_with(config(dir.path(), false), &prefix)?;
+            let wrong_path = block(tip_102, 103, 0, vec![spends.wrong_path(spends.two_leaf)])?;
+            assert_eq!(apply(&state, &wrong_path)?.hash, hash_of(&wrong_path));
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            drop(state);
+
+            let refused = NodeState::open(config(dir.path(), true), None);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(NodeOpenError::DataDir(
+                        bitcoin_rs_chain::events::DataDirError::RuleProfileMismatch {
+                            recorded: "bitcoin",
+                            configured: "bip360-p2mr-pqsig",
+                            ..
+                        }
+                    ))
+                ),
+                "a default datadir must refuse the experiment: {:?}",
+                refused.err()
+            );
+            Ok(())
+        }
+
+        const OP_CHECKMLSIG: u8 = 0xd0;
+
+        fn ml_dsa_leaf(pubkey: &[u8]) -> Result<Vec<u8>, TestError> {
+            let len = u16::try_from(pubkey.len()).map_err(|_| TestError::Missing("key length"))?;
+            let mut leaf = vec![0x4d];
+            leaf.extend_from_slice(&len.to_le_bytes());
+            leaf.extend_from_slice(pubkey);
+            leaf.push(OP_CHECKMLSIG);
+            Ok(leaf)
+        }
+
+        fn ml_dsa_sighash(tx: &Tx, prevout: &TxOut, leaf: &[u8]) -> Result<Vec<u8>, TestError> {
+            use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+            let oracle: bitcoin::Transaction = bitcoin::consensus::deserialize(
+                &bitcoin_rs_consensus::primitives::consensus_bytes(tx),
+            )
+            .map_err(|_| TestError::Missing("oracle transaction"))?;
+            let spent = bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(prevout.value.to_sat()),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(
+                    prevout.script_pubkey.as_slice().to_vec(),
+                ),
+            };
+            let leaf_hash = tap_leaf(leaf);
+            let mut message = Vec::new();
+            SighashCache::new(&oracle)
+                .taproot_encode_signing_data_to(
+                    &mut message,
+                    0,
+                    &Prevouts::All(std::slice::from_ref(&spent)),
+                    None,
+                    Some((leaf_hash, u32::MAX)),
+                    TapSighashType::Default,
+                )
+                .map_err(|_| TestError::Missing("BIP342 signing data"))?;
+            let schnorr = SighashCache::new(&oracle)
+                .taproot_script_spend_signature_hash(
+                    0,
+                    &Prevouts::All(std::slice::from_ref(&spent)),
+                    leaf_hash,
+                    TapSighashType::Default,
+                )
+                .map_err(|_| TestError::Missing("BIP342 digest"))?;
+            assert_eq!(
+                bitcoin::TapSighash::hash(&message),
+                schnorr,
+                "key_version 0 oracle"
+            );
+            let key_version_at = message.len() - 5;
+            message[key_version_at] = 1;
+            Ok(bitcoin::TapSighash::hash(&message).to_byte_array().to_vec())
+        }
+
+        fn taproot_op_success_output() -> Result<(TxOut, Vec<Vec<u8>>), TestError> {
+            use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+            use bitcoin::taproot::TaprootBuilder;
+            let secp = Secp256k1::new();
+            let key = SecretKey::from_slice(&[0x31; 32])
+                .map_err(|_| TestError::Missing("fixture key"))?;
+            let internal = Keypair::from_secret_key(&secp, &key).x_only_public_key().0;
+            let leaf = bitcoin::ScriptBuf::from_bytes(vec![OP_CHECKMLSIG]);
+            let tree = TaprootBuilder::new()
+                .add_leaf(0, leaf.clone())
+                .map_err(|_| TestError::Missing("taproot leaf"))?
+                .finalize(&secp, internal)
+                .map_err(|_| TestError::Missing("taproot tree"))?;
+            let control = tree
+                .control_block(&(leaf.clone(), LeafVersion::TapScript))
+                .ok_or(TestError::Missing("control block"))?
+                .serialize();
+            let output = TxOut {
+                value: Amount::from_sat(P2MR_OUTPUT_SATS),
+                script_pubkey: Script::from_bytes(
+                    bitcoin::ScriptBuf::new_p2tr_tweaked(tree.output_key()).to_bytes(),
+                ),
+            };
+            Ok((output, vec![vec![0x01; 64], leaf.to_bytes(), control]))
+        }
+
+        // SCR-07
+        #[test]
+        fn a_post_quantum_signed_p2mr_spend_connects_and_a_forged_one_changes_nothing()
+        -> Result<(), TestError> {
+            let pq = PqCoin::new()?;
+            let (taproot_output, taproot_witness) = taproot_op_success_output()?;
+
+            let (prefix, _) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let funding = Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(prefix[1].txs[0].txid(), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![pq.output.clone(), taproot_output],
+            };
+            let pq_coin = OutPoint::new(funding.txid(), 0);
+            let taproot_coin = OutPoint::new(funding.txid(), 1);
+            let funded = block(tip_102, 103, 0, vec![funding])?;
+            let funded_hash = hash_of(&funded);
+
+            let witness = pq.witness(&spend(pq_coin, Vec::new()))?;
+            let mut forged_witness = witness.clone();
+            forged_witness[0][1_000] ^= 0x01;
+            let signed = spend(pq_coin, witness);
+            let forged = spend(pq_coin, forged_witness);
+            let taproot_spend = spend(taproot_coin, taproot_witness);
+
+            let dir = tempfile::tempdir()?;
+            let state = open_with(config(dir.path(), true), &prefix)?;
+            apply(&state, &funded)?;
+            let before = observe(&state)?;
+            let forged_block = block(funded_hash, 104, 1, vec![forged.clone()])?;
+            match apply(&state, &forged_block) {
+                Err(TestError::Connect(error)) => match *error {
+                    crate::ConnectMutationError::NotCommitted(ApplyError::Consensus(
+                        ConsensusError::Script {
+                            input_index: 0,
+                            reason,
+                            engine: ScriptEngine::Native,
+                        },
+                    )) => assert_eq!(
+                        reason,
+                        ScriptError::Invalid {
+                            code: ScriptErrCode::PqSig
+                        }
+                        .to_string()
+                    ),
+                    other => panic!("expected the post-quantum signature failure, got {other:?}"),
+                },
+                other => panic!("the forged signature must be refused, got {other:?}"),
+            }
+            assert_unchanged(&before, &observe(&state)?);
+            assert!(coin_exists(&state, &pq_coin)?);
+
+            let spent = block(funded_hash, 104, 0, vec![signed, taproot_spend.clone()])?;
+            assert_eq!(apply(&state, &spent)?.hash, hash_of(&spent));
+            assert!(!coin_exists(&state, &pq_coin)?);
+            assert!(!coin_exists(&state, &taproot_coin)?);
+            drop(state);
+
+            let default_dir = tempfile::tempdir()?;
+            let default_state = open_with(config(default_dir.path(), false), &prefix)?;
+            apply(&default_state, &funded)?;
+            let anyone = block(funded_hash, 104, 2, vec![forged, taproot_spend])?;
+            assert_eq!(apply(&default_state, &anyone)?.hash, hash_of(&anyone));
+            assert!(!coin_exists(&default_state, &pq_coin)?);
+            assert!(!coin_exists(&default_state, &taproot_coin)?);
+            Ok(())
+        }
+        fn admission_view(state: &NodeState) -> bitcoin_rs_wire::context::ChainAdmissionView {
+            bitcoin_rs_wire::context::ChainAdmissionView::new(
+                state.chainstate().utxo_reader(),
+                state.chainstate().applied_tip_reader(),
+                state.chainstate().block_tree_reader(),
+                state.chainstate().network(),
+                state.chainstate().rule_profile(),
+            )
+        }
+
+        fn submit(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<bitcoin_rs_mempool::SubmitOutcome, bitcoin_rs_mempool::SubmitError> {
+            state.mempool_gateway().submit_transaction(
+                Arc::new(tx.clone()),
+                bitcoin_rs_mempool::AdmissionOrigin::Rpc,
+                None,
+                bitcoin_rs_consensus::primitives::unix_time_secs(),
+                &admission_view(state),
+            )
+        }
+
+        fn paying_to(
+            previous_output: OutPoint,
+            witness: Vec<Vec<u8>>,
+            script_pubkey: &Script,
+        ) -> Tx {
+            let mut tx = spend(previous_output, witness);
+            tx.outputs[0].script_pubkey = script_pubkey.clone();
+            tx
+        }
+
+        fn p2wpkh() -> Script {
+            let mut script = vec![0x00, 0x14];
+            script.extend_from_slice(&[0x11; 20]);
+            Script::from_bytes(script)
+        }
+
+        fn miner(state: &NodeState) -> crate::mining::MiningCoordinator {
+            crate::mining::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![OP_TRUE],
+                bitcoin_rs_wire::mining::CoinbaseReserve::default(),
+            )
+        }
+
+        fn test_template(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<
+            Vec<bitcoin_rs_wire::mining::GeneratedBlock>,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            use bitcoin_rs_wire::mining::{
+                GenerateRequest, GenerateSelection, GenerateTx, MiningControl as _,
+            };
+            miner(state).generate(GenerateRequest {
+                payout: vec![OP_TRUE],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]),
+                submit: false,
+            })
+        }
+
+        fn template_txids(
+            state: &NodeState,
+            tx: &Tx,
+        ) -> Result<Vec<bitcoin_rs_consensus::primitives::Txid>, TestError> {
+            use bitcoin::hex::FromHex as _;
+            let generated = test_template(state, tx)?;
+            let [block] = generated.as_slice() else {
+                return Err(TestError::Missing("one generated block"));
+            };
+            let raw = Vec::<u8>::from_hex(&block.hex)?;
+            Ok(
+                bitcoin_rs_consensus::primitives::BlockImage::from_raw(raw.into())?
+                    .materialize()
+                    .txids(),
+            )
+        }
+
+        struct PqCoin {
+            signer: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>,
+            leaf: Vec<u8>,
+            control: Vec<u8>,
+            output: TxOut,
+        }
+
+        impl PqCoin {
+            fn new() -> Result<Self, TestError> {
+                let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                    &ml_dsa::Seed::from([0x42; 32]),
+                );
+                let leaf = ml_dsa_leaf(&signer.verifying_key().encode())?;
+                let sibling = tap_leaf(&[OP_2]);
+                let mut control = vec![P2MR_CONTROL_BYTE];
+                control.extend_from_slice(&sibling.to_byte_array());
+                let output = p2mr_output(TapNodeHash::from_node_hashes(
+                    tap_leaf(&leaf).into(),
+                    sibling.into(),
+                ));
+                Ok(Self {
+                    signer,
+                    leaf,
+                    control,
+                    output,
+                })
+            }
+
+            fn witness(&self, unsigned: &Tx) -> Result<Vec<Vec<u8>>, TestError> {
+                let sighash = ml_dsa_sighash(unsigned, &self.output, &self.leaf)?;
+                let signature = self
+                    .signer
+                    .sign_deterministic(&sighash, &[])
+                    .map_err(|_| TestError::Missing("ML-DSA signature"))?
+                    .encode()
+                    .to_vec();
+                Ok(vec![signature, self.leaf.clone(), self.control.clone()])
+            }
+        }
+
+        // POL-07, SCR-07
+        #[test]
+        fn the_experiment_relays_and_mines_p2mr_and_post_quantum_spends() -> Result<(), TestError> {
+            use bitcoin_rs_mempool::standardness::{AcceptanceRejectReason, StandardnessError};
+            use bitcoin_rs_mempool::{SubmitError, SubmitOutcome};
+            use bitcoin_rs_wire::mining::{
+                GenerateRequest, GenerateSelection, MiningControl as _, MiningControlError,
+            };
+
+            let non_standard = |error| {
+                Err::<SubmitOutcome, _>(SubmitError::Policy(AcceptanceRejectReason::NonStandard(
+                    error,
+                )))
+            };
+            let pq = PqCoin::new()?;
+            let (prefix, spends) = funded_prefix()?;
+            let tip_102 = prefix
+                .last()
+                .map(hash_of)
+                .ok_or(TestError::Missing("tip"))?;
+            let funding = Tx {
+                version: 2,
+                lock_time: bitcoin_rs_consensus::primitives::LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(prefix[1].txs[0].txid(), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![pq.output.clone()],
+            };
+            let pq_outpoint = OutPoint::new(funding.txid(), 0);
+            let funded = block(tip_102, 103, 0, vec![funding])?;
+
+            let unsigned = paying_to(pq_outpoint, Vec::new(), &p2wpkh());
+            let witness = pq.witness(&unsigned)?;
+            let mut forged_witness = witness.clone();
+            forged_witness[0][1_000] ^= 0x01;
+            let pq_spend = paying_to(pq_outpoint, witness, &p2wpkh());
+            let forged = paying_to(pq_outpoint, forged_witness, &p2wpkh());
+            let p2mr_spend = paying_to(
+                spends.two_leaf,
+                vec![vec![OP_TRUE], spends.control.clone()],
+                &p2mr_output(tap_leaf(&[OP_TRUE]).into()).script_pubkey,
+            );
+
+            let default_dir = tempfile::tempdir()?;
+            let default_state = open_with(config(default_dir.path(), false), &prefix)?;
+            apply(&default_state, &funded)?;
+            assert_eq!(
+                submit(&default_state, &p2mr_spend),
+                non_standard(StandardnessError::NonStandardOutput)
+            );
+            assert_eq!(
+                submit(&default_state, &pq_spend),
+                non_standard(StandardnessError::NonStandardInput)
+            );
+            assert_eq!(
+                template_txids(&default_state, &forged)?.get(1..),
+                Some(&[forged.txid()][..])
+            );
+            drop(default_state);
+
+            let dir = tempfile::tempdir()?;
+            let state = open_with(config(dir.path(), true), &prefix)?;
+            apply(&state, &funded)?;
+            assert_eq!(submit(&state, &forged), Err(SubmitError::Consensus));
+            assert!(!state.mempool().read().contains_txid(&forged.txid()));
+            assert!(matches!(
+                test_template(&state, &forged),
+                Err(MiningControlError::Rejected(_))
+            ));
+            assert_eq!(
+                template_txids(&state, &pq_spend)?.get(1..),
+                Some(&[pq_spend.txid()][..])
+            );
+            for admitted in [&pq_spend, &p2mr_spend] {
+                let outcome = submit(&state, admitted);
+                assert!(
+                    matches!(outcome, Ok(SubmitOutcome::Committed(_))),
+                    "the experiment relays the spend: {outcome:?}"
+                );
+            }
+            let generated = miner(&state).generate(GenerateRequest {
+                payout: vec![OP_TRUE],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Mempool,
+                submit: true,
+            })?;
+            let [mined] = generated.as_slice() else {
+                return Err(TestError::Missing("one generated block"));
+            };
+            let mined_hash: Hash256 = mined.hash.into();
+            let tip = state
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("tip"))?;
+            assert_eq!((tip.height, tip.hash), (104, mined_hash));
+            assert!(!coin_exists(&state, &pq_outpoint)?);
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(coin_exists(&state, &OutPoint::new(pq_spend.txid(), 0))?);
+            assert!(coin_exists(&state, &OutPoint::new(p2mr_spend.txid(), 0))?);
+            Ok(())
+        }
+
+        // POL-07
+        #[test]
+        fn the_experiment_allows_one_consensus_sized_item_per_post_quantum_signature_opcode()
+        -> Result<(), TestError> {
+            use bitcoin_rs_mempool::standardness::{StandardnessError, is_standard_spend};
+
+            let Ok(profile) = bitcoin_rs_consensus::verify_block::RuleProfile::bip360_p2mr(
+                crate::Network::Regtest,
+            ) else {
+                return Err(TestError::Missing("the regtest bip360-p2mr-pqsig profile"));
+            };
+            let rules = bitcoin_rs_consensus::verify_flags(
+                crate::Network::Regtest,
+                profile,
+                1,
+                Hash256::default(),
+                bitcoin_rs_consensus::SoftforkState {
+                    csv_active: true,
+                    segwit_active: true,
+                },
+            );
+            let pq = PqCoin::new()?;
+            let coin = OutPoint::new(
+                bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[3; 32])),
+                0,
+            );
+            let small = vec![0x01; 80];
+            for (label, mut arguments, expected) in [
+                ("one 8,000-byte item", vec![vec![0x01; 8_000]], Ok(())),
+                (
+                    "one 8,001-byte item",
+                    vec![vec![0x01; 8_001]],
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+                (
+                    "one large item and 80-byte items",
+                    vec![
+                        small.clone(),
+                        small.clone(),
+                        vec![0x01; 8_000],
+                        small.clone(),
+                    ],
+                    Ok(()),
+                ),
+                (
+                    "two large items for one signature opcode",
+                    vec![vec![0x01; 81], vec![0x01; 8_000]],
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+            ] {
+                arguments.extend([pq.leaf.clone(), pq.control.clone()]);
+                let tx = paying_to(coin, arguments, &p2wpkh());
+                assert_eq!(
+                    is_standard_spend(&tx, &[(coin, pq.output.clone())], rules),
+                    expected,
+                    "{label}"
+                );
+            }
+            let mut two_key_leaf = pq.leaf.clone();
+            two_key_leaf.extend_from_slice(&pq.leaf);
+            for (label, large_items, expected) in [
+                ("two large items for two signature opcodes", 2, Ok(())),
+                (
+                    "three large items for two signature opcodes",
+                    3,
+                    Err(StandardnessError::NonStandardWitness),
+                ),
+            ] {
+                let mut arguments = vec![vec![0x01; 8_000]; large_items];
+                arguments.extend([two_key_leaf.clone(), pq.control.clone()]);
+                let tx = paying_to(coin, arguments, &p2wpkh());
+                assert_eq!(
+                    is_standard_spend(&tx, &[(coin, pq.output.clone())], rules),
+                    expected,
+                    "{label}"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn startup_refuses_the_experiment_off_regtest_or_on_the_kernel_engine() -> Result<(), TestError>
+    {
+        use crate::state::open::NodeOpenError;
+        let dir = tempfile::tempdir()?;
+        for network in [
+            crate::Network::Mainnet,
+            crate::Network::Testnet3,
+            crate::Network::Testnet4,
+            crate::Network::Signet,
+        ] {
+            let mut config = crate::NodeConfig::default_for_network(network);
+            config.data_dir = dir.path().join(network.identity_name());
+            config.p2p.listen.clear();
+            config.validation.bip360_p2mr_experiment = true;
+            assert!(matches!(
+                NodeState::open(config.clone(), None),
+                Err(NodeOpenError::Config(
+                    crate::config::ConfigError::ExperimentProfile(
+                        bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network { .. }
+                    )
+                ))
+            ));
+            assert!(!config.data_dir.exists());
+        }
+        let mut kernel = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+        kernel.data_dir = dir.path().join("node");
+        kernel.p2p.listen.clear();
+        kernel.validation.bip360_p2mr_experiment = true;
+        kernel.validation.engine = bitcoin_rs_consensus::ValidationEngine::Kernel;
+        assert!(matches!(
+            NodeState::open(kernel.clone(), None),
+            Err(NodeOpenError::Config(
+                crate::config::ConfigError::ExperimentRequiresNativeEngine {
+                    engine: bitcoin_rs_consensus::ValidationEngine::Kernel,
+                }
+            ))
+        ));
+        assert!(!kernel.data_dir.exists());
+        Ok(())
+    }
+
     use crate::test_support::TestError;
 
     use bitcoin_rs_chain::chain::{TipSnapshot, regtest_fixture};

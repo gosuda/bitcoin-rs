@@ -3,8 +3,11 @@
 ## Decision
 
 Bitcoin-RS can host an isolated experiment for a post-quantum (PQ) soft fork.
-The current implementation has the required consensus extension points.
-It does not yet provide PQ signature validation or a PQ migration deployment.
+At the assessment date, the implementation had the required consensus
+extension points, but no PQ signature validation and no PQ migration
+deployment. The regtest experiment of issue #1896 now adds draft PQ signature
+checks in P2MR leaves. It is not a migration deployment. Its status is in
+[the evidence section](#evidence-required-before-an-experimental-implementation-claim).
 
 Use an output commitment with no elliptic-curve-only spending path.
 Add a separately specified PQ authorization rule through a reserved extension.
@@ -53,13 +56,14 @@ Each row still applies. Three linked files moved, and the links below show the
 new paths. The re-check also ran `./scripts/ci-pr.sh test-crates consensus-chain`
 at the pinned revision. All four profiles passed. That result is evidence for
 existing behavior only. That lane does not run the mempool standardness tests.
-No PQ transaction, activation run, interoperability result, or benchmark was
-produced. Existing test names below identify evidence to reuse; they are not
-PQ results.
+The 2026-12-05 re-check produced no PQ transaction, activation run,
+interoperability result, or benchmark. Existing test names below identify
+evidence to reuse; they are not PQ results.
 
 ## What the repository already provides
 
-All code links in this table point to the reviewed revision.
+All code links in this table point to the reviewed revision. The table
+describes that revision, not the regtest experiment of issue #1896.
 
 | Boundary | Observed implementation | Consequence for PQ work |
 | --- | --- | --- |
@@ -246,15 +250,18 @@ attach a PQ key to an old UTXO.
 
 ### Synchronization and durable state
 
-The documentation change has no synchronization impact. It changes no
-validation, transition, or commit path.
-A future implementation would affect [synchronization obligations][sync],
+The regtest experiment of issue #1896 changes validation only under its
+opt-in rule profile, and the data directory records that profile in its
+`RULE_PROFILE` file. The #1896 entries in the
+[BIP adoption policy](policies/bip-adoption.md) state its boundaries. With
+the default profile, validation and commit behavior do not change.
+A deployment beyond regtest would affect [synchronization obligations][sync],
 particularly `SYNC-03`, `SYNC-04`, `SYNC-05`, and `SYNC-07`.
 
 Verification work must remain bounded. Invalid inputs must not publish state.
 Restart, replay, reorganization, and historical validation must apply the
-correct rules. AssumeValid and AssumeUTXO need an explicit review under the
-experimental rule schedule. They must not silently certify an incompatible
+correct rules. AssumeValid needs an explicit review under the
+experimental rule schedule. It must not silently certify an incompatible
 experimental history.
 
 Use a separate data directory and an explicit experiment identity.
@@ -291,6 +298,90 @@ also contain base transaction data, witness framing, proofs, and coinbase
 data. These figures are arithmetic bounds, not throughput measurements.
 The experiment must measure validation time, memory, relay behavior, and full
 block costs before it selects operational limits.
+
+### Measured script validation of full blocks on one host
+
+The regtest `bip360-p2mr-pqsig` profile enforces a third-party draft that is
+not a BIP ([bip-adoption.md](policies/bip-adoption.md), #1896). The draft
+charges a validation weight of 150, 1100, or 100 for each ML-DSA-44,
+SLH-DSA-SHA2-128s, or Falcon-512 check. The budget of an input is 50 plus its
+witness bytes. A leaf cannot copy an element that is longer than 520 bytes, so
+each check needs its own signature in the witness. The charge thus uses at most
+7% (ML-DSA-44: 150 of 2,423 bytes), 14% (SLH-DSA: 1,100 of 7,859 bytes), or
+15% (Falcon-512: 100 of 669 bytes) of the budget that the signature adds. The
+block weight limit sets the number of checks. The draft weights do not.
+
+Each block holds one spending transaction with `<key> CHECKSIGVERIFY` checks
+in P2MR leaves. The table gives the weight of that transaction. Each signature
+is valid. The time is for `verify_block_input_scripts` only, without a script
+cache. It does not include parsing, Merkle checks, coin access, or commit.
+
+The peak memory is the peak resident set size (RSS) of a separate process.
+That process reads and decodes the block and its prevouts, starts the rayon
+worker pool, and then resets its peak RSS through `/proc/self/clear_refs`. At
+that point its RSS is 6.2 to 8.3 MiB: the program, the decoded block, the
+prevouts, and the idle workers. The process then validates the block seven
+times. Each time, it serializes the block again, parses it, and validates its
+scripts. The peak includes these copies, the parsed block, and script
+validation. It does not include block construction, signing, or the start of
+the worker pool.
+
+| Signature scheme | Transaction weight (WU) | Checks | Inputs | rayon threads | Script validation time: median (minimum to maximum) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 3,997,485 | 1,069 | 2 | 80 | 327 ms (197 to 331 ms) | 12.5 MiB |
+| SLH-DSA-SHA2-128s | 3,994,145 | 506 | 1 | 80 | 482 ms (395 to 690 ms) | 12.5 MiB |
+| Falcon-512 | 3,997,923 | 2,546 | 3 | 80 | 222 ms (220 to 228 ms) | 12.5 MiB |
+| BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 80 | 152 ms (151 to 154 ms) | 53.9 MiB |
+| BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
+| BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
+
+The stack limit allows at most 999 such checks in one input. The node checks
+the scripts of one input on one thread. It checks the inputs of a block in
+parallel only when the block has 32 or more inputs
+(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
+31-input Schnorr block, runs on one thread, although the pool has 80 threads.
+Compare the post-quantum rows with the Schnorr rows that run on one thread, not
+with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
+the block weight limit, because 31 inputs hold at most 31 × 999 checks.
+
+Only the 41-input Schnorr row on 80 threads validates in parallel. Its peak RSS
+is 41.9 MiB more than the peak of the same block on one thread (12.1 MiB). The
+worker pool started before the reset, so the start of the pool is not in this
+difference. The harness does not divide it between thread stacks and allocator
+state. This peak also depends on the number of validations: one diagnostic run
+of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
+validation had a peak of 12.0 MiB. The table gives the peak over seven
+validations.
+
+Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
+The Falcon-512 signatures come from `fn-dsa-sign` 0.3.0, a dev dependency.
+The measured path uses only the verifier. Before it measures a block, the
+harness changes one bit of the signature of the last input. It makes sure that
+validation then fails at that input with `PQ_SIG` (post-quantum rows) or
+`SCHNORR_SIG` (Schnorr rows).
+
+Command, on Linux only, from the repository root:
+
+```sh
+cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+  --bench pq_block_validation --profile release -- rounds=7
+RAYON_NUM_THREADS=1 cargo bench --locked -p bitcoin-rs-consensus \
+  --features p2mr-pqsig --bench pq_block_validation --profile release \
+  -- rounds=7 schnorr
+cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+  --bench pq_block_validation --profile release -- rounds=7 max-inputs=31 schnorr
+```
+
+Host: two Intel Xeon Gold 6138 (2.0 GHz, 40 cores, 80 threads in total),
+shared with other builds. The one-minute load average was 11.7 to 15.5 before
+and after each command. The processes were not pinned to cores. Build: rustc 1.100.1, the
+workspace `release` profile (`opt-level` 3, fat LTO, one codegen unit), and
+the `p2mr-pqsig` verifiers `ml-dsa` 0.1.2, `slh-dsa` 0.2.0, and
+`fn-dsa-vrfy` 0.3.0 with `no_avx2`. Each row comes from one run of seven
+validations on 2026-12-06. The other load on the host can make a validation
+slower, so the minimum is the value with the least interference. The ML-DSA-44
+and SLH-DSA rows have medians 66% and 22% above their minimums. These numbers
+come from one host. They do not give a bound for other hardware.
 
 ## Circuit breaker: soft mode to hard mode
 
@@ -576,7 +667,67 @@ The required results are:
    despite different local alerts. Activation, reorg, and restart preserve
    that result without reusing a weaker validation outcome.
 
-No result in this list is established by this source review.
+Status of each result for the regtest experiment of issue #1896 (the #1896
+entries in the [BIP adoption policy](policies/bip-adoption.md)). Its rule
+profile has no activation boundary: it is active from the genesis block. The
+wallet path is out of scope, because the [wallet contract][wallet] keeps keys
+and signing in external processes.
+
+1. Partly established. The verifiers pass pinned NIST ACVP subsets and the
+   vectors of a third-party draft. No differential test against an
+   independent verifier, such as liboqs, exists. A Falcon-512 spend signed with
+   `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer has
+   the same author as the verifier and shares its `fn-dsa-comm` crate, so it is
+   not an independent check.
+2. Established. The evidence is only the blocks in the process test file
+   `bin/bitcoin-rs/tests/bip360_p2mr.rs`. Their P2MR spends use ML-DSA-44,
+   SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1
+   accepts each block that the profile accepts. One of these blocks is built
+   from a bitcoin-rs block template. Core connects a block with a forged
+   ML-DSA-44 signature. Core and the default profile also accept block
+   proposals with a forged ML-DSA-44 signature and with a forged
+   SLH-DSA-SHA2-128s signature. The profile refuses these blocks. No block in
+   the file has a Falcon-512 spend.
+   Core does not know witness version 2, so this result does not check the
+   post-quantum rules (see item 1).
+3. There is no activation boundary to test. Regtest node tests cover
+   reorganization and restart under the profile. A heavier branch whose first
+   block has a forged post-quantum signature in a P2MR leaf stops the
+   reorganization at that block. The old tip, the UTXO set, and the block log
+   stay unchanged, and the forged block has no undo record. The followers
+   receive connect events only for the restored blocks of the old branch. The
+   default profile accepts the same branch. With the default profile, the node
+   accepts a P2MR spend that the profile refuses. No test covers a branch in
+   which valid blocks connect before the block with the forged signature. In the
+   process test file, the default profile and the default build accept each
+   block that Core connects.
+4. Established for startup. Only the native engine enforces the profile.
+   Startup refuses the profile with the `kernel` engine, on each network
+   other than regtest, and in a build without the post-quantum verifiers.
+5. Partly established. Regtest node tests cover block validation and restart
+   for P2MR spends, and block validation for a post-quantum signed spend. They
+   also cover admission and mining of P2MR and post-quantum signed spends. The
+   process test file covers these paths with node processes:
+   - Two tests restart the node after blocks with post-quantum signed spends.
+   - One test sends ML-DSA-44 and SLH-DSA-SHA2-128s signed spends with
+     `sendrawtransaction` and mines them from `getblocktemplate`. After a
+     restart, the node has the same tip, the two spent outputs stay spent, and
+     the two new outputs are present.
+   - The same test refuses a forged ML-DSA-44 signature at admission. It does
+     not send a forged SLH-DSA-SHA2-128s signature.
+   - The default profile and Core refuse the valid ML-DSA-44 spend with the
+     same reply, `bad-txns-nonstandard-inputs`.
+
+   No process test sends a Falcon-512 spend or sends a spend over the
+   peer-to-peer network. The wallet path is not covered.
+6. Partly established. One host measured the script validation time and the
+   peak memory of full blocks
+   ([measurement](#measured-script-validation-of-full-blocks-on-one-host)).
+   The time does not include parsing, coin access, or commit. The memory
+   includes parsing, but not coin access or commit. Neither gives a bound for
+   other hardware.
+7. Not applicable. The experiment adds no legacy restriction.
+8. Not applicable. The experiment has no circuit breaker.
 The next implementation milestone is the isolated commitment and verifier
 experiment. Legacy sunsets and any hard fork require their own decisions.
 

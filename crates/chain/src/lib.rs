@@ -782,6 +782,7 @@ pub struct Chainstate {
     pub(crate) assume_valid_gate: Arc<AssumeValidGate>,
     pub(crate) validation_mode: ValidationMode,
     pub(crate) validation_engine: bitcoin_rs_consensus::ValidationEngine,
+    pub(crate) rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     pub(crate) script_cache: Option<Arc<ScriptExecutionCache>>,
     pub(crate) pow_valid_block: std::sync::Arc<std::sync::OnceLock<PowValidBlockHook>>,
     pub(crate) tip_staged: std::sync::Arc<std::sync::OnceLock<TipStagedHook>>,
@@ -822,6 +823,7 @@ pub struct ChainstateParts {
     pub assume_valid_height: u32,
     pub validation_mode: ValidationMode,
     pub validation_engine: bitcoin_rs_consensus::ValidationEngine,
+    pub rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     pub script_cache: Option<Arc<ScriptExecutionCache>>,
     pub capture_rawtx: bool,
     pub capture_block_bytes: bool,
@@ -1032,6 +1034,7 @@ impl Chainstate {
             assume_valid_gate,
             validation_mode: parts.validation_mode,
             validation_engine: parts.validation_engine,
+            rule_profile: parts.rule_profile,
             script_cache: parts.script_cache,
             pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
             tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -1153,6 +1156,11 @@ impl Chainstate {
     #[must_use]
     pub const fn network(&self) -> Network {
         self.network
+    }
+
+    #[must_use]
+    pub const fn rule_profile(&self) -> bitcoin_rs_consensus::verify_block::RuleProfile {
+        self.rule_profile
     }
 
     #[must_use]
@@ -1497,6 +1505,7 @@ impl Chainstate {
             assume_valid_gate,
             validation_mode: ValidationMode::AssumeValid,
             validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             script_cache: None,
             pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
             tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -2318,6 +2327,7 @@ mod test_fixtures {
             assume_valid_height: 0,
             validation_mode: crate::ValidationMode::AssumeValid,
             validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             script_cache: None,
             capture_rawtx: false,
             capture_block_bytes: false,
@@ -5184,7 +5194,10 @@ mod tests {
         fn corrupt_checkpoint_with_marker_selects_cold_replay() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let gen_name = format!("gen-{:020}", 1u64);
             let checkpoint_root = data_dir.join(CHECKPOINT_ROOT);
@@ -5222,7 +5235,10 @@ mod tests {
         fn valid_checkpoint_with_marker_selects_cold_replay() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let (tree, tip) = genesis_tip()?;
             let store = bitcoin_rs_storage::checkpoint::open_data_dir(data_dir)?;
@@ -5259,7 +5275,10 @@ mod tests {
         fn published_checkpoint_restores_with_engine_image() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let (tree, tip) = genesis_tip()?;
             let store = bitcoin_rs_storage::checkpoint::open_data_dir(data_dir)?;
