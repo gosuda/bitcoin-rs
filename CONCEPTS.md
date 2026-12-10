@@ -146,7 +146,7 @@ the identical start and shutdown path.
 ### Data-dir lock
 The process-exclusive lock a node takes on its data directory before
 the schema check or process epoch runs
-(`crates/node/src/state/data_dir_lock.rs`). The lock file is
+(`crates/storage/src/data_dir_lock.rs`). The lock file is
 `{datadir}/.lock`. Ownership is the open-file lock, never the file's
 existence, so a stale file after a crash opens normally. The lock has
 no owner of its own. Every store the node opens carries it and drops it
