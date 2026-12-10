@@ -382,8 +382,9 @@ pub fn block_spent_outputs(
 
 /// Applies UTXO changes directly to the coin store without advancing chain durability.
 ///
-/// This updates coin rows and CoinStore statistics only; it does not advance the durable head
-/// or write undo data. Offline fixtures and rebuilds may use it. Active chainstate commits MUST
+/// This updates coin rows and CoinStore statistics and deletes the durable
+/// `node:coin-stats` row; it does not advance the durable head or write undo data.
+/// Offline fixtures and rebuilds may use it. Active chainstate commits MUST
 /// use [`crate::CommitAuthority`] so coin rows, the durable head, and undo data are published as
 /// one commit.
 pub fn populate_block_changes<T: Borrow<TxOut>>(
@@ -391,7 +392,8 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     changes: &BlockChanges<T>,
 ) -> Result<(), UtxoError> {
     use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
-    use crate::{Bytes, CoinKey, WindowDelta};
+    use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
+    use crate::{Bytes, CoinKey, ColumnFamily, WindowDelta};
     use std::collections::{HashMap, HashSet};
     let mut touched = HashSet::new();
     let mut adds_by_txid: HashMap<Hash256, Vec<&UtxoAdd<T>>> = HashMap::new();
@@ -408,12 +410,19 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         removes_by_txid.entry(txid).or_default().push(remove.vout);
     }
 
+    if touched.is_empty() {
+        return Ok(());
+    }
+
     let mut delta = WindowDelta::default();
     for txid in touched {
         let key = CoinKey(txid.to_le_bytes());
         let existing = coin_store.get(&key)?;
         let mut outputs: Vec<OwnedUtxoOut> = if let Some(bytes) = existing {
             let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
+            if record.txid() != txid {
+                return Err(UtxoError::CorruptRecord);
+            }
             record
                 .outputs()
                 .map(|out| OwnedUtxoOut {
@@ -467,6 +476,7 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         .transpose()?;
     let mut batch = coin_store.store().new_batch();
     coin_store.append_window(&mut batch, &delta)?;
+    batch.delete(ColumnFamily::UtxoMeta, COIN_STATS_KEY);
     coin_store.store().write_durable(batch)?;
     coin_store.install_committed(&delta, stats.as_ref());
     Ok(())
@@ -1268,10 +1278,12 @@ mod tests {
     #[test]
     fn coin_stats_feed_tracks_utxo_accounting_through_populate() -> TestResult {
         use crate::utxo::stats::{CoinStats, CoinStatsListener};
-        use crate::{CoinStore, MemoryKvStore};
+        use crate::{
+            AcceptedPrefix, CoinStore, CommitAuthority, DurableHead, KvStore, MemoryKvStore,
+        };
         use std::sync::Arc;
-        let store = Arc::new(MemoryKvStore::new());
-        let coin_store = CoinStore::open(store, 64 * 1024 * 1024);
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        let coin_store = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
         let listener = CoinStatsListener::new(CoinStats::new());
         coin_store.track_coin_stats(listener.clone());
 
@@ -1286,11 +1298,30 @@ mod tests {
         expected.insert_utxo(&CREATED, &coin(700), 1, true);
         expected.finish_block(1, 2);
         assert_eq!(listener.snapshot(), expected);
+        let head = DurableHead {
+            commit_id: 1,
+            height: 1,
+            tip: HASH,
+            chain_tx_count: 2,
+            body_extent: None,
+            undo_extent: None,
+        };
+        CommitAuthority::new(store, Arc::clone(&coin_store))
+            .commit_prefix(AcceptedPrefix {
+                expected_head: None,
+                next_head: head,
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            })
+            .map_err(StorageError::backend)?;
+        assert_eq!(coin_store.committed_stats(&head)?.as_ref(), Some(&expected));
 
         let mut block2 = BlockChanges::default();
         block2.remove(CREATED);
         block2.add(UtxoAdd::new(FUNDED, coin(800), false, 2));
         populate_block_changes(&coin_store, &block2)?;
+        assert_eq!(coin_store.committed_stats(&head)?, None);
         listener.finish_block(2, 1);
 
         expected.remove_utxo(&CREATED, &coin(700), 1, true);

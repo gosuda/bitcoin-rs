@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One epoch or one disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`), and the script attestation row. Coins, coin statistics and the head commit together.
+- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row. Coins and the head commit together. Coin statistics join that batch when the preceding condition holds.
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -87,14 +87,14 @@ struct DurableHead {
 
 The apply owner collects fully verified windows into one epoch:
 
-1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation until it commits.
+1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation and the fence until it commits. A live epoch holds both across apply passes, so mempool admission does not read the dirty coin records of the open epoch.
 2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
    - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
    - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
-   - A block fails (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. A live sync pass gives every block that it takes from the block stager to one `SyncChain::commit_window` call, and that call commits them as one epoch. An offline import gives each import buffer to one `SyncChain::commit_window` call. The epoch limits can close an epoch inside that call, so one buffer can commit as more than one epoch.
+   - A non-fatal block failure commits the valid prefix (`WIN-08`).
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).
@@ -103,10 +103,10 @@ The apply owner collects fully verified windows into one epoch:
    - Body locator records.
    - Block-file maximum-height rows.
    - The dirty coin records of the epoch, as puts and deletes in the engine `coins` keyspace (`ColumnFamily::Coins = 11`).
-   - The coin statistics row (`RCV-19`), when the batch writes a new durable head.
+   - The coin statistics row (`RCV-19`), when the coin store tracks coin statistics and the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
-5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote a new durable head, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
+5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote the coin statistics row, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
 6. Publish the committed chain head and coin view (applied epoch), one block at a time in commit order.
 7. Feed the committed chain update into the mempool canonical lifecycle, update the fee estimator, and reconcile projections using committed facts.
 8. Dispatch notifications and relay in the declared observable order outside all domain locks.
@@ -154,8 +154,9 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch byte limit is a post-window close threshold. The `StagedImages` charge is the refusal boundary (`BUD-06`): a refused charge closes the epoch and retries the window.
-- A permanent validation failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`). A fatal storage or state error abandons the open epoch and closes admission.
+- The epoch byte limit is a post-window close threshold. Refusal of the `StagedImages` charge closes the epoch at the end of the window (`BUD-06`). If a window cannot obtain its staging budget while an epoch is open, the engine closes the epoch and retries the unapplied suffix.
+- A non-fatal failure commits the valid prefix. For a permanent validation failure at block j, the engine commits through block j-1 before it marks block j invalid (`WIN-08`).
+- A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
 - Proof: `crates/node/src/mining/coordinator.rs` (receipt install, mismatch fallback, waiter release).
@@ -344,6 +345,13 @@ The crash and error points produce exactly these results:
 ### `RCV-14`: Checkpoint reconcile against the durable head
 
 - Publication acquires the exclusive apply fence, then admission's publication mutex, and checks recovery closure before writing artifacts.
+- Under the fence, publication captures the state: the marker and head checks, the block-body sync, the engine image, the header artifact, and the `CoinStats` snapshot.
+- If the publication is ordinary and no disconnect marker exists, publication releases the fence after the capture. It keeps the publication mutex until it completes.
+- The engine image is a copy that the live engine does not change. The digest, the manifest, the commit, and the evidence writes do not read live state.
+- The result is equal to a publication at the captured tip, followed by the applies and disconnects that ran after the capture.
+- A publication that can retire a disconnect marker keeps the fence until it completes.
+- A publication that captured no disconnect marker does not change a marker that a later disconnect arms.
+- Proof: the tagged RCV-14 publisher tests stop publication during the engine-image digest. They prove that apply continues during the digest, that a captured marker keeps the fence until retirement, that a marker armed after the capture stays, and that recovery closure waits for admitted publication. Gap: no test bounds the time that the capture holds the fence.
 - Recovery closure takes only the publication mutex, so it can run while its caller holds an apply permit. A publication admitted first completes before closure; closure that wins first refuses later publication.
 - Recovery closure triggers its latch and wakes waiters under the publication mutex. It releases that mutex before it runs cancellation hooks. A hook can call recovery closure again without a lock cycle.
 - Proof: `crates/chain/src/lib.rs::recovery_closure_waits_for_admitted_checkpoint_and_refuses_later_publication` (paused body sync), `checkpoint_refuses_a_closed_for_recovery_chainstate` (closure first), and `crates/chain/src/lib.rs::recovery_closure_does_not_upgrade_an_apply_permit` (lock order) and `recovery_closure_hooks_can_reenter_after_publication_unlocks` (cancellation hooks). The interleaving proof does not inject marker-retirement faults.
@@ -377,6 +385,7 @@ The crash and error points produce exactly these results:
 - Divergence MUST fail closed, retain the marker, and stop startup.
 - No partial success serves.
 - `InFlight` stays barred from ordinary checkpoint publication.
+- The bar applies when the publication captures the state. A disconnect that starts after the capture does not change the captured image (`RCV-14`).
 - Only the recovery transaction MAY publish over `InFlight`, and only after the replay succeeded.
 - Retirement is an unconditional clearing owned by that recovery path alone.
 - Core v31.1 reconstructs interrupted branch state the same way.
@@ -400,7 +409,6 @@ The crash and error points produce exactly these results:
 - Field limits: `source` is 1 to 64 bytes, `reason` is 1 to 512 bytes, and `detail` is at most 1024 bytes. No field holds a control character. `block_hash` is 64 lowercase hex digits. The read and the write check these limits. A set cleans the text of its evidence before it writes. It cuts `source`, `reason`, and `detail` at the limit on a character boundary, and it replaces each control character with a space. It gives an empty `source` or `reason` the text `unspecified`. Thus a report with unclean text still quarantines the node. A set does not repair `block_hash`: the RPC refuses a malformed `blockhash` before any state changes (`API-39`).
 - Proof: `recovery_evidence::tests::consensus_quarantine_record_survives_reopen_until_cleared`, `unreadable_consensus_quarantine_record_never_reads_as_clear`, and `consensus_quarantine_evidence_is_bounded` check the codec. `quarantine::tests::a_set_refused_by_a_record_already_on_disk_publishes_that_record` checks the re-read after a failed set. `quarantine::tests::a_set_whose_record_cannot_be_written_still_quarantines_the_node` checks that a failed write leaves the node quarantined. `quarantine::tests::the_next_set_writes_the_held_record_and_keeps_its_evidence` checks the retry. `quarantine::tests::a_clear_ends_a_quarantine_whose_record_was_never_written` checks the clear. `quarantine::tests::retry_unsaved_keeps_the_quarantine_until_the_fault_clears_and_then_writes_the_record` checks the retry of the held record and its survival of a restart. `maintenance::tests::maintenance_writes_an_unsaved_quarantine_record_once_the_fault_clears` checks the retry at the maintenance tick. `lifecycle::tests::teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered` checks the last write at teardown through the node lifecycle owner. `lifecycle::tests::a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it` checks the `-32603` answer, the `unsaved_record` field, the refusal of a template, and the retry through the node lifecycle owner. `lifecycle::tests::consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable` checks teardown, reopen, a refused first template, a durable clear, and a corrupt record through the node lifecycle owner. `recovery_evidence::tests::cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged` and `quarantine::tests::a_set_with_unclean_text_still_quarantines_with_cleaned_evidence` check the cleaning. `recovery_evidence::tests::the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot` and `quarantine::tests::a_failed_write_adopts_a_different_record_on_disk_but_not_its_own_unsynced_record` check the repeated write and the classification of a failed write.
 - Proof gap: the module injects a directory-sync failure only for the marker. No test makes the directory sync fail for the quarantine record. Thus no test observes the repeated directory sync or a clear whose directory sync fails. No test takes a real write through the case of a record that is on disk but not synced.
-
 ### `RCV-19`: Coin statistics row
 
 - The coin statistics row is derived data. It is not a chain authority.

@@ -57,6 +57,10 @@ impl EpochState {
         self.pending.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(super) fn predecessor(
         &self,
         prev_hash: Hash256,
@@ -242,6 +246,97 @@ impl EpochState {
         self.reset();
         metrics::counter!("node.durable_head.epoch_commits").increment(1);
         published
+    }
+
+    pub(super) fn connect(
+        &mut self,
+        handles: &Chainstate,
+        payloads: &[&BlockImage],
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let held = !self.is_empty();
+        let result = apply_window_admitted(handles, self, payloads);
+        match self.settle(handles, result) {
+            Err(error)
+                if held
+                    && error.disposition == WindowApplyDisposition::Operational
+                    && matches!(*error.source, ApplyError::StagedBudgetExhausted) =>
+            {
+                let mut committed = error.committed;
+                let retried = apply_window_admitted(handles, self, &payloads[error.applied..]);
+                match self.settle(handles, retried) {
+                    Ok(outcomes) => {
+                        committed.extend(outcomes);
+                        Ok(committed)
+                    }
+                    Err(mut retry_error) => {
+                        committed.append(&mut retry_error.committed);
+                        retry_error.committed = committed;
+                        retry_error.applied += error.applied;
+                        Err(retry_error)
+                    }
+                }
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn close(
+        &mut self,
+        handles: &Chainstate,
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let result = self.commit(handles).map_err(|source| {
+            self.abandon(handles);
+            WindowApplyError {
+                applied: 0,
+                committed: Vec::new(),
+                source: Box::new(source),
+                disposition: WindowApplyDisposition::Fatal,
+                invalidated: Box::default(),
+            }
+        });
+        self.settle(handles, result)
+    }
+
+    fn settle(
+        &mut self,
+        handles: &Chainstate,
+        mut result: core::result::Result<Vec<ConnectOutcome>, WindowApplyError>,
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        if let Err(error) = &mut result {
+            if error.disposition != WindowApplyDisposition::Fatal
+                && classify_apply_error(&error.source) != WindowApplyDisposition::Fatal
+            {
+                match self.commit(handles) {
+                    Ok(mut earlier) => {
+                        earlier.append(&mut error.committed);
+                        error.committed = earlier;
+                    }
+                    Err(source) => {
+                        self.abandon(handles);
+                        *error.source = source;
+                        error.disposition = WindowApplyDisposition::Fatal;
+                    }
+                }
+            }
+            if error.disposition == WindowApplyDisposition::Fatal
+                || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal
+            {
+                error.disposition = WindowApplyDisposition::Fatal;
+                self.abandon(handles);
+                handles.fail_closed_for_recovery();
+            }
+        }
+        result
+    }
+
+    pub(super) fn drop_open(&mut self, handles: &Chainstate) {
+        if !self.is_empty() {
+            log::error!(
+                "an epoch with verified blocks ended without a commit; closing for recovery"
+            );
+            self.abandon(handles);
+            handles.fail_closed_for_recovery();
+        }
     }
 
     /// Drops the verified blocks above the durable head and the dirty coin
@@ -449,11 +544,12 @@ pub(super) fn apply_window_admitted(
             } else {
                 (Box::default(), disposition)
             };
-            record_rejection(if disposition == WindowApplyDisposition::Permanent {
+            let category = if disposition == WindowApplyDisposition::Permanent {
                 RejectionCategory::ConsensusInvalid
             } else {
                 RejectionCategory::OperationalFailure
-            });
+            };
+            record_rejection(category);
             return Err(WindowApplyError {
                 applied: staged,
                 committed,

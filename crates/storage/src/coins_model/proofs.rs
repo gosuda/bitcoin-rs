@@ -176,15 +176,15 @@ fn an_epoch_commit_writes_the_view_and_leaves_no_dirty_entry() {
     let before: [Option<Record>; KEYS] = [view.read(0), view.read(1), view.read(2)];
     let staged = view.entries;
     let batch = view.commit();
-    for key in 0..KEYS {
-        let expected = match staged[key] {
+    for (entry, row) in staged.into_iter().zip(batch) {
+        let expected = match entry {
             Some(Entry {
                 record,
                 state: State::Dirty { .. },
             }) => Some(record.map_or(Row::Delete, Row::Put)),
             _ => None,
         };
-        assert_eq!(batch[key], expected);
+        assert_eq!(row, expected);
     }
     assert!(view.is_consistent());
     assert_eq!(view.engine, before);

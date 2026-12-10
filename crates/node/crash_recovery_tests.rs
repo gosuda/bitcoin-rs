@@ -888,8 +888,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
         .cloned()
         .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
         .collect();
-    let mut transition = chain.begin_transition()?;
-    let mut epoch = transition.open_epoch();
+    let mut epoch = chain.hold_epoch()?;
     for window in [&images[..window_a.len()], &images[window_a.len()..]] {
         let refs: Vec<_> = window.iter().collect();
         let committed = epoch
@@ -906,7 +905,7 @@ fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Resul
         }
     }
     epoch
-        .close()
+        .commit()
         .map_err(|error| TestError::message(format!("{error:?}")))?;
     Err(TestError::message(
         "the epoch commit returned instead of holding",

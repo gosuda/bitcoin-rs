@@ -21,10 +21,10 @@ impl WindowLimits {
     }
 }
 
-/// When an open epoch commits: its retained block and undo bytes plus its
-/// dirty coin bytes reach `max_bytes`, its age reaches `max_age`, its
-/// staged-image charge is refused, a non-fatal block failure commits the
-/// prefix, or the owner closes the epoch.
+/// An open epoch commits when its retained block and undo bytes plus dirty
+/// coin bytes reach `max_bytes`, or its age reaches `max_age`.
+/// Budget refusal, nonfatal prefix settlement, and explicit owner close can
+/// also commit an epoch before either limit is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochLimits {
     pub max_bytes: usize,

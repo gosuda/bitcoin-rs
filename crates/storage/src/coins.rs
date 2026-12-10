@@ -165,15 +165,19 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
-fn decode_row(row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-    row.map(|bytes| {
-        UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-            StorageError::IncompatibleData(format!(
-                "coin row is not a valid UTXO record: {error:?}"
-            ))
-        })
-    })
-    .transpose()
+fn decode_row(txid: Hash256, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    let Some(bytes) = row else {
+        return Ok(None);
+    };
+    let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
+        StorageError::IncompatibleData(format!("coin row is not a valid UTXO record: {error:?}"))
+    })?;
+    if record.txid() != txid {
+        return Err(StorageError::IncompatibleData(
+            "coin row txid does not match its key".to_owned(),
+        ));
+    }
+    Ok(Some(record))
 }
 
 fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
@@ -338,11 +342,12 @@ impl CoinStore {
             let part = images
                 .par_iter()
                 .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
+                    let txid = Hash256::from_le_bytes(key.as_bytes());
                     record_stats_change(
                         &mut stats,
-                        Hash256::from_le_bytes(key.as_bytes()),
-                        decode_row(before.as_ref())?.as_ref(),
-                        decode_row(record.as_ref())?.as_ref(),
+                        txid,
+                        decode_row(txid, before.as_ref())?.as_ref(),
+                        decode_row(txid, record.as_ref())?.as_ref(),
                     );
                     Ok::<_, StorageError>(stats)
                 })
@@ -400,22 +405,20 @@ impl CoinStore {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut missed_keys: Vec<&[u8]> = Vec::new();
         let mut missed: Vec<(usize, u64)> = Vec::new();
-        {
-            let dirty = dirty;
-            for (position, key) in keys.iter().enumerate() {
-                if let Some(entry) = dirty.as_ref().and_then(|dirty| dirty.entries.get(key)) {
-                    results[position].clone_from(&entry.record);
-                    continue;
-                }
-                match self.cache.lookup(key) {
-                    Some(value) => results[position] = Some(value),
-                    None => {
-                        missed_keys.push(key.as_bytes());
-                        missed.push((position, self.cache.epoch(key.shard())));
-                    }
+        for (position, key) in keys.iter().enumerate() {
+            if let Some(entry) = dirty.as_ref().and_then(|dirty| dirty.entries.get(key)) {
+                results[position].clone_from(&entry.record);
+                continue;
+            }
+            match self.cache.lookup(key) {
+                Some(value) => results[position] = Some(value),
+                None => {
+                    missed_keys.push(key.as_bytes());
+                    missed.push((position, self.cache.epoch(key.shard())));
                 }
             }
         }
+        drop(dirty);
         if !missed_keys.is_empty() {
             let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys)?;
             for ((position, expected_epoch), value) in missed.into_iter().zip(resolved) {
@@ -745,7 +748,7 @@ mod commitment_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[expect(clippy::expect_used, reason = "test fixtures panic on setup failure")]
 mod stats_change_tests {
     use super::*;
     use crate::utxo::record::OwnedUtxoOut;

@@ -286,6 +286,9 @@ fn engine_coin_stats(
         let txid = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&key);
         let record =
             bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(value.into_boxed_slice())?;
+        if record.txid() != txid {
+            return Err(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord.into());
+        }
         for out in record.outputs() {
             accumulator.observe_coin(bitcoin_rs_storage::utxo::SnapshotCoin {
                 txid,
