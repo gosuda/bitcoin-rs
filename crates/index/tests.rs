@@ -2212,6 +2212,21 @@ mod generation_parity {
         Ok(())
     }
 
+    // IDX-13
+    #[test]
+    fn reset_offline_clears_the_snapshot_provenance() -> Result<(), TestError> {
+        use bitcoin_rs_index::{record_snapshot_provenance, reset_offline, snapshot_provenance};
+
+        let dir = tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        assert_eq!(snapshot_provenance(&store)?, None);
+        record_snapshot_provenance(&store, &[0x5a; 32])?;
+        assert_eq!(snapshot_provenance(&store)?, Some([0x5a; 32]));
+        reset_offline(&store)?;
+        assert_eq!(snapshot_provenance(&store)?, None);
+        Ok(())
+    }
+
     fn p2wpkh_script(tag: u32) -> FactsScript {
         let mut script = vec![0x00u8, 0x14];
         script.extend_from_slice(&tag.to_le_bytes());
