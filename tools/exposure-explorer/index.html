@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f8efee" />
+    <link rel="icon" type="image/png" href="/src/assets/bitcoin-rs.png" />
+    <link rel="canonical" href="/" vite-ignore />
+    <title>Bitcoin Exposure Map: how much bitcoin is quantum-exposed | bitcoin-rs</title>
+    <meta
+      name="description"
+      content="A block-anchored, reproducible census of the bitcoin whose public keys are already on-chain, the coins a quantum computer would reach first. By bitcoin-rs."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="bitcoin-rs" />
+    <meta property="og:url" content="/" />
+    <meta property="og:title" content="Bitcoin Exposure Map: how much bitcoin is quantum-exposed | bitcoin-rs" />
+    <meta
+      property="og:description"
+      content="How much bitcoin sits behind public keys anyone can already read on-chain. Block-anchored and reproducible."
+    />
+    <meta property="og:image" content="/mainnet/og.png" />
+    <meta property="og:image:width" content="2400" />
+    <meta property="og:image:height" content="1350" />
+    <meta
+      property="og:image:alt"
+      content="The amount of bitcoin behind public keys already visible on-chain, drawn as 1,000 tiles."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="/mainnet/og.png" />
+    <!-- census-structured-data -->
+  </head>
+  <body>
+    <div id="root">
+      <main class="prerender">
+        <h1>Bitcoin Exposure Map</h1>
+        <p>How much bitcoin sits behind public keys anyone can already read on-chain.</p>
+        <!-- census-summary -->
+        <p>
+          A public key is all a large enough quantum computer would need to derive the private key.
+          That machine does not exist yet. These are the coins it would reach first.
+        </p>
+        <p>
+          The figures come from exposure-census, the BIP 362 draft census tool in
+          <a href="https://github.com/gosuda/bitcoin-rs">bitcoin-rs</a>, an independent Bitcoin full
+          node and embeddable Rust workspace. Each report is anchored to a block hash and a UTXO set
+          commitment, so anyone can run the tool against their own node and compare.
+        </p>
+        <p>
+          <a href="https://github.com/gosuda/bitcoin-rs/blob/dev/tools/exposure-census/README.md"
+            >Method</a
+          >
+          ·
+          <a
+            href="https://github.com/duncan0k/bips/blob/e6550b9fc0383959ad75ec54017d8ceda4a41b08/bip-0362.md"
+            >BIP 362 draft</a
+          >
+          ·
+          <a
+            href="https://delvingbitcoin.org/t/standardizing-an-exposure-classification-for-existing-outputs-pre-bip/2866"
+            >Discussion</a
+          >
+        </p>
+      </main>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

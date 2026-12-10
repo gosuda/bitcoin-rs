@@ -19,6 +19,7 @@ workspace = true
 # library default stays kernel-free so a plain `cargo build` needs no C++
 # toolchain — see docs/contracts/validation-default.md.
 default = []
+prevout-prefetch = ["bitcoin-rs-storage/prevout-prefetch"]
 # Cross-crate tests and benchmarks that deliberately exercise low-level
 # follower-free mutation. Any downstream can enable this feature; the
 # production-build guarantee is in-workspace, where only dev-dependencies
