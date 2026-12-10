@@ -1,21 +1,19 @@
-//! Window-local coin state and window commit construction (WIN-01..WIN-07).
+//! Window-local coin state and its merge into the open epoch (WIN-01..WIN-07).
 //!
 //! Consistency contract: the workspace is a linearizable read view over the
-//! published coin store plus the uncommitted window prefix. Publication of a
-//! window prefix is linearized by the durable head batch; cache install is
-//! strictly ordered after it (CMT-02, CMT-03).
+//! coin view of the apply owner (the dirty records of the open epoch, then
+//! the committed state) plus the window prefix. The valid prefix merges into
+//! the dirty records; the epoch batch publishes them (CMT-02, CMT-03).
 
 use std::collections::BTreeMap;
 
-use bitcoin_rs_consensus::primitives::{Amount, Block, Hash256, OutPoint, TxOut, Txid};
-use bitcoin_rs_storage::utxo::SnapshotCoin;
-use bitcoin_rs_storage::utxo::contract::{OutputSource, UtxoAdd};
-use bitcoin_rs_storage::utxo::record::{
-    OutputSizeTracker, OwnedUtxoOut, RecordFraming, UtxoRecord,
+use bitcoin_rs_consensus::primitives::{
+    Amount, BlockImage, Hash256, OutPoint, TransactionView, TxOut, Txid,
 };
-use bitcoin_rs_storage::utxo::stats::StatsDelta;
+use bitcoin_rs_storage::utxo::contract::OutputSource;
+use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoError};
-use bitcoin_rs_storage::{CoinKey, CoinStore, StorageError, WindowDelta};
+use bitcoin_rs_storage::{CoinKey, CoinStore, PriorCoin, StorageError, WindowDelta};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 #[cfg(test)]
@@ -69,40 +67,6 @@ pub(crate) struct BlockTransition {
     pub bip30_overwrites: Vec<UndoCoin>,
 }
 
-impl BlockTransition {
-    pub(crate) fn stats_delta(&self, spent: &[UtxoAdd]) -> StatsDelta {
-        let mut delta = StatsDelta::default();
-        for created in &self.created {
-            delta.insert(SnapshotCoin {
-                txid: created.txid.0,
-                vout: created.vout,
-                value: created.value,
-                script_pubkey: &created.script_pubkey,
-                height: created.height,
-                coinbase: created.coinbase,
-            });
-        }
-        let removed = spent
-            .iter()
-            .map(|coin| (coin.outpoint, &coin.txout, coin.height, coin.coinbase));
-        let overwritten = self
-            .bip30_overwrites
-            .iter()
-            .map(|coin| (coin.outpoint, &coin.txout, coin.height, coin.coinbase));
-        for (outpoint, txout, height, coinbase) in removed.chain(overwritten) {
-            delta.remove(SnapshotCoin {
-                txid: outpoint.txid.0,
-                vout: outpoint.vout,
-                value: txout.value.to_sat(),
-                script_pubkey: txout.script_pubkey.as_slice(),
-                height,
-                coinbase,
-            });
-        }
-        delta
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveOut {
     pub vout: u32,
@@ -127,12 +91,7 @@ pub(crate) enum WindowReadError {
     Record(#[from] UtxoError),
 }
 
-/// Per-txid staged coin state: vout-ordered outputs, the exact encoded-size
-/// tracker matching `txid_entry`'s B-framed record, and nothing else.
-struct CoinState {
-    outputs: BTreeMap<u32, OwnedUtxoOut>,
-    size: OutputSizeTracker,
-}
+type CoinState = BTreeMap<u32, OwnedUtxoOut>;
 pub(crate) struct WindowWorkspace {
     max_script_size: usize,
     live: HashMap<Txid, Vec<LiveOut>>,
@@ -143,11 +102,6 @@ pub(crate) struct WindowWorkspace {
     flushed_transitions: usize,
     touched: HashMap<Txid, Vec<usize>>,
     engine_presence: HashMap<Txid, bool>,
-    coin_cursor: usize,
-    coin_entries: HashMap<Txid, usize>,
-    coin_states: HashMap<Txid, CoinState>,
-    coin_bytes: usize,
-    retained_working_bytes: usize,
 }
 
 impl WindowWorkspace {
@@ -163,11 +117,6 @@ impl WindowWorkspace {
             flushed_transitions: 0,
             touched: HashMap::new(),
             engine_presence: HashMap::new(),
-            coin_cursor: 0,
-            coin_entries: HashMap::new(),
-            coin_bytes: 0,
-            coin_states: HashMap::new(),
-            retained_working_bytes: 0,
         }
     }
     #[must_use]
@@ -188,16 +137,6 @@ impl WindowWorkspace {
     }
 
     #[must_use]
-    pub(crate) fn unflushed_transitions(&self) -> usize {
-        self.transitions.len() - self.flushed_transitions
-    }
-
-    #[must_use]
-    pub(crate) fn covers(&self, blocks: usize) -> bool {
-        self.unflushed_transitions() >= blocks
-    }
-
-    #[must_use]
     pub(crate) fn unflushed(&self, count: usize) -> &[BlockTransition] {
         let start = self.flushed_transitions;
         &self.transitions[start..(start + count).min(self.transitions.len())]
@@ -206,71 +145,63 @@ impl WindowWorkspace {
     pub(crate) fn build_flush_delta(
         &mut self,
         pending_count: usize,
-    ) -> Result<bitcoin_rs_storage::WindowDelta, UtxoError> {
-        let start = self.flushed_transitions;
-        let end = (start + pending_count).min(self.transitions.len());
-        let prefix = &self.transitions[start..end];
-        let delta = Self::build_window_delta(prefix, &self.initial_records)?;
-        merge_delta_records(&mut self.initial_records, delta.records.iter())?;
+    ) -> Result<WindowDelta, UtxoError> {
+        let end = (self.flushed_transitions + pending_count).min(self.transitions.len());
+        let mut states = HashMap::new();
+        for transition in &self.transitions[self.flushed_transitions..end] {
+            Self::apply_transition(&mut states, &self.initial_records, transition)?;
+        }
+        let mut delta = WindowDelta::default();
+        for (txid, state) in states {
+            let current_outputs: Vec<_> = state.into_values().collect();
+            if let Some((key, record)) = txid_entry(&self.initial_records, txid, &current_outputs)?
+            {
+                delta.push_final(
+                    key,
+                    record
+                        .as_ref()
+                        .map(|record| Bytes::copy_from_slice(record.bytes())),
+                );
+                self.initial_records.insert(txid, record);
+            }
+        }
+        delta.records.sort_by_key(|(key, _)| *key);
         self.flushed_transitions = end;
-        self.coin_cursor = end;
-        self.coin_entries.clear();
-        self.coin_bytes = 0;
-        self.coin_states.clear();
-        self.retained_working_bytes = 0;
         Ok(delta)
     }
 
-    pub(crate) fn staged_total_flush_bytes(
+    /// Merges the final coin rows of the first `blocks` transitions into
+    /// the dirty records of the open epoch. A key counts as absent before the window when the window's own
+    /// presence read found no record, or when a non-coinbase transaction of
+    /// the window created it over no read record: only a coinbase can repeat
+    /// a txid.
+    pub(crate) fn stage_prefix(
         &mut self,
-        pending_count: usize,
-    ) -> Result<usize, UtxoError> {
-        let encoded = self.staged_coin_bytes(pending_count)?;
-        Ok(encoded.saturating_add(self.retained_working_bytes))
-    }
-
-    pub(crate) fn staged_coin_bytes(&mut self, pending_count: usize) -> Result<usize, UtxoError> {
-        let target = (self.flushed_transitions + pending_count).min(self.transitions.len());
-        while self.coin_cursor < target {
-            let index = self.coin_cursor;
-            Self::apply_transition(
-                &mut self.coin_states,
-                &self.initial_records,
-                &self.transitions[index],
-                Some(&mut self.retained_working_bytes),
-            )?;
-            let mut seen = HashSet::new();
-            for txid in transition_txids(&self.transitions[index]) {
-                if !seen.insert(txid) {
-                    continue;
-                }
-                let bytes = match self.coin_states.get(&txid) {
-                    Some(state) if state.outputs.is_empty() => {
-                        let existed_before = self
-                            .initial_records
-                            .get(&txid)
-                            .and_then(Option::as_ref)
-                            .is_some();
-                        if existed_before {
-                            core::mem::size_of::<CoinKey>()
-                        } else {
-                            0
-                        }
-                    }
-                    Some(state) => {
-                        core::mem::size_of::<CoinKey>().saturating_add(state.size.encoded_len()?)
-                    }
-                    None => 0,
-                };
-                let previous = self.coin_entries.insert(txid, bytes).unwrap_or(0);
-                self.coin_bytes = self
-                    .coin_bytes
-                    .saturating_sub(previous)
-                    .saturating_add(bytes);
-            }
-            self.coin_cursor += 1;
+        coin_store: &CoinStore,
+        blocks: usize,
+    ) -> Result<(), UtxoError> {
+        let created_by_spends: HashSet<Txid> = self
+            .unflushed(blocks)
+            .iter()
+            .flat_map(|transition| &transition.created)
+            .filter(|created| {
+                !created.coinbase
+                    && !matches!(self.initial_records.get(&created.txid), Some(Some(_)))
+            })
+            .map(|created| created.txid)
+            .collect();
+        let delta = self.build_flush_delta(blocks)?;
+        for (key, record) in delta.records {
+            let txid = Txid(Hash256::from_le_bytes(&key.0));
+            let prior = match self.engine_presence.get(&txid) {
+                Some(false) => PriorCoin::Absent,
+                Some(true) => PriorCoin::Present,
+                None if created_by_spends.contains(&txid) => PriorCoin::Absent,
+                None => PriorCoin::Present,
+            };
+            coin_store.stage(key, record, prior);
         }
-        Ok(self.coin_bytes)
+        Ok(())
     }
 
     pub(crate) fn resolve_external_batch(
@@ -315,14 +246,14 @@ impl WindowWorkspace {
 
     pub(crate) fn advance(
         &mut self,
-        block: &Block,
+        block: &BlockImage,
         txids: &[Txid],
         height: u32,
         same_block_spent: &HashSet<OutPoint>,
     ) -> Result<(), WindowWorkspaceError> {
-        if block.txs.len() != txids.len() {
+        if block.tx_count() != txids.len() {
             return Err(WindowWorkspaceError::TxidCountMismatch {
-                transactions: block.txs.len(),
+                transactions: block.tx_count(),
                 txids: txids.len(),
             });
         }
@@ -336,7 +267,9 @@ impl WindowWorkspace {
         let mut spent_outpoints = Vec::new();
         let mut bip30_overwrites = Vec::new();
 
-        for (tx, &txid) in block.txs.iter().zip(txids) {
+        for (index, &txid) in txids.iter().enumerate() {
+            let tx = block.tx(index);
+            let coinbase = tx.is_coinbase();
             if is_bip30 {
                 record_bip30_overwrites(
                     &mut self.live,
@@ -348,10 +281,10 @@ impl WindowWorkspace {
             }
 
             let live_outs = collect_created_outputs(
-                tx,
+                &tx,
                 txid,
                 height,
-                coinbase(tx),
+                coinbase,
                 self.max_script_size,
                 same_block_spent,
                 &mut created_owned,
@@ -363,9 +296,9 @@ impl WindowWorkspace {
                 self.live.insert(txid, live_outs);
             }
 
-            if !coinbase(tx) {
-                for input in &tx.inputs {
-                    let prev = input.previous_output;
+            if !coinbase {
+                for input_index in 0..tx.input_count() {
+                    let prev = tx.input_outpoint(input_index);
                     if same_block_spent.contains(&prev) {
                         continue;
                     }
@@ -379,7 +312,7 @@ impl WindowWorkspace {
         let transition = BlockTransition {
             height,
             hash,
-            prev_hash: block.header.prev_blockhash.into(),
+            prev_hash: block.header().prev_blockhash.into(),
             created: created_owned,
             spent_outpoints,
             bip30_overwrites,
@@ -462,30 +395,10 @@ impl WindowWorkspace {
             .or_else(|| self.resolved_engine_presence(txid))
     }
 
-    pub(crate) fn build_window_delta(
-        prefix: &[BlockTransition],
-        initial_records: &HashMap<Txid, Option<UtxoRecord>>,
-    ) -> Result<WindowDelta, UtxoError> {
-        let mut states: HashMap<Txid, CoinState> = HashMap::new();
-        for transition in prefix {
-            Self::apply_transition(&mut states, initial_records, transition, None)?;
-        }
-        let mut delta = WindowDelta::default();
-        for (txid, state) in states {
-            let current_outputs: Vec<_> = state.outputs.into_values().collect();
-            if let Some((key, record)) = txid_entry(initial_records, txid, &current_outputs)? {
-                delta.push_final(key, record);
-            }
-        }
-        delta.records.sort_by_key(|(key, _)| *key);
-        Ok(delta)
-    }
-
     fn apply_transition(
         states: &mut HashMap<Txid, CoinState>,
         initial_records: &HashMap<Txid, Option<UtxoRecord>>,
         transition: &BlockTransition,
-        mut retained_bytes: Option<&mut usize>,
     ) -> Result<(), UtxoError> {
         #[cfg(test)]
         {
@@ -498,73 +411,32 @@ impl WindowWorkspace {
         }
         for overwrite in &transition.bip30_overwrites {
             count_fold_visit();
-            let state = outputs_for(
-                states,
-                initial_records,
-                overwrite.outpoint.txid,
-                retained_bytes.as_deref_mut(),
-            )?;
-            if let Some(retained) = &mut retained_bytes {
-                for out in state.outputs.values() {
-                    **retained = (*retained).saturating_sub(retained_out_bytes(out));
-                }
-            }
-            state.outputs.clear();
-            state.size.clear();
+            outputs_for(states, initial_records, overwrite.outpoint.txid).clear();
         }
         for created in &transition.created {
             count_fold_visit();
-            let state = outputs_for(
-                states,
-                initial_records,
-                created.txid,
-                retained_bytes.as_deref_mut(),
-            )?;
-            let out = OwnedUtxoOut {
-                vout: created.vout,
-                value: created.value,
-                script_pubkey: created.script_pubkey.to_vec(),
-                coinbase: created.coinbase,
-                height: created.height,
-            };
-            let added_bytes = retained_out_bytes(&out);
-            state.size.insert(&out)?;
-            if let Some(displaced) = state.outputs.insert(created.vout, out) {
-                state.size.remove(&displaced)?;
-                if let Some(retained) = &mut retained_bytes {
-                    **retained = (*retained).saturating_sub(retained_out_bytes(&displaced));
-                }
-            }
-            if let Some(retained) = &mut retained_bytes {
-                **retained = (*retained).saturating_add(added_bytes);
-            }
+            outputs_for(states, initial_records, created.txid).insert(
+                created.vout,
+                OwnedUtxoOut {
+                    vout: created.vout,
+                    value: created.value,
+                    script_pubkey: created.script_pubkey.to_vec(),
+                    coinbase: created.coinbase,
+                    height: created.height,
+                },
+            );
         }
         for spent in &transition.spent_outpoints {
             count_fold_visit();
-            let state = outputs_for(
-                states,
-                initial_records,
-                spent.txid,
-                retained_bytes.as_deref_mut(),
-            )?;
             let vout = spent.vout;
-            if let Some(removed) = state.outputs.remove(&vout) {
-                state.size.remove(&removed)?;
-                if let Some(retained) = &mut retained_bytes {
-                    **retained = (*retained).saturating_sub(retained_out_bytes(&removed));
-                }
-            }
+            outputs_for(states, initial_records, spent.txid).remove(&vout);
         }
         Ok(())
     }
 }
 
-fn coinbase(tx: &bitcoin_rs_consensus::primitives::Tx) -> bool {
-    tx.is_coinbase()
-}
-
 fn collect_created_outputs(
-    tx: &bitcoin_rs_consensus::primitives::Tx,
+    tx: &TransactionView<'_>,
     txid: Txid,
     height: u32,
     coinbase: bool,
@@ -573,8 +445,8 @@ fn collect_created_outputs(
     created: &mut Vec<CreatedOwned>,
 ) -> Vec<LiveOut> {
     let mut live_outs = Vec::new();
-    for (vout, txout) in (0u32..).zip(&tx.outputs) {
-        let script = &txout.script_pubkey;
+    for (vout, index) in (0u32..).zip(0..tx.output_count()) {
+        let script = tx.output_script(index);
         let outpoint = OutPoint::new(txid, vout);
         if script.first() == Some(&0x6a)
             || script.len() > max_script_size
@@ -582,8 +454,8 @@ fn collect_created_outputs(
         {
             continue;
         }
-        let script_pubkey = Bytes::copy_from_slice(script.as_bytes());
-        let value = txout.value.to_sat();
+        let script_pubkey = Bytes::copy_from_slice(script);
+        let value = tx.output_value(index).to_sat();
         created.push(CreatedOwned {
             txid,
             vout,
@@ -718,37 +590,31 @@ fn transition_txids(transition: &BlockTransition) -> impl Iterator<Item = Txid> 
         )
 }
 
-/// Logical owned footprint charged once per `coin_states` entry: the
-/// `CoinState` value plus its `Txid` key. Charged even when the state's
-/// output map is empty, and cleared on flush.
-const RETAINED_STATE_ENTRY_BYTES: usize =
-    core::mem::size_of::<CoinState>() + core::mem::size_of::<Txid>();
-
-/// Logical owned footprint of one retained output: the `OwnedUtxoOut`
-/// value, its `u32` vout key, and the heap capacity of its script `Vec`.
-/// This bounds retained owned payload/state, not an allocator or RSS
-/// estimate.
-#[inline]
-fn retained_out_bytes(out: &OwnedUtxoOut) -> usize {
-    core::mem::size_of::<OwnedUtxoOut>()
-        .saturating_add(core::mem::size_of::<u32>())
-        .saturating_add(out.script_pubkey.capacity())
-}
-
 fn outputs_for<'s>(
     states: &'s mut HashMap<Txid, CoinState>,
     initial_records: &HashMap<Txid, Option<UtxoRecord>>,
     txid: Txid,
-    retained_bytes: Option<&mut usize>,
-) -> Result<&'s mut CoinState, UtxoError> {
-    use hashbrown::hash_map::Entry;
-    match states.entry(txid) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(entry) => {
-            let state = initial_coin_state(initial_records, txid, retained_bytes)?;
-            Ok(entry.insert(state))
-        }
-    }
+) -> &'s mut CoinState {
+    states
+        .entry(txid)
+        .or_insert_with(|| match initial_records.get(&txid) {
+            Some(Some(record)) => record
+                .outputs()
+                .map(|out| {
+                    (
+                        out.vout,
+                        OwnedUtxoOut {
+                            vout: out.vout,
+                            value: out.value,
+                            script_pubkey: out.script_pubkey.to_vec(),
+                            coinbase: out.coinbase,
+                            height: out.height,
+                        },
+                    )
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        })
 }
 
 fn index_transition(
@@ -764,7 +630,7 @@ fn index_transition(
     }
 }
 
-type CoinEntry = (CoinKey, Option<Bytes>);
+type CoinEntry = (CoinKey, Option<UtxoRecord>);
 
 fn txid_entry(
     initial_records: &HashMap<Txid, Option<UtxoRecord>>,
@@ -784,59 +650,9 @@ fn txid_entry(
                 Hash256::from_le_bytes(&txid.0.to_le_bytes()),
                 current_outputs,
             )?;
-            Ok(Some((key, Some(Bytes::copy_from_slice(record.bytes())))))
+            Ok(Some((key, Some(record))))
         }
     }
-}
-
-#[cfg(test)]
-fn entry_encoded_len(entry: &CoinEntry) -> usize {
-    entry.0.as_bytes().len() + entry.1.as_ref().map_or(0, Bytes::len)
-}
-
-fn merge_delta_records<'r>(
-    initial_records: &mut HashMap<Txid, Option<UtxoRecord>>,
-    records: impl Iterator<Item = &'r (CoinKey, Option<Bytes>)>,
-) -> Result<(), UtxoError> {
-    for (key, record) in records {
-        let txid = Txid(Hash256::from_le_bytes(key.as_bytes()));
-        let decoded = match record {
-            Some(bytes) => Some(UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?),
-            None => None,
-        };
-        initial_records.insert(txid, decoded);
-    }
-    Ok(())
-}
-
-fn initial_coin_state(
-    initial_records: &HashMap<Txid, Option<UtxoRecord>>,
-    txid: Txid,
-    retained_bytes: Option<&mut usize>,
-) -> Result<CoinState, UtxoError> {
-    let mut state = CoinState {
-        outputs: BTreeMap::new(),
-        size: OutputSizeTracker::empty(RecordFraming::B),
-    };
-    let mut retained_added = RETAINED_STATE_ENTRY_BYTES;
-    if let Some(Some(record)) = initial_records.get(&txid) {
-        for out in record.outputs() {
-            let owned = OwnedUtxoOut {
-                vout: out.vout,
-                value: out.value,
-                script_pubkey: out.script_pubkey.to_vec(),
-                coinbase: out.coinbase,
-                height: out.height,
-            };
-            state.size.insert(&owned)?;
-            retained_added = retained_added.saturating_add(retained_out_bytes(&owned));
-            state.outputs.insert(out.vout, owned);
-        }
-    }
-    if let Some(retained) = retained_bytes {
-        *retained = retained.saturating_add(retained_added);
-    }
-    Ok(state)
 }
 
 impl OutputSource for WindowWorkspace {
@@ -871,9 +687,8 @@ mod tests {
     use bytes::Bytes;
 
     use super::{
-        Amount, BlockTransition, CoinKey, CreatedOwned, FOLD_VISITS, Hash256, HashMap, OutPoint,
-        OwnedUtxoOut, TxOut, Txid, UndoCoin, UtxoError, UtxoRecord, WindowWorkspace,
-        merge_delta_records,
+        Amount, BlockImage, BlockTransition, CoinKey, CreatedOwned, FOLD_VISITS, Hash256, HashMap,
+        OutPoint, OwnedUtxoOut, TxOut, Txid, UndoCoin, UtxoError, UtxoRecord, WindowWorkspace,
     };
 
     type Outputs = std::collections::BTreeMap<u32, (u64, Vec<u8>, bool, u32)>;
@@ -1043,6 +858,33 @@ mod tests {
         transition
     }
 
+    fn flushed_in_two_parts(
+        initial: &HashMap<Txid, Option<UtxoRecord>>,
+        transitions: &[BlockTransition],
+        split: usize,
+    ) -> HashMap<Txid, Option<UtxoRecord>> {
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial.clone();
+        workspace.transitions = transitions.to_vec();
+        workspace
+            .build_flush_delta(split)
+            .expect("first part delta");
+        workspace
+            .build_flush_delta(transitions.len() - split)
+            .expect("second part delta");
+        workspace.initial_records
+    }
+
+    fn window_delta(
+        prefix: &[BlockTransition],
+        initial: &HashMap<Txid, Option<UtxoRecord>>,
+    ) -> Result<super::WindowDelta, UtxoError> {
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial.clone();
+        workspace.transitions = prefix.to_vec();
+        workspace.build_flush_delta(prefix.len())
+    }
+
     fn touched_indexes(transitions: &[BlockTransition]) -> std::collections::BTreeSet<u32> {
         let mut touched = std::collections::BTreeSet::new();
         for transition in transitions {
@@ -1075,8 +917,7 @@ mod tests {
                 model_apply(&mut model, transition);
             }
 
-            let delta =
-                WindowWorkspace::build_window_delta(&transitions, &initial).expect("window delta");
+            let delta = window_delta(&transitions, &initial).expect("window delta");
             assert!(
                 delta.records.windows(2).all(|pair| pair[0].0 < pair[1].0),
                 "round {round}: records must be strictly sorted by key"
@@ -1114,11 +955,7 @@ mod tests {
             );
 
             let split = usize::try_from(rng.below(count + 1)).expect("split");
-            let mut state = initial.clone();
-            for part in [&transitions[..split], &transitions[split..]] {
-                let delta = WindowWorkspace::build_window_delta(part, &state).expect("part delta");
-                merge_delta_records(&mut state, delta.records.iter()).expect("merge");
-            }
+            let state = flushed_in_two_parts(&initial, &transitions, split);
             for index in 0..POOL {
                 let held = state
                     .get(&indexed_txid(index))
@@ -1176,11 +1013,7 @@ mod tests {
         let transitions = [first, second, third, fourth, fifth];
 
         for split in 0..=transitions.len() {
-            let mut state = initial.clone();
-            for part in [&transitions[..split], &transitions[split..]] {
-                let delta = WindowWorkspace::build_window_delta(part, &state).expect("part delta");
-                merge_delta_records(&mut state, delta.records.iter()).expect("merge");
-            }
+            let state = flushed_in_two_parts(&initial, &transitions, split);
             let held = state
                 .get(&indexed_txid(0))
                 .and_then(Option::as_ref)
@@ -1189,6 +1022,100 @@ mod tests {
             let expected: Outputs = [(1, (13, vec![0x51, 13], false, 6))].into_iter().collect();
             assert_eq!(held, expected, "flush split at {split}");
         }
+    }
+
+    // WIN-03, WIN-04, WIN-07
+    #[test]
+    fn flush_delta_matches_a_hand_computed_window_with_spend_and_overwrite() {
+        let seed = |outs: &[(u32, u64, bool, u32)]| -> Vec<OwnedUtxoOut> {
+            outs.iter()
+                .map(|&(vout, value, coinbase, height)| OwnedUtxoOut {
+                    vout,
+                    value,
+                    script_pubkey: vec![0x52],
+                    coinbase,
+                    height,
+                })
+                .collect()
+        };
+        let mut initial = HashMap::new();
+        for (index, outs) in [
+            (0, seed(&[(0, 100, false, 3), (1, 101, false, 3)])),
+            (2, seed(&[(0, 200, true, 1)])),
+            (3, seed(&[(0, 300, false, 3)])),
+        ] {
+            initial.insert(
+                indexed_txid(index),
+                Some(UtxoRecord::from_owned_outputs(indexed_txid(index).0, &outs).expect("seed")),
+            );
+        }
+
+        let mut first = empty_transition(10);
+        first.created.push(created_output(1, 0, 10, 10));
+        first.created.push(created_output(1, 1, 11, 10));
+        first
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(0), 0));
+        let mut second = empty_transition(11);
+        second.bip30_overwrites.push(overwrite_of(2));
+        second.created.push(created_output(2, 0, 12, 11));
+        second.created.push(created_output(4, 0, 13, 11));
+        second
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(1), 0));
+        second
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(3), 0));
+        let mut third = empty_transition(12);
+        third
+            .spent_outpoints
+            .push(OutPoint::new(indexed_txid(4), 0));
+
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.initial_records = initial;
+        workspace.transitions = vec![first, second, third];
+        let delta = workspace.build_flush_delta(3).expect("flush the window");
+
+        let expected: Vec<(u32, Option<Outputs>)> = vec![
+            (
+                0,
+                Some([(1, (101, vec![0x52], false, 3))].into_iter().collect()),
+            ),
+            (
+                1,
+                Some([(1, (11, vec![0x51, 11], false, 10))].into_iter().collect()),
+            ),
+            (
+                2,
+                Some([(0, (12, vec![0x51, 12], true, 11))].into_iter().collect()),
+            ),
+            (3, None),
+        ];
+        let actual: Vec<(u32, Option<Outputs>)> = delta
+            .records
+            .iter()
+            .map(|(key, bytes)| {
+                let outputs = bytes.as_ref().map(|bytes| {
+                    outputs_of(
+                        &UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+                            .expect("record"),
+                    )
+                });
+                (index_of(key), outputs)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+
+        for (index, outputs) in &expected {
+            let held = workspace
+                .initial_records
+                .get(&indexed_txid(*index))
+                .expect("flushed txid is tracked")
+                .as_ref()
+                .map(outputs_of);
+            assert_eq!(&held, outputs, "flushed state for txid {index}");
+        }
+        assert!(!workspace.initial_records.contains_key(&indexed_txid(4)));
     }
 
     // WIN-03
@@ -1220,9 +1147,11 @@ mod tests {
             })
             .sum();
 
+        let blocks = transitions.len();
+        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+        workspace.transitions = transitions;
         FOLD_VISITS.with(|visits| visits.set(0));
-        let delta = WindowWorkspace::build_window_delta(&transitions, &HashMap::new())
-            .expect("window delta");
+        let delta = workspace.build_flush_delta(blocks).expect("window delta");
 
         assert_eq!(
             delta.records.len(),
@@ -1235,21 +1164,6 @@ mod tests {
             "every created, spent and overwrite entry is visited once, not once per touched txid"
         );
     }
-    // WIN-05
-    #[test]
-    fn corrupt_delta_record_is_a_typed_error() {
-        let mut initial_records = HashMap::new();
-        let records = [(CoinKey([0x11; 32]), Some(Bytes::from_static(&[0xff; 5])))];
-        assert!(matches!(
-            merge_delta_records(&mut initial_records, records.iter()),
-            Err(UtxoError::CorruptRecord)
-        ));
-        assert!(
-            initial_records.is_empty(),
-            "a corrupt record must not be stored as an absent coin"
-        );
-    }
-
     #[test]
     fn recreated_outpoint_is_readable_and_its_next_spend_undo_names_the_new_incarnation() {
         use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
@@ -1270,7 +1184,12 @@ mod tests {
             let txids = [tx.txid()];
             let block = mined_block_with_prev_hash(prev, height, vec![tx]).expect("fixture block");
             workspace
-                .advance(&block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
             prev = block.block_hash();
             if height == 101 {
@@ -1335,7 +1254,12 @@ mod tests {
         };
         let staged_undo = undo_for(&workspace);
         workspace
-            .advance(&block, &[spend_id], 202, &HashSet::new())
+            .advance(
+                &BlockImage::from_local(block.clone()),
+                &[spend_id],
+                202,
+                &HashSet::new(),
+            )
             .expect("spend replacement");
         assert_eq!(workspace.get_entry(&outpoint), None);
         let transition = workspace.transitions.last().expect("spend transition");
@@ -1371,7 +1295,12 @@ mod tests {
         let published_undo = undo_for(&next_workspace);
         assert_eq!(published_undo, staged_undo);
         next_workspace
-            .advance(&block, &[spend_id], 202, &HashSet::new())
+            .advance(
+                &BlockImage::from_local(block.clone()),
+                &[spend_id],
+                202,
+                &HashSet::new(),
+            )
             .expect("spend published replacement");
         assert_eq!(next_workspace.get_entry(&outpoint), None);
     }
@@ -1395,8 +1324,7 @@ mod tests {
         third.bip30_overwrites.push(overwrite_of(2));
         third.created.push(created_output(2, 9, 9999, 12));
         let initial = HashMap::new();
-        let delta =
-            WindowWorkspace::build_window_delta(&[first, second, third], &initial).expect("delta");
+        let delta = window_delta(&[first, second, third], &initial).expect("delta");
         let mut expected = Outputs::new();
         for vout in 0..512 {
             if vout % 3 != 0 {
@@ -1465,7 +1393,12 @@ mod tests {
             let txids = [txid_of(block)];
             let height = u32::try_from(index + 1).expect("height");
             workspace
-                .advance(block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
         }
 
@@ -1577,7 +1510,12 @@ mod tests {
             let txids: Vec<Txid> = block.txs.iter().map(Tx::txid).collect();
             let height = u32::try_from(index + 1).expect("height");
             workspace
-                .advance(block, &txids, height, &HashSet::new())
+                .advance(
+                    &BlockImage::from_local(block.clone()),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
                 .expect("advance");
         }
 
@@ -1657,7 +1595,12 @@ mod tests {
 
         let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
         workspace.resolve_external_batch(&coins, &[OutPoint::new(duplicated, 0)])?;
-        workspace.advance(&block, &txids, exception_height, &HashSet::new())?;
+        workspace.advance(
+            &BlockImage::from_local(block.clone()),
+            &txids,
+            exception_height,
+            &HashSet::new(),
+        )?;
 
         let overwritten = &workspace.transitions[0].bip30_overwrites;
         assert_eq!(overwritten.len(), 1);
@@ -1709,41 +1652,6 @@ mod tests {
         }
     }
 
-    // BUD-06, WIN-05
-    #[test]
-    fn staged_coin_bytes_equal_the_flush_encoder_after_each_block() -> Result<(), CoinBytesError> {
-        let corpus = crate::test_fixtures::churn_corpus()?;
-        let limits = crate::window_limits::WindowLimits::durable_head_defaults();
-        let chain = crate::test_fixtures::funded_chain(&corpus, limits)?;
-        let outpoints: Vec<super::OutPoint> = corpus
-            .blocks
-            .iter()
-            .flat_map(|block| block.txs.iter().filter(|tx| !tx.is_coinbase()))
-            .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
-            .collect();
-        let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
-        workspace.resolve_external_batch(chain.coins.as_ref(), &outpoints)?;
-        for (index, block) in corpus.blocks.iter().enumerate() {
-            let txids: Vec<Txid> = block.txs.iter().map(|tx| tx.txid()).collect();
-            let height = u32::try_from(corpus.prefix.len() + index + 1)?;
-            workspace.advance(block, &txids, height, &super::HashSet::new())?;
-            let running = workspace.staged_coin_bytes(index + 1)?;
-            let flushed = WindowWorkspace::build_window_delta(
-                &workspace.transitions[..=index],
-                &workspace.initial_records,
-            )?;
-            let encoder_bytes: usize = flushed.records.iter().map(super::entry_encoded_len).sum();
-            assert_eq!(
-                running, encoder_bytes,
-                "running coin bytes diverged from the flush encoder after block {index}"
-            );
-        }
-        assert!(
-            workspace.coin_bytes > 0,
-            "the churn blocks must stage coin bytes"
-        );
-        Ok(())
-    }
     // WIN-03
     #[test]
     fn window_delta_matches_the_outpoint_model_and_folds_each_event_once()
@@ -1902,7 +1810,7 @@ mod tests {
             })
             .sum();
         FOLD_EVENTS.with(|events| events.set(0));
-        let delta = WindowWorkspace::build_window_delta(&prefix, &initial_records)?;
+        let delta = window_delta(&prefix, &initial_records)?;
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), events_expected,);
         Ok(())
@@ -1914,7 +1822,6 @@ mod tests {
     -> Result<(), CoinBytesError> {
         use super::{
             BlockTransition, CreatedOwned, FOLD_EVENTS, OutPoint, OwnedUtxoOut, UtxoRecord,
-            index_transition,
         };
         let victim = Txid(Hash256::from_le_bytes(&[0xf0; 32]));
         let script = Bytes::from_static(&[0x51]);
@@ -1977,158 +1884,101 @@ mod tests {
             ));
         }
         expected.sort_by_key(|(key, _)| *key);
-        let reference_bytes: usize = expected
-            .iter()
-            .map(|(key, record)| key.as_bytes().len() + record.as_ref().map_or(0, Bytes::len))
-            .sum();
 
         FOLD_EVENTS.with(|events| events.set(0));
-        let delta = WindowWorkspace::build_window_delta(&prefix, &initial_records)?;
+        let delta = window_delta(&prefix, &initial_records)?;
         assert_eq!(delta.records, expected);
         assert_eq!(FOLD_EVENTS.with(std::cell::Cell::get), 16 + 1);
-        let mut workspace = WindowWorkspace::new(10_000);
-        workspace.transitions = prefix;
-        workspace.initial_records = initial_records;
-        for (index, transition) in workspace.transitions.iter().enumerate() {
-            index_transition(&mut workspace.touched, index, transition);
-        }
-        FOLD_EVENTS.with(|events| events.set(0));
-        workspace.staged_coin_bytes(16)?;
-        let staged = workspace.staged_coin_bytes(17)?;
-        assert_eq!(
-            FOLD_EVENTS.with(std::cell::Cell::get),
-            16 + 1,
-            "staging the churn block must not refold the prefix"
-        );
-        assert_eq!(
-            staged, reference_bytes,
-            "staged coin bytes must equal the modelled records"
-        );
         Ok(())
     }
 
-    // WIN-05
+    // WIN-04
     #[test]
-    fn retained_working_set_tracks_output_churn_without_affecting_encoded_oracle()
-    -> Result<(), CoinBytesError> {
-        let txid_churn = Txid(Hash256::from_le_bytes(&[0xcc; 32]));
-        let script = Bytes::from_static(&[0x51; 25]);
-        let create = |txid: Txid, vout: u32, value: u64, height: u32| CreatedOwned {
-            txid,
-            vout,
-            coinbase: false,
-            height,
-            value,
-            script_pubkey: script.clone(),
-        };
-        let block =
-            |height: u32, created: Vec<CreatedOwned>, spent: Vec<OutPoint>| BlockTransition {
-                height,
-                hash: Hash256::default(),
-                prev_hash: Hash256::default(),
-                created,
-                spent_outpoints: spent,
-                bip30_overwrites: Vec::new(),
-            };
+    fn a_spend_created_coin_spent_in_a_later_window_leaves_the_epoch_without_a_delete() {
+        use super::CoinStore;
+        use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::KvStore as _;
+        use bitcoin_rs_storage::memory_kv::MemoryKvStore;
+        use hashbrown::HashSet;
+        use std::sync::Arc;
 
-        let mut created_b1: Vec<_> = (0..20)
-            .map(|vout| create(txid_churn, vout, 1_000 + u64::from(vout), 1))
-            .collect();
-        created_b1.push(create(txid_churn, 5_000, 6_000, 1));
-        created_b1.push(CreatedOwned {
-            script_pubkey: Bytes::from(vec![0x51_u8; 300]),
-            ..create(txid_churn, 5_001, 6_001, 1)
-        });
-        let spent_b2: Vec<_> = (0..15_u32)
-            .map(|vout| OutPoint::new(txid_churn, vout))
-            .chain([
-                OutPoint::new(txid_churn, 5_000),
-                OutPoint::new(txid_churn, 5_001),
-            ])
-            .collect();
-        let spent_b3: Vec<_> = (15..20_u32)
-            .map(|vout| OutPoint::new(txid_churn, vout))
-            .collect();
+        let funding = coinbase(1);
+        let store = Arc::new(MemoryKvStore::new());
+        let record = UtxoRecord::from_owned_outputs(
+            funding.txid().0,
+            &[OwnedUtxoOut::new(
+                0,
+                funding.outputs[0].value.to_sat(),
+                funding.outputs[0].script_pubkey.to_vec(),
+                true,
+                1,
+            )],
+        )
+        .expect("funding record");
+        store
+            .put(
+                bitcoin_rs_storage::ColumnFamily::Coins,
+                CoinKey(funding.txid().0.to_le_bytes()).as_bytes(),
+                record.bytes(),
+            )
+            .expect("engine funding row");
+        let coins = CoinStore::open(store, 1 << 20);
 
-        let prefix = vec![
-            block(1, created_b1, Vec::new()),
-            block(2, Vec::new(), spent_b2),
-            block(3, Vec::new(), spent_b3),
-        ];
+        let mut created = coinbase(2);
+        created.inputs[0].previous_output = OutPoint::new(funding.txid(), 0);
+        let first_coinbase = coinbase(300);
+        let mut spender = coinbase(3);
+        spender.inputs[0].previous_output = OutPoint::new(created.txid(), 0);
+        let mut coinbase_input = spender.inputs[0].clone();
+        coinbase_input.previous_output = OutPoint::new(first_coinbase.txid(), 0);
+        spender.inputs.push(coinbase_input);
 
-        let mut workspace = WindowWorkspace::new(10_000);
-        workspace.transitions = prefix;
-        for (index, transition) in workspace.transitions.iter().enumerate() {
-            crate::workspace::index_transition(&mut workspace.touched, index, transition);
+        let mut prev = Network::Regtest.genesis_block().block_hash();
+        for (height, txs) in [
+            (300, vec![first_coinbase.clone(), created.clone()]),
+            (301, vec![coinbase(301), spender]),
+        ] {
+            let spent: Vec<OutPoint> = txs
+                .iter()
+                .skip(1)
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
+                .collect();
+            let txids: Vec<Txid> = txs.iter().map(|tx| tx.txid()).collect();
+            let block = mined_block_with_prev_hash(prev, height, txs).expect("fixture block");
+            prev = block.block_hash();
+            let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
+            workspace
+                .resolve_external_batch(&coins, &spent)
+                .expect("resolve prevouts");
+            workspace
+                .advance(
+                    &BlockImage::from_local(block),
+                    &txids,
+                    height,
+                    &HashSet::new(),
+                )
+                .expect("advance");
+            workspace.stage_prefix(&coins, 1).expect("stage window");
         }
 
-        let encoded_1 = workspace.staged_coin_bytes(1)?;
-        let working_set_1 = workspace.retained_working_bytes;
-        let total_1 = workspace.staged_total_flush_bytes(1)?;
-        assert_eq!(total_1, encoded_1 + working_set_1);
-        assert!(working_set_1 > 0, "working set must track retained outputs");
-
-        let delta_1 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..1],
-            &workspace.initial_records,
-        )?;
-        let oracle_1: usize = delta_1.records.iter().map(super::entry_encoded_len).sum();
+        let rows = coins.dirty_delta().records;
+        let row = |txid: Txid| {
+            rows.iter()
+                .find(|(key, _)| *key == CoinKey(txid.0.to_le_bytes()))
+                .map(|(_, row)| row.clone())
+        };
         assert_eq!(
-            encoded_1, oracle_1,
-            "encoded length must match delta oracle"
+            row(created.txid()),
+            None,
+            "Core adds the outputs of a non-coinbase transaction as fresh, so their spend \
+             inside the epoch writes nothing"
         );
-
-        let encoded_2 = workspace.staged_coin_bytes(2)?;
-        let working_set_2 = workspace.retained_working_bytes;
-        let total_2 = workspace.staged_total_flush_bytes(2)?;
-        assert_eq!(total_2, encoded_2 + working_set_2);
-        assert!(
-            working_set_2 < working_set_1,
-            "working set must decrease when outputs are spent"
-        );
-        assert!(
-            working_set_2 > 0,
-            "working set must remain positive for surviving outputs"
-        );
-
-        let delta_2 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..2],
-            &workspace.initial_records,
-        )?;
-        let oracle_2: usize = delta_2.records.iter().map(super::entry_encoded_len).sum();
         assert_eq!(
-            encoded_2, oracle_2,
-            "encoded length must match delta oracle after spend churn"
+            row(first_coinbase.txid()),
+            Some(None),
+            "Core adds coinbase outputs as possible overwrites, so their spend writes a delete"
         );
-
-        let encoded_3 = workspace.staged_coin_bytes(3)?;
-        let working_set_3 = workspace.retained_working_bytes;
-        let total_3 = workspace.staged_total_flush_bytes(3)?;
-        assert_eq!(total_3, encoded_3 + working_set_3);
-        assert_eq!(
-            encoded_3, 0,
-            "spending every output leaves no encoded delta"
-        );
-        assert!(
-            working_set_3 > 0,
-            "empty coin state entries stay charged until flush"
-        );
-
-        let delta_3 = WindowWorkspace::build_window_delta(
-            &workspace.transitions[..3],
-            &workspace.initial_records,
-        )?;
-        let oracle_3: usize = delta_3.records.iter().map(super::entry_encoded_len).sum();
-        assert_eq!(
-            encoded_3, oracle_3,
-            "encoded length must match empty delta oracle"
-        );
-
-        let _ = workspace.build_flush_delta(3)?;
-        assert_eq!(workspace.retained_working_bytes, 0);
-        assert_eq!(workspace.coin_bytes, 0);
-
-        Ok(())
     }
 
     // WIN-07, RCV-19
@@ -2191,9 +2041,14 @@ mod tests {
 
         let mut workspace = WindowWorkspace::new(bitcoin_rs_consensus::MAX_SCRIPT_SIZE);
         workspace.resolve_overwritten_records(&coins, &txids)?;
-        workspace.advance(&block, &txids, exception_height, &HashSet::new())?;
-        let rolled = before.with_delta(&workspace.unflushed(1)[0].stats_delta(&[]));
+        workspace.advance(
+            &BlockImage::from_local(block),
+            &txids,
+            exception_height,
+            &HashSet::new(),
+        )?;
         let delta = workspace.build_flush_delta(1)?;
+        let rolled = before.with_delta(&coins.stats_change(&delta)?);
         let mut batch = store.new_batch();
         coins.append_window(&mut batch, &delta)?;
         store.write_durable(batch)?;

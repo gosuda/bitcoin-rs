@@ -2703,14 +2703,17 @@ mod coins {
     }
 
     #[test]
-    fn duplicate_final_images_match_last_engine_write() -> TestResult {
+    fn duplicate_final_images_match_last_engine_write_and_stats() -> TestResult {
         use bitcoin_rs_consensus::primitives::Hash256;
         use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
 
         for delete_final in [false, true] {
             let temp = tempfile::TempDir::new()?;
             let store: Arc<dyn KvStore> = Arc::new(RocksDbStore::open(temp.path())?);
             let coins = CoinStore::open(Arc::clone(&store), 1 << 20);
+            let listener = CoinStatsListener::new(CoinStats::new());
+            coins.track_coin_stats(listener.clone());
             let key = coin_key(20);
             let other = coin_key(21);
             let image = |key: CoinKey, amount| -> TestResult<Bytes> {
@@ -2726,10 +2729,11 @@ mod coins {
                     (other, Some(image(other, 700)?)),
                 ],
             };
+            let stats = coins.stats_change(&initial)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &initial)?;
             store.write_durable(batch)?;
-            coins.install_committed(&initial, None);
+            coins.install_committed(&initial, Some(&stats));
 
             let final_image = if delete_final {
                 None
@@ -2743,10 +2747,11 @@ mod coins {
                     (key, final_image.clone()),
                 ],
             };
+            let stats = coins.stats_change(&delta)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &delta)?;
             store.write_durable(batch)?;
-            coins.install_committed(&delta, None);
+            coins.install_committed(&delta, Some(&stats));
 
             assert_eq!(
                 store
@@ -2755,6 +2760,9 @@ mod coins {
                 final_image
             );
             assert_eq!(coins.get(&key)?, final_image);
+            let stats = listener.snapshot();
+            assert_eq!(stats.utxo_count, if delete_final { 1 } else { 2 });
+            assert_eq!(stats.total_amount, if delete_final { 700 } else { 950 });
         }
         Ok(())
     }
@@ -2811,8 +2819,6 @@ mod durable_head_store {
                     .collect(),
                 body_rows: records.body_rows,
                 attestation: records.attestation,
-                coin_delta: WindowDelta::default(),
-                stats: bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
             })
             .map(|_receipt| ())
             .map_err(|error| match error {
@@ -2827,12 +2833,7 @@ mod durable_head_store {
         next: &DurableHead,
     ) -> Result<(), StorageError> {
         authority
-            .commit_disconnect(
-                expected,
-                next,
-                WindowDelta::default(),
-                &bitcoin_rs_storage::utxo::stats::StatsDelta::default(),
-            )
+            .commit_disconnect(expected, next, WindowDelta::default())
             .map(|_receipt| ())
             .map_err(|error| match error {
                 CommitError::Storage(storage) => storage,

@@ -7,10 +7,8 @@ use super::{Chainstate, DisconnectOutcome, DisconnectPlan};
 use crate::chain::{ChainTxCount, TipSnapshot};
 use crate::error::ApplyError;
 use bitcoin_rs_consensus::primitives::{Block, Hash256, Tx, Txid};
-use bitcoin_rs_storage::utxo::SnapshotCoin;
 use bitcoin_rs_storage::utxo::contract::{BlockUndoCheck, UndoBatch, load_block_undo_for_block};
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
-use bitcoin_rs_storage::utxo::stats::StatsDelta;
 use bitcoin_rs_storage::{CoinKey, WindowDelta};
 use hashbrown::HashMap;
 
@@ -143,7 +141,7 @@ pub(super) fn disconnect_block_admitted(
         .map_err(|source| {
             crate::DisconnectError::Refused(Box::new(ApplyError::UndoPersistence(source)))
         })?;
-    let (coin_delta, stats) = build_disconnect_delta(&handles.coins, &undo)
+    let coin_delta = build_disconnect_delta(&handles.coins, &undo)
         .map_err(|e| fatal(ApplyError::CoinStoreRead(e)))?;
 
     handles
@@ -161,7 +159,6 @@ pub(super) fn disconnect_block_admitted(
         block_hash,
         parent_tip.chain_tx_count.to_wire(),
         coin_delta,
-        &stats,
     )
     .map_err(fatal)?;
     let parent_tip = receipt.certify(parent_tip);
@@ -195,12 +192,11 @@ pub(super) fn disconnect_block_admitted(
 }
 
 /// Builds a [`WindowDelta`] that reverses one block's coin effects using the
-/// undo record and the current engine state, and the coin statistics change
-/// of exactly those rows.
+/// undo record and the current engine state.
 pub(crate) fn build_disconnect_delta(
     coins: &bitcoin_rs_storage::CoinStore,
     undo: &UndoBatch,
-) -> Result<(WindowDelta, StatsDelta), bitcoin_rs_storage::StorageError> {
+) -> Result<WindowDelta, bitcoin_rs_storage::StorageError> {
     let mut affected: HashMap<Txid, (Vec<OwnedUtxoOut>, Vec<u32>)> = HashMap::new();
     for restore in undo.restores() {
         let txid = restore.outpoint.txid;
@@ -226,18 +222,7 @@ pub(crate) fn build_disconnect_delta(
         .collect();
     let current_records = coins.multi_get(&coin_keys)?;
 
-    fn coin<'a>(out: &'a OwnedUtxoOut, txid: &Txid) -> SnapshotCoin<'a> {
-        SnapshotCoin {
-            txid: txid.0,
-            vout: out.vout,
-            value: out.value,
-            script_pubkey: &out.script_pubkey,
-            height: out.height,
-            coinbase: out.coinbase,
-        }
-    }
     let mut delta = WindowDelta::default();
-    let mut stats = StatsDelta::default();
     for (i, txid) in txids.iter().enumerate() {
         let (to_restore, to_remove) = &affected[txid];
         let mut outputs: Vec<OwnedUtxoOut> = match &current_records[i] {
@@ -265,17 +250,12 @@ pub(crate) fn build_disconnect_delta(
             None => Vec::new(),
         };
 
-        outputs.retain(|o| {
-            let keep = !to_remove.contains(&o.vout);
-            if !keep {
-                stats.remove(coin(o, txid));
-            }
-            keep
-        });
+        for vout in to_remove {
+            outputs.retain(|o| o.vout != *vout);
+        }
 
         for restored in to_restore {
             if !outputs.iter().any(|o| o.vout == restored.vout) {
-                stats.insert(coin(restored, txid));
                 outputs.push(restored.clone());
             }
         }
@@ -298,5 +278,5 @@ pub(crate) fn build_disconnect_delta(
         }
     }
     delta.records.sort_by_key(|(key, _)| *key);
-    Ok((delta, stats))
+    Ok(delta)
 }

@@ -230,8 +230,6 @@ impl CoinTally {
     }
 }
 
-/// Coin statistics change of one or more blocks.
-///
 /// Insertions and removals commute, so deltas combine in any order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatsDelta {
@@ -255,19 +253,6 @@ impl StatsDelta {
         self.muhash.combine(&other.muhash);
         self.inserted.combine(other.inserted);
         self.removed.combine(other.removed);
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn same_change(&self, other: &Self) -> bool {
-        let net = |delta: &Self| {
-            [
-                (delta.inserted.amount, delta.removed.amount),
-                (delta.inserted.bogo_size, delta.removed.bogo_size),
-                (delta.inserted.count, delta.removed.count),
-            ]
-            .map(|(inserted, removed)| i128::from(inserted) - i128::from(removed))
-        };
-        self.muhash.finalize() == other.muhash.finalize() && net(self) == net(other)
     }
 }
 
@@ -1017,7 +1002,7 @@ mod tests {
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
         }
 
-        // WIN-03
+        // BUD-04
         #[test]
         fn permuted_block_deltas_fold_to_the_sequential_statistics(
             (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)
