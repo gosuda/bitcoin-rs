@@ -230,6 +230,8 @@ wallet interoperability remain unverified.
 - BIP9 `status`, `since`, and signalling describe the queried block.
 - `status_next` describes its successor.
 - Script flags describe the queried block.
+- With the regtest `bip360-p2mr-pqsig` rule profile, `script_flags` also lists `P2MR` and `P2MR_PQSIG` in sorted position. These are bitcoin-rs names; Bitcoin Core has no such flags. The `deployments` object does not change.
+- With the default rule profile, the response does not change.
 - Unavailable optional fields are omitted, never rendered null.
 - Header-chain lookups reuse the height index.
 - An off-header-chain BIP9 query captures at most 2,000,000 ancestor IDs once (at most 8 MB).
@@ -548,7 +550,7 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
   5. After a successful walk, the block value totals and the coinbase amount (`bad-cb-amount`) are checked.
 - In one rule, the first failing transaction names the reason.
 - Core checks these rules transaction by transaction. Thus a block that fails more than one of these rules can have a different reason than in Core. The order does not change which blocks are valid.
-- Proof: `several_failing_spend_checks_report_one_fixed_first_failure` in `crates/chain/src/connect.rs` checks this order on the direct, proposal, window, and assume-valid paths.
+- Proof: a tagged test checks the order on the direct, proposal, window, and assume-valid paths. The evidence index gives the executable reference.
 - A body without a coinbase holding a 64-byte witness-stripped transaction is a mutated body, not an invalid header, and still projects `bad-cb-missing`.
 - A signet block failing BIP325 solution is `bad-signet-blksig`, checked at commit after block rules and not by proposal mode.
 - Storage, UTXO, durable-head, and internal-verifier failures propagate as `MiningControlError::Failed`, never as BIP22 rejection (same for `generateblock` prevalidation).

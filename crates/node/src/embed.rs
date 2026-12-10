@@ -175,6 +175,7 @@ impl Node {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         self.state
             .mempool_gateway()
@@ -195,6 +196,7 @@ impl Node {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         self.state
             .mempool_gateway()

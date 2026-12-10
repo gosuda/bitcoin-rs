@@ -790,6 +790,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_VALIDATION_ENGINE", parse_validation_engine]
                         toml text("validation_engine", parse_validation_engine)
                     }
+                    bip360_p2mr_experiment as bip360_p2mr_experiment: Option<bool> {
+                        cli[#[arg(long = "bip360-p2mr-experiment", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_BIP360_P2MR_EXPERIMENT", parse_bool]
+                        toml native("bip360_p2mr_experiment")
+                    }
                 }
                 group mining: MiningOverrides {
                     reserved_weight as block_reserved_weight: Option<u64> {

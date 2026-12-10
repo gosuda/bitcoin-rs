@@ -747,7 +747,10 @@ mod tests {
         ) -> TestResult<(Chainstate, Block, OutPoint, tempfile::TempDir)> {
             let (chain, funding, funding_output, parent) = chain_at_height_100()?;
             let checkpoint_dir = tempfile::tempdir()?;
-            crate::events::initialize_data_dir(checkpoint_dir.path())?;
+            crate::events::initialize_data_dir(
+                checkpoint_dir.path(),
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             write_accepted_checkpoint(checkpoint_dir.path(), &chain)?;
             let (chain, block, funding, checkpoint_dir) = commit_spent_script(
                 chain,
@@ -862,7 +865,10 @@ mod tests {
                 dir
             } else {
                 let dir = tempfile::tempdir()?;
-                crate::events::initialize_data_dir(dir.path())?;
+                crate::events::initialize_data_dir(
+                    dir.path(),
+                    bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+                )?;
                 if let Some(marker) = marker {
                     write_full_revalidation_marker(dir.path(), marker)?;
                 }

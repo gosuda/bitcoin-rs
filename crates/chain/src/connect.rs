@@ -1985,6 +1985,7 @@ mod tests {
         );
         let flags = bitcoin_rs_consensus::verify_block::verify_flags(
             Network::Regtest,
+            chain.rule_profile(),
             501,
             block.block_hash().0,
             softfork,
@@ -2049,6 +2050,7 @@ mod tests {
             );
             let flags = bitcoin_rs_consensus::verify_block::verify_flags(
                 Network::Regtest,
+                chain.rule_profile(),
                 height,
                 image.block_hash().0,
                 softfork,
@@ -2454,8 +2456,13 @@ fn validation_contexts(
         bitcoin_rs_consensus::LocktimeRule::from_csv_active(softfork_state.csv_active);
     let locktime_cutoff =
         bitcoin_rs_consensus::locktime_cutoff(locktime_rule, prev_median_time_past, header.time);
-    let verify_flags =
-        bitcoin_rs_consensus::verify_flags(handles.network, height, block_hash, softfork_state);
+    let verify_flags = bitcoin_rs_consensus::verify_flags(
+        handles.network,
+        handles.rule_profile,
+        height,
+        block_hash,
+        softfork_state,
+    );
     ValidationContexts {
         validation: BlockValidationContext {
             hash: block_hash,

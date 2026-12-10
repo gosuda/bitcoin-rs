@@ -57,7 +57,7 @@ sonic-rs.workspace = true
 
 [dev-dependencies]
 bitcoin-rs-chain = { workspace = true, default-features = false, features = ["test-seam"] }
-bitcoin-rs-consensus = { workspace = true, features = ["test-seam"] }
+bitcoin-rs-consensus = { workspace = true, features = ["test-seam", "p2mr-pqsig"] }
 bitcoin.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

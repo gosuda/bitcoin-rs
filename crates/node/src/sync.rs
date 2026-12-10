@@ -913,6 +913,7 @@ mod tests {
                     assume_valid_height: 0,
                     validation_mode: bitcoin_rs_chain::ValidationMode::AssumeValid,
                     validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                     script_cache: None,
                     capture_rawtx: false,
                     capture_block_bytes: true,
@@ -1607,6 +1608,7 @@ mod tests {
                     assume_valid_height: 0,
                     validation_mode: bitcoin_rs_chain::ValidationMode::AssumeValid,
                     validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                     script_cache: None,
                     capture_rawtx: false,
                     capture_block_bytes: true,
@@ -1651,6 +1653,7 @@ mod tests {
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
                 handles.network(),
+                handles.rule_profile(),
             );
             let submitted = gateway.submit_transaction(
                 Arc::new(nonfinal),
@@ -2011,6 +2014,7 @@ mod tests {
                 assume_valid_height: 0,
                 validation_mode: ValidationMode::AssumeValid,
                 validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+                rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                 script_cache: None,
                 capture_rawtx: false,
                 capture_block_bytes: false,
@@ -2184,6 +2188,7 @@ mod tests {
             applied: usize,
             disposition: WindowApplyDisposition,
             invalidated: Vec<Hash256>,
+            settlement_refused: bool,
         },
     }
 
@@ -2245,11 +2250,15 @@ mod tests {
                     applied,
                     disposition,
                     invalidated,
-                    ..
+                    source,
                 }) => ObservedWindow::Refused {
                     applied,
                     disposition,
                     invalidated: invalidated.to_vec(),
+                    settlement_refused: matches!(
+                        *source,
+                        bitcoin_rs_chain::mutation::ConnectFailure::Follower(_)
+                    ),
                 },
             };
             *self.outcome.lock() = Some(observed);
@@ -2481,6 +2490,7 @@ mod tests {
                 applied: 2,
                 disposition: WindowApplyDisposition::Fatal,
                 invalidated: Vec::new(),
+                settlement_refused: true,
             },
             "a fully committed window reports every durable outcome and settles Fatal"
         );
@@ -2526,6 +2536,7 @@ mod tests {
                     Hash256::from(invalid.block_hash()),
                     Hash256::from(child.block_hash()),
                 ],
+                settlement_refused: true,
             },
             "a partially committed window keeps its durable applied prefix and invalidated set"
         );
@@ -2621,6 +2632,7 @@ mod tests {
                 assume_valid_height: 0,
                 validation_mode: ValidationMode::AssumeValid,
                 validation_engine: ValidationEngine::Native,
+                rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                 script_cache: None,
                 capture_rawtx: false,
                 capture_block_bytes: false,

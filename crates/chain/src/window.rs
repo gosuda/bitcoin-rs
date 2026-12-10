@@ -227,11 +227,10 @@ impl EpochState {
                     bitcoin_rs_storage::StorageError::backend(source.to_string()),
                 ),
             })?;
-        tracing::debug!(
-            blocks = self.pending.len(),
-            sync_us,
-            commit_us = commit_started.elapsed().as_micros(),
-            "durable_head: epoch commit"
+        log::debug!(
+            "durable_head: epoch commit blocks={} sync_us={sync_us} commit_us={}",
+            self.pending.len(),
+            commit_started.elapsed().as_micros()
         );
         Ok(self.publish(handles, receipt.commit_id()))
     }
@@ -794,7 +793,13 @@ fn window_contexts(
             hash,
             parent: parent_hash,
             height,
-            flags: bitcoin_rs_consensus::verify_flags(handles.network, height, hash, softfork),
+            flags: bitcoin_rs_consensus::verify_flags(
+                handles.network,
+                handles.rule_profile,
+                height,
+                hash,
+                softfork,
+            ),
             locktime_cutoff: cutoff,
         });
         parent_id = node_id;
@@ -1227,6 +1232,8 @@ mod cache_tests {
         Amount, BlockHash, BlockImage, Hash256, LockTime, Network, OutPoint, Sequence, Tx, TxIn,
         TxOut, Witness,
     };
+    use bitcoin_rs_consensus::script::VerifyFlags;
+    use bitcoin_rs_consensus::verify_block::RuleProfile;
     use bitcoin_rs_consensus::{ScriptExecutionCache, UtxoView, ValidationEngine};
     use bitcoin_rs_storage::utxo::UtxoSet;
 
@@ -1284,6 +1291,42 @@ mod cache_tests {
     }
 
     #[test]
+    fn window_contexts_carry_p2mr_only_under_the_bip360_profile() -> TestResult {
+        let network = Network::Regtest;
+        let Ok(experiment) = RuleProfile::bip360_p2mr(network) else {
+            return Err(TestError::Missing(
+                "regtest must accept the bip360-p2mr-pqsig profile",
+            ));
+        };
+        let window_flags = |profile: RuleProfile| -> TestResult<VerifyFlags> {
+            let mut handles: Chainstate = handles(network, Arc::new(UtxoSet::new()));
+            handles.rule_profile = profile;
+            let applied = seed_genesis(&handles)?;
+            let block = mined_child(network.genesis_block().block_hash(), 1)?;
+            handles
+                .block_tree
+                .write()
+                .insert_header(block.header, NodeStatus::HeaderValid)
+                .map_err(TestError::Chain)?;
+            let payload = BlockImage::from_local(block);
+            let contexts = super::window_contexts(&handles, &applied, &[&payload]);
+            assert_eq!(contexts.len(), 1, "the window must build one context");
+            Ok(contexts[0].flags)
+        };
+        let bitcoin = window_flags(RuleProfile::BITCOIN)?;
+        let enforced = window_flags(experiment)?;
+        assert!(bitcoin.contains(VerifyFlags::WITNESS));
+        assert!(!bitcoin.contains(VerifyFlags::P2MR));
+        assert_eq!(
+            enforced,
+            bitcoin
+                .union(VerifyFlags::P2MR)
+                .union(VerifyFlags::P2MR_PQSIG)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn window_commit_consumes_verified_script_cache_entry() -> TestResult {
         let network = Network::Regtest;
         let mut handles: Chainstate = handles(network, Arc::new(UtxoSet::new()));
@@ -1316,6 +1359,7 @@ mod cache_tests {
         };
         let flags = bitcoin_rs_consensus::verify_block::verify_flags(
             network,
+            handles.rule_profile,
             next_height,
             block_hash,
             softfork,
@@ -1379,6 +1423,7 @@ mod cache_tests {
         };
         let flags = bitcoin_rs_consensus::verify_block::verify_flags(
             network,
+            handles.rule_profile,
             102,
             Hash256::from(first.block_hash()),
             softfork,
@@ -1487,6 +1532,7 @@ mod cache_tests {
                 crate::chain::softfork_state(&tree, network, Some(applied.tip_id), 102);
             let flags_first = bitcoin_rs_consensus::verify_block::verify_flags(
                 network,
+                handles.rule_profile,
                 102,
                 first_hash,
                 softfork_first,
@@ -1497,6 +1543,7 @@ mod cache_tests {
             let softfork_second = crate::chain::softfork_state(&tree, network, Some(first_id), 103);
             let flags_second = bitcoin_rs_consensus::verify_block::verify_flags(
                 network,
+                handles.rule_profile,
                 103,
                 second_hash,
                 softfork_second,

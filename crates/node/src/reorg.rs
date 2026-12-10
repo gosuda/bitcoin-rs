@@ -123,6 +123,7 @@ fn settle_node_reorg(
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
                 handles.network(),
+                handles.rule_profile(),
             );
             let reconsidered = !outcome
                 .as_ref()

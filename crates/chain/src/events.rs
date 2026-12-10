@@ -1,4 +1,5 @@
 use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::verify_block::{BIP360_P2MR_PROFILE_NAME, RuleProfile};
 use parking_lot::RwLock;
 use std::io;
 use std::io::Write as _;
@@ -12,6 +13,12 @@ const PROCESS_EPOCH_LOCK_FILE: &str = ".process-epoch.lock";
 const PROCESS_EPOCH_TEMP: &str = ".process-epoch.tmp";
 
 const PROCESS_EPOCH_MAX_BYTES: u64 = 32;
+
+pub const RULE_PROFILE_FILE: &str = "RULE_PROFILE";
+
+const RULE_PROFILE_TEMP: &str = ".RULE_PROFILE.tmp";
+
+const RULE_PROFILE_MAX_BYTES: u64 = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataDirError {
@@ -87,6 +94,28 @@ pub enum DataDirError {
     },
     #[error("validate CURRENT_SCHEMA for datadir {path}")]
     ValidateSchema {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "datadir {path} records rule profile {recorded}, but the node is configured with rule profile {configured}; use a separate new datadir for each rule profile"
+    )]
+    RuleProfileMismatch {
+        path: PathBuf,
+        recorded: &'static str,
+        configured: &'static str,
+    },
+    #[error("datadir {path} has an unrecognized {RULE_PROFILE_FILE} marker")]
+    RuleProfileUnrecognized { path: PathBuf },
+    #[error("read {RULE_PROFILE_FILE} in datadir {path}")]
+    ReadRuleProfile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("record {RULE_PROFILE_FILE} in datadir {path}")]
+    RecordRuleProfile {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -252,25 +281,171 @@ pub fn allocate_process_epoch(dir: &cap_std::fs::Dir) -> Result<u64, DataDirErro
     Ok(epoch)
 }
 
-pub fn initialize_data_dir(path: &std::path::Path) -> Result<u64, DataDirError> {
+/// The caller must hold the exclusive data directory lock for `path` during this call.
+pub fn initialize_data_dir(
+    path: &std::path::Path,
+    rule_profile: RuleProfile,
+) -> Result<u64, DataDirError> {
     let dir = bitcoin_rs_storage::checkpoint::fs::open_data_dir(path).map_err(|source| {
         DataDirError::OpenDataDir {
             path: path.to_path_buf(),
             source,
         }
     })?;
-    bitcoin_rs_storage::checkpoint::fs::ensure_current_schema(&dir).map_err(|source| {
-        DataDirError::ValidateSchema {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
+    let validate_schema = |source| DataDirError::ValidateSchema {
+        path: path.to_path_buf(),
+        source,
+    };
+    let fresh = !dir
+        .try_exists(bitcoin_rs_storage::checkpoint::fs::CURRENT_SCHEMA_FILE)
+        .map_err(validate_schema)?;
+    bitcoin_rs_storage::checkpoint::fs::ensure_current_schema(&dir).map_err(validate_schema)?;
+    bind_rule_profile(&dir, path, rule_profile, fresh)?;
     allocate_process_epoch(&dir)
+}
+
+fn bind_rule_profile(
+    dir: &cap_std::fs::Dir,
+    path: &std::path::Path,
+    configured: RuleProfile,
+    fresh: bool,
+) -> Result<(), DataDirError> {
+    let recorded = match bitcoin_rs_storage::checkpoint::fs::read_file(
+        dir,
+        RULE_PROFILE_FILE,
+        RULE_PROFILE_MAX_BYTES,
+    ) {
+        Ok(bytes) if bytes == rule_profile_marker(BIP360_P2MR_PROFILE_NAME) => {
+            BIP360_P2MR_PROFILE_NAME
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => RuleProfile::BITCOIN.name(),
+        Err(source) if source.kind() != io::ErrorKind::InvalidData => {
+            return Err(DataDirError::ReadRuleProfile {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        Ok(_) | Err(_) => {
+            return Err(DataDirError::RuleProfileUnrecognized {
+                path: path.to_path_buf(),
+            });
+        }
+    };
+    if recorded == configured.name() {
+        return Ok(());
+    }
+    if fresh && recorded == RuleProfile::BITCOIN.name() {
+        return record_rule_profile(dir, configured).map_err(|source| {
+            DataDirError::RecordRuleProfile {
+                path: path.to_path_buf(),
+                source,
+            }
+        });
+    }
+    Err(DataDirError::RuleProfileMismatch {
+        path: path.to_path_buf(),
+        recorded,
+        configured: configured.name(),
+    })
+}
+
+fn rule_profile_marker(name: &str) -> Vec<u8> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn record_rule_profile(dir: &cap_std::fs::Dir, profile: RuleProfile) -> io::Result<()> {
+    let mut file = bitcoin_rs_storage::checkpoint::fs::create_file(dir, RULE_PROFILE_TEMP)?;
+    file.write_all(&rule_profile_marker(profile.name()))?;
+    file.sync_all()?;
+    drop(file);
+    dir.rename(RULE_PROFILE_TEMP, dir, RULE_PROFILE_FILE)?;
+    bitcoin_rs_storage::checkpoint::fs::sync_dir(dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::{TestError, TestResult};
+
+    fn bip360_p2mr() -> TestResult<RuleProfile> {
+        RuleProfile::bip360_p2mr(bitcoin_rs_consensus::primitives::Network::Regtest)
+            .map_err(|_| TestError::Missing("regtest accepts the bip360-p2mr-pqsig profile"))
+    }
+
+    fn assert_mismatch(
+        outcome: Result<u64, DataDirError>,
+        expected_recorded: RuleProfile,
+        expected_configured: RuleProfile,
+    ) {
+        match outcome {
+            Err(DataDirError::RuleProfileMismatch {
+                recorded,
+                configured,
+                ..
+            }) => {
+                assert_eq!(recorded, expected_recorded.name());
+                assert_eq!(configured, expected_configured.name());
+            }
+            other => panic!("a rule profile mismatch must refuse the datadir, got {other:?}"),
+        }
+    }
+
+    // RCV-09, RCV-11
+    #[test]
+    fn an_experiment_datadir_reopens_only_under_the_experiment() -> TestResult {
+        let experiment = bip360_p2mr()?;
+        let dir = tempfile::tempdir()?;
+        initialize_data_dir(dir.path(), experiment)?;
+        initialize_data_dir(dir.path(), experiment)?;
+        assert_mismatch(
+            initialize_data_dir(dir.path(), RuleProfile::BITCOIN),
+            experiment,
+            RuleProfile::BITCOIN,
+        );
+        initialize_data_dir(dir.path(), experiment)?;
+        Ok(())
+    }
+
+    // RCV-09, RCV-11
+    #[test]
+    fn an_existing_bitcoin_datadir_never_gains_the_experiment() -> TestResult {
+        let experiment = bip360_p2mr()?;
+        let dir = tempfile::tempdir()?;
+        initialize_data_dir(dir.path(), RuleProfile::BITCOIN)?;
+        assert_mismatch(
+            initialize_data_dir(dir.path(), experiment),
+            RuleProfile::BITCOIN,
+            experiment,
+        );
+        assert!(!dir.path().join(RULE_PROFILE_FILE).exists());
+        initialize_data_dir(dir.path(), RuleProfile::BITCOIN)?;
+        Ok(())
+    }
+
+    // RCV-09, RCV-11
+    #[test]
+    fn an_unrecognized_rule_profile_marker_refuses_every_profile() -> TestResult {
+        let experiment = bip360_p2mr()?;
+        let p2mr_without_pq_signatures: &[u8] = b"bip360-p2mr\n";
+        for marker in [p2mr_without_pq_signatures, b"bip360-p2mr-v2\n"] {
+            let dir = tempfile::tempdir()?;
+            initialize_data_dir(dir.path(), experiment)?;
+            std::fs::write(dir.path().join(RULE_PROFILE_FILE), marker)?;
+            for profile in [experiment, RuleProfile::BITCOIN] {
+                assert!(
+                    matches!(
+                        initialize_data_dir(dir.path(), profile),
+                        Err(DataDirError::RuleProfileUnrecognized { .. })
+                    ),
+                    "{} under {profile}",
+                    String::from_utf8_lossy(marker).trim_end()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn resumed_snapshot_continues_sequence() {

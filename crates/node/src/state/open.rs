@@ -194,7 +194,7 @@ impl NodeState {
             Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
         ) -> Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
     {
-        config.validate()?;
+        let rule_profile = config.validate()?;
         std::fs::create_dir_all(&config.data_dir).map_err(|source| {
             NodeOpenError::CreateDataDir {
                 path: config.data_dir.clone(),
@@ -204,7 +204,7 @@ impl NodeState {
         let data_dir_guard: bitcoin_rs_storage::StoreGuard = Arc::new(
             bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(&config.data_dir)?,
         );
-        let epoch = initialize_data_dir(&config.data_dir)?;
+        let epoch = initialize_data_dir(&config.data_dir, rule_profile)?;
 
         let cache_budget = bitcoin_rs_storage::clamp_dbcache_bytes(config.storage.dbcache_mb);
         let index_enabled = !derived_index_capabilities(&config).is_empty();
@@ -421,6 +421,7 @@ impl NodeState {
             assume_valid_height: config.validation.assume_valid_height,
             validation_mode: config.validation.mode,
             validation_engine: config.validation.engine,
+            rule_profile,
             script_cache: script_cache.clone(),
             capture_rawtx: false,
             capture_block_bytes: false,
@@ -664,6 +665,7 @@ impl NodeState {
                 chainstate.applied_tip_reader(),
                 chainstate.block_tree_reader(),
                 config.network,
+                chainstate.rule_profile(),
             );
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

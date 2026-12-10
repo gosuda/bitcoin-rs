@@ -39,7 +39,7 @@ A connect stages blocks in an epoch first and commits the epoch only at close, i
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch, and the epoch closes for one head commit when any of these triggers fires: retained block and undo bytes plus dirty coin bytes reach `EPOCH_MAX_BYTES`; a `StagedImages` charge for undo and dirty coin records is refused; the epoch reaches `EPOCH_MAX_AGE` (600 seconds); a non-fatal block failure commits the valid prefix; or the owner closes the epoch. The byte and age ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`. A fatal storage or state failure abandons the epoch and its dirty records and closes admission until recovery.
+Body and undo records are retained under the head's certified extents. The epoch counts retained body, undo, and dirty coin bytes toward `EPOCH_MAX_BYTES`. It charges only undo and dirty coin bytes to `StagedImages`. It commits at the end of a window if it reaches the byte limit or if the budget refuses that charge. It also commits when it reaches `EPOCH_MAX_AGE` (600 seconds), a non-fatal block failure leaves a valid prefix, or the owner closes it. Both limits are in `crates/chain/src/window_limits.rs`. A fatal storage or state failure abandons the epoch and its dirty records and closes admission until recovery.
 
 ## Undo and the atomic batch
 
