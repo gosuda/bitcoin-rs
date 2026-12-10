@@ -3,6 +3,8 @@
 
 use std::process::ExitCode;
 
+#[cfg(feature = "ibd-bench")]
+mod benchmark_identity;
 mod config;
 use config::BinError;
 
@@ -54,16 +56,31 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let import = (cli.corpus.clone(), cli.manifest.clone(), cli.state.clone());
-    let result = config::resolve(cli, std::env::vars_os()).and_then(|config| match import {
-        (Some(corpus), Some(manifest), Some(state)) => {
-            bitcoin_rs_node::offline_import::run_offline_import(config, &corpus, &manifest, &state)
-                .map_err(BinError::from)
+    #[cfg(feature = "ibd-bench")]
+    let probe = cli.benchmark_identity;
+    let result = config::resolve(cli, std::env::vars_os()).and_then(|config| {
+        #[cfg(feature = "ibd-bench")]
+        if probe {
+            let offline = match &import {
+                (Some(_), Some(_), Some(_)) => true,
+                (None, None, None) => false,
+                _ => return Err(BinError::IncompleteOfflineImportArguments),
+            };
+            return benchmark_identity::print(config, offline).map_err(BinError::from);
         }
-        (None, None, None) => {
-            bitcoin_rs_node::run(config, bitcoin_rs_node::RuntimeInputs::default())
+        match import {
+            (Some(corpus), Some(manifest), Some(state)) => {
+                bitcoin_rs_node::offline_import::run_offline_import(
+                    config, &corpus, &manifest, &state,
+                )
                 .map_err(BinError::from)
+            }
+            (None, None, None) => {
+                bitcoin_rs_node::run(config, bitcoin_rs_node::RuntimeInputs::default())
+                    .map_err(BinError::from)
+            }
+            _ => Err(BinError::IncompleteOfflineImportArguments),
         }
-        _ => Err(BinError::IncompleteOfflineImportArguments),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

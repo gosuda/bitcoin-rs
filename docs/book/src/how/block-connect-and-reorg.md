@@ -8,12 +8,15 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window, `WindowWorkspace::build_flush_delta` produces the valid-prefix `WindowDelta`. `stage_prefix` merges it into the dirty coin records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from those dirty records.
 
-An epoch commits when its retained block+undo+dirty-coin bytes reach the epoch byte limit, when a staged-image charge for undo+dirty records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+Live sync can keep one epoch open across apply passes. Only builds of the chain tests with `prevout-prefetch` can compare bounded cache hints with ordered demand reads. A hint cannot replace a dirty record or suppress a required read.
+
+An epoch commits when, at the end of a window, its retained block, undo, and dirty coin bytes reach 1 GiB or the staged-image charge for undo and dirty coin records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records and closes mutation admission until recovery. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
-dirty coin records vs committed rows  --global pool (tracked store writing a new head)-->  coin statistics change
+dirty coin records vs committed rows read by the committing thread
+  --global pool decodes and hashes each chunk (tracked store writing a new head)--> coin statistics change
 undo rows + body locator rows + attestation + dirty coin records + coin statistics row (tracked store writing a new head) + head
   --commit_prefix--> durable batch, then clean coin-cache records and, for a batch that wrote that row, the statistics change into the listener, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block

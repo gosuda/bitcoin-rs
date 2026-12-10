@@ -1526,6 +1526,125 @@ mod tests {
         assert_fallback_with_ineligible_candidate(candidate, false)
     }
 
+    // P2P-05, SYNC-04, SYNC-06
+    #[test]
+    fn requested_bodies_reach_tip_despite_stall_jitter_and_session_churn() -> TestResult {
+        const HEIGHT: u32 = 24;
+        const HANDOVER_FRONT_INDEX: usize = 1;
+        for served_before_stall in [0, 1] {
+            let (sync, peers, tip, blocks, inbound) = sync_with_mined_chain(HEIGHT)?;
+            let budget = super::SyncBudget {
+                max_pending_blocks: 9,
+                max_peer_inflight: 3,
+                fanout_peer_inflight: 3,
+                min_peers_for_fanout: 2,
+                getdata_batch_limit: 3,
+                ..super::default_sync_budget(Network::Regtest)
+            }
+            .with_pending_timeout_override(Duration::from_mins(2));
+            install_budget(&sync, budget);
+            let slow = test_addr(9480, 0)?;
+            let steady = test_addr(9480, 1)?;
+            let flaky = test_addr(9480, 2)?;
+            let advertised = i32::try_from(HEIGHT)?;
+            let slow_rx = connect_peer(&peers, synthetic_peer(slow, advertised));
+            let send = |source, block: &Block| -> TestResult {
+                let mut body = bitcoin_rs_p2p::InboundBlock::from_local(block.clone());
+                body.source = Some(source);
+                inbound.send(body)?;
+                Ok(())
+            };
+
+            sync.tick();
+            let first = witness_block_inventory(next_getdata(&slow_rx)?)?;
+            assert_eq!(
+                first.get(HANDOVER_FRONT_INDEX),
+                Some(&blocks[HANDOVER_FRONT_INDEX].block_hash())
+            );
+            for (hash, block) in first.iter().zip(&blocks).take(served_before_stall) {
+                assert_eq!(*hash, block.block_hash());
+                send(current_source(&peers, slow), block)?;
+            }
+            sync.tick();
+            assert_eq!(
+                tip.load_full().map(|t| t.height),
+                Some(u32::try_from(served_before_stall)?)
+            );
+            assert_eq!(
+                first[served_before_stall],
+                blocks[served_before_stall].block_hash()
+            );
+            let steady_rx = connect_peer(&peers, synthetic_peer(steady, advertised));
+            let mut recovered_front = false;
+            if served_before_stall == 0 {
+                let deadline = Instant::now() + budget.stall_timeout_initial;
+                sync.reconcile_window_recovery(&sync.observe_chain_frontier(), deadline);
+                let hedge = witness_block_inventory(next_getdata(&steady_rx)?)?;
+                assert_eq!(hedge, [blocks[0].block_hash()]);
+                assert!(
+                    sync.owns_body_fetch(current_source(&peers, slow), Hash256::from(hedge[0]))
+                );
+                send(current_source(&peers, steady), &blocks[0])?;
+                sync.tick();
+                assert_eq!(tip.load_full().map(|t| t.height), Some(1));
+                assert!(peers.disconnect_source(current_source(&peers, slow)));
+            } else {
+                sync.scheduler
+                    .lock()
+                    .window
+                    .backdate_stall_for_test(Duration::from_mins(3));
+            }
+            let mut flaky_rx = connect_peer(&peers, synthetic_peer(flaky, advertised));
+            let mut queued = Vec::new();
+            let mut churn_count = 0;
+            for tick in 0..4 * HEIGHT {
+                sync.tick();
+                if tip
+                    .load_full()
+                    .is_some_and(|applied| applied.height == HEIGHT)
+                {
+                    break;
+                }
+                for (addr, rx) in [(steady, &steady_rx), (flaky, &flaky_rx)] {
+                    let requested = witness_block_inventory(drain_getdata_items(rx))?;
+                    let source = current_source(&peers, addr);
+                    for hash in requested {
+                        let index = blocks
+                            .iter()
+                            .position(|b| b.block_hash() == hash)
+                            .ok_or("peer received a request outside its advertised chain")?;
+                        let delay = 1 + (u32::try_from(index)? + tick) % 3;
+                        queued.push((tick + delay, source, index));
+                    }
+                }
+                let old = current_source(&peers, flaky);
+                if churn_count < 2 && queued.iter().any(|&(_, source, _)| source == old) {
+                    assert!(peers.disconnect_source(old));
+                    queued.retain(|&(_, source, _)| source != old);
+                    flaky_rx = connect_peer(&peers, synthetic_peer(flaky, advertised));
+                    churn_count += 1;
+                }
+                for (_, source, index) in queued.extract_if(.., |(due, _, _)| *due <= tick) {
+                    send(source, &blocks[index])?;
+                    recovered_front |= index == HANDOVER_FRONT_INDEX && peers.is_current(source);
+                }
+            }
+            assert!(
+                recovered_front,
+                "a live peer session must answer the retried request for the abandoned frontier"
+            );
+            assert_eq!(churn_count, 2);
+            assert_eq!(
+                tip.load_full().map(|t| (t.height, t.hash)),
+                Some((
+                    HEIGHT,
+                    Hash256::from(blocks.last().ok_or("missing fixture tip")?.block_hash())
+                ))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn stalled_frontier_peer_disconnected_after_adaptive_timeout_and_stripe_requeued() -> TestResult
     {
