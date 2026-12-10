@@ -9,7 +9,7 @@ use crate::utxo::compress::{
 };
 use crate::utxo::contract::{UndoBatch, UtxoAdd};
 
-pub(crate) const UNDO_FORMAT_VERSION: u8 = 3;
+pub const UNDO_FORMAT_VERSION: u8 = 3;
 
 const HEADER_BYTES: usize = 1 + 32;
 const MAX_COIN_FRAMING_BYTES: usize = 10 + 3 + 6;
