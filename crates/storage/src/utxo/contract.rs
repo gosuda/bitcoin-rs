@@ -147,6 +147,11 @@ impl UndoRecord {
     }
 
     #[must_use]
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }

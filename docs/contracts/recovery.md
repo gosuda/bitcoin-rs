@@ -423,6 +423,7 @@ The crash and error points produce exactly these results:
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
 - When recovery does not accept the row, or the row is missing or malformed, recovery MUST do a full scan of the coins at the head.
 - An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
+- Proof: `crates/storage/src/utxo/stats/coin_stats.rs::coin_stats_row_is_accepted_only_for_its_own_head` checks row acceptance against the head. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` and `crates/chain/src/window.rs::reopened_coin_stats_equal_a_full_scan_at_the_durable_head` compare the live and reopened statistics with a full scan. `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. No test starts from a datadir written by an older binary that did not write the row.
 
 ### `RCV-17`: Trusted state snapshot export
 

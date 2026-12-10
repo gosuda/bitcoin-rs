@@ -84,7 +84,7 @@ impl EpochState {
 
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
-        let undo_bytes = pending.undo_record.as_bytes().len();
+        let undo_bytes = pending.undo_record.retained_heap_bytes();
         self.retained_bytes += pending.outcome.block_bytes.len() + undo_bytes;
         self.undo_bytes += undo_bytes;
         self.pending.push(pending);
@@ -1581,9 +1581,11 @@ mod workspace_guard_tests {
     use bitcoin_rs_storage::commit::AcceptedPrefix;
     use bitcoin_rs_storage::durable_head::DurableHead;
     use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::utxo::contract::UndoRecord;
 
+    use super::{EpochState, PendingBlockCommit};
     use crate::test_fixtures::{handles, seed_genesis};
-    use crate::{ApplyError, Chainstate, WindowApplyDisposition};
+    use crate::{ApplyError, Chainstate, ConnectOutcome, WindowApplyDisposition};
 
     fn commit_genesis_head(chain: &Chainstate) {
         let genesis = Network::Regtest.genesis_block();
@@ -1604,6 +1606,37 @@ mod workspace_guard_tests {
                 attestation: None,
             })
             .expect("genesis head");
+    }
+
+    // BUD-07
+    #[test]
+    fn epoch_byte_limit_counts_retained_undo_capacity() {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let tip = seed_genesis(&chain).expect("genesis tip");
+        let mut raw = Vec::with_capacity(128);
+        raw.extend_from_slice(&[0x51, 0x87]);
+        let capacity = raw.capacity();
+        chain.epoch_limits.max_bytes = capacity + 1;
+        chain.epoch_limits.max_age = std::time::Duration::MAX;
+        let mut epoch = EpochState::new(&chain);
+        epoch.stage(PendingBlockCommit {
+            outcome: ConnectOutcome {
+                commit_id: 0,
+                height: tip.height,
+                hash: tip.hash,
+                tip,
+                txids: Vec::new(),
+                block_bytes: bytes::Bytes::new(),
+                raw_txs: None,
+                committed_facts: None,
+            },
+            undo_record: UndoRecord::new(raw),
+            prev_hash: Hash256::from_le_bytes(&[0; 32]),
+            attestation: None,
+        });
+        assert!(!epoch.must_close(&chain));
+        chain.epoch_limits.max_bytes = capacity;
+        assert!(epoch.must_close(&chain));
     }
 
     // CMT-02, CMT-03, SYNC-05, WIN-03

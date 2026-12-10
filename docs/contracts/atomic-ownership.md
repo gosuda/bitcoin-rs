@@ -127,6 +127,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
+Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. `crates/storage/src/utxo/stats/coin_stats.rs::permuted_block_deltas_fold_to_the_sequential_statistics` checks that the order of delta aggregation does not change the statistics. `crates/chain/src/lib.rs::every_committed_prefix_equals_sequential_execution` compares the head and coin rows of each committed prefix with sequential execution.
+
 ### `WIN-04`: Ephemeral output suppression
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
@@ -404,6 +406,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
+
+Proof: `crates/node/global_pool_tests.rs::node_start_caps_the_global_rayon_pool_at_four_threads` checks the pool bound. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit. No test checks the thread placement or timing of the map.
 
 ### `BUD-05`: Reserved foreground progress
 
