@@ -823,6 +823,38 @@ fn read_chunk_table(
     Ok(entries)
 }
 
+fn verify_chunk_contents(
+    reader: &mut impl io::Read,
+    entries: &[u32],
+    body_len: u32,
+) -> Result<(), StorageError> {
+    let chunk_bytes = u64::from(CHUNK_BYTES);
+    let mut chunk_start = 0_u64;
+    let mut stored = Vec::new();
+    for entry in entries {
+        let plain_len = chunk_bytes.min(u64::from(body_len) - chunk_start);
+        let stored_len_usize =
+            usize::try_from(u64::from(entry & !RAW_CHUNK_FLAG)).map_err(|_| {
+                StorageError::InvalidOperation("stored chunk length does not fit usize")
+            })?;
+        stored.resize(stored_len_usize, 0);
+        if !read_exact_or_none(reader, &mut stored)? {
+            return Err(StorageError::CorruptBlockFrame("truncated body"));
+        }
+        if entry & RAW_CHUNK_FLAG == 0 {
+            let plain_len_usize = usize::try_from(plain_len)
+                .map_err(|_| StorageError::InvalidOperation("chunk length does not fit usize"))?;
+            let decoded = zstd::bulk::decompress(&stored, plain_len_usize)
+                .map_err(|_| StorageError::CorruptBlockFrame("chunk does not decompress"))?;
+            if decoded.len() != plain_len_usize {
+                return Err(StorageError::CorruptBlockFrame("chunk length mismatch"));
+            }
+        }
+        chunk_start += plain_len;
+    }
+    Ok(())
+}
+
 fn read_u32(bytes: &[u8]) -> Result<u32, StorageError> {
     Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
         StorageError::InvalidOperation("block file length field is malformed")
@@ -939,7 +971,11 @@ fn framed_end_between(
             _ => break,
         };
         match read_chunk_table(file, body_len, u64::from(stored_len)) {
-            Ok(_) => {}
+            Ok(entries) => match verify_chunk_contents(file, &entries, body_len) {
+                Ok(()) => {}
+                Err(StorageError::CorruptBlockFrame(_)) => break,
+                Err(error) => return Err(error),
+            },
             Err(StorageError::CorruptBlockFrame(_)) => break,
             Err(error) => return Err(error),
         }
@@ -1610,6 +1646,48 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn committed_extent_refuses_a_damaged_compressed_chunk() -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let position = store.append(1, hash(1), &body)?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let path = store.file_path(extent.file_no);
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(position.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let admitted = std::fs::read(&path)?;
+        let first_entry = u32::from_le_bytes(
+            admitted[table_at..table_at + size_of::<u32>()]
+                .try_into()
+                .map_err(|_| {
+                    crate::StorageError::InvalidOperation("test table entry exceeds usize")
+                })?,
+        );
+        assert_eq!(first_entry & super::RAW_CHUNK_FLAG, 0);
+        FlatFileBlockStore::open_with_committed_extent(dir.path(), extent)?;
+        let mut damaged = admitted.clone();
+        damaged[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &damaged)?;
+        assert!(matches!(
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), extent),
+            Err(crate::StorageError::IncompatibleData(_))
+        ));
+        assert_eq!(std::fs::read(path)?, damaged);
         Ok(())
     }
 
