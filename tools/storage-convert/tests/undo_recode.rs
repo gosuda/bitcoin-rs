@@ -12,7 +12,7 @@ use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{parse_report, run_converter};
-use super::support::oracle::write_schema_marker;
+use super::support::oracle::{append_legacy_block_record, write_schema_marker};
 
 fn p2pkh(byte: u8) -> Vec<u8> {
     let mut script = vec![0x76, 0xa9, 0x14];
@@ -83,18 +83,19 @@ fn path_str(path: &Path) -> TestResult<&str> {
         .ok_or_else(|| TestError::Assertion("path is not UTF-8".into()))
 }
 
-struct Epoch6Source {
+struct RetiredUndoSource {
     prev: [OutPoint; 2],
     coins: [UtxoAdd; 2],
     with_body: Hash256,
     without_body: Hash256,
 }
 
-fn write_epoch6_source(
+fn write_retired_undo_source(
     from: &Path,
+    source_epoch: u32,
     alter_body: impl FnOnce(&mut Block),
-) -> TestResult<Epoch6Source> {
-    write_schema_marker(from, 6)?;
+) -> TestResult<RetiredUndoSource> {
+    write_schema_marker(from, source_epoch)?;
 
     let prev = [
         OutPoint::new(Hash256::from_le_bytes(&[0xa1; 32]).into(), 3),
@@ -127,7 +128,11 @@ fn write_epoch6_source(
     let mut body = Vec::new();
     block.consensus_encode(&mut body);
 
-    let position = FlatFileBlockStore::open(from)?.append(20, with_body.to_le_bytes(), &body)?;
+    let position = if source_epoch == 6 {
+        append_legacy_block_record(from, 20, with_body.to_le_bytes(), &body)?
+    } else {
+        FlatFileBlockStore::open(from)?.append(20, with_body.to_le_bytes(), &body)?
+    };
     let store = RocksDbStore::open_with_cache(from.join("chainstate"), 0)?;
     let mut batch = store.new_batch();
     batch.put(
@@ -147,7 +152,7 @@ fn write_epoch6_source(
     );
     store.write_durable(batch)?;
     drop(store);
-    Ok(Epoch6Source {
+    Ok(RetiredUndoSource {
         prev,
         coins,
         with_body,
@@ -155,18 +160,17 @@ fn write_epoch6_source(
     })
 }
 
-#[test]
-fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> TestResult<()> {
+fn assert_undo_compaction(source_epoch: u32) -> TestResult<()> {
     let source = tempdir()?;
     let target = tempdir()?;
     let from = source.path();
     let to = target.path().join("converted");
-    let Epoch6Source {
+    let RetiredUndoSource {
         prev,
         coins,
         with_body,
         without_body,
-    } = write_epoch6_source(from, |_| {})?;
+    } = write_retired_undo_source(from, source_epoch, |_| {})?;
 
     let report = parse_report(&run_converter(&[
         "--from",
@@ -174,8 +178,18 @@ fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> Tes
         "--to",
         path_str(&to)?,
     ])?)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (6, 7));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
+    assert_eq!(
+        (report.source_epoch, report.target_epoch),
+        (source_epoch, 8)
+    );
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
+    if source_epoch == 7 {
+        assert_eq!(
+            fs::read(to.join("blocks/blk00000.dat"))?,
+            fs::read(from.join("blocks/blk00000.dat"))?
+        );
+        assert!(report.recoded_block_files.is_empty());
+    }
 
     let converted = RocksDbStore::open(to.join("chainstate"))?;
     let compact = converted
@@ -218,43 +232,61 @@ fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> Tes
 }
 
 #[test]
-fn epoch6_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> TestResult<()> {
-    let source = tempdir()?;
-    let target = tempdir()?;
-    let from = source.path();
-    let to = target.path().join("converted");
-    write_epoch6_source(from, |_| {})?;
+fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> TestResult<()> {
+    assert_undo_compaction(6)
+}
 
-    let block_file = from.join("blocks/blk00000.dat");
-    let mut bytes = fs::read(&block_file)?;
-    bytes[0] ^= 0xff;
-    fs::write(&block_file, &bytes)?;
+#[test]
+fn epoch7_undo_migration_keeps_chunked_block_files_and_compacts_rows() -> TestResult<()> {
+    assert_undo_compaction(7)
+}
 
-    let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("missing block or undo data at height 20")
-    );
-    assert!(!to.join("CURRENT_SCHEMA").exists());
+#[test]
+fn retired_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> TestResult<()> {
+    for source_epoch in [6, 7] {
+        let source = tempdir()?;
+        let target = tempdir()?;
+        let from = source.path();
+        let to = target.path().join("converted");
+        write_retired_undo_source(from, source_epoch, |_| {})?;
+
+        let block_file = from.join("blocks/blk00000.dat");
+        let mut bytes = fs::read(&block_file)?;
+        bytes[0] ^= 0xff;
+        fs::write(&block_file, &bytes)?;
+
+        let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("missing block or undo data at height 20")
+        );
+        assert!(!to.join("CURRENT_SCHEMA").exists());
+    }
     Ok(())
 }
 
 // CMT-06
 #[test]
-fn epoch6_undo_compaction_refuses_a_body_not_bound_to_its_row() -> TestResult<()> {
-    let alterations: [(fn(&mut Block), &str); 2] = [
+fn retired_undo_compaction_refuses_a_body_not_bound_to_its_row() -> TestResult<()> {
+    type BodyAlteration = fn(&mut Block);
+    let alterations: [(BodyAlteration, &str); 2] = [
         (|block| block.header.nonce ^= 1, "header hashes to"),
         (
             |block| block.txs[1].outputs[0].value = Amount::from_sat(2),
             "invalid transaction commitment",
         ),
     ];
-    for (alter_body, expected_error) in alterations {
+    for (source_epoch, (alter_body, expected_error)) in [6, 7].into_iter().flat_map(|epoch| {
+        alterations
+            .into_iter()
+            .map(move |alteration| (epoch, alteration))
+    }) {
         let source = tempdir()?;
         let target = tempdir()?;
         let from = source.path();
         let to = target.path().join("converted");
-        write_epoch6_source(from, alter_body)?;
+        write_retired_undo_source(from, source_epoch, alter_body)?;
         let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -21,7 +21,7 @@ use bitcoin_rs_storage::utxo::contract::{
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::utxo::snapshot::{SnapshotLoad, read_snapshot_strict_v4};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoSet};
-use bitcoin_rs_storage::{ColumnFamily, FlatFileBlockStore, KvStore, RocksDbStore};
+use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
 use sha2::{Digest, Sha256};
 
 use super::support::error::{TestError, TestResult};
@@ -192,10 +192,12 @@ fn append_block_and_undo(
     let mut body_bytes = Vec::new();
     block.consensus_encode(&mut body_bytes);
 
-    let blocks_dir = root.join("blocks");
-    fs::create_dir_all(&blocks_dir)?;
-    let flat_store = FlatFileBlockStore::open(root)?;
-    let pos = flat_store.append(height, *block_hash.as_bytes(), &body_bytes)?;
+    let pos = super::support::oracle::append_legacy_block_record(
+        root,
+        height,
+        *block_hash.as_bytes(),
+        &body_bytes,
+    )?;
 
     let mut batch = cs_store.new_batch();
     batch.put(
@@ -398,12 +400,12 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
     let output = run_converter(&["--from", from_str, "--to", to_str])?;
     let report = parse_report(&output)?;
 
-    if report.source_epoch != 3 || report.target_epoch != 7 {
+    if report.source_epoch != 3 || report.target_epoch != 8 {
         return Err(TestError::Assertion("unexpected report epochs".into()));
     }
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
-        return Err(TestError::Assertion("expected 7\n".into()));
+    if dest_schema != "8\n" {
+        return Err(TestError::Assertion("expected 8\n".into()));
     }
 
     let dest_store = RocksDbStore::open(to_path.join("chainstate"))?;
@@ -414,6 +416,37 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
         ));
     }
 
+    Ok(())
+}
+
+#[test]
+fn equal_head_with_a_damaged_block_record_refuses_without_a_marker() -> TestResult<()> {
+    let source_temp = tempdir()?;
+    let dest_temp = tempdir()?;
+    let from_path = source_temp.path();
+    let to_path = dest_temp.path().join("converted");
+    stage_canonical_epoch3_source(from_path)?;
+    let blocks = from_path.join("blocks/blk00000.dat");
+    let mut bytes = fs::read(&blocks)?;
+    let last_record = bytes
+        .windows(4)
+        .rposition(|window| window == b"BRSB")
+        .ok_or_else(|| TestError::Assertion("source block file has no record".into()))?;
+    bytes[last_record] ^= 0xff;
+    fs::write(&blocks, &bytes)?;
+
+    let stderr = run_conversion_expecting_failure(from_path, &to_path)?;
+
+    if !stderr.contains("is not a record boundary") {
+        return Err(TestError::Assertion(format!(
+            "the refusal must name the unbound head extent, got: {stderr}"
+        )));
+    }
+    if to_path.join("CURRENT_SCHEMA").exists() {
+        return Err(TestError::Assertion(
+            "a refused conversion must not publish the target schema".into(),
+        ));
+    }
     Ok(())
 }
 

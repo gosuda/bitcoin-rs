@@ -4695,6 +4695,9 @@ mod tests {
             assert!(ensure_current_schema(&dir).is_err());
 
             std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"7\n")?;
+            assert!(ensure_current_schema(&dir).is_err());
+
+            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"8\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
             Ok(())
         }

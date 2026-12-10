@@ -30,9 +30,9 @@ use crate::target::open_destination_store;
 
 use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
 const CURRENT_SCHEMA_MAX_BYTES: u64 = 16;
-const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSB";
-const RECORD_HEADER_LEN: usize = 44;
-const RECORD_HEADER_LEN_U64: u64 = 44;
+const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
+const RECORD_HEADER_LEN: usize = 48;
+const RECORD_HEADER_LEN_U64: u64 = 48;
 const BLOCK_HEADER_LEN: usize = 80;
 const MAX_BLOCK_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOCK_RECORD_BYTES_U64: u64 = 4 * 1024 * 1024;
@@ -132,6 +132,7 @@ impl Drop for ScratchGuard {
 }
 
 pub(crate) struct RecordRef {
+    hash: [u8; 32],
     parent: [u8; 32],
     pub(crate) height: u32,
     file: usize,
@@ -375,7 +376,7 @@ fn scan_block_file(
     let mut offset = 0u64;
     let mut index = 0u64;
     while offset < file_len {
-        let frame = read_frame(&mut reader, &file_name, index, offset, file_len)?;
+        let frame = read_frame(&mut reader, path, &file_name, index, offset, file_len)?;
         index_record(records, file_no, offset, &frame)?;
         offset = frame.record_end;
         index += 1;
@@ -385,6 +386,7 @@ fn scan_block_file(
 
 fn read_frame(
     reader: &mut BufReader<File>,
+    path: &Path,
     file_name: &str,
     index: u64,
     offset: u64,
@@ -429,16 +431,22 @@ fn read_frame(
             reason: "record body is shorter than a block header".to_owned(),
         });
     }
+    let stored_len = u32::from_le_bytes([header[44], header[45], header[46], header[47]]);
     let record_end = offset
         .checked_add(RECORD_HEADER_LEN_U64)
-        .and_then(|header_end| header_end.checked_add(u64::from(len)))
+        .and_then(|header_end| header_end.checked_add(u64::from(stored_len)))
         .filter(|end| *end <= file_len)
         .ok_or_else(|| ConvertError::TruncatedBlockRecord {
             file: file_name.to_owned(),
             index,
         })?;
-    let mut body_header = [0u8; BLOCK_HEADER_LEN];
-    reader.read_exact(&mut body_header)?;
+    let body_header: [u8; BLOCK_HEADER_LEN] =
+        bitcoin_rs_storage::read_block_record(path, offset, len, height, hash, Some(80))?
+            .and_then(|prefix| prefix.try_into().ok())
+            .ok_or_else(|| ConvertError::TruncatedBlockRecord {
+                file: file_name.to_owned(),
+                index,
+            })?;
     let computed = double_sha256(&body_header);
     if computed != hash {
         return Err(ConvertError::BlockHashMismatch {
@@ -481,6 +489,7 @@ fn index_record(
         }
         Entry::Vacant(slot) => {
             slot.insert(RecordRef {
+                hash: frame.hash,
                 parent: frame.parent,
                 height: frame.height,
                 file,
@@ -693,20 +702,15 @@ pub(crate) fn read_record_body(
     let path = archive.files.get(record.file).ok_or_else(|| {
         ConvertError::IncompatibleData("archive record names an absent block file".to_owned())
     })?;
-    let mut file = File::open(path)?;
-    let body_offset = record
-        .offset
-        .checked_add(RECORD_HEADER_LEN_U64)
-        .ok_or_else(|| ConvertError::IncompatibleData("archive offset overflow".to_owned()))?;
-    file.seek(SeekFrom::Start(body_offset))?;
-    let mut body = vec![
-        0u8;
-        usize::try_from(record.len).map_err(|_| {
-            ConvertError::IncompatibleData("archive record length exceeds usize".to_owned())
-        })?
-    ];
-    file.read_exact(&mut body)?;
-    Ok(body)
+    bitcoin_rs_storage::read_block_record(
+        path,
+        record.offset,
+        record.len,
+        record.height,
+        record.hash,
+        None,
+    )?
+    .ok_or_else(|| ConvertError::IncompatibleData("archive block file is absent".to_owned()))
 }
 
 fn load_undo_prevouts(
@@ -813,6 +817,7 @@ mod tests {
                     (
                         hash,
                         RecordRef {
+                            hash,
                             parent,
                             height,
                             file: 0,

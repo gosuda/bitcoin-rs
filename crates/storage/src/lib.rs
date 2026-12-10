@@ -9,7 +9,8 @@ pub use batch::{BatchOp, BufferedWriteBatch};
 
 pub use block_file::{
     BlockFilePosition, BlockRecordReader, FlatFileBlockStore, block_file_max_height_key,
-    decode_block_file_max_height, encode_block_file_max_height,
+    decode_block_file_max_height, encode_block_file_max_height, encode_block_record,
+    read_block_record,
 };
 
 pub use cache_budget::{
