@@ -124,7 +124,17 @@ pub struct BlockSync {
     refused_rerequest_at: Mutex<Option<Instant>>,
     block_announcements: Mutex<hashbrown::HashMap<PeerSource, Hash256>>,
     stale_tips: Arc<StaleTipRetainer>,
+    open_epoch: Mutex<OpenEpoch>,
+    epoch_close_wanted: core::sync::atomic::AtomicBool,
 }
+
+#[derive(Default)]
+struct OpenEpoch {
+    blocks: Vec<crate::p2p::block_stager::DrainedBlock>,
+    last_connect: Option<Instant>,
+}
+
+const EPOCH_IDLE_CLOSE: Duration = Duration::from_secs(1);
 
 const MAX_DEFERRED_OWNED_FETCHES: usize = 16;
 
@@ -295,6 +305,8 @@ impl BlockSync {
             refused_rerequest_at: Mutex::new(None),
             block_announcements: Mutex::new(hashbrown::HashMap::new()),
             stale_tips,
+            open_epoch: Mutex::new(OpenEpoch::default()),
+            epoch_close_wanted: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -398,7 +410,7 @@ impl BlockSync {
                 parent.height.saturating_add(1),
             )
         };
-        let extends_applied = self.chain.applied_tip().is_none_or(|tip| {
+        let extends_applied = self.chain.connected_tip().is_none_or(|tip| {
             candidate_work > tip.chainwork
                 && candidate_height <= tip.height.saturating_add(COMPACT_RECONSTRUCTION_MAX_AHEAD)
         });
@@ -418,6 +430,7 @@ impl BlockSync {
         self.drain_inbound_blocks();
 
         let now = Instant::now();
+        self.close_idle_epoch(now);
         let chain = self.observe_chain_frontier();
         self.reconcile_window_recovery(&chain, now);
         self.reconcile_peer_sessions();
@@ -542,7 +555,7 @@ impl BlockSync {
 
     pub(super) fn next_required_body(&self) -> Option<RequiredBody> {
         let chain_tip = self.chain.chain_tip()?;
-        let applied_tip = self.chain.applied_tip()?;
+        let applied_tip = self.chain.connected_tip()?;
         let tree = self.chain.block_tree();
         Self::required_body_from_tips(&tree, applied_tip.hash, chain_tip.tip_id)
     }
@@ -562,7 +575,7 @@ impl BlockSync {
     }
 
     pub(super) fn observe_chain_frontier(&self) -> ChainFrontier {
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let chain_tip = self.chain.chain_tip();
         let next_required = match (&applied_tip, &chain_tip) {
             (Some(applied), Some(chain)) => {
@@ -733,8 +746,8 @@ mod tests {
             self.0.chain_tip()
         }
 
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.0.applied_tip()
+        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
+            self.0.connected_tip()
         }
 
         fn bootstrap_genesis(&self) {
@@ -753,12 +766,8 @@ mod tests {
             self.0.check_body_binding(block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            self.0.window_len(serialized_sizes)
-        }
-
-        fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.0.commit_window(payloads)
+        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            self.0.connect_window(payloads)
         }
 
         fn switch_to_branch(
@@ -1939,7 +1948,10 @@ mod tests {
         );
         assert_eq!(sync.apply_buffered_blocks(Some(hash)), (1, 0));
         assert_eq!(
-            sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+            sync.chain
+                .connected_tip()
+                .ok_or("missing applied tip")?
+                .hash,
             hash
         );
         Ok(())
@@ -3083,7 +3095,10 @@ mod tests {
                 "an uncommittable winner body must stay staged for the branch switch"
             );
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 applied.hash,
                 "the losing applied tip must not be displaced by the extension path"
             );
@@ -4971,6 +4986,66 @@ mod tests {
         use super::*;
 
         #[test]
+        fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
+            let (mut tree, blocks) = mined_chain(2, 0)?;
+            let chain_tip = tree.tip_handle();
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let mut chain = TestChain::new(
+                chain_tip,
+                Arc::clone(&applied_tip),
+                Arc::new(RwLock::new(tree)),
+            );
+            chain.defer_commit_until_close = true;
+            let chain = Arc::new(chain);
+            let chain_ref: Arc<dyn SyncChain> = chain.clone();
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let sync = BlockSync::new(
+                chain_ref,
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            chain.bootstrap_genesis();
+            let expected = [
+                Hash256::from(blocks[0].block_hash()),
+                Hash256::from(blocks[1].block_hash()),
+            ];
+            *chain.scripted_commit_failure.lock() =
+                Some((expected[0], WindowApplyDisposition::Operational));
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+            assert_eq!(sync.apply_buffered_blocks(None), (blocks.len(), 0));
+            sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
+            let refused_at = Instant::now();
+            assert!(
+                chain.scripted_commit_failure.lock().is_none(),
+                "the first idle close must reach the scripted refusal"
+            );
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(
+                sync.open_epoch
+                    .lock()
+                    .blocks
+                    .iter()
+                    .map(|block| block.hash)
+                    .collect::<Vec<_>>(),
+                expected,
+                "a refused close retains the same blocks in connect order"
+            );
+            sync.close_idle_epoch(refused_at + super::super::EPOCH_IDLE_CLOSE);
+            assert_eq!(
+                applied_tip.load_full().map(|tip| (tip.height, tip.hash)),
+                Some((2, expected[1])),
+                "the next due tick settles the retained epoch without new blocks"
+            );
+            assert!(sync.open_epoch.lock().blocks.is_empty());
+            Ok(())
+        }
+
+        #[test]
         fn fatal_settlement_halts_further_apply_attempts() -> TestResult {
             let (mut tree, blocks) = mined_chain(1, 0)?;
             let chain_tip = tree.tip_handle();
@@ -5013,6 +5088,57 @@ mod tests {
                 "halted ticks must preserve staged blocks for recreation"
             );
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1));
+            Ok(())
+        }
+
+        // RCV-02
+        #[test]
+        fn one_apply_pass_hands_every_ready_block_to_one_epoch() -> TestResult {
+            let (mut tree, blocks) = mined_chain(1030, 0)?;
+            let chain_tip = tree.tip_handle();
+            let block_tree = Arc::new(RwLock::new(tree));
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let chain = Arc::new(TestChain::new(
+                chain_tip,
+                Arc::clone(&applied_tip),
+                Arc::clone(&block_tree),
+            ));
+            let chain_handle: Arc<TestChain> = Arc::clone(&chain);
+            let sync = BlockSync::new(
+                chain,
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            install_budget(
+                &sync,
+                super::super::SyncBudget {
+                    max_pending_blocks: 2048,
+                    max_pending_bytes: usize::MAX,
+                    max_received_blocks: 2048,
+                    max_received_bytes: usize::MAX,
+                    ..super::super::default_sync_budget(Network::Regtest)
+                },
+            );
+            sync.chain.bootstrap_genesis();
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+
+            assert_eq!(
+                sync.apply_buffered_blocks(None),
+                (blocks.len(), 0),
+                "every ready block applies"
+            );
+            assert_eq!(
+                *chain_handle.commit_calls.lock(),
+                vec![blocks.len()],
+                "the chain, not the apply pass, bounds the windows and the epoch"
+            );
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
             Ok(())
         }
 
@@ -5085,12 +5211,12 @@ mod tests {
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 0),
-                "a halted sync must not re-enter commit_window"
+                "a halted sync must not re-enter connect_window"
             );
             let scripted = chain_handle.scripted_commit_failure.lock().take();
             assert!(
                 scripted.is_some(),
-                "the halt latched after one settlement: commit_window never consumed a second fatal script"
+                "the halt latched after one settlement: connect_window never consumed a second fatal script"
             );
             assert_eq!(
                 applied_tip.load_full().map(|tip| tip.height),
@@ -5163,7 +5289,7 @@ mod tests {
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 0),
-                "a halted sync must not re-enter commit_window"
+                "a halted sync must not re-enter connect_window"
             );
             Ok(())
         }
@@ -7368,9 +7494,9 @@ mod tests {
 
         #[test]
         fn restore_split_pins_off_by_one() {
-            assert_eq!(super::super::restore_split(2, 2, 2), 4);
-            assert_eq!(super::super::restore_split(2, 1, 2), 4);
-            assert_eq!(super::super::restore_split(0, 0, 0), 0);
+            assert_eq!(super::super::restore_split(2, 2), 2);
+            assert_eq!(super::super::restore_split(1, 2), 2);
+            assert_eq!(super::super::restore_split(0, 0), 0);
         }
 
         #[test]
@@ -8121,7 +8247,10 @@ mod tests {
             sync.buffer_received_block_chunk(&mut vec![delivered], Some(hash));
             sync.tick();
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 hash
             );
             assert_no_getdata(&good_rx)?;
@@ -9375,7 +9504,6 @@ mod tests {
                 inbound_headers_rx: headers_rx,
                 inbound_blocks_rx: blocks_rx,
                 ibd: crate::p2p::sync::syncing_ibd_latch(),
-                assumeutxo: None,
                 budget: state.budget(),
             });
             install_budget(
@@ -10365,7 +10493,7 @@ mod tests {
             let tip_work = harness
                 .sync
                 .chain
-                .applied_tip()
+                .connected_tip()
                 .ok_or("missing applied tip")?
                 .chainwork;
             let gate = tip_work.saturating_sub(ChainWork::from(WORK_PER_HEADER * 144));
@@ -10429,7 +10557,7 @@ mod tests {
             let applied = harness
                 .sync
                 .chain
-                .applied_tip()
+                .connected_tip()
                 .ok_or("missing applied tip")?;
             harness.applied_tip.store(Some(Arc::new(TipSnapshot {
                 tip_id: bitcoin_rs_chain::chain::NodeId::new(u32::MAX),
@@ -13918,7 +14046,10 @@ mod tests {
             }
             sync.tick();
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 Hash256::from(blocks[2].block_hash()),
                 "the losing branch must be applied to height 3"
             );
@@ -13954,7 +14085,7 @@ mod tests {
             })?;
             sync.tick();
 
-            let applied = sync.chain.applied_tip().ok_or("missing applied tip")?;
+            let applied = sync.chain.connected_tip().ok_or("missing applied tip")?;
             assert_eq!(
                 applied.hash,
                 Hash256::from(blocks[2].block_hash()),
@@ -16165,8 +16296,8 @@ mod tests {
             self.chain.chain_tip()
         }
 
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.chain.applied_tip()
+        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
+            self.chain.connected_tip()
         }
 
         fn bootstrap_genesis(&self) {
@@ -16185,12 +16316,8 @@ mod tests {
             self.chain.check_body_binding(block)
         }
 
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            self.chain.window_len(serialized_sizes)
-        }
-
-        fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
-            self.chain.commit_window(payloads)
+        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            self.chain.connect_window(payloads)
         }
 
         fn switch_to_branch(
@@ -16439,9 +16566,11 @@ pub(crate) mod test_support {
         pub(super) chain_tip: Arc<ArcSwapOption<TipSnapshot>>,
         pub(super) applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
         pub(super) minimum_chain_work: ChainWork,
+        pub(super) defer_commit_until_close: bool,
         pub(super) scripted_commit_failure: Mutex<Option<(Hash256, WindowApplyDisposition)>>,
         pub(super) scripted_branch_switch: Mutex<Option<ScriptedBranchSwitch>>,
         pub(super) scripted_tip_update: Mutex<Option<(Arc<TipSnapshot>, Arc<TipSnapshot>)>>,
+        pub(super) commit_calls: Mutex<Vec<usize>>,
         closed_for_recovery: std::sync::atomic::AtomicBool,
     }
 
@@ -16457,9 +16586,11 @@ pub(crate) mod test_support {
                 chain_tip,
                 applied_tip,
                 minimum_chain_work: ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work()),
+                defer_commit_until_close: false,
                 scripted_commit_failure: Mutex::new(None),
                 scripted_branch_switch: Mutex::new(None),
                 scripted_tip_update: Mutex::new(None),
+                commit_calls: Mutex::new(Vec::new()),
                 closed_for_recovery: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -16497,124 +16628,10 @@ pub(crate) mod test_support {
             self.minimum_chain_work = minimum;
             self
         }
-    }
 
-    impl SyncChain for TestChain {
-        fn closed_for_recovery(&self) -> bool {
-            self.closed_for_recovery
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
-
-        fn network(&self) -> Network {
-            self.network
-        }
-
-        fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
-            self.block_tree.read()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            let tip = self.chain_tip.load_full();
-            let update = self.scripted_tip_update.lock().take();
-            if let Some((chain, applied)) = update {
-                self.chain_tip.store(Some(chain));
-                self.applied_tip.store(Some(applied));
-            }
-            tip
-        }
-
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.applied_tip.load_full()
-        }
-
-        fn bootstrap_genesis(&self) {
-            if self.applied_tip.load_full().is_some() {
-                return;
-            }
-            let genesis = self.network.genesis_block();
-            let hash = Hash256::from_le_bytes(genesis.block_hash().as_bytes());
-            let tree = self.block_tree.read();
-            let Some(id) = tree.lookup(hash) else {
-                return;
-            };
-            let Ok(node) = tree.node(id) else {
-                return;
-            };
-            let snapshot = Arc::new(TipSnapshot {
-                tip_id: id,
-                chain_tx_count: node.chain_tx_count,
-                height: node.height,
-                chainwork: node.chainwork,
-                hash: node.hash,
-            });
-            self.applied_tip.store(Some(Arc::clone(&snapshot)));
-            if self.chain_tip.load_full().is_none() {
-                self.chain_tip.store(Some(snapshot));
-            }
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.minimum_chain_work
-        }
-
-        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
-            let mut tree = self.block_tree.write();
-            match bitcoin_rs_chain::chain::accept_headers(
-                &mut tree,
-                headers,
-                self.network,
-                bitcoin_rs_chain::chain::current_unix_seconds(),
-                bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-            ) {
-                Ok(admitted) => {
-                    let announced_tip = admitted
-                        .ids
-                        .last()
-                        .and_then(|id| tree.node(*id).ok())
-                        .map(|node| node.hash);
-                    let active_height =
-                        tree.tip()
-                            .zip(announced_tip)
-                            .and_then(|(active_tip, hash)| {
-                                tree.active_height_of(active_tip.tip_id, hash)
-                                    .and_then(|height| i32::try_from(height).ok())
-                            });
-                    HeaderAdmission::Accepted {
-                        accepted: admitted.ids.len(),
-                        announced_tip,
-                        active_height,
-                        demoted_tip: admitted.demoted_tip,
-                    }
-                }
-                Err(error) => HeaderAdmission::Rejected(error),
-            }
-        }
-
-        fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
-            let tree = self.block_tree.read();
-            self.body_binding(&tree, block)
-        }
-
-        fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            const MAX_BLOCKS: usize = 1024;
-            const MAX_BYTES: usize = 64 << 20;
-            let mut count = 0_usize;
-            let mut bytes = 0_usize;
-            for size in serialized_sizes {
-                if count == MAX_BLOCKS {
-                    break;
-                }
-                let next = bytes.saturating_add(size);
-                if count > 0 && next > MAX_BYTES {
-                    break;
-                }
-                bytes = next;
-                count += 1;
-            }
-            count
-        }
-
+        #[expect(clippy::result_large_err)]
         fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            self.commit_calls.lock().push(payloads.len());
             let mut tree = self.block_tree.write();
             let mut applied = 0_usize;
             for payload in payloads {
@@ -16692,6 +16709,117 @@ pub(crate) mod test_support {
                 applied = applied.saturating_add(1);
             }
             Ok(applied)
+        }
+    }
+
+    impl SyncChain for TestChain {
+        fn closed_for_recovery(&self) -> bool {
+            self.closed_for_recovery
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn network(&self) -> Network {
+            self.network
+        }
+
+        fn block_tree(&self) -> parking_lot::RwLockReadGuard<'_, BlockTree> {
+            self.block_tree.read()
+        }
+
+        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
+            let tip = self.chain_tip.load_full();
+            let update = self.scripted_tip_update.lock().take();
+            if let Some((chain, applied)) = update {
+                self.chain_tip.store(Some(chain));
+                self.applied_tip.store(Some(applied));
+            }
+            tip
+        }
+
+        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
+            self.applied_tip.load_full()
+        }
+
+        fn bootstrap_genesis(&self) {
+            if self.applied_tip.load_full().is_some() {
+                return;
+            }
+            let genesis = self.network.genesis_block();
+            let hash = Hash256::from_le_bytes(genesis.block_hash().as_bytes());
+            let tree = self.block_tree.read();
+            let Some(id) = tree.lookup(hash) else {
+                return;
+            };
+            let Ok(node) = tree.node(id) else {
+                return;
+            };
+            let snapshot = Arc::new(TipSnapshot {
+                tip_id: id,
+                chain_tx_count: node.chain_tx_count,
+                height: node.height,
+                chainwork: node.chainwork,
+                hash: node.hash,
+            });
+            self.applied_tip.store(Some(Arc::clone(&snapshot)));
+            if self.chain_tip.load_full().is_none() {
+                self.chain_tip.store(Some(snapshot));
+            }
+        }
+
+        fn minimum_chain_work(&self) -> ChainWork {
+            self.minimum_chain_work
+        }
+
+        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
+            let mut tree = self.block_tree.write();
+            match bitcoin_rs_chain::chain::accept_headers(
+                &mut tree,
+                headers,
+                self.network,
+                bitcoin_rs_chain::chain::current_unix_seconds(),
+                bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
+            ) {
+                Ok(admitted) => {
+                    let announced_tip = admitted
+                        .ids
+                        .last()
+                        .and_then(|id| tree.node(*id).ok())
+                        .map(|node| node.hash);
+                    let active_height =
+                        tree.tip()
+                            .zip(announced_tip)
+                            .and_then(|(active_tip, hash)| {
+                                tree.active_height_of(active_tip.tip_id, hash)
+                                    .and_then(|height| i32::try_from(height).ok())
+                            });
+                    HeaderAdmission::Accepted {
+                        accepted: admitted.ids.len(),
+                        announced_tip,
+                        active_height,
+                        demoted_tip: admitted.demoted_tip,
+                    }
+                }
+                Err(error) => HeaderAdmission::Rejected(error),
+            }
+        }
+
+        fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError> {
+            let tree = self.block_tree.read();
+            self.body_binding(&tree, block)
+        }
+
+        fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError> {
+            if self.defer_commit_until_close {
+                return Ok(0);
+            }
+            self.commit_window(payloads)
+        }
+
+        fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
+            if self.defer_commit_until_close {
+                self.commit_window(payloads)?;
+            }
+            Ok(())
         }
 
         fn switch_to_branch(
