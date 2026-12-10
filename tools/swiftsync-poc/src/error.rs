@@ -114,7 +114,7 @@ pub enum Error {
     #[error("missing required flag {flag}")]
     MissingFlag { flag: String },
     #[error(
-        "usage: swiftsync-poc gen --out <dir> | sync --chain <file> --hints <file> [--checkpoint <file>] [--simulate-crash-after <blocks>] | verify --chain <file> --hints <file> [--snapshot <file>]"
+        "usage: swiftsync-poc gen --out <dir> | sync --chain <file> --hints <file> [--checkpoint <file>] [--simulate-crash-after <blocks>] | verify --chain <file> --hints <file> [--snapshot <file>] | reconstruct --chain <file> [--snapshot <file>]"
     )]
     Usage,
 }

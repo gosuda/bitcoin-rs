@@ -162,8 +162,8 @@ mod tests {
     use crate::portable::{IndexBundleError, ManifestArtifactTarget, SpillBudget};
     use crate::segment::bulk_builder::BulkSegmentBuilder;
     use crate::segment::format::{
-        TX_KIND_TXID, decode_spend_dir_key, decode_spend_dir_value, decode_tx_dir_key,
-        decode_tx_dir_value, tx_dir_kind_prefix,
+        TX_KIND_TXID, decode_spend_dir_key, decode_tx_dir_key, decode_tx_dir_value,
+        decode_tx_ordinal_value, encode_tx_ordinal_key, tx_dir_kind_prefix,
     };
     use crate::segment::import::{ImportedSegment, put_segment};
     use crate::segment::import::{ScriptHistoryImportError, script_history_segment};
@@ -898,15 +898,23 @@ mod tests {
         let mut spender_ordinal = None;
         for entry in receiver_store.iter_prefix(ColumnFamily::TxDir, &[])? {
             let (key, value) = entry?;
-            let Some((_, txid, height)) = decode_tx_dir_key(&key) else {
+            let Some((generation, txid_prefix, ordinal)) = decode_tx_dir_key(&key) else {
                 continue;
             };
-            if txid == spender {
-                let (block_hash, ordinal, offset, len) = decode_tx_dir_value(&value)
+            if txid_prefix == spender[..8] {
+                let (height, offset, len) = decode_tx_dir_value(&value)
                     .ok_or_else(|| std::io::Error::other("spender directory value"))?;
+                let row = receiver_store
+                    .get(
+                        ColumnFamily::TxDir,
+                        &encode_tx_ordinal_key(generation, ordinal),
+                    )?
+                    .and_then(|value| decode_tx_ordinal_value(&value))
+                    .ok_or_else(|| std::io::Error::other("spender ordinal row"))?;
+                assert_eq!(row.txid, spender, "the ordinal row carries the full txid");
                 assert_eq!(height, 2, "the spender row carries its confirming height");
                 assert_eq!(
-                    block_hash, [0x22_u8; 32],
+                    row.block_hash, [0x22_u8; 32],
                     "the spender row carries its block hash"
                 );
                 assert_eq!(offset, 0, "the spender row carries its block offset");
@@ -919,15 +927,17 @@ mod tests {
         let mut resolved = 0;
         for entry in receiver_store.iter_prefix(ColumnFamily::SpendDir, &[])? {
             let (key, value) = entry?;
-            let Some((_, funding_txid, vout, spending_height)) = decode_spend_dir_key(&key) else {
+            let Some(spend) = decode_spend_dir_key(&key) else {
                 continue;
             };
-            if funding_txid == funding && (vout == 0 || vout == 1) {
-                assert_eq!(spending_height, 2, "the event carries its spending height");
+            if spend.txid_prefix == funding[..8] && (spend.vout == 0 || spend.vout == 1) {
+                assert!(value.is_empty(), "the event is in the key");
                 assert_eq!(
-                    decode_spend_dir_value(&value)
-                        .ok_or_else(|| std::io::Error::other("spend directory value"))?,
-                    spender_ordinal,
+                    spend.spending_height, 2,
+                    "the event carries its spending height"
+                );
+                assert_eq!(
+                    spend.spending_ordinal, spender_ordinal,
                     "both spent outpoints name the one spending transaction"
                 );
                 resolved += 1;
@@ -1176,8 +1186,13 @@ mod tests {
         put_segment(&mut batch, 1, &segment, IndexCapabilities::ALL);
         source.write_durable(batch)?;
         for (key, _) in tx_directory(&source)? {
-            let (_, txid, _) = decode_tx_dir_key(&key).ok_or("source transaction identity")?;
-            assert_ne!(txid, funding_id, "the below-floor creation is not indexed");
+            let (_, txid_prefix, _) =
+                decode_tx_dir_key(&key).ok_or("source transaction identity")?;
+            assert_ne!(
+                txid_prefix[..],
+                funding_id[..8],
+                "the below-floor creation is not indexed"
+            );
         }
 
         let snapshot = SegmentSnapshot::open(source.snapshot()?)?;
@@ -1201,7 +1216,7 @@ mod tests {
             records: totals.records,
             payload_bytes: totals.payload_bytes,
         };
-        let mut expected_key = funding_id.to_vec();
+        let mut expected_key = funding_id[..8].to_vec();
         expected_key.extend_from_slice(&3_u32.to_be_bytes());
         expected_key.extend_from_slice(&floor.to_be_bytes());
         let mut reader = ScriptRecordReader::new(body.as_slice(), &header, floor);
@@ -1210,7 +1225,7 @@ mod tests {
             if record.family == ScriptFamily::Spending {
                 assert_eq!(
                     record.key, expected_key,
-                    "the event names the exact outpoint"
+                    "the event names the outpoint by its txid prefix and output index"
                 );
                 let positions =
                     TxPositionValue::decode(&record.value).ok_or("exported spender positions")?;
@@ -1251,8 +1266,13 @@ mod tests {
             &SpillBudget::new(u64::MAX),
         )?;
         for (key, _) in tx_directory(&*receiver_store)? {
-            let (_, txid, _) = decode_tx_dir_key(&key).ok_or("restored transaction identity")?;
-            assert_ne!(txid, funding_id, "restore must not fabricate the creation");
+            let (_, txid_prefix, _) =
+                decode_tx_dir_key(&key).ok_or("restored transaction identity")?;
+            assert_ne!(
+                txid_prefix[..],
+                funding_id[..8],
+                "restore must not fabricate the creation"
+            );
         }
         let restored = SegmentSnapshot::open(receiver_store.snapshot()?)?;
         let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&funding_id)), 3);
