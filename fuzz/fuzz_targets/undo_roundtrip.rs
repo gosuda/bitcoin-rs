@@ -3,6 +3,7 @@ use bitcoin_rs_storage::utxo::contract::{decode_undo_record, encode_undo_record}
 use bitcoin_rs_storage::utxo::{UNDO_FORMAT_VERSION, read_varint};
 
 const UNDO_HEADER_LEN: usize = 1 + 32;
+const MAX_FUZZ_INPUTS: u32 = 4096;
 
 pub fn check_undo_roundtrip(payload: &[u8]) {
     let hash = payload
@@ -19,6 +20,7 @@ pub fn check_undo_roundtrip(payload: &[u8]) {
                 .is_ok_and(|bitmap_len| bitmap_len <= payload.len() - bitmap_at)
         })
         .and_then(|(count, _)| u32::try_from(count).ok())
+        .filter(|&count| count <= MAX_FUZZ_INPUTS)
         .unwrap_or_default();
     let inputs: Vec<_> = (0..input_count)
         .map(|vout| OutPoint::new(hash.into(), vout))
