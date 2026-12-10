@@ -489,7 +489,7 @@ impl KvStore for MdbxStore {
     fn flush(&self) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Flush) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         self.env.sync(true).map_err(StorageError::backend)?;
         Ok(())
