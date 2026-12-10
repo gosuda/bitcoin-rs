@@ -2203,7 +2203,7 @@ mod test_fixtures {
     impl PrefetchMeasurements {
         const NAMES: [&str; 6] = [
             "storage.coins.backend_read_groups",
-            "storage.coins.rocksdb_group_read_calls",
+            "storage.coins.rocksdb_read_api_calls",
             "storage.coins.backend_requested_keys",
             "storage.coins.batch_cache_hits",
             "storage.coins.backend_value_bytes",
@@ -7174,17 +7174,17 @@ mod tests {
                         let staged_peak = *budget.peak.lock();
                         let [
                             read_groups,
-                            read_calls,
+                            read_api_calls,
                             requested_keys,
                             hits,
                             bytes,
                             wait_ns,
                         ] = std::array::from_fn(|i| after[i] - before[i]);
-                        assert!(read_calls >= read_groups);
+                        assert!(read_api_calls >= read_groups);
                         if !warm {
                             assert!(read_groups > 0 && bytes > 0);
                             let read_counts =
-                                (read_groups, read_calls, requested_keys, hits, bytes);
+                                (read_groups, read_api_calls, requested_keys, hits, bytes);
                             if lanes == 0 {
                                 baseline_cold_reads = Some(read_counts);
                             }
@@ -7208,7 +7208,7 @@ mod tests {
                         );
                         assert_eq!(expected_coins.get_or_insert_with(|| coins.clone()), &coins);
                         eprintln!(
-                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_calls={read_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
+                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_api_calls={read_api_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
                             keys.len(),
                             elapsed.as_micros()
                         );
