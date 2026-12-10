@@ -202,6 +202,31 @@ pub trait KvStore: Send + Sync + 'static {
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Bytes>>, StorageError>;
 
+    /// A missing or omitted slot is an unavailable hint. Only the ordered read
+    /// can establish absence. The sum of returned value bytes fits the limit.
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    fn prefetch_values(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        mut remaining: usize,
+    ) -> Vec<Option<Bytes>> {
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            let value = match self.get_bounded(cf, key, remaining) {
+                Ok(value) => value.map(Bytes::from),
+                Err(crate::BoundedReadError::Limit { .. }) => None,
+                Err(_) => break,
+            };
+            remaining -= value.as_ref().map_or(0, Bytes::len);
+            records.push(value);
+            if remaining == 0 {
+                break;
+            }
+        }
+        records
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,

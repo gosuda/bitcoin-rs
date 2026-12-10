@@ -741,6 +741,40 @@ mod tests {
         assert_eq!(view.engine, [None; KEYS]);
     }
 
+    // RCV-03
+    #[test]
+    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
+        let first = Record {
+            tag: 1,
+            unspent: 0b01,
+        };
+        let second = Record {
+            tag: 2,
+            unspent: 0b10,
+        };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: second
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
+        );
+        assert_eq!(node.view.engine, [Some(first), None, None]);
+        assert_eq!((node.head, node.tip), (1, 1));
+    }
+
     mod production {
         use std::sync::Arc;
 
@@ -1025,39 +1059,5 @@ mod tests {
                 run(&steps);
             }
         }
-    }
-
-    // RCV-03
-    #[test]
-    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
-        let first = Record {
-            tag: 1,
-            unspent: 0b01,
-        };
-        let second = Record {
-            tag: 2,
-            unspent: 0b10,
-        };
-        let mut node = Node::new();
-        assert_eq!(
-            node.connect(&[Op::Create {
-                key: 0,
-                record: first
-            }]),
-            Ok(())
-        );
-        assert_eq!(
-            node.connect(&[Op::Create {
-                key: 1,
-                record: second
-            }]),
-            Ok(())
-        );
-        assert_eq!(
-            node.disconnect().map(rows),
-            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
-        );
-        assert_eq!(node.view.engine, [Some(first), None, None]);
-        assert_eq!((node.head, node.tip), (1, 1));
     }
 }

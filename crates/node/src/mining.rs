@@ -1998,4 +1998,147 @@ mod tests {
             "an in-flight chain change is a transient refusal"
         );
     }
+
+    // POOL-03
+    #[cfg(feature = "pool")]
+    #[test]
+    fn submit_block_on_half_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block()
+    -> Result<(), crate::test_support::TestError> {
+        use crate::test_support::TestError;
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::hex::FromHex as _;
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+        use bitcoin::taproot::{LeafVersion, TapLeafHash, TaprootBuilder};
+        use bitcoin::{ScriptBuf, opcodes::all};
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::pool::stratum::sv1::{DifficultyPolicy, ServerConfig};
+        use bitcoin_rs_wire::mining::{
+            GenerateRequest, GenerateSelection, GenerateTx, MiningControl,
+        };
+
+        let policy = DifficultyPolicy::new("1", "1", "1")
+            .map_err(|_| TestError::ExpectationFailed("difficulty policy"))?;
+        let half_default_stack = ServerConfig::new(policy).thread_stack_bytes / 2;
+
+        let secp = Secp256k1::new();
+        let key = |byte| {
+            SecretKey::from_slice(&[byte; 32])
+                .map(|secret| Keypair::from_secret_key(&secp, &secret))
+                .map_err(|_| TestError::ExpectationFailed("secret key"))
+        };
+        let signer = key(1)?;
+        let mut leaf = bitcoin::script::Builder::new()
+            .push_x_only_key(&signer.x_only_public_key().0)
+            .push_opcode(all::OP_CHECKSIGVERIFY)
+            .push_opcode(all::OP_PUSHNUM_1)
+            .into_bytes();
+        leaf.extend(std::iter::repeat_n(all::OP_DUP.to_u8(), 998));
+        leaf.extend([all::OP_PUSHDATA2.to_u8(), 0x08, 0x02]);
+        leaf.extend([0x42; 520]);
+        leaf.extend([all::OP_SHA256.to_u8(), all::OP_DROP.to_u8()]);
+        leaf.extend(std::iter::repeat_n(all::OP_DROP.to_u8(), 998));
+        let leaf = ScriptBuf::from_bytes(leaf);
+        let mut tree = TaprootBuilder::new();
+        for depth in 1..=128_u8 {
+            let filler = bitcoin::script::Builder::new()
+                .push_opcode(all::OP_RETURN)
+                .push_int(i64::from(depth))
+                .into_script();
+            tree = tree
+                .add_leaf(depth, filler)
+                .map_err(|_| TestError::ExpectationFailed("filler leaf"))?;
+        }
+        let tree = tree
+            .add_leaf(128, leaf.clone())
+            .map_err(|_| TestError::ExpectationFailed("spent leaf"))?
+            .finalize(&secp, key(2)?.x_only_public_key().0)
+            .map_err(|_| TestError::ExpectationFailed("complete tree"))?;
+        let control = tree
+            .control_block(&(leaf.clone(), LeafVersion::TapScript))
+            .ok_or(TestError::Missing("control block"))?
+            .serialize();
+        assert_eq!(control.len(), 33 + 32 * 128, "BIP341 maximum control block");
+        let p2tr = ScriptBuf::new_p2tr_tweaked(tree.output_key());
+
+        let (_directory, _state, mining) = mining_state_at_genesis()?;
+        let mine = |payout: Vec<u8>, count, selection, submit| {
+            mining.generate(GenerateRequest {
+                payout,
+                count,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection,
+                submit,
+            })
+        };
+        let funded = mine(
+            p2tr.to_bytes(),
+            1,
+            GenerateSelection::Ordered(Vec::new()),
+            true,
+        )?;
+        let funded: bitcoin::Block =
+            bitcoin::consensus::deserialize(&Vec::<u8>::from_hex(&funded[0].hex)?)?;
+        let vout = funded.txdata[0]
+            .output
+            .iter()
+            .position(|output| output.script_pubkey == p2tr)
+            .ok_or(TestError::Missing("taproot coinbase output"))?;
+        let prevout = funded.txdata[0].output[vout].clone();
+        mine(
+            vec![0x51],
+            100,
+            GenerateSelection::Ordered(Vec::new()),
+            true,
+        )?;
+
+        let mut spend = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(
+                    funded.txdata[0].compute_txid(),
+                    u32::try_from(vout)?,
+                ),
+                ..bitcoin::TxIn::default()
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        };
+        let sighash = SighashCache::new(&spend)
+            .taproot_script_spend_signature_hash(
+                0,
+                &Prevouts::All(&[prevout]),
+                TapLeafHash::from_script(&leaf, LeafVersion::TapScript),
+                TapSighashType::Default,
+            )
+            .map_err(|_| TestError::ExpectationFailed("taproot sighash"))?;
+        let signature =
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &signer);
+        spend.input[0].witness =
+            bitcoin::Witness::from_slice(&[signature.as_ref().to_vec(), leaf.to_bytes(), control]);
+        let spend =
+            bitcoin_rs_consensus::primitives::deserialize(&bitcoin::consensus::serialize(&spend))?;
+        let solved = mine(
+            vec![0x51],
+            1,
+            GenerateSelection::Ordered(vec![GenerateTx::Raw(spend)]),
+            false,
+        )?;
+        let image = BlockImage::from_raw(bytes::Bytes::from(Vec::<u8>::from_hex(&solved[0].hex)?))?;
+
+        let submitted = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("pool-03-sv1-stack".into())
+                .stack_size(half_default_stack)
+                .spawn_scoped(scope, || mining.submit_block(image))
+                .map_err(TestError::Io)?
+                .join()
+                .map_err(|_| TestError::ThreadPanicked)
+        })??;
+        assert_eq!(submitted, BlockValidationResult::Accepted);
+        Ok(())
+    }
 }

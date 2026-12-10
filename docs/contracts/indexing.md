@@ -78,7 +78,7 @@ Owners:
   - `crates/index/src/runtime.rs` (`filter_failure_refuses_filters_but_preserves_durable_progress_and_tx_queries`)
   - `crates/wire/tests.rs` (`compact_filter_rpc_exposes_only_enabled_ready_data`)
 - `crates/p2p/src/listener.rs` (`unbacked_filter_service_bit_is_removed_from_handshake`)
-- `ScriptLive` is self-contained under format 10 (PRJ-11).
+- `ScriptLive` is self-contained under format 11 (PRJ-11).
 - Its 43-byte key is `script-hash-prefix || full-outpoint`.
 - Its value stores `script_hash` followed by the compact varint coin payload `varint(compress_amount(value)) || varint((height << 1) | coinbase)` with Core's `CompressAmount` and minimal varints; decoding refuses truncated input, malformed varints, amount overflow, height overflow, and trailing bytes.
 - Readers exact-check the full script hash directly from the stored coin without requiring a live UTXO read or chain-transition lock.
@@ -93,7 +93,11 @@ Owners:
 - Stored `ScriptPost` items keep each funding and spending event, including events with the same transaction ordinal. The history reader merges these items into one public occurrence per script and transaction with both flags.
 - The spent script comes from authoritative UTXO or undo state.
 - A missing spent script fails preparation with `MissingSpentCoin` instead of writing a partial history.
-- `ColumnFamily::SpendDir` keeps outpoint-keyed spend events for `spender` queries only. Each format 10 key is `generation_BE8 || funding_txid_32 || vout_BE4 || spending_height_BE4`; its value is `spending_ordinal_BE4`.
+- `ColumnFamily::SpendDir` keeps outpoint-keyed spend events for `spender` queries only. Each format 11 key is `generation_BE8 || funding_txid_prefix_8 || vout_BE4 || spending_height_BE4 || spending_ordinal_BE4`; its value is empty.
+- `funding_txid_prefix_8` is the first eight bytes of the transaction id of the spent outpoint. Two outpoints can have the same prefix and the same output index. A spend row is thus a candidate. The reader MUST compare the full outpoint with the inputs of the spending transaction before it reports a spend. The spending ordinal in the key keeps one row for each spending transaction.
+- Two inputs of one transaction can spend outpoints that have the same prefix and the same output index. Those inputs have the same key. The writer MUST write one row for that key.
+- `ColumnFamily::TxDir` keeps two rows for each transaction. The txid row key is `generation_BE8 || 0x01 || txid_prefix_8 || ordinal_BE4`; its value is `height_BE4 || offset_LE4 || len_LE4`. The ordinal row key is `generation_BE8 || 0x02 || ordinal_BE4`; its value is `txid_32 || height_BE4 || offset_LE4 || len_LE4 || block_hash_32`.
+- Two transaction ids can have the same `txid_prefix_8`. A txid row is thus a candidate. The reader MUST compare the full transaction id, from the ordinal row or from the transaction bytes at the position, before it reports a transaction.
 - Each spend event MUST be stored independently of the funding transaction's creation height or retained coverage. The spender transaction directory resolves only the spending occurrence; funding discovery is not required.
 - Each occurrence names the script and the block position.
 - A history page is one bounded seek over one script prefix.
@@ -112,7 +116,7 @@ Owners:
 - An enabled `TxLookup` whose watermark is not at the applied tip refuses a cursor page with `Retry`.
 - An enabled `TxLookup` whose floor does not cover the page refuses a cursor page with a typed unavailable cause.
 - Without `TxLookup`, the page starts from the first page, as `API-09` defines for an unknown cursor.
-- Proof: `crates/index/tests.rs` (`same_tx_fund_and_spend_keeps_both_posting_occurrences`) checks stored funding and spending events merge into one public occurrence with both flags; `crates/index/src/index.rs` (`spend_event_codec_preserves_full_identity_and_rejects_noncanonical_lengths`) checks the format 10 spend-row layout; `crates/index/tests.rs` (`spending_rows_carry_transaction_positions`) checks stored transaction positions.
+- Proof: `crates/index/tests.rs` (`same_tx_fund_and_spend_keeps_both_posting_occurrences`) checks stored funding and spending events merge into one public occurrence with both flags; `crates/index/src/index.rs` (`spend_event_codec_keeps_the_outpoint_prefix_and_rejects_noncanonical_lengths`) checks the format 11 spend-row layout; `crates/index/src/segment/read.rs` (`spends_with_one_outpoint_prefix_at_one_height_keep_a_row_for_each_spender`, `transactions_with_one_txid_prefix_at_one_height_keep_both_positions`) checks that rows with the same prefix stay separate candidates; `crates/index/src/segment/bulk_builder.rs` (`one_transaction_that_spends_two_outpoints_with_one_prefix_has_one_spend_row`) and `crates/index/src/segment.rs` (`one_transaction_that_spends_two_outpoints_with_one_prefix_seals_one_spend_row`) check that one transaction writes one row for one key; `crates/index/tests.rs` (`spending_rows_carry_transaction_positions`) checks stored transaction positions.
 
 ### `IDX-03`: Query gating and snapshot consistency
 
@@ -184,8 +188,8 @@ Owners:
 - The `data_dir/txindex` namespace maintains durable format versions and capability watermarks (`IndexWatermarks`, `ConsumerCursor`).
 - A stored schema or format version foreign to this build MUST reset and rebuild the store per `docs/policies/db-migration.md`.
 - The store MUST never perform an in-place migration.
-- `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 10 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
-- This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, and outpoint spend events keyed by generation, funding outpoint, and spending height with a spending ordinal value.
+- `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 11 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
+- This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, transaction directory rows keyed by generation, transaction id prefix, and ordinal, and spend events keyed by generation, funding outpoint prefix, spending height, and spending ordinal.
 - The row format is owned by this clause; any format change requires a new durability marker.
 - Every older marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
 - In that case, worker startup MUST close the rejected store and recreate only its dedicated namespace before it opens the replacement store.
@@ -355,8 +359,7 @@ Owners:
 - On the forward path, the worker pauses at the height before the gap and resets nothing.
 - `TxLookup`, `ScriptHistory`, and `CompactFilters` pause as one tail group. `ScriptLive` pauses below the gap at its own watermark.
 - The pause clears when the undo record returns, and the worker resumes to the active tip.
-- On the rollback path, the worker resets `ScriptLive` and requests a verified immutable snapshot artifact.
-- If no accepted artifact is available, it replays the complete retained history through the body and undo worker path.
+- On the rollback path, the worker resets `ScriptLive` and replays the complete retained history through the body and undo worker path.
 - If that history is unavailable, only `ScriptLive` becomes `Unavailable`, while worker and sibling indexes continue.
 - `TxLookup`, `ScriptHistory`, and `CompactFilters` roll back as one tail group.
 - A rollback of one tail-bound capability at a height moves every tail-bound capability at that height with it.
@@ -372,8 +375,8 @@ Owners:
 - The operator restores required history and restarts the node to retry the unavailable capability.
 - An undo read that fails with a storage error is not an absent record.
 - It fails the worker with its own error and resets nothing.
-- When `ScriptLive` has no watermark after restoration or reset, the worker first accepts an existing verified immutable snapshot artifact.
-- The worker then uses complete retained-history replay if available, and otherwise reports `Unavailable`.
+- When `ScriptLive` has no watermark after restoration or reset, the worker uses complete retained-history replay if available, and otherwise reports `Unavailable`.
+- Only the offline snapshot import seeds `ScriptLive` from a verified UTXO artifact (`IDX-13`). The worker does not request artifacts.
 - Each seed batch and watermark stamp use fenced writes (reset, revision, every capability watermark).
 - The worker writes the watermark only with the last batch.
 - Without that watermark, partial rows are never queryable.
@@ -434,7 +437,7 @@ Owners:
 - Coverage: a bundle carries the `TxLookup` family only, as the `TxConfirmed` rows of one snapshot at the applied tip. The bundle manifest refuses `ScriptHistory` (`UnsupportedCapability`, `portable/manifest.rs`), distinct from supported standalone `ScriptHistory` artifact writing (`write_script_history_artifact`) and attachment (`attach_script_history_artifact`).
 - Export is a cursor-resumable page stream. Concatenated pages equal one full export.
 - `ScriptLive` is never a bundle capability and is never reseeded from the live UTXO set.
-- After restore or reset, `ScriptLive` accepts a verified immutable snapshot artifact, or replays complete retained history, or reports `Unavailable` (`IDX-07`).
+- After restore or reset, `ScriptLive` replays complete retained history or reports `Unavailable` (`IDX-07`). Only the offline snapshot import seeds it from a verified UTXO artifact (`IDX-13`).
 - `CompactFilters` is not a bundle family.
 - A bundle carries no block bodies, undo records, or chainstate.
 - Export publishes a manifest only when all required conditions hold:
@@ -633,7 +636,7 @@ That document gives consumer usage and defers to this clause for every consisten
   - Index reads stay synchronous and bounded.
   - Esplora consumes `confirmed_history_page` pages for `/txs/chain`.
   - The index owns no HTTP route.
-  - The prefix query interface adds no independent durable format; it uses the format 10 outpoint spend-event representation in `IDX-02` and the rebuild policy in `IDX-05`. It adds no runtime, framework, persistent query state, full-scan compatibility path, or arbitrary historical anchor.
+  - The prefix query interface adds no independent durable format; it uses the format 11 outpoint spend-event representation in `IDX-02` and the rebuild policy in `IDX-05`. It adds no runtime, framework, persistent query state, full-scan compatibility path, or arbitrary historical anchor.
 - Error shape:
   | Case | Result |
   |---|---|
@@ -650,6 +653,19 @@ That document gives consumer usage and defers to this clause for every consisten
   | Snapshot-open and body-read storage failures | `Storage(...)` |
 
 Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation_when_funding_body_is_pruned` checks both spender APIs, full transaction identity, canonical block hashes, and zero funding-body reads. `crates/index/src/runtime.rs::spender_at_prefix_distinguishes_recreated_outpoints_with_pruned_creation_bodies` checks the current outpoint lifetime when creation bodies are pruned. `crates/index/src/segment/read.rs::funding_transaction_rows_preserve_full_identity_and_bound_all_scopes` checks full identity, encoded-byte accounting, and aggregate row limits across scopes, including excluded rows.
+
+### `IDX-13`: Index coverage from a trusted state snapshot
+
+- This clause applies only to a snapshot that carries index coverage. A snapshot without index coverage attaches no index, seeds nothing, and `ScriptLive` follows `IDX-07`.
+- The snapshot import attaches `TxLookup` and `ScriptHistory` only after it binds the base hash, the chainwork and the chain transaction count to the assembled chain.
+- A snapshot carries no `TxLookup` artifact. The import builds it from the restored block bodies and attaches it. Thus each locator agrees with the restored layout.
+- The import seeds `ScriptLive` from the verified UTXO artifact at the anchor. This offline import is the only source that seeds `ScriptLive` from a snapshot. No live-UTXO fallback exists.
+- Each attached capability has its watermark at the anchor and its floor at 0. After startup, ordinary reconciliation continues from the anchor.
+- `CompactFilters` is not in a snapshot. The worker builds it from the restored bodies and undo records.
+- `ScriptHistory` content gets structural, digest and base checks only. Its correctness is part of the operator trust.
+- The import writes the snapshot provenance mark: the manifest SHA-256 in the `UtxoMeta` row `00 50` of the index namespace. Only `reset_offline` (`rebuild-index`) removes it. A snapshot export with indexes stops while the mark exists (`RCV-17`).
+- `TxLookup` and `ScriptHistory` attach as two sealed generations over the same heights. A rollback retires each generation that covers the disconnected block (`REO-04`). Thus a reorg that disconnects the anchor block removes the attached rows, and the worker builds the indexes again from genesis.
+- Proof: Tagged `IDX-13` tests cover import, attachment, provenance, and rollback; imported `ScriptHistory` correctness remains operator-owned.
 
 ### Compact-filter data and serving
 

@@ -109,6 +109,20 @@ jobs:
           docker rm -f "$cid"
           trap - EXIT
 
+  exposure-explorer:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Typecheck, test, and build static bundle
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/exposure-explorer/|tools/exposure-census/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          docker run --rm -v "$PWD:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
+
   lane:
     if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04-4
@@ -131,7 +145,7 @@ jobs:
           case "$L" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
 
   ci-gate:
-    needs: [lint, fuzz, template-provider, template-provider-image, lane]
+    needs: [lint, fuzz, template-provider, template-provider-image, exposure-explorer, lane]
     if: always() && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
@@ -139,9 +153,9 @@ jobs:
       - name: Require the gate jobs
         run: |
           set -euo pipefail
-          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} lane=${{ needs.lane.result }}"
+          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} exposure-explorer=${{ needs.exposure-explorer.result }} lane=${{ needs.lane.result }}"
           [ "${{ needs.lint.result }}" = "success" ]
           [ "${{ needs.lane.result }}" = "success" ]
-          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}"; do
+          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}" "${{ needs.exposure-explorer.result }}"; do
             [ "$result" = "success" ] || [ "$result" = "skipped" ] || exit 1
           done
