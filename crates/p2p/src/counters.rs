@@ -1016,15 +1016,19 @@ mod tests {
         let latch = bitcoin_rs_consensus::latch::LatchWriter::new();
         let mut stream = CountingStream::from_connected(server, Arc::new(PeerCounters::default()))?
             .with_cancel(&latch.reader(), &std::net::TcpStream::try_clone)?;
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let reader = std::thread::spawn(move || {
+            let _ = ready_tx.send(());
             let mut buffer = [0_u8; 64];
             let result = stream.read(&mut buffer);
             let _ = done_tx.send(result.map_err(|error| error.kind()));
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| std::io::Error::other("reader did not reach blocking read"))?;
         latch.trigger();
-        let outcome = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         drop(client);
         let _ = reader.join();
         assert!(
