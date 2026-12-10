@@ -42,6 +42,9 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
 - **EMB-05: Broadcast is the shared admission.**
   - `Node::broadcast`, `sendrawtransaction` (`crates/wire/src/handlers/tx.rs`), and Esplora broadcasts all call `MempoolGateway::submit_local_transaction`.
   - `Node::broadcast` passes the default fee-rate cap of `sendrawtransaction`.
+  - `Node::broadcast_package` calls `MempoolGateway::submit_local_package` with the same default fee-rate cap (`DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB`).
+  - A multi-transaction package contains one child and its independent direct parents. It has at most 25 transactions and a total weight of at most 404,000 weight units. The gateway accepts members in any order. It admits the new members atomically and applies one fee floor to the group. This lets the child pay for its parents (CPFP).
+  - RPC `submitpackage` uses the same admission owner but accepts only a single transaction or a one-parent, one-child package. Neither path does package replacement. See [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy).
   - Calls run under the node's one write-lock interval.
   - Block-connect eviction (`remove_for_block`) commits through the same gateway.
   - Reorg re-admission (`reconsider_disconnected`) commits through the same gateway.
@@ -89,7 +92,7 @@ Sync telemetry cadence is elapsed monotonic time, not wake count. `scripts/watch
 
 `Node::start` returns after storage open, recovery, and thread spawn. `Node::snapshot()` and `Node::sync_progress()` report the resumed applied tip. They do not report readiness. `Node::is_ready()` and the `node.ready` gauge report the readiness predicate in [SYNC-01](synchronization.md#sync-01-independent-progress-authorities).
 
-`Node::block_header(hash)` reads the header, height, and cumulative work without a block body. `Node::broadcast_package` routes bounded native child-with-independent-parents CPFP through `MempoolGateway::submit_local_package` with the ordinary fee cap. RPC `submitpackage` uses the same package admission owner under [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy). Neither implements package replacement. Followers that need a settled tip use `Node::settled_snapshot()` or `Node::pin_chain()`. [EVT-06](chain-events.md) defines the replay and gap bounds.
+`Node::block_header(hash)` reads the header, height, and cumulative work without a block body. Followers that need a settled tip use `Node::settled_snapshot()` or `Node::pin_chain()`. [EVT-06](chain-events.md) defines the replay and gap bounds.
 
 ## Historical prefix reads
 
