@@ -7668,6 +7668,7 @@ mod sync_smoke {
             .map_err(|_| TestError::message("send block failed"))?;
 
         sync.tick();
+        sync.close_epoch_now("test");
 
         let applied = applied_tip
             .load_full()
@@ -7790,6 +7791,7 @@ mod sync_smoke {
                 break;
             }
         }
+        sync.close_epoch_now("test");
 
         let applied = handles
             .applied_tip_snapshot()
@@ -7879,6 +7881,7 @@ mod sync_smoke {
         }
 
         sync.tick();
+        sync.close_epoch_now("test");
 
         let applied = applied_tip
             .load_full()

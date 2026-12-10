@@ -21,10 +21,13 @@ use connect::apply_block_admitted;
 use disconnect::disconnect_block_admitted;
 pub use durable::recover_disconnect_marker;
 use hashbrown::HashMap;
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{
+    ArcMutexGuard, ArcRwLockReadGuard, Mutex, RawMutex, RawRwLock, RwLock, RwLockReadGuard,
+    RwLockWriteGuard,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use window::{PublishMode, apply_window_admitted};
+use window::PublishMode;
 
 mod block_spends;
 mod connect;
@@ -456,7 +459,8 @@ const LOCAL_OVERLAY_TXID_SET_THRESHOLD: usize = 8;
 
 pub(crate) struct ApplyAdmission {
     closed: LatchWriter,
-    barrier: RwLock<()>,
+    barrier: Arc<RwLock<()>>,
+    exclusive_waiters: core::sync::atomic::AtomicUsize,
     publication: Mutex<()>,
     #[cfg(test)]
     close_attempted: AtomicBool,
@@ -466,7 +470,8 @@ impl ApplyAdmission {
     pub(crate) fn new() -> Self {
         Self {
             closed: LatchWriter::new(),
-            barrier: RwLock::new(()),
+            barrier: Arc::new(RwLock::new(())),
+            exclusive_waiters: core::sync::atomic::AtomicUsize::new(0),
             publication: Mutex::new(()),
             #[cfg(test)]
             close_attempted: AtomicBool::new(false),
@@ -490,13 +495,36 @@ impl ApplyAdmission {
         Ok(permit)
     }
 
+    fn enter_owned(&self) -> Result<ArcRwLockReadGuard<RawRwLock, ()>, ApplyError> {
+        self.ensure_open()?;
+        let permit = self.barrier.read_arc();
+        if let Err(error) = self.ensure_open() {
+            drop(permit);
+            return Err(error);
+        }
+        Ok(permit)
+    }
+
     pub(crate) fn close(&self) -> RwLockWriteGuard<'_, ()> {
         self.close_permanently();
-        self.barrier.write()
+        self.exclusive()
     }
 
     pub(crate) fn pause(&self) -> RwLockWriteGuard<'_, ()> {
-        self.barrier.write()
+        self.exclusive()
+    }
+
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.barrier.try_write().unwrap_or_else(|| {
+            self.exclusive_waiters.fetch_add(1, Ordering::AcqRel);
+            let guard = self.barrier.write();
+            self.exclusive_waiters.fetch_sub(1, Ordering::AcqRel);
+            guard
+        })
+    }
+
+    fn exclusive_wanted(&self) -> bool {
+        self.exclusive_waiters.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn close_permanently(&self) {
@@ -851,9 +879,8 @@ impl<'a> ChainTransition<'a> {
         Ok(committed)
     }
 
-    /// Opens an epoch that collects several windows into one durable commit.
-    /// The epoch holds this transition until it closes.
-    pub fn open_epoch(&mut self) -> Epoch<'_> {
+    #[cfg(test)]
+    pub(crate) fn open_epoch(&mut self) -> Epoch<'_> {
         Epoch {
             chainstate: self.chainstate,
             state: window::EpochState::new(self.chainstate),
@@ -872,103 +899,89 @@ impl<'a> ChainTransition<'a> {
 /// Invariant: an epoch commits before its transition ends. Dropping an
 /// epoch that still holds verified blocks drops them and closes the
 /// chainstate for recovery.
-pub struct Epoch<'a> {
+pub(crate) struct Epoch<'a> {
     chainstate: &'a Chainstate,
     state: window::EpochState,
 }
 
 impl Epoch<'_> {
     /// Returns the outcomes that a commit made durable during this call.
-    pub fn connect_window(
+    pub(crate) fn connect_window(
         &mut self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
-        let held = !self.state.is_empty();
-        let result = apply_window_admitted(self.chainstate, &mut self.state, payloads);
-        match self.settle(result) {
-            Err(error)
-                if held
-                    && error.disposition == WindowApplyDisposition::Operational
-                    && matches!(*error.source, ApplyError::StagedBudgetExhausted) =>
-            {
-                let mut committed = error.committed;
-                let retried = apply_window_admitted(
-                    self.chainstate,
-                    &mut self.state,
-                    &payloads[error.applied..],
-                );
-                match self.settle(retried) {
-                    Ok(outcomes) => {
-                        committed.extend(outcomes);
-                        Ok(committed)
-                    }
-                    Err(mut retry_error) => {
-                        committed.append(&mut retry_error.committed);
-                        retry_error.committed = committed;
-                        retry_error.applied += error.applied;
-                        Err(retry_error)
-                    }
-                }
-            }
-            result => result,
-        }
+        self.state.connect(self.chainstate, payloads)
     }
 
-    pub fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
-        let result = self.state.commit(self.chainstate).map_err(|source| {
-            self.state.abandon(self.chainstate);
-            WindowApplyError {
-                applied: 0,
-                committed: Vec::new(),
-                source: Box::new(source),
-                disposition: WindowApplyDisposition::Fatal,
-                invalidated: Box::default(),
-            }
-        });
-        self.settle(result)
-    }
-
-    fn settle(
-        &mut self,
-        mut result: core::result::Result<Vec<ConnectOutcome>, WindowApplyError>,
-    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
-        if let Err(error) = &mut result {
-            if error.disposition != WindowApplyDisposition::Fatal
-                && classify_apply_error(&error.source) != WindowApplyDisposition::Fatal
-            {
-                match self.state.commit(self.chainstate) {
-                    Ok(mut earlier) => {
-                        earlier.append(&mut error.committed);
-                        error.committed = earlier;
-                    }
-                    Err(source) => {
-                        self.state.abandon(self.chainstate);
-                        *error.source = source;
-                        error.disposition = WindowApplyDisposition::Fatal;
-                    }
-                }
-            }
-            if error.disposition == WindowApplyDisposition::Fatal
-                || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal
-            {
-                error.disposition = WindowApplyDisposition::Fatal;
-                self.state.abandon(self.chainstate);
-                self.chainstate.fail_closed_for_recovery();
-            }
-        }
-        result
+    pub(crate) fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.close(self.chainstate)
     }
 }
 
 impl Drop for Epoch<'_> {
     fn drop(&mut self) {
-        if !self.state.is_empty() {
-            log::error!(
-                "an epoch with verified blocks ended without a commit; closing for recovery"
-            );
-            self.state.abandon(self.chainstate);
-            self.chainstate.fail_closed_for_recovery();
-        }
+        self.state.drop_open(self.chainstate);
+    }
+}
+
+/// Invariant: the same as `Epoch`, with the transition reservation owned.
+/// Verified blocks stay unpublished until a commit, and dropping it with
+/// verified blocks closes the chainstate for recovery.
+pub struct HeldEpoch {
+    state: window::EpochState,
+    _transition: ArcMutexGuard<RawMutex, ()>,
+    _admission: ArcRwLockReadGuard<RawRwLock, ()>,
+    chainstate: Arc<Chainstate>,
+}
+
+impl HeldEpoch {
+    pub fn connect_window(
+        &mut self,
+        payloads: &[&BlockImage],
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.connect(&self.chainstate, payloads)
+    }
+
+    pub fn commit(&mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.close(&self.chainstate)
+    }
+
+    #[must_use]
+    pub fn tip(&self) -> Option<&TipSnapshot> {
+        self.state.tip()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    #[must_use]
+    pub fn contended(&self) -> bool {
+        self.chainstate.chain_transition.contended() || self.chainstate.admission.exclusive_wanted()
+    }
+
+    #[must_use]
+    pub fn chainstate(&self) -> &Chainstate {
+        &self.chainstate
+    }
+
+    pub fn admit_headers(
+        &self,
+        headers: &[Header],
+    ) -> core::result::Result<HeaderAdmissionOutcome, HeaderAdmissionError> {
+        self.chainstate.admit_headers_held(headers)
+    }
+}
+
+impl Drop for HeldEpoch {
+    fn drop(&mut self) {
+        self.state.drop_open(&self.chainstate);
     }
 }
 
@@ -1287,6 +1300,13 @@ impl Chainstate {
         let _transition = self
             .lock_transition()
             .map_err(HeaderAdmissionError::Refused)?;
+        self.admit_headers_held(headers)
+    }
+
+    fn admit_headers_held(
+        &self,
+        headers: &[Header],
+    ) -> core::result::Result<HeaderAdmissionOutcome, HeaderAdmissionError> {
         let mut tree = self.block_tree.write();
         let acceptance = crate::chain::accept_headers(
             &mut tree,
@@ -1406,6 +1426,18 @@ impl Chainstate {
 
     pub fn begin_transition(&self) -> core::result::Result<ChainTransition<'_>, ApplyError> {
         Ok(self.lock_transition()?.into_transition())
+    }
+
+    pub fn hold_epoch(self: &Arc<Self>) -> core::result::Result<HeldEpoch, ApplyError> {
+        let admission = self.admission.enter_owned()?;
+        let transition = self.chain_transition.lock_owned();
+        self.admission.ensure_open()?;
+        Ok(HeldEpoch {
+            state: window::EpochState::new(self),
+            _transition: transition,
+            _admission: admission,
+            chainstate: Arc::clone(self),
+        })
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -4147,8 +4179,7 @@ mod tests {
             for field in [
                 "contextual_header_us",
                 "script_verify_us",
-                "coinbase_maturity_us",
-                "bip68_us",
+                "spend_checks_us",
                 "utxo_changes_us",
             ] {
                 assert!(
@@ -4209,7 +4240,7 @@ mod tests {
             ));
             assert!(fields.0.lock().contains("script_resolution_us"));
             assert!(fields.0.lock().contains("script_verify_us"));
-            assert!(!fields.0.lock().contains("coinbase_maturity_us"));
+            assert!(!fields.0.lock().contains("spend_checks_us"));
             assert!(!fields.0.lock().contains("utxo_commit_us"));
             Ok(())
         }

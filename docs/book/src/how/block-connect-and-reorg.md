@@ -6,21 +6,22 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 ## The apply window
 
-The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window, `WindowWorkspace::build_flush_delta` produces the valid-prefix `WindowDelta`, which `stage_prefix` merges into the dirty coin records of `CoinStore`; the final epoch delta is built at commit.
+The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of the window, `WindowWorkspace::build_flush_delta` produces the valid-prefix `WindowDelta`. `stage_prefix` merges it into the dirty coin records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from those dirty records.
 
-An epoch commits when its retained block, undo, and dirty coin bytes reach the epoch byte limit, when its staged-image charge is refused, when it is 600 seconds old, after a non-fatal block failure, or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs` and `EpochState` in `crates/chain/src/window.rs`). `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
+An epoch commits when its retained block+undo+dirty-coin bytes reach the epoch byte limit, when a staged-image charge for undo+dirty records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
+each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
-window workspace  --build_flush_delta-->  final coin replacements
-undo rows + body locator rows + attestation + coin replacements + head
-  --commit_prefix--> durable batch, then coin-cache and stats-feed installation, then receipt
+dirty coin records vs committed rows  --global pool (tracked store writing a new head)-->  coin statistics change
+undo rows + body locator rows + attestation + dirty coin records + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then clean coin-cache records and, for a batch that wrote that row, the statistics change into the listener, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
-Each block in the group must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
+Each block in the epoch must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close in `crates/chain/src/lib.rs`; `PublishMode::Now` is rejected in `Publication::run`, while per-block `apply_block: profile` logging remains in `crates/chain/src/connect.rs`.
 
 ## Per-block checks and their order
 
@@ -30,11 +31,11 @@ The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, 
 3. Contextual header check in `crates/chain/src/connect.rs`: median-time-past, nbits, version gates, reusing `validate_contextual_header` from the chain header-sync module (`crates/chain/src/chain/header_sync.rs`) (see the next chapter).
 4. Self proof of work in `crates/chain/src/connect.rs`.
 5. `BlockRules::check` in `crates/chain/src/connect.rs`: block rules from `verify_block_rules_precomputed` (merkle roots, size, weight, coinbase structure), signet solution, block finality (`check_block_finality`), an early BIP34 check, the optional pow-valid announce hook, and the combined BIP30/BIP34 scan (`check_bip30_and_bip34`).
-6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`.
-7. Budget checks (`BudgetChecks::run` in `crates/chain/src/connect.rs`): sigop cost (`check_block_sigops` in `crates/chain/src/connect.rs`), coinbase maturity, BIP68 sequence locks, coinbase value.
-8. Commit (`commit_application` in `crates/chain/src/connect.rs`): build UTXO changes and the undo record (`build_block_changes_checked`), check the coinbase value against subsidy and fees, persist the body, then publish via the mode picked by the caller.
+6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`. When it runs, it also does the input and value checks of each transaction. When it is skipped, step 7 does them.
+7. Spend checks (`SpendChecks::check` in `crates/chain/src/connect.rs`): one walk over the transactions does the input and value checks of a skipped-script block, then sigop cost, coinbase maturity, and BIP68 sequence locks. Then `build_block_changes_checked` builds the UTXO changes, the undo record, and the value totals, and `check_coinbase_value` checks the coinbase amount against subsidy and fees. The checks run rule by rule over the whole block, so the first failing rule decides the error; clause `API-19` of `docs/contracts/external-api.md` owns this order.
+8. Commit (`commit_application` in `crates/chain/src/connect.rs`): persist the body with the changes and undo record from step 7, then publish via the mode picked by the caller.
 
-The timing breakdown line `apply_block: profile` from a real regtest run is shown in [how/architecture.md](architecture.md); the `bip30_bip34_us` field in that profile times step 6's combined scan. Single-block RPC applies take the same path; a window commit from the p2p sync layer instead logs one `durable_head: epoch commit` line per epoch, not per block.
+The timing breakdown line `apply_block: profile` from a real regtest run is shown in [how/architecture.md](architecture.md); the `bip30_bip34_us` field in that profile times step 5's combined scan. Single-block RPC applies take the same path; a window commit from the p2p sync layer instead logs one `durable_head: epoch commit` line per epoch, not per block.
 
 ## BIP30 and BIP34
 
@@ -104,5 +105,5 @@ Bitcoin Core flushes coins and connects blocks inside `CoinsViews`/`ApplyChainSt
 
 ## Limits
 
-- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest; RPC-driven applies take the `PublishMode::Now` path. It fires under p2p window commits only.
+- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest. RPC-driven single-block applies route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close, so it can fire on that path too, not only under p2p window commits.
 - `BodyMutated` handling inside reorg connects (poisoning a body whose witness mutated mid-switch) is exercised by fault-injection tests, not by a live network run.
