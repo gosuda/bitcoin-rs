@@ -1032,7 +1032,7 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, BlockImage, Hash256};
     use bitcoin_rs_storage::block_body::{BlockBodyReader, BlockBodyStore};
     use bitcoin_rs_storage::{BlockFilePosition, BodyExtent, BoundedReadError, StorageError};
-    use std::io::{Read, Write};
+    use std::io::{self, Cursor, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1099,6 +1099,300 @@ mod tests {
         Ok(())
     }
 
+    enum Arrival {
+        Node,
+        Stranger,
+        Pending,
+    }
+
+    struct PendingStartupPeer {
+        socket: TcpStream,
+        prefix: [u8; 4],
+        received: usize,
+    }
+
+    impl PendingStartupPeer {
+        fn read_magic(&mut self, expected: [u8; 4]) -> Arrival {
+            while self.received < self.prefix.len() {
+                match self.socket.read(&mut self.prefix[self.received..]) {
+                    Ok(0) => return Arrival::Stranger,
+                    Ok(count) => {
+                        self.received += count;
+                        if self.prefix[..self.received] != expected[..self.received] {
+                            return Arrival::Stranger;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return Arrival::Pending;
+                    }
+                    Err(_) => return Arrival::Stranger,
+                }
+            }
+            Arrival::Node
+        }
+    }
+
+    struct StartupPeerStream {
+        socket: TcpStream,
+        prefix: Cursor<[u8; 4]>,
+    }
+
+    impl Read for StartupPeerStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.prefix.read(buffer)?;
+            if count == 0 && !buffer.is_empty() {
+                self.socket.read(buffer)
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    impl Write for StartupPeerStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.socket.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.socket.flush()
+        }
+    }
+
+    fn accept_node_peer(
+        listener: &std::net::TcpListener,
+        magic: bitcoin::p2p::Magic,
+        lease: &bitcoin_rs_p2p::PeerLease,
+        deadline: std::time::Instant,
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
+        let mut pending = Vec::new();
+        let expected = magic.to_bytes();
+        'accepting: while std::time::Instant::now() < deadline {
+            let accepted = match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true)?;
+                    pending.push(PendingStartupPeer {
+                        socket,
+                        prefix: [0; 4],
+                        received: 0,
+                    });
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                Err(error) => return Err(error.into()),
+            };
+            let mut index = 0;
+            while let Some(candidate) = pending.get_mut(index) {
+                if std::time::Instant::now() >= deadline {
+                    break 'accepting;
+                }
+                match candidate.read_magic(expected) {
+                    Arrival::Stranger => drop(pending.remove(index)),
+                    Arrival::Pending => index += 1,
+                    Arrival::Node => {
+                        if std::time::Instant::now() >= deadline {
+                            break 'accepting;
+                        }
+                        let PendingStartupPeer { socket, prefix, .. } = pending.remove(index);
+                        socket.set_nonblocking(false)?;
+                        socket.set_read_timeout(Some(WITNESS_BOUND))?;
+                        socket.set_write_timeout(Some(WITNESS_BOUND))?;
+                        let stream = StartupPeerStream {
+                            socket,
+                            prefix: Cursor::new(prefix),
+                        };
+                        let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
+                        bitcoin_rs_p2p::handshake::run_inbound_handshake(
+                            &mut peer,
+                            1,
+                            0,
+                            bitcoin::p2p::ServiceFlags::NETWORK
+                                | bitcoin::p2p::ServiceFlags::WITNESS,
+                            bitcoin_rs_consensus::primitives::USER_AGENT,
+                            lease,
+                            std::time::Instant::now() + WITNESS_BOUND,
+                        )?;
+                        return Ok(peer);
+                    }
+                }
+            }
+            if !accepted {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        Err(TestError::Timeout("startup outbound peer"))
+    }
+
+    const STRANGER_REQUEST: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    fn dial(address: SocketAddr, bytes: &[u8]) -> Result<TcpStream, TestError> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.write_all(bytes)?;
+        Ok(stream)
+    }
+
+    fn handshake_frames(
+        magic: bitcoin::p2p::Magic,
+        user_agent: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<Vec<u8>, TestError> {
+        use bitcoin_rs_p2p::wire::write_message;
+        use bitcoin_rs_p2p::{Message, PeerRole};
+
+        let mut version = bitcoin_rs_p2p::handshake::version_message(
+            7,
+            0,
+            PeerRole::FullRelay,
+            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+            user_agent,
+        );
+        if let Some(protocol_version) = protocol_version {
+            version.version = protocol_version;
+        }
+        let mut frames = Vec::new();
+        write_message(&mut frames, magic, &Message::Version(version))?;
+        write_message(&mut frames, magic, &Message::Verack)?;
+        Ok(frames)
+    }
+
+    fn loopback_listener() -> Result<std::net::TcpListener, TestError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    fn accept_regtest_peer(
+        listener: &std::net::TcpListener,
+        window: Duration,
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        accept_node_peer(
+            listener,
+            bitcoin::p2p::Magic::REGTEST,
+            &lease,
+            std::time::Instant::now() + window,
+        )
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_peer_that_speaks_the_network_magic() -> Result<(), TestError>
+    {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let _strangers = [
+            dial(address, b"GET / HTTP/1.0\r\n\r\n")?,
+            dial(address, b"")?,
+            dial(address, STRANGER_REQUEST)?,
+        ];
+        drop(dial(address, b"")?);
+        let frames = handshake_frames(bitcoin::p2p::Magic::REGTEST, "/network-peer:1/", None)?;
+        let _node = dial(address, &frames)?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND)?;
+
+        assert_eq!(
+            peer.remote_version
+                .as_ref()
+                .map(|version| version.user_agent.as_str()),
+            Some("/network-peer:1/")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_handshake_failure_of_the_network_peer()
+    -> Result<(), TestError> {
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let mut obsolete = dial(
+            address,
+            &handshake_frames(magic, "/obsolete-peer:1/", Some(31_799))?,
+        )?;
+        obsolete.set_read_timeout(Some(WITNESS_BOUND))?;
+        let redial_frames = handshake_frames(magic, "/network-peer:1/", None)?;
+        let redial = BoundedThread::spawn("redial after the failed handshake", move || {
+            let _ = obsolete.read_to_end(&mut Vec::new());
+            dial(address, &redial_frames)
+        })?;
+
+        let error = accept_regtest_peer(&listener, WITNESS_BOUND).err().ok_or(
+            TestError::UnexpectedSuccess(
+                "a peer below the minimum protocol version completed the handshake",
+            ),
+        )?;
+
+        assert!(
+            matches!(
+                error,
+                TestError::Peer(bitcoin_rs_p2p::PeerError::ObsoleteVersion(31_799))
+            ),
+            "{error}"
+        );
+        drop(redial.finish()??);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_times_out_when_only_strangers_connect() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let _stranger = dial(listener.local_addr()?, STRANGER_REQUEST)?;
+
+        let error = accept_regtest_peer(&listener, Duration::from_millis(200))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "a stranger completed the handshake",
+            ))?;
+
+        assert!(matches!(error, TestError::Timeout(_)), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_does_not_select_a_peer_after_the_deadline() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        let deadline = std::time::Instant::now();
+        let frames = handshake_frames(magic, "/late-peer:1/", None)?;
+        let _late = dial(listener.local_addr()?, &frames)?;
+
+        assert!(matches!(
+            accept_node_peer(&listener, magic, &lease, deadline),
+            Err(TestError::Timeout(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_drops_a_closed_partial_magic_before_selecting_a_peer()
+    -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let mut partial = dial(address, &magic.to_bytes()[..1])?;
+        partial.shutdown(Shutdown::Write)?;
+        partial.set_read_timeout(Some(WITNESS_BOUND))?;
+        let node = BoundedThread::spawn("dial after the partial connection closes", move || {
+            assert_eq!(partial.read(&mut [0])?, 0);
+            let frames = handshake_frames(magic, "/network-peer:1/", None)?;
+            dial(address, &frames)
+        })?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND);
+        drop(node.finish()??);
+        peer?;
+        Ok(())
+    }
+
     // BUD-02, P2P-01
     #[test]
     fn startup_shares_recent_block_serving_and_ingress_memory() -> Result<(), TestError> {
@@ -1106,14 +1400,13 @@ mod tests {
         use bitcoin::p2p::message_blockdata::Inventory;
         use bitcoin_rs_chain::chain::regtest_fixture;
         use bitcoin_rs_consensus::primitives::{Amount, Network, Script, TxOut, unix_time_secs};
-        use bitcoin_rs_p2p::handshake::run_inbound_handshake;
         use bitcoin_rs_p2p::test_support::message_channel;
         use bitcoin_rs_p2p::wire::{read_message, write_message};
         use bitcoin_rs_p2p::{Message, Peer, PeerLease};
         use bitcoin_rs_storage::budget::BudgetOwner;
 
         fn read_reply(
-            peer: &mut Peer<TcpStream>,
+            peer: &mut Peer<StartupPeerStream>,
             accept: impl Fn(&Message) -> bool,
         ) -> Result<Message, TestError> {
             let deadline = std::time::Instant::now() + WITNESS_BOUND;
@@ -1122,7 +1415,7 @@ mod tests {
                 if remaining.is_zero() {
                     return Err(TestError::Timeout("startup peer reply"));
                 }
-                peer.stream.set_read_timeout(Some(remaining))?;
+                peer.stream.socket.set_read_timeout(Some(remaining))?;
                 let (message, _) = read_message(&mut peer.stream, peer.magic)?;
                 if accept(&message) {
                     return Ok(message);
@@ -1152,32 +1445,9 @@ mod tests {
         let magic = bitcoin::p2p::Magic::from_bytes(config.p2p.magic);
         let node = start_node(config, RuntimeInputs::default(), false)?;
         let deadline = std::time::Instant::now() + WITNESS_BOUND;
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(TestError::Timeout("startup outbound peer"));
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        stream.set_read_timeout(Some(WITNESS_BOUND))?;
-        stream.set_write_timeout(Some(WITNESS_BOUND))?;
-        let mut peer = Peer::new(stream, magic);
         let (outbound, _outbound_rx) = message_channel();
         let lease = PeerLease::new_inbound(outbound);
-        run_inbound_handshake(
-            &mut peer,
-            1,
-            0,
-            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
-            bitcoin_rs_consensus::primitives::USER_AGENT,
-            &lease,
-            std::time::Instant::now() + WITNESS_BOUND,
-        )?;
+        let mut peer = accept_node_peer(&listener, magic, &lease, deadline)?;
 
         let now = u32::try_from(unix_time_secs())?;
         let first = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
@@ -1294,7 +1564,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        peer.stream.shutdown(Shutdown::Both)?;
+        peer.stream.socket.shutdown(Shutdown::Both)?;
         drop(peer);
         drop(lease);
         node.shutdown_blocking()?;
