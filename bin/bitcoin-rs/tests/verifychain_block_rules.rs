@@ -226,7 +226,7 @@ fn submit(node: &mut ProcessNode, block: &bitcoin::Block) -> Result<sonic_rs::Va
 fn wrong_merkle_two_coinbase_body_is_a_merkle_failure_and_keeps_the_header() -> Result<()> {
     let (mut core, mut node) = spawn_consensus_pair()?;
     let coinbase = coinbase_tx(
-        vec![0x02, 0x00],
+        vec![0x51, 0x00],
         bitcoin::Witness::new(),
         vec![bitcoin::TxOut {
             value: bitcoin::Amount::ZERO,
@@ -236,7 +236,7 @@ fn wrong_merkle_two_coinbase_body_is_a_merkle_failure_and_keeps_the_header() -> 
     let real = genesis_child_block(vec![coinbase.clone()]);
     let mut damaged = real.clone();
     let mut second = coinbase;
-    second.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x02, 0x01]);
+    second.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01]);
     damaged.txdata.push(second);
 
     let core_reason = submit(&mut core, &damaged)?;

@@ -35,16 +35,6 @@ const TESTNET4_MINIMUM_CHAIN_WORK: [u8; 32] =
 const SIGNET_MINIMUM_CHAIN_WORK: [u8; 32] =
     decode_compiled_hex("00000000000000000000000000000000000000000000000000000b463ea0a4b8");
 
-const BIP16_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
-    0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
-    0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-]);
-
-const BIP16_EXCEPTION_TESTNET3: Hash256 = Hash256::from_le_bytes(&[
-    0x05, 0xb1, 0x32, 0xa4, 0xf7, 0x4a, 0x87, 0x99, 0xa5, 0x7a, 0x42, 0x02, 0xd0, 0xee, 0xb0, 0x96,
-    0x12, 0xcc, 0x08, 0xd2, 0x95, 0x40, 0x1f, 0x00, 0x7c, 0x45, 0x30, 0xdd, 0x00, 0x00, 0x00, 0x00,
-]);
-
 const MAINNET_ASSUME_VALID_HEIGHT: u32 = 938_343;
 
 const MAINNET_ASSUME_VALID_HASH: Hash256 = Hash256::from_le_bytes(&[
@@ -100,8 +90,7 @@ impl Network {
         match self {
             Self::Mainnet => 227_931,
             Self::Testnet3 => 21_111,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 500,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -137,8 +126,7 @@ impl Network {
         match self {
             Self::Mainnet => 388_381,
             Self::Testnet3 => 581_885,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 1_351,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -152,8 +140,7 @@ impl Network {
         match self {
             Self::Mainnet => 363_725,
             Self::Testnet3 => 330_776,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 1_251,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -167,8 +154,7 @@ impl Network {
         match self {
             Self::Mainnet => 419_328,
             Self::Testnet3 => 770_112,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 432,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -197,15 +183,6 @@ impl Network {
             Self::Mainnet => 709_632,
             Self::Testnet3 => 2_011_968,
             Self::Testnet4 | Self::Signet | Self::Regtest => 0,
-        }
-    }
-
-    #[must_use]
-    pub fn is_bip16_p2sh_exception(self, block_hash: Hash256) -> bool {
-        match self {
-            Self::Mainnet => block_hash == BIP16_EXCEPTION_MAINNET,
-            Self::Testnet3 => block_hash == BIP16_EXCEPTION_TESTNET3,
-            _ => false,
         }
     }
 
@@ -626,37 +603,6 @@ mod tests {
     ];
 
     #[test]
-    fn bip16_p2sh_exceptions_are_isolated_to_their_core_networks()
-    -> Result<(), crate::primitives::HashError> {
-        for (owner, hex) in [
-            (
-                Network::Mainnet,
-                "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22",
-            ),
-            (
-                Network::Testnet3,
-                "00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105",
-            ),
-        ] {
-            let exception = Hash256::from_str_be(hex)?;
-            for network in NETWORKS {
-                assert_eq!(
-                    network.is_bip16_p2sh_exception(exception),
-                    network == owner,
-                    "{network:?}: {hex}"
-                );
-                for ordinary in [network.genesis_block_hash(), Hash256::default()] {
-                    assert!(
-                        !network.is_bip16_p2sh_exception(ordinary),
-                        "{network:?}: {ordinary}"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn mainnet_constants_match_core_chainparams() -> Result<(), crate::primitives::HashError> {
         assert_eq!(Network::Mainnet.magic(), [0xf9, 0xbe, 0xb4, 0xd9]);
         assert_eq!(Network::Mainnet.default_p2p_port(), 8333);
@@ -718,8 +664,8 @@ mod tests {
     fn bip34_activation_metadata_matches_network_defaults() {
         assert!(!Network::Mainnet.is_bip34_active(227_930));
         assert!(Network::Mainnet.is_bip34_active(227_931));
-        assert!(!Network::Regtest.is_bip34_active(499));
-        assert!(Network::Regtest.is_bip34_active(500));
+        assert!(!Network::Regtest.is_bip34_active(0));
+        assert!(Network::Regtest.is_bip34_active(1));
         assert!(!Network::Testnet3.is_bip34_active(21_110));
         assert!(Network::Testnet3.is_bip34_active(21_111));
         assert_eq!(
@@ -737,6 +683,7 @@ mod tests {
         assert_eq!(Network::Regtest.bip34_activation_hash(), None);
     }
 
+    // FLG-02
     #[test]
     fn softfork_activations_match_core_chainparams() {
         type Activation = fn(Network, u32) -> bool;
@@ -744,14 +691,14 @@ mod tests {
             (
                 "BIP65",
                 Network::is_bip65_active,
-                [388_381, 581_885, 1, 1, 1_351],
+                [388_381, 581_885, 1, 1, 1],
             ),
             (
                 "BIP66",
                 Network::is_bip66_active,
-                [363_725, 330_776, 1, 1, 1_251],
+                [363_725, 330_776, 1, 1, 1],
             ),
-            ("CSV", Network::is_csv_active, [419_328, 770_112, 1, 1, 432]),
+            ("CSV", Network::is_csv_active, [419_328, 770_112, 1, 1, 1]),
             (
                 "Segwit",
                 Network::is_segwit_active,

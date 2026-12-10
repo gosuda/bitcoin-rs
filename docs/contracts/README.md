@@ -24,7 +24,7 @@
 - [storage-footprint.md](storage-footprint.md): `FP-01`–`FP-04`.
 - [synchronization.md](synchronization.md): `CONV-1`, `SYNC-01`–`SYNC-07`.
 - [test-evidence.md](test-evidence.md): no clause IDs.
-- [validation-default.md](validation-default.md): `VAL-01`–`VAL-03`, `DAA-01`.
+- [validation-default.md](validation-default.md): `VAL-01`–`VAL-03`, `DAA-01`, `FLG-01`–`FLG-02`.
 - [wallet-facing.md](wallet-facing.md): `WF-01`–`WF-03`.
 <!-- contract-index:end -->
 Tests map to contracts, not tasks; see [test-evidence.md](test-evidence.md).

@@ -724,7 +724,7 @@ mod tests {
         use bitcoin_rs_consensus::primitives::CompactTarget;
         let mut block = Block {
             header: Header {
-                version: 1,
+                version: 4,
                 prev_blockhash,
                 merkle_root: Hash256::default(),
                 time: GENESIS_TIME.saturating_add(height),
