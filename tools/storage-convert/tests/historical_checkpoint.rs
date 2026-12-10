@@ -577,8 +577,8 @@ fn equal_head_epoch3_conversion_preserves_canonical_headers_over_64_mib() -> Tes
         panic!("valid canonical artifact exceeds only the whole-file publication limit: {stderr}");
     }
     let report = parse_report(&output)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (3, 7));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (3, 8));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
     let target_generation = to.join(CHECKPOINT_ROOT).join(GENERATION);
     for artifact in [HEADERS_FILE, COINSTATS_FILE] {
         let mut source_file = fs::File::open(generation.join(artifact))?;

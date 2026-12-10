@@ -920,6 +920,11 @@ fn prepare_window<'a>(
                 payload,
                 view.txids(),
                 context.height,
+                if scan_required {
+                    super::workspace::Bip30Scan::Required
+                } else {
+                    super::workspace::Bip30Scan::Skipped
+                },
                 tx_plan.same_block_spent_set(),
             )
             .is_err()
@@ -1795,7 +1800,7 @@ mod bip30_presence_tests {
     use crate::chain::NodeStatus;
     use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
     use crate::test_fixtures::{TestError, TestResult, handles_with_store};
-    use crate::workspace::WindowWorkspace;
+    use crate::workspace::{Bip30Scan, WindowWorkspace};
     use crate::{BlockValidationContext, Chainstate};
     use bitcoin_rs_consensus::primitives::{Block, Txid};
     use bitcoin_rs_storage::utxo::contract::UtxoAdd;
@@ -2174,6 +2179,7 @@ mod bip30_presence_tests {
                     &BlockImage::from_local(block),
                     &txids,
                     height,
+                    Bip30Scan::Skipped,
                     &hashbrown::HashSet::new(),
                 )
                 .map_err(|_| TestError::Missing("window advance"))?;
@@ -2231,6 +2237,93 @@ mod bip30_presence_tests {
                 (scanned.utxo_count, scanned.total_amount, scanned.bogo_size)
             );
             assert_eq!(stats.muhash.finalize_hash(), scanned.muhash.finalize_hash());
+        }
+        Ok(())
+    }
+
+    // SYNC-05, WIN-03
+    #[test]
+    fn window_commit_feeds_coin_stats_without_reading_new_coin_keys() -> TestResult {
+        use crate::test_fixtures::{
+            Corpus, CorpusBlockPlan, CorpusSpend, CorpusSpendPlan, apply_headers,
+            commit_genesis_head, seed_genesis,
+        };
+
+        let corpus = Corpus::build(&[
+            CorpusBlockPlan {
+                spends: vec![CorpusSpendPlan {
+                    spend: CorpusSpend::MatureCoinbase { height: 1 },
+                }],
+            },
+            CorpusBlockPlan {
+                spends: vec![
+                    CorpusSpendPlan {
+                        spend: CorpusSpend::EarlierBlock { block: 0, tx: 0 },
+                    },
+                    CorpusSpendPlan {
+                        spend: CorpusSpend::MatureCoinbase { height: 2 },
+                    },
+                ],
+            },
+            CorpusBlockPlan::default(),
+        ])?;
+        let (chain, store) = counted_chain(Network::Regtest);
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
+        seed_genesis(&chain)?;
+        chain.coin_stats.finish_block(0, 1);
+        commit_genesis_head(&chain)?;
+        for block in &corpus.prefix {
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+        }
+        apply_headers(&chain, &corpus.blocks.iter().collect::<Vec<_>>())?;
+        let created: Vec<CoinKey> = corpus
+            .blocks
+            .iter()
+            .flat_map(|block| &block.txs)
+            .map(|tx| CoinKey(tx.txid().0.to_le_bytes()))
+            .collect();
+        let images = corpus.payloads();
+        store.coin_get_keys.lock().clear();
+        let outcomes = chain.apply_window(&images.iter().collect::<Vec<_>>())?;
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(
+            store
+                .coin_get_keys
+                .lock()
+                .iter()
+                .filter(|key| {
+                    created
+                        .iter()
+                        .any(|coin| coin.as_bytes().as_slice() == key.as_slice())
+                })
+                .count(),
+            0,
+            "a coin created in the window has no prior engine row to read"
+        );
+
+        let head = chain
+            .durable_head
+            .load()?
+            .ok_or(TestError::Missing("durable window head"))?;
+        assert_eq!(
+            (head.commit_id, head.height, head.tip),
+            (outcomes[2].commit_id, outcomes[2].height, outcomes[2].hash)
+        );
+        let scanned = chain
+            .utxo_reader()
+            .with_stable_view(|view| scan_coin_stats(view, head.height, true))??;
+        for stats in [
+            chain.coin_stats.snapshot(),
+            chain
+                .coins
+                .committed_stats(&head)?
+                .ok_or(TestError::Missing("coin statistics row of the head"))?,
+        ] {
+            assert_eq!(stats.muhash.finalize_hash(), scanned.muhash.finalize_hash());
+            assert_eq!(
+                (stats.total_amount, stats.utxo_count, stats.bogo_size),
+                (scanned.total_amount, scanned.utxo_count, scanned.bogo_size)
+            );
         }
         Ok(())
     }

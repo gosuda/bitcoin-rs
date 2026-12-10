@@ -7,7 +7,7 @@ The binary parses the CLI, resolves config, opens the data directory under a loc
 `main` (`bin/bitcoin-rs/src/main.rs`) parses `CliArgs`, resolves config through `config::resolve` (CLI flags and env merged onto optional `--config` and `--bitcoin-conf` files), and calls `bitcoin_rs_node::run` (`crates/node/src/lifecycle.rs`, exported via `run.rs`). `start_node` (`crates/node/src/lifecycle.rs`) is the sequence owner:
 
 1. `config.validate()` again at the node boundary (`lifecycle.rs`).
-2. Register consensus trace probes and cap the global rayon pool at 4 threads (`cap_global_thread_pool`, `GLOBAL_RAYON_THREADS = 4`, in `lifecycle.rs`).
+2. Register consensus trace probes and cap the global rayon pool at the lower of the available parallelism and 8 threads (`cap_global_thread_pool`, `GLOBAL_RAYON_THREADS = 8`, in `lifecycle.rs`). A pool that the process configured before startup is kept.
 3. `NodeState::open` (`crates/node/src/state/open.rs`), the storage and chainstate open described next.
 4. Start index workers, then log `bitcoin-rs node booting` with the full config (`lifecycle.rs`).
 5. Init metrics (`init_metrics_services`, `lifecycle.rs`) when `--metrics-bind` is set, plus the readiness sampler.

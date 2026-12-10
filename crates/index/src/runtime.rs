@@ -569,8 +569,15 @@ pub trait IndexAheadSink: Send + Sync {
     ) -> Result<(), IndexAheadError>;
 }
 
+type UndoCoins = hashbrown::HashMap<([u8; 32], u32), UndoCoin>;
+
+/// The spent coins of one block, decoded from its undo record.
+///
+/// A version 3 undo record names its coins by the inputs of the block. The record
+/// thus stays encoded until `bind_block` gives the parsed block.
 pub(crate) struct UndoScripts {
-    coins: hashbrown::HashMap<([u8; 32], u32), UndoCoin>,
+    record: Option<(Vec<u8>, Hash256)>,
+    coins: std::sync::OnceLock<Option<UndoCoins>>,
 }
 
 #[derive(Clone)]
@@ -582,11 +589,33 @@ pub(crate) struct UndoCoin {
 }
 
 impl UndoScripts {
-    pub(crate) fn from_undo_bytes(
+    pub(crate) fn empty() -> Self {
+        Self {
+            record: None,
+            coins: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn from_undo_record(bytes: Vec<u8>, hash: Hash256) -> Self {
+        Self {
+            record: Some((bytes, hash)),
+            coins: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// True if the record did not decode against the block that `bind_block` gave.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self.coins.get(), Some(None))
+    }
+
+    fn decode(
         bytes: &[u8],
         hash: Hash256,
-    ) -> Result<Self, bitcoin_rs_storage::utxo::contract::UndoCodecError> {
-        let batch = bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash)?;
+        image: &bitcoin_rs_consensus::primitives::BlockImage,
+    ) -> Option<UndoCoins> {
+        let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
+        let batch =
+            bitcoin_rs_storage::utxo::contract::decode_undo_record(bytes, hash, &inputs).ok()?;
         let mut coins = hashbrown::HashMap::with_capacity(batch.restores().len());
         for add in batch.restores() {
             coins.insert(
@@ -599,18 +628,30 @@ impl UndoScripts {
                 },
             );
         }
-        Ok(Self { coins })
+        Some(coins)
     }
 }
 
 impl crate::SpentCoins for UndoScripts {
     fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<crate::SpentCoin<'_>> {
-        self.coins.get(&(*txid, vout)).map(|coin| crate::SpentCoin {
+        let coin = self.coins.get()?.as_ref()?.get(&(*txid, vout))?;
+        Some(crate::SpentCoin {
             script: &coin.script[..],
             value: coin.value,
             height: coin.height,
             coinbase: coin.coinbase,
         })
+    }
+
+    fn bind_block(
+        &self,
+        image: &bitcoin_rs_consensus::primitives::BlockImage,
+    ) -> Result<(), bitcoin_rs_consensus::ConsensusError> {
+        if let Some((bytes, hash)) = &self.record {
+            bitcoin_rs_consensus::verify_block::check_image_transaction_commitment(image)?;
+            self.coins.get_or_init(|| Self::decode(bytes, *hash, image));
+        }
+        Ok(())
     }
 }
 
@@ -6480,6 +6521,7 @@ mod recovery_tests {
                         height,
                         Hash256::from_le_bytes(&key.1),
                         &undo,
+                        &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(&image),
                     )
                     .expect("undo record");
                     self.bodies
@@ -7492,6 +7534,42 @@ mod recovery_tests {
             );
         }
         Ok(())
+    }
+
+    // IDX-06
+    #[test]
+    fn catch_up_rejects_transactions_not_committed_by_the_header() {
+        for capabilities in [
+            IndexCapabilities::SCRIPT_HISTORY,
+            IndexCapabilities::SCRIPT_LIVE,
+        ] {
+            let f = ForkFixture::new(3);
+            f.persist_undo();
+            let h = Harness::with_enabled(&f, u32::MAX, capabilities);
+            h.set_tip(&f.tip(f.a[1]));
+            h.settle(&mut None);
+            let watermarks = h.watermarks();
+            let key = f.a_key(3);
+            let original = f.bodies.bodies.lock()[&key].clone();
+            let mut block: Block = bitcoin::consensus::deserialize(&original)
+                .unwrap_or_else(|error| panic!("fixture block must decode: {error}"));
+            block.txdata[1].output[0].value = Amount::from_sat(2);
+            f.bodies.bodies.lock().insert(key, serialize(&block));
+            let target = f.tip(f.a[2]);
+            h.set_tip(&target);
+            let mut pending = None;
+            assert!(matches!(
+                h.worker.reconcile_once(&mut pending),
+                Err(DerivedIndexWorkerError::Index(_))
+            ));
+            assert_eq!(h.watermarks(), watermarks);
+            f.bodies.bodies.lock().insert(key, original);
+            h.settle(&mut pending);
+            assert!(matches!(
+                h.watermarks().selected(capabilities),
+                Ok(Some(mark)) if mark == at(&target)
+            ));
+        }
     }
 
     // IDX-06
