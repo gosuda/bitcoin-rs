@@ -131,7 +131,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
 - An output that is created and spent inside one epoch must not enter the persistent coin store.
-- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when the read of its writer found no record in the dirty coin records or the engine.
+- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when one of these is true:
+  - The read of its writer found no record in the dirty coin records or the engine.
+  - A non-coinbase transaction of the window created the key, and the window read no record for it. Only a coinbase transaction can repeat a txid, so Bitcoin Core adds the outputs of a non-coinbase transaction as fresh (`AddCoins`).
 
 ### `WIN-05`: Packed coin record coalescing
 
@@ -150,8 +152,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-08`: Partial window prefix commitment
 
-- If block j of a window fails validation, the engine can commit the valid prefix that ends at block j-1.
-- The engine must commit the open epoch through block j-1 before it marks block j.
+- If block j of a window has a non-fatal failure, the engine can commit the valid prefix that ends at block j-1.
+- For a non-fatal failure of block j, the engine must commit the open epoch through block j-1 before it marks block j.
+- A fatal storage or state failure must abandon the epoch, discard speculative and dirty state, close mutation admission, and commit no prefix.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
 ### `CMT-01`: Single commit authority
@@ -162,18 +165,18 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `CMT-02`: Atomic commit sequence
 
 - The commit protocol must execute in this exact sequence:
-  1. Verify each window and merge its valid prefix into the dirty coin records of the open epoch.
+  1. Verify each window. Staging accumulates ordered transitions and undo records. At flush, `WindowWorkspace` builds the final `WindowDelta` for the valid prefix. `CoinStore::stage` folds its records into the dirty coin records of the open epoch.
   2. Append the block bytes to persistent files.
   3. At epoch close, flush and synchronize the referenced block files and directory entries.
-  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head.
-  5. Mark the committed coin records clean in the resident coin cache.
+  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head. Add the coin-statistics row only for a tracked coin store whose batch writes a new head.
+  5. Mark the committed coin records clean in the resident coin cache. Add the listener update only when the batch wrote that row.
   6. Publish the applied epoch.
 
 ### `CMT-03`: Durability before publication
 
 - Storage durability must precede public publication.
 - After a crash that occurs after batch commit and before publication, restart recovery must restore the committed state from the engine store.
-- The EpochCommit Disconnect action abstracts one durable batch atomically. Crash points inside that batch belong to Crash plus recovery, not to the commit phase order.
+- The EpochCommit model treats `Disconnect` as one atomic batch. The `Crash` action and recovery cover a crash in that batch. The commit phases do not cover it.
 
 ### `CMT-04`: Ambiguous storage failure handling
 
@@ -391,18 +394,19 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `BUD-04`: Bounded scheduling domains
 
-- CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
+- CPU work must use one bounded scheduling domain. The node requests one global rayon pool at node startup and at offline import, sized to the lower of the available parallelism and 4 threads. If a global pool already exists, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
-- An offline import reads the archive on the calling thread. It parses each import buffer on the global pool as one parallel map over the records. One pool task hashes the same buffer while the calling thread connects it.
+- Offline import reads the archive on the calling thread. It parses each import buffer as one parallel map on the global pool. One pool task hashes the same buffer while the calling thread connects it.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- UTXO statistics MuHash lanes run on the global pool for large batches.
+- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch only for a tracked coin store whose batch writes a new head, as required by `RCV-19`. The map runs before the batch is written.
+- A full scan of the coin set runs its MuHash lanes on the global pool for large non-cancellable scans. Cancellable scans do the work on the calling thread.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
-- Gap: no tagged test pins import buffer parsing and parallel hashing to the global pool. The import buffer bound test covers only the live-headroom flush.
-- Gap: no tagged test pins the 16-check script dispatch boundary to the global pool. Batch ordering tests cover both paths without asserting the scheduling domain.
+- Gap: the pool-width test does not check where offline import parses and hashes its buffers. The buffer bound test checks only the live-headroom flush.
+- Gap: no tagged test checks that script dispatch uses the global pool at 16 checks. Batch ordering tests cover both paths without asserting the scheduling domain.
 
 ### `BUD-05`: Reserved foreground progress
 
@@ -418,17 +422,17 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 
 ### `BUD-06`: Unified retained memory budget
 
-- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch re-serializes the already-charged undo and dirty bytes into one transient write; it holds no retained allocation after the write returns.
-- The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until its apply pass ends.
-- The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds.
-- Gap: an offline import buffers raw corpus blocks without a charge. The buffer admits each block only when the block fits the live `StagedImages` headroom, capped at 1 GiB; one block is always admitted to keep progress. The import has no peers, so no live image ingress uses this headroom at the same time.
-- Proof: the epoch charge, its release at commit, and the close on refusal under a fixed cap are covered by a tagged test; the generated evidence index carries the executable reference.
+- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The final write batch serializes the charged undo and dirty coin records. This write allocation is transient and is released when the write returns.
+- The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks for its own charge. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until the epoch that holds it commits. The drained blocks of a live epoch thus count against `StagedImages`. When ingress needs staged-image bytes, the reclaimer evicts staged blocks other than the frontier, requeues them for download, and asks the sync owner to end the live epoch at the end of the current apply pass or on the next sync tick (`SYNC-03`). The commit releases the credits of the epoch blocks. On a loopback sync to height 150,000, this request ended the first live epoch at about 124,000 blocks.
+- The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds. These ceilings are not exhaustive. A non-fatal block failure closes the epoch after committing the valid prefix. The live sync owner can close the epoch after an apply pass or on a sync tick when a `SYNC-03` condition is observed.
+- Gap: offline import buffers raw corpus blocks without a charge. Before adding a block to a nonempty buffer, import checks the live `StagedImages` headroom. The bound is also capped at the headroom at import start and at 1 GiB. Import admits one block even when it does not fit so that import can progress. It has no peers, so live ingress does not consume this headroom. Each buffer goes to `SyncChain::connect_window` and then to `SyncChain::close_epoch` for the remainder. Internal limits can close more than one epoch per buffer.
+- Proof: a tagged test checks the epoch charge, its release at commit, and close on refusal under a fixed cap. The evidence index gives the executable reference.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.
 - Local mining uses the same node `BlockMemory` owner. Generated and witness-rebuilt images reserve their conservative decode bound before serialization. Submitted images reserve their metadata and raw allocation before entering the commit transition. Metadata stays charged through the local image owner. A committed duplicate needs no new reservation.
 - `BlockImage::with_owned_backing` normalizes uniquely owned buffers before charging their full allocation capacity. Shared or already receipted input receives a separate exact-sized copy after reservation. The layout, identities, and block hash move unchanged. The raw receipt follows every later byte clone or slice until the final reader drops.
 - Compact reconstruction splits the raw allocation capacity from its existing materialization receipt without changing the ledger total. Its inbound envelope retains only the distinct metadata charge. Unexpected shared reconstruction output or an underestimated bound receives a local I/O refusal. The existing full-block receive path retains its original raw receipt.
-- Proof: generation, submission, retained raw readers, unique and shared inputs, witness rebuilding, refusal without state change, and compact completion paths are covered by tagged tests; the generated evidence index carries the executable references.
+- Proof: tagged tests cover generation, submission, retained raw readers, unique and shared inputs, previously charged inputs, and witness rebuilding. They check refusal without a change to the durable head, applied tip, pool generation, or admission gate. They check retry and duplicate handling under pressure. They also cover compact completion through delivery and the last raw slice, backing capacity, unique slices, unchanged metadata, credit conservation, and allocation lanes. The evidence index gives the executable references.
 - Production raw receive allocations use `PeerReceive` on the same node ledger as image and decoder allocations. Shared raw backing is charged once; decoder receipts cover only distinct heaps.
 - Standalone wire `BlockMemory::default` has a bounded 512 MiB image lane plus a bounded 64 MiB receive lane, for a combined 576 MiB allowance. Utilities without a node ledger keep their standalone framing semantics. These are not the production node's allocation policy.
 - Outbound-generated handshake garbage and outbound buffers are not receive-origin allocations.

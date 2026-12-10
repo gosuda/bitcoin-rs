@@ -139,7 +139,7 @@ it is not a count of bytes written.
 
 Use the `log` crate for new development and debugging diagnostics. Existing
 `tracing::` events and spans also carry diagnostics. This includes per-event
-stage decompositions and timings for one investigation. Field names,
+decompositions and timings for one investigation. Field names,
 event names, and levels may change without notice. Operator runbooks
 (`docs/operations/runtime-stall.md`) do not depend on log field shapes.
 
@@ -235,11 +235,15 @@ and prevout-resolution clocks start only when DEBUG tracing is enabled; no
 retired metric is restored. `script_verify: profile` emits `script_resolution_us`
 before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
-`spend_checks_us` times one walk over the transactions of the block. The walk skips
-the coinbase transaction for the input, value, maturity, and sequence-lock checks.
-When the block skips script verification, the walk also does the input and value checks of each non-coinbase transaction. The coinbase value check runs after the timed walk.
-Thus, for such a block, `node.apply_block.script_verify_seconds` and the
-`script_verify_us` field do not include the input and value checks.
+`spend_checks_us` times one walk over the transactions of the block. This walk
+does the sigop, coinbase maturity, and BIP68 checks. The walk skips the
+coinbase transaction for the input, value, maturity, and sequence-lock checks.
+When the block skips script verification, the same walk also does the non-script
+input checks, including each non-coinbase transaction's input/output balance
+check. Thus, for such a block, `node.apply_block.script_verify_seconds` and the
+`script_verify_us` field exclude those walk checks. The coinbase value check is
+separate: `check_coinbase_value` runs later, untimed, after
+`build_block_changes_checked`.
 
 ## Evidence and checks
 

@@ -11,6 +11,7 @@ use crate::durable_head::{
 };
 use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
+use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
 
 /// Receipt certifying that an accepted prefix has committed durably.
@@ -170,7 +171,8 @@ impl CommitAuthority {
 
     /// One atomic engine batch: head, attestation, undo rows, body index and
     /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
-    /// CMT-01, CMT-02 step 4).
+    /// CMT-01, CMT-02 step 4), plus the coin statistics row of a new head
+    /// (RCV-19).
     ///
     /// The dirty records become clean strictly after durable success (TLA
     /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
@@ -207,7 +209,14 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         self.stage_commit_rows(&mut batch, prefix)?;
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        let new_head = prefix.expected_head != Some(prefix.next_head);
+        let stats = (new_head && self.coins.tracks_coin_stats())
+            .then(|| self.coins.dirty_stats_change())
+            .transpose()?;
+        if let Some(stats) = &stats {
+            self.coins
+                .append_stats(&mut batch, stats, &prefix.next_head);
+        }
         let fence = self.head_fence(prefix.expected_head.as_ref())?;
         batch.put(
             ColumnFamily::UtxoMeta,
@@ -220,7 +229,7 @@ impl CommitAuthority {
             Ok(true) => {
                 #[cfg(any(test, feature = "test-seam"))]
                 self.notify_commit(prefix);
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
                 self.coins.discard_dirty();
                 Ok(DurableReceipt::from_head(&prefix.next_head))
             }
@@ -370,11 +379,14 @@ impl CommitAuthority {
             &next_head.encode(),
         );
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        let stats = self.batch_stats(&coin_delta)?;
+        if let Some(stats) = &stats {
+            self.coins.append_stats(&mut batch, stats, next_head);
+        }
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
                 Ok(DurableReceipt::from_head(next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -388,7 +400,7 @@ impl CommitAuthority {
     /// Write a coin-only delta under the current head precondition.
     ///
     /// Used during boot rewind when the checkpoint image has coins ahead of
-    /// the durable head. The head row is unchanged.
+    /// the durable head. The head row and the coin statistics row are unchanged.
     pub fn rewind_coins(&self, coin_delta: &WindowDelta) -> Result<(), CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
@@ -407,11 +419,11 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes);
         self.coins.append_window(&mut batch, coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(coin_delta)?;
+        let stats = self.batch_stats(coin_delta)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(coin_delta, stats_feed);
+                self.coins.install_committed(coin_delta, stats.as_ref());
                 Ok(())
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -420,6 +432,13 @@ impl CommitAuthority {
                 Err(CommitError::Storage(err))
             }
         }
+    }
+
+    fn batch_stats(&self, coin_delta: &WindowDelta) -> Result<Option<StatsDelta>, StorageError> {
+        self.coins
+            .tracks_coin_stats()
+            .then(|| self.coins.stats_change(coin_delta))
+            .transpose()
     }
 
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {

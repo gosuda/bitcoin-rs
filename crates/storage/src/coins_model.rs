@@ -299,7 +299,7 @@ impl Node {
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<Batch, ModelError> {
-        let forced = self.close_epoch();
+        let mut batch = self.close_epoch();
         let undo = self
             .durable_undo
             .pop()
@@ -308,14 +308,12 @@ impl Node {
             self.view.write(key, prior, Write::Connect);
         }
         self.tip -= 1;
-        let batch = self.close_epoch();
-        let mut merged = forced;
-        for key in 0..KEYS {
-            if batch[key].is_some() {
-                merged[key] = batch[key];
+        for (row, undo_row) in batch.iter_mut().zip(self.close_epoch()) {
+            if undo_row.is_some() {
+                *row = undo_row;
             }
         }
-        Ok(merged)
+        Ok(batch)
     }
 }
 
@@ -645,16 +643,25 @@ mod tests {
         );
         assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(first))]);
         assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
             node.connect(&[Op::Bip30Overwrite {
                 key: 0,
                 record: duplicate
             }]),
             Ok(())
         );
-        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(duplicate))]);
-        assert_eq!(node.disconnect().map(rows), Ok(vec![(0, Row::Delete)]));
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Delete), (1, Row::Put(first))])
+        );
         assert_eq!(node.view.read(0), None);
-        assert_eq!(node.view.engine, [None; KEYS]);
+        assert_eq!(node.view.engine, [None, Some(first), None]);
     }
 
     // RCV-03
@@ -734,13 +741,47 @@ mod tests {
         assert_eq!(view.engine, [None; KEYS]);
     }
 
+    // RCV-03
+    #[test]
+    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
+        let first = Record {
+            tag: 1,
+            unspent: 0b01,
+        };
+        let second = Record {
+            tag: 2,
+            unspent: 0b10,
+        };
+        let mut node = Node::new();
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 0,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: second
+            }]),
+            Ok(())
+        );
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
+        );
+        assert_eq!(node.view.engine, [Some(first), None, None]);
+        assert_eq!((node.head, node.tip), (1, 1));
+    }
+
     mod production {
         use std::sync::Arc;
 
         use bitcoin_rs_consensus::primitives::Hash256;
         use bytes::Bytes;
 
-        use super::super::{KEYS, Node, OUTPUTS, Op, Record, Undo};
+        use super::super::{Batch, Coins, KEYS, Node, OUTPUTS, Op, Record, Row, Undo};
         use super::{Step, WriteThrough, block, key};
         use crate::durable_head::DurableHead;
         use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
@@ -888,6 +929,33 @@ mod tests {
                 }
             }
 
+            fn disconnect(&mut self, tip: usize, undo: &Undo, model_batch: Batch) {
+                let before: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.close(tip);
+                let closed: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.restore(undo);
+                self.close(tip - 1);
+                for (key, model_row) in model_batch.into_iter().enumerate() {
+                    let persisted = self.engine_row(key);
+                    if model_row.is_some() || before[key] != closed[key] || closed[key] != persisted
+                    {
+                        assert_eq!(
+                            model_row,
+                            Some(persisted.map_or(Row::Delete, Row::Put)),
+                            "merged disconnect row of {key}"
+                        );
+                    }
+                }
+            }
+
+            fn engine_row(&self, key: usize) -> Option<Record> {
+                let row = self
+                    .store
+                    .get(ColumnFamily::Coins, coin_key(key).as_bytes())
+                    .unwrap_or_else(|error| panic!("engine read: {error}"));
+                decode(row.as_deref())
+            }
+
             fn assert_matches(&self, node: &Node) {
                 for key in 0..KEYS {
                     assert_eq!(self.read(key), node.view.read(key), "view read of {key}");
@@ -900,12 +968,8 @@ mod tests {
                         node.view.published(key),
                         "committed read of {key}"
                     );
-                    let row = self
-                        .store
-                        .get(ColumnFamily::Coins, coin_key(key).as_bytes())
-                        .unwrap_or_else(|error| panic!("engine read: {error}"));
                     assert_eq!(
-                        decode(row.as_deref()),
+                        self.engine_row(key),
                         node.view.engine[key],
                         "engine row of {key}"
                     );
@@ -955,11 +1019,14 @@ mod tests {
                         if node.tip == 0 {
                             continue;
                         }
-                        let undo = oracle.undo[oracle.undo.len() - 1].clone();
-                        production.close(node.tip);
-                        production.restore(&undo);
-                        production.close(node.tip - 1);
-                        assert!(node.disconnect().is_ok());
+                        let tip = node.tip;
+                        let Some(undo) = oracle.undo.last() else {
+                            panic!("non-genesis tip has no undo");
+                        };
+                        let batch = node
+                            .disconnect()
+                            .unwrap_or_else(|error| panic!("model disconnect: {error}"));
+                        production.disconnect(tip, undo, batch);
                         oracle.disconnect();
                     }
                 }
@@ -992,39 +1059,5 @@ mod tests {
                 run(&steps);
             }
         }
-    }
-
-    // RCV-03
-    #[test]
-    fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
-        let first = Record {
-            tag: 1,
-            unspent: 0b01,
-        };
-        let second = Record {
-            tag: 2,
-            unspent: 0b10,
-        };
-        let mut node = Node::new();
-        assert_eq!(
-            node.connect(&[Op::Create {
-                key: 0,
-                record: first
-            }]),
-            Ok(())
-        );
-        assert_eq!(
-            node.connect(&[Op::Create {
-                key: 1,
-                record: second
-            }]),
-            Ok(())
-        );
-        assert_eq!(
-            node.disconnect().map(rows),
-            Ok(vec![(0, Row::Put(first)), (1, Row::Delete)])
-        );
-        assert_eq!(node.view.engine, [Some(first), None, None]);
-        assert_eq!((node.head, node.tip), (1, 1));
     }
 }

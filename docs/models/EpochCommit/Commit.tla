@@ -1,4 +1,4 @@
-\* RCV-03, CMT-03, SYNC-05
+\* CMT-03, SYNC-05
 ---------------------------- MODULE Commit ----------------------------
 (***************************************************************************)
 (* Epoch commit over a write-back coin view.                               *)
@@ -58,7 +58,11 @@ vars == << hist, tip, head, pub, bodySynced, pc, engine, view, fill >>
 
 Read(k) == IF view[k].st = "absent" THEN engine[k] ELSE view[k].rec
 
-PublicRead(k) == IF view[k].st = "clean" THEN view[k].rec ELSE engine[k]
+CommittedRead(k) == IF view[k].st = "clean" THEN view[k].rec ELSE engine[k]
+
+PublicReadAdmitted == pc = "open" /\ tip = head
+
+PublicRead(k) == IF PublicReadAdmitted THEN CommittedRead(k) ELSE "unavailable"
 
 Valid(op, k) ==
   \/ op[k] \in {"keep", "overwrite"}
@@ -210,7 +214,8 @@ Safety ==
   /\ engine = hist[head]
   /\ head <= bodySynced
   /\ \A k \in Keys: Read(k) = hist[tip][k]
-  /\ \A k \in Keys: PublicRead(k) = hist[head][k]
+  /\ \A k \in Keys: CommittedRead(k) = hist[head][k]
+  /\ \A k \in Keys: PublicRead(k) \in {"unavailable", hist[pub][k]}
   /\ \A k \in Keys: view[k].st = "clean" => view[k].rec # None /\ view[k].rec = engine[k]
   /\ \A k \in Keys: view[k].st = "dirty" /\ view[k].fresh => view[k].rec # None
   /\ \A k \in Keys: view[k].st # "dirty" => ~view[k].fresh
