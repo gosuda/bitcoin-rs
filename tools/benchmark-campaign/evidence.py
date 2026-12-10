@@ -381,21 +381,33 @@ def _untrusted_writable(info: os.stat_result) -> bool:
     return bool(stat.S_IMODE(info.st_mode) & 0o022)
 
 
+def _sticky_root_directory(info: os.stat_result) -> bool:
+    return info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+
+
 def _require_trusted_link(parent: os.stat_result, child: os.stat_result) -> None:
     if not _untrusted_writable(parent):
         return
-    sticky_root = (
-        parent.st_uid == 0 and stat.S_IMODE(parent.st_mode) & stat.S_ISVTX
-    )
     child_safe = child.st_uid == os.geteuid() and not _untrusted_writable(child)
-    if not sticky_root or not child_safe:
+    if not _sticky_root_directory(parent) or not child_safe:
         raise UntrustedAncestorError("output ancestor must not allow untrusted renames")
 
 
-def _descend_trusted(current: int, component: str, flags: int) -> int:
+def _descend_trusted(current: int, component: str, flags: int, missing_mode: int | None) -> int:
     parent_info = os.fstat(current)
     try:
-        child = os.open(component, flags, dir_fd=current)
+        try:
+            child = os.open(component, flags, dir_fd=current)
+        except FileNotFoundError:
+            if missing_mode is None:
+                raise
+            if _untrusted_writable(parent_info) and not _sticky_root_directory(parent_info):
+                raise UntrustedAncestorError("output ancestor must not allow untrusted renames")
+            try:
+                os.mkdir(component, missing_mode, dir_fd=current)
+            except FileExistsError:
+                pass
+            child = os.open(component, flags, dir_fd=current)
     except OSError as error:
         raise ContractError(
             "output parent must be an existing directory"
@@ -409,22 +421,22 @@ def _descend_trusted(current: int, component: str, flags: int) -> int:
     return child
 
 
-def _walk_trusted(path: Path, flags: int) -> int:
+def _walk_trusted(path: Path, flags: int, missing_mode: int | None) -> int:
     current = os.open("/", flags)
     try:
         for component in path.parts[1:]:
-            current = _descend_trusted(current, component, flags)
+            current = _descend_trusted(current, component, flags, missing_mode)
         return current
     except BaseException:
         os.close(current)
         raise
 
 
-def _open_trusted_dir(path: Path) -> int:
+def _open_trusted_dir(path: Path, *, missing_mode: int | None = None) -> int:
     absolute = _lexical_absolute(path)
     if not absolute.is_absolute() or absolute.parent == absolute:
         raise ContractError("output parent must name a directory")
-    current = _walk_trusted(absolute, _walk_flags())
+    current = _walk_trusted(absolute, _walk_flags(), missing_mode)
     try:
         final_info = os.fstat(current)
         if final_info.st_uid != os.geteuid() or _untrusted_writable(final_info):
@@ -515,10 +527,41 @@ def _link_and_fsync(descriptor: int, directory: int, name: str) -> None:
         raise
 
 
-@contextmanager
-def _published_payload(payload: bytes, output: Path) -> Iterator[None]:
+def _require_output_filename(output: Path) -> None:
     if not output.name or output.parent == output:
         raise ContractError("output path must name a file inside a directory")
+
+
+def prepare_result_output(output: Path) -> None:
+    if sys.platform != "linux":
+        raise ContractError("publication requires Linux O_TMPFILE support")
+    _require_output_filename(output)
+    directory = _open_trusted_dir(output.parent, missing_mode=0o700)
+    try:
+        try:
+            os.stat(output.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise ContractError("cannot inspect result destination") from error
+        else:
+            raise ContractError(f"output already exists: {output.name}")
+        descriptor = _create_result_tmpfile(directory)
+        try:
+            try:
+                os.stat(f"/proc/self/fd/{descriptor}")
+                os.fsync(directory)
+            except OSError as error:
+                raise ContractError("cannot prepare result publication") from error
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _published_payload(payload: bytes, output: Path) -> Iterator[None]:
+    _require_output_filename(output)
     parent = output.parent if output.parent != Path("") else Path(".")
     directory = _open_trusted_dir(parent)
     try:

@@ -99,7 +99,9 @@ For a sliced archive that starts at height `N > 0`, pass `--seed-datadir` with a
 
 Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
 
-Before each timed run, the runner asks the benchmark-enabled executable for its build, hardware, and resolved configuration identities using the same arguments as that run. The configuration digest excludes the temporary data path and the loopback port numbers chosen for the harness. The SHA-256 of the probed executable must match the measured binary. The runner excludes genesis from the block, transaction, and byte counts.
+Before each timed run, the runner asks the benchmark-enabled executable for its build, hardware, and resolved configuration identities using the same arguments as that run. The configuration digest excludes the temporary data path and the loopback port numbers chosen for the harness. The SHA-256 of the probed executable must match the measured binary. The report records the source commit and whether the binary's build checkout had tracked changes. It does not read the commit of the runner's checkout. The runner excludes genesis from the block, transaction, and byte counts.
+
+Use a new report filename. The runner creates missing output directories and checks the destination before timing either arm.
 
 ### Compare two revisions
 
@@ -111,7 +113,7 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
+Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. Matched binary comparisons also require each report's build source revision, but the revisions do not have to match. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
 
 ### Prepare and verify Core-framed corpora
 

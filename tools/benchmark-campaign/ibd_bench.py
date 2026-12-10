@@ -30,7 +30,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -40,6 +40,7 @@ from evidence import (  # noqa: E402
     ContractError,
     canonical_sha256,
     hash_regular_file,
+    prepare_result_output,
     publish_corpus,
     publish_result,
     summarize,
@@ -1024,9 +1025,27 @@ def _require_genesis_corpus_work(corpus: ArchiveCorpus, floor_hex: object) -> No
         )
 
 
+class BinarySourceRevision(TypedDict):
+    source: Literal["binary-build"]
+    commit: str
+    dirty: bool
+
+
+def _binary_source_revision(value: object) -> BinarySourceRevision | None:
+    if not isinstance(value, dict) or value.get("source") != "binary-build":
+        return None
+    commit = value.get("commit")
+    dirty = value.get("dirty")
+    if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        return None
+    if not isinstance(dirty, bool):
+        return None
+    return {"source": "binary-build", "commit": commit, "dirty": dirty}
+
+
 def _probe_binary_identity(
     cmd: list[str], binary_sha256: str
-) -> tuple[dict[str, Any], dict[str, Any], object]:
+) -> tuple[dict[str, Any], dict[str, Any], BinarySourceRevision, object]:
     try:
         completed = subprocess.run(
             [*cmd, "--benchmark-identity"], capture_output=True, text=True, timeout=30, check=False
@@ -1057,7 +1076,13 @@ def _probe_binary_identity(
                 raise ContractError(f"binary did not report benchmark identity {key}")
     if not re.fullmatch(r"[0-9a-f]{64}", identity["config_sha256"]):
         raise ContractError("binary reported an invalid configuration SHA-256")
-    return identity, toolchain, doc.get("minimum_chain_work")
+    revision = _binary_source_revision(doc.get("revision"))
+    if revision is None:
+        raise ContractError(
+            "binary did not report a valid build source revision; "
+            "rebuild bitcoin-rs or use --diagnostic-no-identity"
+        )
+    return identity, toolchain, revision, doc.get("minimum_chain_work")
 
 
 def _run_binary_command(args: argparse.Namespace) -> int:
@@ -1066,7 +1091,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     binary = Path(args.binary).resolve()
     archive = Path(args.archive).resolve()
     manifest = Path(args.manifest).resolve()
-    output = Path(args.output).resolve()
+    output = Path(args.output).absolute()
     binary_sha256 = hash_regular_file(binary)
     archive_sha256 = hash_regular_file(archive)
     manifest_sha256 = hash_regular_file(manifest)
@@ -1074,12 +1099,13 @@ def _run_binary_command(args: argparse.Namespace) -> int:
 
     if corpus.network not in NETWORK_MAGICS:
         raise ContractError(f"unsupported network: {corpus.network}")
+    source_revision: BinarySourceRevision | None = None
     if corpus.network != "regtest" and corpus.start_height == 0:
         if args.diagnostic_no_identity:
             raise ContractError(
                 "public-network genesis replay requires the binary minimum chain work probe"
             )
-        _, _, floor_hex = _probe_binary_identity(
+        _, _, source_revision, floor_hex = _probe_binary_identity(
             [str(binary), "--network", corpus.network], binary_sha256
         )
         _require_genesis_corpus_work(corpus, floor_hex)
@@ -1088,13 +1114,18 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     seed_tip = _seed_boundary(seed_dir, corpus)
     temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
     mount = _binary_temp_mount(temp_root, args.allow_volatile_tmp)
+    prepare_result_output(output)
     binary_identities: dict[str, dict[str, Any]] = {}
     build_identity: dict[str, Any] = {}
 
     def capture_identity(mode: str, cmd: list[str]) -> None:
+        nonlocal source_revision
         if args.diagnostic_no_identity:
             return
-        identity, toolchain, _ = _probe_binary_identity(cmd, binary_sha256)
+        identity, toolchain, revision, _ = _probe_binary_identity(cmd, binary_sha256)
+        if source_revision is not None and source_revision != revision:
+            raise ContractError("binary source revision changed within the campaign")
+        source_revision = revision
         if build_identity and build_identity != toolchain:
             raise ContractError("binary build identity changed within the campaign")
         if args.profile is not None and args.profile != toolchain["profile"]:
@@ -1160,7 +1191,6 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     p2p_runs: list[dict[str, Any]] = []
 
     for run_idx in range(args.runs):
-        # 1) Offline full validation (indexes disabled)
         if not args.skip_offline:
             with tempfile.TemporaryDirectory(prefix="ibd-offline-bin-", dir=temp_root) as tmp:
                 data_dir = Path(tmp) / "node"
@@ -1220,7 +1250,6 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                     }
                 )
 
-        # 2) Controlled P2P loopback binary IBD
         p2p_run = _run_binary_p2p_arm(
             binary,
             corpus,
@@ -1295,7 +1324,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         raise ContractError("benchmark binary changed during the campaign")
     doc: dict[str, Any] = {
         "schema": CAMPAIGN_SCHEMA,
-        "revision": _git_revision(_repo_root()),
+        "revision": source_revision,
         "arm": args.arm,
         "binary_sha256": binary_sha256,
         "backend": args.backend,
@@ -1321,9 +1350,13 @@ def _run_binary_command(args: argparse.Namespace) -> int:
 
 def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     schema = doc.get("schema")
+    revision = doc.get("revision")
     if schema == CAMPAIGN_SCHEMA and "harness_result" in doc:
         inner = doc["harness_result"]
-    elif schema in (HARNESS_SCHEMA, CAMPAIGN_SCHEMA):
+    elif schema == CAMPAIGN_SCHEMA:
+        inner = doc
+        revision = _binary_source_revision(revision)
+    elif schema == HARNESS_SCHEMA:
         inner = doc
     else:
         raise ContractError(f"unsupported benchmark result schema: {schema!r}")
@@ -1337,7 +1370,7 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
         "peers": inner.get("peers"),
         "toolchain": toolchain,
         "mount": inner.get("mount") if isinstance(inner.get("mount"), dict) else {},
-        "revision": doc.get("revision"),
+        "revision": revision,
         "top_corpus": top_corpus,
     }
     by_mode: dict[str, dict[str, Any]] = {}
@@ -1384,6 +1417,16 @@ def compare_reports(
         elif baseline != candidate:
             _record_mismatch(f"unmatched {label}: baseline={baseline!r} vs candidate={candidate!r}")
 
+    for arm, doc, meta in (
+        ("baseline", baseline_doc, base_meta),
+        ("candidate", candidate_doc, cand_meta),
+    ):
+        if (
+            doc.get("schema") == CAMPAIGN_SCHEMA
+            and "harness_result" not in doc
+            and meta["revision"] is None
+        ):
+            _record_mismatch(f"missing {arm} campaign source revision")
     for key in ("backend", "dbcache_mb", "delivery", "peers"):
         _match(key, base_meta.get(key), cand_meta.get(key))
 
@@ -1695,7 +1738,9 @@ def build_parser() -> argparse.ArgumentParser:
     bin_p.add_argument("--engine", default=None)
     bin_p.add_argument("--profile", help="require this binary build profile")
     bin_p.add_argument(
-        "--diagnostic-no-identity", action="store_true", help="allow older binaries without an identity probe"
+        "--diagnostic-no-identity",
+        action="store_true",
+        help="allow binaries without a complete build identity for diagnostic runs",
     )
     bin_p.add_argument("--runs", type=int, default=3)
     bin_p.add_argument("--timeout-s", type=float, default=300.0)

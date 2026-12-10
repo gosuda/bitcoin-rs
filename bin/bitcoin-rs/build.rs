@@ -1,8 +1,69 @@
 use std::env;
+use std::path::Path;
 use std::process::Command;
 
 fn required_env(name: &str) -> String {
     env::var(name).unwrap_or_else(|error| panic!("Cargo did not set {name}: {error}"))
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("--no-optional-locks")
+        .args(args)
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+fn source_revision() -> Option<(String, bool)> {
+    let manifest = required_env("CARGO_MANIFEST_DIR");
+    let root = Path::new(&manifest).join("../..");
+    let git = root.join(".git");
+    if !git.exists() {
+        return None;
+    }
+    if git.is_file() {
+        println!("cargo:rerun-if-changed={}", git.display());
+    }
+    if let Some(paths) = git_output(
+        &root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "HEAD",
+            "--git-path",
+            "index",
+            "--git-path",
+            "refs",
+            "--git-path",
+            "packed-refs",
+            "--git-path",
+            "reftable",
+        ],
+    ) {
+        for path in paths.lines() {
+            let path = Path::new(path);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+    let tracked = git_output(&root, &["ls-files", "-z"])?;
+    for path in tracked.split_terminator('\0') {
+        println!("cargo:rerun-if-changed={}", root.join(path).display());
+    }
+    let commit = git_output(&root, &["rev-parse", "--verify", "HEAD"])?;
+    let status = git_output(&root, &["status", "--porcelain", "--untracked-files=no"])?;
+    Some((commit, !status.is_empty()))
 }
 
 fn main() {
@@ -41,4 +102,12 @@ fn main() {
         .collect();
     features.sort_unstable();
     println!("cargo:rustc-env=IBD_BUILD_FEATURES={}", features.join(","));
+    let revision = source_revision();
+    let (commit, dirty) = match revision.as_ref() {
+        Some((commit, true)) => (commit.trim(), "true"),
+        Some((commit, false)) => (commit.trim(), "false"),
+        None => ("", ""),
+    };
+    println!("cargo:rustc-env=IBD_BUILD_SOURCE_COMMIT={commit}");
+    println!("cargo:rustc-env=IBD_BUILD_SOURCE_DIRTY={dirty}");
 }

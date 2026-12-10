@@ -263,6 +263,37 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 _probe_binary_identity(cmd, "cd" * 32)
         self.assertEqual(run.call_args.args[0], [*cmd, "--benchmark-identity"])
 
+    def test_probe_refuses_missing_or_invalid_build_source_revision(self) -> None:
+        from subprocess import CompletedProcess
+
+        cmd = ["bitcoin-rs", "--network", "regtest"]
+        binary_sha256 = "ab" * 32
+        report = {
+            "identity": {
+                "binary_sha256": binary_sha256,
+                "config_sha256": "cd" * 32,
+                "hardware": "fixture CPU",
+                "durability": "atomic",
+            },
+            "toolchain": dict.fromkeys(
+                ("profile", "opt_level", "rustc_version", "features", "allocator", "os", "arch"),
+                "fixture",
+            ),
+        }
+        for revision in (
+            None,
+            {"source": "binary-build", "commit": "abbrev", "dirty": False},
+            {"source": "binary-build", "commit": "12" * 20, "dirty": "false"},
+        ):
+            with self.subTest(revision=revision):
+                payload = json.dumps({**report, "revision": revision})
+                with patch(
+                    "ibd_bench.subprocess.run",
+                    return_value=CompletedProcess(cmd, 0, payload, ""),
+                ):
+                    with self.assertRaises(ContractError):
+                        _probe_binary_identity(cmd, binary_sha256)
+
     def test_mainnet_genesis_work_meets_exact_work_floor(self) -> None:
         header = _MAINNET_GENESIS_HEADER
         block_hash = bytes.fromhex(
@@ -310,6 +341,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         "        'binary_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),\n"
                         "        'config_sha256': 'ab' * 32, 'hardware': 'fixture CPU', 'durability': 'atomic',\n"
                         "    },\n"
+                        "    'revision': {'source': 'binary-build', 'commit': '12' * 20, 'dirty': False},\n"
                         "    'toolchain': dict.fromkeys(('profile', 'opt_level', 'rustc_version',\n"
                         "        'features', 'allocator', 'os', 'arch'), 'fixture'),\n"
                         f"{floor_field}"
@@ -364,6 +396,10 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 "profile": "release", "opt_level": "3", "rustc_version": "rustc 1.99.0",
                 "features": "ibd-bench", "allocator": "mimalloc", "os": "linux", "arch": "x86_64",
             }
+            revisions = [
+                {"source": "binary-build", "commit": "12" * 20, "dirty": False},
+                {"source": "binary-build", "commit": "34" * 20, "dirty": True},
+            ]
 
             def p2p_arm(binary_path, corpus, **kwargs):
                 kwargs["probe_identity"]([str(binary_path)])
@@ -380,18 +416,25 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 }),
                 patch(
                     "ibd_bench._probe_binary_identity",
-                    return_value=(expected_identity, toolchain, "00" * 32),
+                    side_effect=[(expected_identity, toolchain, revision, "00" * 32) for revision in revisions],
                 ) as probe,
+                patch(
+                    "ibd_bench._git_revision",
+                    return_value={"commit": "ab" * 20, "branch": "runner", "dirty": False},
+                ),
                 patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
             ):
                 for arm in ("control", "candidate"):
-                    report = root / f"{arm}.json"
+                    report = root / arm / "reports" / "result.json"
                     self.assertEqual(
                         ibd_main([*run_args, "--arm", arm, "--output", str(report)]), 0
                     )
                     reports.append(json.loads(report.read_text(encoding="utf-8")))
                 probe_call = call([str(binary.resolve())], expected_identity["binary_sha256"])
                 self.assertEqual(probe.call_args_list, [probe_call, probe_call])
+                prior = report.read_bytes()
+                self.assertEqual(ibd_main([*run_args, "--output", str(report)]), 2)
+                self.assertEqual(report.read_bytes(), prior)
                 unverified_report = root / "unverified-profile.json"
                 self.assertEqual(
                     ibd_main([
@@ -401,6 +444,15 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                     2,
                 )
                 self.assertFalse(unverified_report.exists())
+                diagnostic_report = root / "diagnostic.json"
+                self.assertEqual(
+                    ibd_main([
+                        *run_args, "--diagnostic-no-identity", "--output", str(diagnostic_report),
+                    ]),
+                    0,
+                )
+                self.assertIsNone(json.loads(diagnostic_report.read_text(encoding="utf-8"))["revision"])
+        self.assertEqual([report["revision"] for report in reports], revisions)
         workload = reports[0]["workloads"][0]
         self.assertEqual(workload["identity"], {
             **expected_identity,
@@ -419,6 +471,15 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         })
         result, _ = compare_reports(*reports)
         self.assertFalse(result["diagnostic_unmatched"])
+        legacy_report = {
+            **reports[0],
+            "revision": {"commit": "ab" * 20, "branch": "runner", "dirty": False},
+        }
+        with self.assertRaises(ContractError):
+            compare_reports(legacy_report, reports[1])
+        diagnostic, _ = compare_reports(legacy_report, reports[1], allow_unmatched=True)
+        self.assertTrue(diagnostic["diagnostic_unmatched"])
+        self.assertIsNone(diagnostic["baseline"]["revision"])
 
     def test_binary_rejects_volatile_mounts_unless_explicitly_allowed(self) -> None:
         path = Path("/mnt/Ram Disk/bench")

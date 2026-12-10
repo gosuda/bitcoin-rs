@@ -33,10 +33,16 @@ pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()
         env!("IBD_BUILD_FEATURES"),
         EvidenceIdentity::node_features().join(",")
     );
+    let source_commit = env!("IBD_BUILD_SOURCE_COMMIT");
     println!(
         "{}",
         sonic_rs::json!({
             "identity": identity,
+            "revision": {
+                "source": "binary-build",
+                "commit": (!source_commit.is_empty()).then_some(source_commit),
+                "dirty": env!("IBD_BUILD_SOURCE_DIRTY").parse::<bool>().ok(),
+            },
             "minimum_chain_work": hex_encode(&config.network.minimum_chain_work()),
             "toolchain": {
                 "rustc_version": env!("IBD_RUSTC_VERSION"),
