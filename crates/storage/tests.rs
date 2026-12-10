@@ -2308,8 +2308,8 @@ mod coins {
     use std::sync::Arc;
 
     use bitcoin_rs_storage::{
-        BatchOp, CoinKey, CoinStatsFeed, CoinStore, ColumnFamily, KvStore, PersistFault,
-        RocksDbStore, StorageError, WindowDelta,
+        BatchOp, CoinKey, CoinStore, ColumnFamily, KvStore, PersistFault, RocksDbStore,
+        StorageError, WindowDelta,
     };
     use bytes::Bytes;
 
@@ -2392,7 +2392,6 @@ mod coins {
     fn committed_delta(key: CoinKey, value: Bytes) -> WindowDelta {
         WindowDelta {
             records: vec![(key, Some(value))],
-            ..WindowDelta::default()
         }
     }
 
@@ -2410,10 +2409,7 @@ mod coins {
 
         let coins = CoinStore::open(Arc::clone(&store), 64 * 1024);
         let committed = seeded[3].clone();
-        coins.install_committed(
-            &committed_delta(committed.0, committed.1.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(committed.0, committed.1.clone()), None);
 
         let query = [
             coin_key(9),
@@ -2542,7 +2538,7 @@ mod coins {
         );
         assert_eq!(store.get(ColumnFamily::Coins, created.as_bytes())?, None);
 
-        coins.install_committed(&delta, CoinStatsFeed::default());
+        coins.install_committed(&delta, None);
         assert_eq!(
             coins.cache().lookup(&created_and_spent),
             Some(spent_once.clone())
@@ -2570,10 +2566,7 @@ mod coins {
         assert_eq!(coins.get(&k2)?, Some(v2));
 
         let stale = Bytes::from_static(b"stale-value");
-        coins.install_committed(
-            &committed_delta(k1, stale.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(k1, stale.clone()), None);
         assert_eq!(coins.cache().lookup(&k1), Some(stale));
 
         let v1_new = Bytes::from(vec![5_u8; 40]);
@@ -2609,11 +2602,11 @@ mod coins {
         let coins = CoinStore::open(store, 16 * 1024);
         let k = coin_key(4);
         let v_old = Bytes::from(vec![1_u8; 256]);
-        coins.install_committed(&committed_delta(k, v_old.clone()), CoinStatsFeed::default());
+        coins.install_committed(&committed_delta(k, v_old.clone()), None);
         assert_eq!(coins.cache().lookup(&k), Some(v_old));
 
         let v_huge = Bytes::from(vec![2_u8; 32 * 1024]);
-        coins.install_committed(&committed_delta(k, v_huge), CoinStatsFeed::default());
+        coins.install_committed(&committed_delta(k, v_huge), None);
         assert_eq!(
             coins.cache().lookup(&k),
             None,
@@ -2631,10 +2624,7 @@ mod coins {
         let stale_epoch = coins.cache().epoch(k.shard());
 
         let v_committed = Bytes::from_static(b"committed-latest");
-        coins.install_committed(
-            &committed_delta(k, v_committed.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(k, v_committed.clone()), None);
         assert_eq!(coins.cache().lookup(&k), Some(v_committed.clone()));
 
         let v_stale = Bytes::from_static(b"stale-read-value");
@@ -2650,7 +2640,7 @@ mod coins {
         let epoch_before_delete = coins.cache().epoch(k.shard());
         let mut delete_delta = WindowDelta::default();
         delete_delta.push_final(k, None);
-        coins.install_committed(&delete_delta, CoinStatsFeed::default());
+        coins.install_committed(&delete_delta, None);
         assert_eq!(coins.cache().lookup(&k), None);
 
         coins
@@ -2738,13 +2728,12 @@ mod coins {
                     (key, Some(image(key, 100)?)),
                     (other, Some(image(other, 700)?)),
                 ],
-                ..WindowDelta::default()
             };
-            let feed = coins.plan_stats_feed(&initial)?;
+            let stats = coins.stats_change(&initial)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &initial)?;
             store.write_durable(batch)?;
-            coins.install_committed(&initial, feed);
+            coins.install_committed(&initial, Some(&stats));
 
             let final_image = if delete_final {
                 None
@@ -2757,13 +2746,12 @@ mod coins {
                     (key, None),
                     (key, final_image.clone()),
                 ],
-                ..WindowDelta::default()
             };
-            let feed = coins.plan_stats_feed(&delta)?;
+            let stats = coins.stats_change(&delta)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &delta)?;
             store.write_durable(batch)?;
-            coins.install_committed(&delta, feed);
+            coins.install_committed(&delta, Some(&stats));
 
             assert_eq!(
                 store
@@ -2831,7 +2819,6 @@ mod durable_head_store {
                     .collect(),
                 body_rows: records.body_rows,
                 attestation: records.attestation,
-                coin_delta: WindowDelta::default(),
             })
             .map(|_receipt| ())
             .map_err(|error| match error {
