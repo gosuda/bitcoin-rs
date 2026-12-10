@@ -31,7 +31,11 @@ const OUTBOUND_TICK: Duration = Duration::from_secs(1);
 
 const INACTIVE_TICK: Duration = Duration::from_millis(100);
 
+const WORKER_TEARDOWN_JOIN_BUDGET: Duration = Duration::from_secs(5);
+
 const EXTRA_PEER_CHECK_INTERVAL: Duration = Duration::from_secs(45);
+
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[expect(
     clippy::cast_precision_loss,
@@ -155,6 +159,31 @@ pub enum P2pJoinError {
     OutboundPanic,
     #[error("p2p bootstrap worker panicked")]
     BootstrapPanic,
+    #[error("timed out joining {worker} within the shutdown deadline")]
+    JoinTimeout { worker: &'static str },
+}
+
+pub enum JoinOutcome<T> {
+    Joined(std::thread::Result<T>),
+    TimedOut,
+}
+
+pub fn join_with_deadline<T>(
+    handle: JoinHandle<T>,
+    deadline: Instant,
+    worker: &'static str,
+) -> JoinOutcome<T> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                worker,
+                "worker did not exit within the shutdown deadline; detaching its join handle"
+            );
+            return JoinOutcome::TimedOut;
+        }
+        std::thread::sleep(JOIN_POLL_INTERVAL);
+    }
+    JoinOutcome::Joined(handle.join())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -224,18 +253,18 @@ impl Workers {
         addresses.lock().clear();
     }
 
-    fn join_all(&mut self) {
+    fn join_all(&mut self, deadline: Instant) {
         for handle in self.overlay_threads.drain(..) {
-            let _ = handle.join();
+            let _ = join_with_deadline(handle, deadline, "p2p overlay worker");
         }
         for handle in self.listeners.drain(..) {
-            let _ = handle.join();
+            let _ = join_with_deadline(handle, deadline, "p2p listener");
         }
         if let Some(handle) = self.outbound.take() {
-            let _ = handle.join();
+            let _ = join_with_deadline(handle, deadline, "p2p outbound drain");
         }
         if let Some(handle) = self.bootstrap.take() {
-            let _ = handle.join();
+            let _ = join_with_deadline(handle, deadline, "p2p bootstrap worker");
         }
     }
 
@@ -243,9 +272,10 @@ impl Workers {
         &mut self,
         peer_table: &crate::PeerTable,
         addresses: &Mutex<Vec<crate::PeerEndpoint>>,
+        deadline: Instant,
     ) {
         self.cancel(peer_table, addresses);
-        self.join_all();
+        self.join_all(deadline);
     }
 }
 
@@ -516,7 +546,11 @@ impl P2pService {
                 Ok(())
             }
             Err(error) => {
-                workers.teardown(&self.peer_table, &self.overlay_addresses);
+                workers.teardown(
+                    &self.peer_table,
+                    &self.overlay_addresses,
+                    Instant::now() + WORKER_TEARDOWN_JOIN_BUDGET,
+                );
                 Err(error)
             }
         }
@@ -825,7 +859,7 @@ impl P2pService {
         &self.shutdown
     }
 
-    pub fn join_core_workers(&self) -> Result<(), P2pJoinError> {
+    pub fn join_core_workers(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let (listeners, outbound, overlay_threads) = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -839,35 +873,62 @@ impl P2pService {
             }
             (listeners, outbound, overlay_threads)
         };
+        let mut first_error = None;
         for handle in overlay_threads {
-            if handle.join().is_err() {
-                tracing::error!("p2p overlay worker panicked");
+            match join_with_deadline(handle, deadline, "p2p overlay worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p overlay worker panicked");
+                }
+                JoinOutcome::TimedOut => {
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p overlay worker",
+                        });
+                    }
+                }
             }
         }
-        let mut first_error = None;
         for handle in listeners {
-            match handle.join() {
-                Ok(Ok(())) => tracing::info!("p2p listener exited cleanly"),
-                Ok(Err(error)) => {
+            match join_with_deadline(handle, deadline, "p2p listener") {
+                JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("p2p listener exited cleanly"),
+                JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "p2p listener exited with error");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::Listener(error));
                     }
                 }
-                Err(_) => {
+                JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("p2p listener panicked");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::ListenerPanic);
                     }
                 }
+                JoinOutcome::TimedOut => {
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p listener",
+                        });
+                    }
+                }
             }
         }
-        if let Some(handle) = outbound
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p outbound drain panicked");
-            if first_error.is_none() {
-                first_error = Some(P2pJoinError::OutboundPanic);
+        if let Some(handle) = outbound {
+            match join_with_deadline(handle, deadline, "p2p outbound drain") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p outbound drain panicked");
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::OutboundPanic);
+                    }
+                }
+                JoinOutcome::TimedOut => {
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p outbound drain",
+                        });
+                    }
+                }
             }
         }
         match first_error {
@@ -876,7 +937,7 @@ impl P2pService {
         }
     }
 
-    pub fn join_bootstrap_worker(&self) -> Result<(), P2pJoinError> {
+    pub fn join_bootstrap_worker(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let bootstrap = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -888,19 +949,27 @@ impl P2pService {
             }
             bootstrap
         };
-        if let Some(handle) = bootstrap
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p bootstrap worker panicked");
-            return Err(P2pJoinError::BootstrapPanic);
+        if let Some(handle) = bootstrap {
+            match join_with_deadline(handle, deadline, "p2p bootstrap worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p bootstrap worker panicked");
+                    return Err(P2pJoinError::BootstrapPanic);
+                }
+                JoinOutcome::TimedOut => {
+                    return Err(P2pJoinError::JoinTimeout {
+                        worker: "p2p bootstrap worker",
+                    });
+                }
+            }
         }
         self.address_book.save();
         Ok(())
     }
 
-    pub fn join(&self) -> Result<(), P2pJoinError> {
-        let core = self.join_core_workers();
-        let bootstrap = self.join_bootstrap_worker();
+    pub fn join(&self, deadline: Instant) -> Result<(), P2pJoinError> {
+        let core = self.join_core_workers(deadline);
+        let bootstrap = self.join_bootstrap_worker(deadline);
         core.and(bootstrap)
     }
 
@@ -2074,7 +2143,7 @@ mod tests {
         );
         service.shutdown();
         service
-            .join()
+            .join(Instant::now() + Duration::from_secs(10))
             .expect("failed start must leave the service joinable");
         drop(occupied);
     }
@@ -2114,7 +2183,9 @@ mod tests {
             )
             .expect("empty listen set starts");
         service.shutdown();
-        service.join().expect("clean join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("clean join");
     }
 
     #[test]
@@ -2137,7 +2208,9 @@ mod tests {
             )
             .expect("overlay start succeeds");
         service.shutdown();
-        service.join().expect("join waits for overlay teardown");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join waits for overlay teardown");
     }
 
     #[test]
@@ -3119,7 +3192,9 @@ mod tests {
         );
         assert_eq!(service.address_book.pending_count_excluding(&[]), 1);
         service.shutdown();
-        service.join().expect("join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join");
         assert_eq!(service.address_book.pending_count_excluding(&[]), 0);
         assert_eq!(
             service
@@ -3137,7 +3212,9 @@ mod tests {
             )
             .expect("restart");
         service.shutdown();
-        service.join().expect("restarted join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("restarted join");
     }
 
     #[test]
@@ -4222,7 +4299,11 @@ mod tests {
         assert!(!overlay_shutdown.reader().is_triggered());
         assert!(!addresses.lock().is_empty());
 
-        workers.teardown(&peer_table, &addresses);
+        workers.teardown(
+            &peer_table,
+            &addresses,
+            Instant::now() + Duration::from_secs(10),
+        );
 
         assert!(shutdown.is_triggered());
         assert!(session_cancel.reader().is_triggered());

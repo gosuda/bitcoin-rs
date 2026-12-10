@@ -8,7 +8,11 @@ use bitcoin_rs_index::{CapabilityState, DerivedIndexCapabilitySource};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 
+use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
+
 use crate::run::RunError;
+
+const DROP_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sha256Hex(pub [u8; 32]);
@@ -327,12 +331,20 @@ impl MetricsServer {
         self.local_addr
     }
 
-    pub(crate) fn stop_and_join(&mut self) -> Result<(), RunError> {
+    pub(crate) fn stop_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         self.cancel.trigger();
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| RunError::MetricsScrapeThreadPanicked)?;
+            match join_with_deadline(thread, deadline, "metrics scrape") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    return Err(RunError::MetricsScrapeThreadPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    return Err(RunError::ShutdownJoinTimeout {
+                        worker: "metrics scrape",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -340,7 +352,7 @@ impl MetricsServer {
 
 impl Drop for MetricsServer {
     fn drop(&mut self) {
-        if let Err(error) = self.stop_and_join() {
+        if let Err(error) = self.stop_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET) {
             tracing::warn!(%error, "metrics shutdown failed");
         }
     }
@@ -635,7 +647,7 @@ mod tests {
             "retry scrape missing recorded metric: {body}"
         );
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -690,7 +702,7 @@ mod tests {
             }
         }
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -705,7 +717,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("node_metrics_sequential_probe"));
         first
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join first metrics scrape worker: {error}"));
 
         let mut second = MetricsServer::bind(unused_ephemeral(), shutdown, &identity())
@@ -715,7 +727,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("node_metrics_sequential_probe"));
         second
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join second metrics scrape worker: {error}"));
     }
 
@@ -736,7 +748,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -846,7 +858,7 @@ mod tests {
         assert_one_active(&samples, "Disabled");
 
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -925,7 +937,7 @@ mod tests {
             after_shutdown.is_some_and(is_zero),
             "node.ready must read 0 once shutdown has begun"
         );
-        server.stop_and_join()?;
+        server.stop_and_join(Instant::now() + Duration::from_secs(10))?;
         Ok(())
     }
 
@@ -938,7 +950,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("bind metrics: {error}"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
-            let res = server.stop_and_join();
+            let res = server.stop_and_join(Instant::now() + Duration::from_secs(10));
             let _ = tx.send(res);
         });
         std::thread::sleep(Duration::from_millis(5));

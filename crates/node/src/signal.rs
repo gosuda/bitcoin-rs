@@ -1,11 +1,15 @@
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
 use signal_hook::{
     consts::signal::{SIGINT, SIGTERM},
     iterator::Signals,
 };
 
 use crate::run::RunError;
+
+const DROP_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct ShutdownHandler {
     handle: signal_hook::iterator::Handle,
@@ -29,15 +33,19 @@ impl ShutdownHandler {
         })
     }
 
-    pub(crate) fn close_and_join(&mut self) -> Result<(), RunError> {
+    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         self.handle.close();
         match self.thread.take() {
             Some(thread) => {
                 #[cfg(test)]
                 testing::note_closed();
-                thread
-                    .join()
-                    .map_err(|_| RunError::SignalForwardingPanicked)
+                match join_with_deadline(thread, deadline, "signal forwarding") {
+                    JoinOutcome::Joined(Ok(())) => Ok(()),
+                    JoinOutcome::Joined(Err(_)) => Err(RunError::SignalForwardingPanicked),
+                    JoinOutcome::TimedOut => Err(RunError::ShutdownJoinTimeout {
+                        worker: "signal forwarding",
+                    }),
+                }
             }
             None => Ok(()),
         }
@@ -46,7 +54,7 @@ impl ShutdownHandler {
 
 impl Drop for ShutdownHandler {
     fn drop(&mut self) {
-        let _ = self.close_and_join();
+        let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
     }
 }
 
@@ -87,7 +95,7 @@ mod tests {
         let mut handler = ShutdownHandler::install(|| {})?;
         assert!(handler.thread.is_some(), "the forwarding thread is running");
 
-        handler.close_and_join()?;
+        handler.close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
 
         assert!(
             handler.thread.is_none(),
@@ -103,7 +111,8 @@ mod tests {
 
         for _ in 0..2 {
             let mut handler = ShutdownHandler::install(|| {})?;
-            handler.close_and_join()?;
+            handler
+                .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
         }
 
         assert_eq!(
