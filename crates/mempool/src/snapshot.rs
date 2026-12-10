@@ -326,6 +326,10 @@ pub struct PreparedSnapshot {
 
 impl PreparedSnapshot {
     pub fn publish(self) -> io::Result<()> {
+        self.publish_with_sync(crate::fee_history::sync_dir)
+    }
+
+    pub(crate) fn publish_with_sync(self, sync: crate::fee_history::SyncDir) -> io::Result<()> {
         check_deadline(self.deadline)?;
         let data_dir = self
             .file
@@ -357,11 +361,7 @@ impl PreparedSnapshot {
         }
         check_deadline(self.deadline)?;
         self.file.persist(&live).map_err(|error| error.error)?;
-        if let Err(error) = crate::fee_history::sync_dir(&data_dir) {
-            log::warn!(
-                "mempool snapshot published but directory sync failed; crash durability is uncertain: {error}"
-            );
-        }
+        sync(&data_dir)?;
         Ok(())
     }
 }
@@ -1188,6 +1188,28 @@ mod tests {
             NOW - 10,
             chain,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_directory_sync_fails_snapshot_publication() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, child) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        admit(&source, &child, &chain)?;
+        let prepared = prepare(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let error = prepared
+            .publish_with_sync(|_| Err(io::Error::other("directory sync unavailable")))
+            .err()
+            .ok_or("a failed directory sync must fail publication")?;
+        assert_eq!(error.kind(), io::ErrorKind::Other);
         Ok(())
     }
 
