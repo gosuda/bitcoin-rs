@@ -1,0 +1,76 @@
+{
+  "schema_version": "bip362-census.v1",
+  "network": "regtest",
+  "height": 102,
+  "block_hash": "a664ce7bb0891215bd89e99ac227001fb4c27c534420aeb9f3739e5c8324198a",
+  "hash_serialized_3": "c7bf60959dbada3b22f690093600258766e0ec6da9fb14aa420cb62bd827e246",
+  "draft_revision": "e6550b9fc0383959ad75ec54017d8ceda4a41b08",
+  "reference_vectors_revision": "9e27fc7fecc0cd3fa0240a256e83901297d18f7a",
+  "history": "active-chain block export from genesis",
+  "history_complete": true,
+  "utxo_basis": "UTXO snapshot reconstructed from genesis",
+  "total": {
+    "outputs": 110,
+    "sats": 505000034500
+  },
+  "by_level": {
+    "EXPOSED_AT_REST": {
+      "outputs": 107,
+      "sats": 505000021000
+    },
+    "EXPOSED_ON_SPEND": {
+      "outputs": 1,
+      "sats": 3000
+    },
+    "NOT_EXPOSED": {
+      "outputs": 0,
+      "sats": 0
+    },
+    "UNDETERMINED": {
+      "outputs": 2,
+      "sats": 10500
+    }
+  },
+  "rows": [
+    {
+      "output_type": "p2pk",
+      "level": "EXPOSED_AT_REST",
+      "source": "direct",
+      "p2mr_pre_activation": false,
+      "outputs": 2,
+      "sats": 11000
+    },
+    {
+      "output_type": "p2pk",
+      "level": "UNDETERMINED",
+      "source": "none",
+      "p2mr_pre_activation": false,
+      "outputs": 2,
+      "sats": 10500
+    },
+    {
+      "output_type": "bare_multisig",
+      "level": "EXPOSED_AT_REST",
+      "source": "direct",
+      "p2mr_pre_activation": false,
+      "outputs": 1,
+      "sats": 2000
+    },
+    {
+      "output_type": "p2pkh",
+      "level": "EXPOSED_AT_REST",
+      "source": "historical",
+      "p2mr_pre_activation": false,
+      "outputs": 104,
+      "sats": 505000008000
+    },
+    {
+      "output_type": "p2sh",
+      "level": "EXPOSED_ON_SPEND",
+      "source": "none",
+      "p2mr_pre_activation": false,
+      "outputs": 1,
+      "sats": 3000
+    }
+  ]
+}

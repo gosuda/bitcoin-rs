@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::classify::{Classification, Level, classify_output};
 use crate::evidence::Disclosures;
 
+pub(crate) const SCHEMA_VERSION: &str = "bip362-census.v1";
 pub(crate) const DRAFT_REV: &str = "e6550b9fc0383959ad75ec54017d8ceda4a41b08";
 pub(crate) const VECTOR_REV: &str = "9e27fc7fecc0cd3fa0240a256e83901297d18f7a";
 pub(crate) const PUBLISHED_HEIGHT: u32 = 975_019;
