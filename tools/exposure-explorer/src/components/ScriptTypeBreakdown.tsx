@@ -154,14 +154,14 @@ export function ScriptTypeBreakdown({
           name: 'Exposed at Rest (Direct)',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: '#c20f2c' },
+          itemStyle: { color: '#c20f2c', decal: { color: LEVEL_TEXT_COLORS.EXPOSED_AT_REST } },
           data: aggregates.map((a) => val(a.directExposedAtRest)),
         },
         {
           name: 'Exposed at Rest (Historical)',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: '#ec3d54' },
+          itemStyle: { color: '#ec3d54', decal: { color: LEVEL_TEXT_COLORS.EXPOSED_AT_REST } },
           data: aggregates.map((a) => val(a.historicalExposedAtRest)),
         },
         {
