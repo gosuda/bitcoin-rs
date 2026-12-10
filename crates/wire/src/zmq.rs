@@ -1,4 +1,6 @@
 use bitcoin_rs_consensus::primitives::{Hash256, Txid};
+#[cfg(feature = "zmq")]
+use bitcoin_rs_consensus::verify_block::MAX_BLOCK_SERIALIZED_SIZE;
 
 #[cfg(test)]
 use bitcoin_rs_consensus::primitives::{Amount, LockTime, Script, Sequence, Witness};
@@ -24,6 +26,15 @@ pub enum ZmqTopic {
 
 const DEFAULT_ZMQ_HWM: u32 = 1_000;
 
+#[cfg(feature = "zmq")]
+const RAW_BLOCK_QUEUE_BYTE_BUDGET: u64 = 64 * 1024 * 1024;
+
+#[cfg(feature = "zmq")]
+fn raw_block_hwm_cap() -> u32 {
+    let messages = RAW_BLOCK_QUEUE_BYTE_BUDGET / MAX_BLOCK_SERIALIZED_SIZE;
+    u32::try_from(messages).unwrap_or_else(|err| panic!("queue cap fits: {err}"))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ZmqEndpointConfig {
@@ -37,6 +48,16 @@ impl ZmqEndpointConfig {
     #[must_use]
     pub fn effective_hwm(&self) -> u32 {
         self.hwm.unwrap_or(DEFAULT_ZMQ_HWM)
+    }
+
+    #[cfg(feature = "zmq")]
+    fn socket_hwm(&self) -> u32 {
+        let hwm = self.effective_hwm();
+        if self.hwm.is_none() && self.topics.contains(&ZmqTopic::RawBlock) {
+            hwm.min(raw_block_hwm_cap())
+        } else {
+            hwm
+        }
     }
 }
 
@@ -309,7 +330,7 @@ impl SocketZmqPublisher {
         let mut notifiers = Vec::new();
 
         for endpoint_config in &deduped_configs {
-            let hwm = endpoint_config.effective_hwm();
+            let hwm = endpoint_config.socket_hwm();
             let endpoint = endpoint_config.endpoint.as_str();
             let socket = context
                 .socket(zmq::PUB)
@@ -827,6 +848,33 @@ mod tests {
             ],
             "enumeration must report every bound publication in bind order with its own hwm"
         );
+        Ok(())
+    }
+
+    // API-04
+    #[cfg(feature = "zmq")]
+    #[test]
+    fn rawblock_default_hwm_is_capped_by_byte_budget() -> TestResult {
+        let rawblock = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-rawblock-default-hwm".to_owned(),
+            topics: vec![ZmqTopic::RawBlock],
+            hwm: None,
+        }])?;
+        assert_eq!(rawblock.active_notifiers()[0].hwm, 16);
+
+        let hashblock = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-hashblock-default-hwm".to_owned(),
+            topics: vec![ZmqTopic::HashBlock],
+            hwm: None,
+        }])?;
+        assert_eq!(hashblock.active_notifiers()[0].hwm, 1_000);
+
+        let explicit = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-rawblock-explicit-hwm".to_owned(),
+            topics: vec![ZmqTopic::RawBlock],
+            hwm: Some(100),
+        }])?;
+        assert_eq!(explicit.active_notifiers()[0].hwm, 100);
         Ok(())
     }
 
