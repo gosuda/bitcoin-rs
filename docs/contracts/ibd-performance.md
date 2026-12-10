@@ -47,7 +47,7 @@ Existing authoritative owners remain unchanged:
 
 ### `IBD-03`: Overlap-aware attribution and single-source-of-truth telemetry
 
-- Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
+- Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window and epoch commit events (`transition_held_us`, `commit_us`) rather than adding duplicate production instrumentation.
 - Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
 - Benchmark tooling MUST stay outside production runtime ownership. The binary provides the identity probe only with the `ibd-bench` feature (`bin/bitcoin-rs/src/benchmark_identity.rs::print`). After configuration resolution, the probe exits without starting the node or offline import (`bin/bitcoin-rs/src/main.rs::main`). The probe reports the configured network's minimum chain work as a 64-digit hexadecimal string.
 - When `run-binary` uses the identity probe, it MUST wait for the probe to finish before it starts the timer for that run.

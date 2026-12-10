@@ -72,7 +72,6 @@ const SPEND_PROXY_COINBASE_MATURITY: u32 = 100;
 const SPEND_PROXY_FANOUT: u32 = 64;
 
 const SYNC_PROXY_HEADER_EXTRA: u32 = 16;
-const WINDOW_GROUP_BLOCKS: usize = 64;
 
 const HARNESS_SCHEMA: &str = "ibd-harness-result-v1";
 const WINDOW_ATTRIBUTION_SCHEMA: &str = "bitcoin-rs-window-attribution-v1";
@@ -185,33 +184,23 @@ impl WindowArm {
 struct WindowScenario {
     id: &'static str,
     body_blocks: u32,
-    expected_groups: usize,
     spend_heavy: bool,
-}
-
-impl WindowScenario {
-    const fn groups(self) -> usize {
-        self.expected_groups
-    }
 }
 
 const WINDOW_SCENARIOS: [WindowScenario; 3] = [
     WindowScenario {
         id: "single_group",
         body_blocks: 64,
-        expected_groups: 1,
         spend_heavy: false,
     },
     WindowScenario {
         id: "multi_group",
         body_blocks: 128,
-        expected_groups: 2,
         spend_heavy: false,
     },
     WindowScenario {
         id: "spend_heavy",
         body_blocks: 32,
-        expected_groups: 1,
         spend_heavy: true,
     },
 ];
@@ -489,8 +478,7 @@ fn parse_cli(raw_args: &[String]) -> HarnessArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WindowSpanKind {
     TransitionHeld,
-    FlushWait,
-    FlushFailed,
+    EpochCommit,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -508,30 +496,25 @@ impl WindowSpanSubscriber {
     fn watches(metadata: &tracing::Metadata<'_>) -> bool {
         metadata.is_event()
             && (metadata.fields().field("transition_held_us").is_some()
-                || metadata.fields().field("flush_wait_us").is_some())
+                || metadata.fields().field("commit_us").is_some())
     }
 }
 
 #[derive(Default)]
 struct WindowSpanVisitor {
     transition_held_us: Option<u128>,
-    flush_wait_us: Option<u128>,
+    commit_us: Option<u128>,
     blocks: Option<u64>,
-    failed: bool,
 }
 
 impl tracing::field::Visit for WindowSpanVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {
-        if field.name() == "flush_error" {
-            self.failed = true;
-        }
-    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         match field.name() {
             "blocks" => self.blocks = Some(value),
             "transition_held_us" => self.transition_held_us = Some(u128::from(value)),
-            "flush_wait_us" => self.flush_wait_us = Some(u128::from(value)),
+            "commit_us" => self.commit_us = Some(u128::from(value)),
             _ => {}
         }
     }
@@ -539,7 +522,7 @@ impl tracing::field::Visit for WindowSpanVisitor {
     fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
         match field.name() {
             "transition_held_us" => self.transition_held_us = Some(value),
-            "flush_wait_us" => self.flush_wait_us = Some(value),
+            "commit_us" => self.commit_us = Some(value),
             _ => {}
         }
     }
@@ -574,18 +557,14 @@ impl tracing::Subscriber for WindowSpanSubscriber {
         event.record(&mut visitor);
         let micros_to_nanos =
             |micros: u128| u64::try_from(micros.saturating_mul(1_000)).unwrap_or(u64::MAX);
-        let span = match (visitor.transition_held_us, visitor.flush_wait_us) {
+        let span = match (visitor.transition_held_us, visitor.commit_us) {
             (Some(micros), None) => WindowSpan {
                 kind: WindowSpanKind::TransitionHeld,
                 duration_ns: micros_to_nanos(micros),
                 blocks: None,
             },
             (None, Some(micros)) => WindowSpan {
-                kind: if visitor.failed {
-                    WindowSpanKind::FlushFailed
-                } else {
-                    WindowSpanKind::FlushWait
-                },
+                kind: WindowSpanKind::EpochCommit,
                 duration_ns: micros_to_nanos(micros),
                 blocks: visitor.blocks,
             },
@@ -813,12 +792,11 @@ impl MetricSnapshot {
             .collect()
     }
 
-    fn flush_group_blocks(&self) -> Vec<u64> {
+    fn epoch_commit_blocks(&self) -> impl Iterator<Item = u64> + '_ {
         self.spans
             .iter()
-            .filter(|s| s.kind == WindowSpanKind::FlushWait)
+            .filter(|s| s.kind == WindowSpanKind::EpochCommit)
             .filter_map(|s| s.blocks)
-            .collect()
     }
 }
 
@@ -2226,12 +2204,12 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
     let sample_bytes = units[0].committed_block_bytes;
 
     let mut all_transition_held = Vec::new();
-    let mut all_flush_wait = Vec::new();
-    let mut all_flush_blocks = Vec::new();
+    let mut all_epoch_commit_times = Vec::new();
+    let mut all_epoch_commit_blocks = Vec::new();
     for u in &units {
         all_transition_held.extend(u.metrics.span_values(WindowSpanKind::TransitionHeld));
-        all_flush_wait.extend(u.metrics.span_values(WindowSpanKind::FlushWait));
-        all_flush_blocks.extend(u.metrics.flush_group_blocks());
+        all_epoch_commit_times.extend(u.metrics.span_values(WindowSpanKind::EpochCommit));
+        all_epoch_commit_blocks.extend(u.metrics.epoch_commit_blocks());
     }
 
     let last = units.last().unwrap();
@@ -2329,8 +2307,8 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
             },
             "attribution": {
                 "transition_held_ns": quantiles_json(&all_transition_held),
-                "flush_wait_ns": quantiles_json(&all_flush_wait),
-                "commit_group_blocks": quantiles_json(&all_flush_blocks),
+                "epoch_commit_ns": quantiles_json(&all_epoch_commit_times),
+                "epoch_commit_blocks": quantiles_json(&all_epoch_commit_blocks),
             },
         },
         "runs": run_records,
@@ -2367,14 +2345,11 @@ fn run_window_attribution(
     let mut last_identity = None;
     for _ in 0..unit_args.runs {
         let (unit, identity) = run_single_unit(UnitKind::SchedulerReplay, &corpus, &unit_args);
-        if !scenario.spend_heavy {
-            let flush_count = unit.metrics.span_values(WindowSpanKind::FlushWait).len();
-            assert!(
-                flush_count >= scenario.groups(),
-                "expected at least {} group flushes, got {flush_count}",
-                scenario.groups()
-            );
-        }
+        assert_eq!(
+            unit.metrics.epoch_commit_blocks().sum::<u64>(),
+            unit.committed_blocks,
+            "epoch commit events must cover every measured block"
+        );
         last_identity = Some(identity);
         units.push(unit);
     }
@@ -2468,8 +2443,6 @@ fn run_window_attribution(
         "arm": arm.label(),
         "scenario": scenario.id,
         "body_blocks": scenario.body_blocks,
-        "group_blocks": WINDOW_GROUP_BLOCKS,
-        "expected_groups": scenario.groups(),
         "identity": identity,
         "summary": {
             "wall_ns": quantiles_json(&walls),
