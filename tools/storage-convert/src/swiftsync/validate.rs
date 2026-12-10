@@ -16,7 +16,9 @@ use bitcoin_rs_consensus::{
     locktime_cutoff, transaction_sigop_cost, verify_block_rules_precomputed,
     verify_coinbase_amount, verify_flags, verify_transaction,
 };
-use bitcoin_rs_storage::utxo::contract::{UndoBatch, UtxoAdd, encode_undo_record};
+use bitcoin_rs_storage::utxo::contract::{
+    UndoBatch, UtxoAdd, block_input_outpoints, encode_undo_record,
+};
 use bitcoin_rs_storage::utxo::record::OwnedUtxoOut;
 use bitcoin_rs_storage::utxo::stats::CoinStats;
 use rayon::prelude::*;
@@ -394,12 +396,8 @@ fn check_block(
         });
     }
     let undo = artifact.block_undo(local)?;
-    let block_inputs: usize = block
-        .txs
-        .iter()
-        .filter(|tx| !tx.is_coinbase())
-        .map(|tx| tx.inputs.len())
-        .sum();
+    let input_outpoints = block_input_outpoints(&block);
+    let block_inputs = input_outpoints.len();
     let undo_length = BootstrapError::UndoLength {
         height: block_number,
         carried: undo.spent.len(),
@@ -413,10 +411,14 @@ fn check_block(
         .saturating_add(u64::try_from(block.txs.len()).unwrap_or(u64::MAX));
     tally.outputs = tally.outputs.saturating_add(u64::from(output_count));
     if height == 0 {
-        tally.undo.push((
-            height,
-            encode_undo_record(&UndoBatch::from_parts(Vec::new(), Vec::new()), hash),
-        ));
+        let batch = UndoBatch::from_parts(Vec::new(), Vec::new());
+        let record = encode_undo_record(&batch, hash, &input_outpoints).map_err(|source| {
+            BootstrapError::UndoEncode {
+                height: block_number,
+                source,
+            }
+        })?;
+        tally.undo.push((height, record));
         return Ok(());
     }
     let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];
@@ -540,10 +542,16 @@ fn check_block(
         residual.subtract(&context.salt.element(outpoint, coin));
         tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
     }
-    tally.undo.push((
-        height,
-        encode_undo_record(&UndoBatch::from_parts(restores, Vec::new()), hash),
-    ));
+    let record = encode_undo_record(
+        &UndoBatch::from_parts(restores, Vec::new()),
+        hash,
+        &input_outpoints,
+    )
+    .map_err(|source| BootstrapError::UndoEncode {
+        height: block_number,
+        source,
+    })?;
+    tally.undo.push((height, record));
     Ok(())
 }
 

@@ -869,6 +869,7 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
     )?;
 
     let manifest = read_manifest(&fx.snapshot)?;
+    let storage = manifest.field("storage")?;
     let anchor_hash = manifest["anchor"]["hash"]
         .as_str()
         .unwrap_or_default()
@@ -887,15 +888,16 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
         &format!("\"schema\":{CURRENT_SCHEMA_VERSION}"),
         &format!("\"schema\":{}", CURRENT_SCHEMA_VERSION - 1),
     )?;
+    let index_format = storage.u64_field("index_format")?;
     fx.refuse_edited(
         &case("index-format", "index_format_mismatch"),
-        "\"index_format\":10",
-        "\"index_format\":9",
+        &format!("\"index_format\":{index_format}"),
+        &format!("\"index_format\":{}", index_format - 1),
     )?;
     fx.refuse_edited(
         &case("undo-codec", "undo_codec_mismatch"),
+        &format!("\"undo_codec\":{}", storage.u64_field("undo_codec")?),
         "\"undo_codec\":2",
-        "\"undo_codec\":1",
     )?;
     fx.refuse_edited(
         &case("utxo-hash", "utxo_commitment_mismatch"),

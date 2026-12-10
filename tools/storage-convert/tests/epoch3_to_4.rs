@@ -400,12 +400,12 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
     let output = run_converter(&["--from", from_str, "--to", to_str])?;
     let report = parse_report(&output)?;
 
-    if report.source_epoch != 3 || report.target_epoch != 7 {
+    if report.source_epoch != 3 || report.target_epoch != 8 {
         return Err(TestError::Assertion("unexpected report epochs".into()));
     }
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
-        return Err(TestError::Assertion("expected 7\n".into()));
+    if dest_schema != "8\n" {
+        return Err(TestError::Assertion("expected 8\n".into()));
     }
 
     let dest_store = RocksDbStore::open(to_path.join("chainstate"))?;

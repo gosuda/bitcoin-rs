@@ -48,7 +48,7 @@ A clean shutdown adds the checkpoint and the owner-local files:
 └── mempool-snapshot.dat
 ```
 
-`CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `7`, written as `7` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
+`CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `8`, written as `8` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
 
 A regtest data directory created with `--bip360-p2mr-experiment` also holds `RULE_PROFILE`. It records that the stored chain was checked under that experiment. The node then starts on this data directory only with the experiment on.
 

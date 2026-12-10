@@ -5,7 +5,8 @@ use std::path::Path;
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
 use crate::block_recode::{
-    BlockOffsetMap, ExtentPolicy, rebind_block_positions, recode_block_files, unbound_extent,
+    BlockOffsetMap, ExtentPolicy, LegacyBlockReader, rebind_block_positions, recode_block_files,
+    unbound_extent,
 };
 use crate::cli::CliArgs;
 use crate::error::ConvertError;
@@ -30,23 +31,25 @@ use bitcoin_rs_consensus::primitives::{
     Amount, AssumeUtxoData, Block, BlockImage, ConsensusDecode, Hash256, Header, Network, OutPoint,
     Script, TxOut, Txid, deserialize, hex::hex_encode,
 };
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_storage::checkpoint::{
-    CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CURRENT_FORMAT, CURRENT_VERSION,
-    CheckpointManifestV1, CheckpointOpen, CheckpointReference, CurrentV1, HEADERS_FILE,
-    HISTORICAL_CHECKPOINT_ROOT, MANIFEST_FILE, MANIFEST_FORMAT, MANIFEST_VERSION, decode_hex,
-    digest_engine_dir, open_current_checkpoint_at, read_file, verify_engine_artifact,
+    CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CURRENT_FORMAT, CURRENT_SCHEMA_VERSION,
+    CURRENT_VERSION, CheckpointManifestV1, CheckpointOpen, CheckpointReference, CurrentV1,
+    HEADERS_FILE, HISTORICAL_CHECKPOINT_ROOT, MANIFEST_FILE, MANIFEST_FORMAT, MANIFEST_VERSION,
+    decode_hex, digest_engine_dir, open_current_checkpoint_at, read_file, verify_engine_artifact,
 };
 pub(crate) const UTXO_FILE: &str = "utxo-v4.dat";
 const EPOCH3_JOURNAL_DIR: &str = "chainstate-journal";
-use crate::legacy_undo::decode_legacy_undo_record;
+use crate::legacy_undo::{decode_legacy_undo_record, decode_spent_only_undo_record};
 use bitcoin_rs_storage::assumeutxo::{AssumeUtxoDiskStatus, HistoricalCheckpointRef};
 use bitcoin_rs_storage::durable_head::{BodyExtent, DURABLE_HEAD_KEY};
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::UtxoCoin;
 use bitcoin_rs_storage::utxo::contract::{
-    BlockChangeInputs, SpentOutputLookup, block_spent_outputs, build_block_changes,
-    decode_undo_record_for_block, encode_undo_record, rewrite_overwrite_restores,
+    BlockChangeInputs, SpentOutputLookup, block_image_input_outpoints, block_input_outpoints,
+    block_spent_outputs, build_block_changes, decode_undo_record, decode_undo_record_for_block,
+    encode_undo_record, rewrite_overwrite_restores,
 };
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::utxo::snapshot::stream_snapshot_v4_records;
@@ -55,7 +58,7 @@ use bitcoin_rs_storage::utxo::{
     SnapshotCoin, SnapshotCoinObserver, UtxoError, read_snapshot_strict_v4_observed,
 };
 use bitcoin_rs_storage::{
-    BlockFilePosition, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
+    BlockFilePosition, Bytes, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
 };
 use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
@@ -76,31 +79,12 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
     let roots = validate_and_open_roots(&args)?;
 
     let source_epoch = read_source_epoch(&roots.from_dir)?;
-    if source_epoch != 2
-        && source_epoch != 3
-        && source_epoch != 4
-        && source_epoch != 5
-        && source_epoch != 6
-        && source_epoch != 7
-    {
-        return Err(ConvertError::UnknownEpoch(source_epoch));
-    }
-
-    if source_epoch == 3 {
-        return run_step_3_to_4(&args, &roots, target_engine);
-    }
-
-    if source_epoch == 4 {
-        return run_step_4_to_6(&args, &roots, target_engine);
-    }
-
-    if source_epoch == 5 {
-        return run_step_5_to_6(&args, &roots, target_engine);
-    }
-
     let target_epoch = match source_epoch {
         2 => 3,
-        6 | 7 => 7,
+        3 => return run_step_3_to_4(&args, &roots, target_engine),
+        4 => return run_step_4_to_8(&args, &roots, target_engine),
+        5 => return run_step_5_to_8(&args, &roots, target_engine),
+        6 | 7 | CURRENT_SCHEMA_VERSION => CURRENT_SCHEMA_VERSION,
         _ => return Err(ConvertError::UnknownEpoch(source_epoch)),
     };
 
@@ -121,7 +105,11 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
         };
-        let report = convert_namespace(paths, source_epoch, target_engine)?;
+        let report = if matches!(source_epoch, 6 | 7) {
+            convert_namespace_with_undo_recode(paths, source_epoch, target_engine)?
+        } else {
+            convert_namespace(paths, source_epoch, target_engine)?
+        };
         namespaces_report.push(report);
     }
 
@@ -163,6 +151,14 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         &mut copied_files,
         epoch2_extras,
     )?;
+    if matches!(source_epoch, 6 | 7) {
+        let blocks = if source_epoch == 6 {
+            UndoBlockSource::Uncompressed(&roots.from_dir)
+        } else {
+            UndoBlockSource::Chunked(to)
+        };
+        compact_live_undo_rows(blocks, to, target_engine, &mut namespaces_report)?;
+    }
     let mut recoded_block_files = Vec::new();
     let block_offsets = if source_epoch == 6 {
         Some(
@@ -179,7 +175,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
     } else {
         None
     };
-    if source_epoch == 6 || source_epoch == 7 {
+    if target_epoch == CURRENT_SCHEMA_VERSION {
         let mut ctx = NestedImageContext {
             block_offsets: block_offsets.as_ref(),
             from_root: &roots.from_dir,
@@ -194,7 +190,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
         };
         convert_nested_checkpoint_images(&mut ctx)?;
     }
-    let carried_markers = if source_epoch == 6 || source_epoch == 7 {
+    let carried_markers = if target_epoch == CURRENT_SCHEMA_VERSION {
         copy_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?
     } else {
         Vec::new()
@@ -412,7 +408,7 @@ fn convert_namespace_with_undo_recode(
         if cf == ColumnFamily::UndoData {
             let mut writer = BatchWriter::new(dest_store.as_ref());
             let row_count = source_ns.for_each_row(cf, |key, value| {
-                let recoded = recode_legacy_undo_row(key, value)?;
+                let recoded = recode_legacy_undo_row(key, value, source_epoch)?;
                 writer.put(cf, key, &recoded)?;
                 Ok(())
             })?;
@@ -463,7 +459,15 @@ fn convert_namespace_with_undo_recode(
     })
 }
 
-fn recode_legacy_undo_row(key: &[u8], value: &[u8]) -> Result<Vec<u8>, ConvertError> {
+/// Recodes one retired undo row to the explicit form of the current codec.
+///
+/// The explicit form needs no block. `compact_undo_rows` later removes the outpoints
+/// from each row whose block body is present.
+fn recode_legacy_undo_row(
+    key: &[u8],
+    value: &[u8],
+    source_epoch: u32,
+) -> Result<Vec<u8>, ConvertError> {
     if key.len() != 37 {
         return Err(ConvertError::IncompatibleData(
             "undo key is not 37 bytes".into(),
@@ -472,10 +476,144 @@ fn recode_legacy_undo_row(key: &[u8], value: &[u8]) -> Result<Vec<u8>, ConvertEr
     let mut hash_bytes = [0_u8; 32];
     hash_bytes.copy_from_slice(&key[5..37]);
     let hash = Hash256::from_le_bytes(&hash_bytes);
-    let batch = decode_legacy_undo_record(value, hash).map_err(|error| {
+    let decoded = if source_epoch < 6 {
+        decode_legacy_undo_record(value, hash)
+    } else {
+        decode_spent_only_undo_record(value, hash)
+    };
+    let batch = decoded.map_err(|error| {
         ConvertError::IncompatibleData(format!("legacy undo record is unreadable: {error}"))
     })?;
-    Ok(encode_undo_record(&batch, hash))
+    encode_undo_record(&batch, hash, &[]).map_err(|error| {
+        ConvertError::IncompatibleData(format!("undo record does not encode: {error}"))
+    })
+}
+
+enum UndoBlockSource<'a> {
+    Uncompressed(&'a Dir),
+    Chunked(&'a Path),
+}
+
+/// Removes the outpoints from each undo row whose block body is present.
+/// The block files and body positions must use the same record format.
+///
+/// A row without a body position, or whose block file is absent, keeps the explicit
+/// form. A body must match the undo key and authenticate its non-witness transactions
+/// before it can supply input positions.
+///
+/// A present block record that cannot be read returns `ConvertError::MissingBlockData`.
+/// If the body does not parse, the function returns `ConvertError::UnparseableBlock`.
+/// If its header hash differs from the undo key, the function returns
+/// `ConvertError::BlockHashMismatch`. If its transaction commitment is invalid, the
+/// function returns `ConvertError::BlockTransactionCommitment`.
+fn compact_undo_rows(store: &dyn KvStore, source: UndoBlockSource<'_>) -> Result<(), ConvertError> {
+    enum BlockReader {
+        Uncompressed(LegacyBlockReader),
+        Chunked(bitcoin_rs_storage::BlockRecordReader),
+    }
+    let mut blocks = match source {
+        UndoBlockSource::Uncompressed(root) => {
+            let Some(reader) = LegacyBlockReader::open(root)? else {
+                return Ok(());
+            };
+            BlockReader::Uncompressed(reader)
+        }
+        UndoBlockSource::Chunked(base) => BlockReader::Chunked(
+            bitcoin_rs_storage::BlockRecordReader::new(&base.join("blocks")),
+        ),
+    };
+    let mut keys = Vec::new();
+    for row in store.iter_prefix(ColumnFamily::UndoData, &[])? {
+        let (key, _) = row?;
+        if let Ok(key) = <[u8; 37]>::try_from(key.as_slice()) {
+            keys.push(key);
+        }
+    }
+    let mut writer = BatchWriter::new(store);
+    for key in keys {
+        let height = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
+        let mut hash_bytes = [0_u8; 32];
+        hash_bytes.copy_from_slice(&key[5..]);
+        let hash = Hash256::from_le_bytes(&hash_bytes);
+        let Some(position) = store
+            .get(ColumnFamily::BlockBodies, &block_body_key(height, hash))?
+            .as_deref()
+            .and_then(decode_body_position)
+        else {
+            continue;
+        };
+        let body = match &mut blocks {
+            BlockReader::Uncompressed(reader) => reader
+                .read(position, height, hash_bytes)
+                .map_err(|_| ConvertError::MissingBlockData { height })?,
+            BlockReader::Chunked(reader) => reader
+                .read(position, height, hash_bytes, None)
+                .map_err(|_| ConvertError::MissingBlockData { height })?,
+        };
+        let Some(body) = body else {
+            continue;
+        };
+        let Some(value) = store.get(ColumnFamily::UndoData, &key)? else {
+            continue;
+        };
+        let image = BlockImage::from_raw(Bytes::from(body)).map_err(|error| {
+            ConvertError::UnparseableBlock {
+                height,
+                hash: hash.to_string_be(),
+                reason: error.to_string(),
+            }
+        })?;
+        let computed = Hash256::from(image.block_hash());
+        if computed != hash {
+            return Err(ConvertError::BlockHashMismatch {
+                height,
+                recorded: hash.to_string_be(),
+                computed: computed.to_string_be(),
+            });
+        }
+        check_image_transaction_commitment(&image).map_err(|source| {
+            ConvertError::BlockTransactionCommitment {
+                height,
+                hash: hash.to_string_be(),
+                source,
+            }
+        })?;
+        let unreadable = |error: bitcoin_rs_storage::utxo::contract::UndoCodecError| {
+            ConvertError::IncompatibleData(format!(
+                "undo record at height {height} does not match its block: {error}"
+            ))
+        };
+        let inputs = block_image_input_outpoints(&image);
+        let batch = decode_undo_record(&value, hash, &inputs).map_err(unreadable)?;
+        let compact = encode_undo_record(&batch, hash, &inputs).map_err(unreadable)?;
+        if compact != value {
+            writer.put(ColumnFamily::UndoData, &key, &compact)?;
+        }
+    }
+    writer.flush()
+}
+
+fn compact_live_undo_rows(
+    blocks: UndoBlockSource<'_>,
+    to_base: &Path,
+    target_engine: StorageBackend,
+    reports: &mut [NamespaceReport],
+) -> Result<(), ConvertError> {
+    if !to_base.join("chainstate").is_dir() {
+        return Ok(());
+    }
+    let store = open_destination_store(&to_base.join("chainstate"), target_engine)?;
+    compact_undo_rows(store.as_ref(), blocks)?;
+    let (count, digest) = compute_destination_digest(store.as_ref(), ColumnFamily::UndoData)?;
+    store.flush()?;
+    drop(store);
+    if let Some(report) = reports
+        .iter_mut()
+        .find(|report| report.namespace == "chainstate")
+    {
+        set_family_report(report, ColumnFamily::UndoData, count, digest);
+    }
+    Ok(())
 }
 
 struct IndependentCopyPlan {
@@ -906,10 +1044,10 @@ fn convert_generation_image(
         to_root: &stage_dir,
     };
     let (mut report, store): (_, Box<dyn KvStore>) = if let Some(memory) = memory {
-        if ctx.source_epoch < 6 {
+        if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
             for row in memory.iter_prefix(ColumnFamily::UndoData, &[])? {
                 let (key, value) = row?;
-                let recoded = recode_legacy_undo_row(&key, &value)?;
+                let recoded = recode_legacy_undo_row(&key, &value, ctx.source_epoch)?;
                 memory.put(ColumnFamily::UndoData, &key, &recoded)?;
             }
         }
@@ -931,7 +1069,7 @@ fn convert_generation_image(
             Box::new(memory),
         )
     } else {
-        let report = if ctx.source_epoch < 6 {
+        let report = if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
             convert_namespace_with_undo_recode(paths, ctx.source_epoch, ctx.target_engine)?
         } else {
             convert_namespace(paths, ctx.source_epoch, ctx.target_engine)?
@@ -946,6 +1084,16 @@ fn convert_generation_image(
         let store = open_destination_store(&stage_store_path, ctx.target_engine)?;
         (report, store)
     };
+    if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
+        let blocks = if ctx.source_epoch <= 6 {
+            UndoBlockSource::Uncompressed(ctx.from_root)
+        } else {
+            UndoBlockSource::Chunked(ctx.to_base)
+        };
+        compact_undo_rows(store.as_ref(), blocks)?;
+        let (count, digest) = compute_destination_digest(store.as_ref(), ColumnFamily::UndoData)?;
+        set_family_report(&mut report, ColumnFamily::UndoData, count, digest);
+    }
     if let Some(block_offsets) = ctx.block_offsets {
         let _ = rebind_block_positions(store.as_ref(), block_offsets, ExtentPolicy::Image)?;
     }
@@ -1625,8 +1773,9 @@ fn normalize_bip30_undo_rows(
             let block = load_block(height, hash)?;
             let created_txids: hashbrown::HashSet<Txid> =
                 block.txs.iter().map(|tx| tx.txid()).collect();
-            let normalized =
-                rewrite_overwrite_restores(&value, hash, &created_txids).map_err(|e| {
+            let inputs = block_input_outpoints(&block);
+            let normalized = rewrite_overwrite_restores(&value, hash, &inputs, &created_txids)
+                .map_err(|e| {
                     ConvertError::IncompatibleData(format!(
                         "undo record at height {height} is unreadable: {e}"
                     ))
@@ -2452,14 +2601,12 @@ fn run_step_3_to_4(
     let (mut final_stats, coins_count, coins_digest) =
         scan_destination_coins(dest_store.as_ref(), durable_head.height)?;
     reconcile_replay(&durable_head, &replay_stats, &final_stats)?;
-    let undo_digest = if normalized_undo_rows.is_empty() {
-        None
-    } else {
-        Some(compute_destination_digest(
-            dest_store.as_ref(),
-            ColumnFamily::UndoData,
-        )?)
-    };
+    if let Some(extent) = unbound_head_extent {
+        return Err(unbound_extent(extent));
+    }
+    compact_undo_rows(dest_store.as_ref(), UndoBlockSource::Chunked(to_path))?;
+    let (undo_count, undo_digest) =
+        compute_destination_digest(dest_store.as_ref(), ColumnFamily::UndoData)?;
     let meta_digest = if head_rebound {
         Some(compute_destination_digest(
             dest_store.as_ref(),
@@ -2480,9 +2627,7 @@ fn run_step_3_to_4(
         if let Some((count, digest)) = meta_digest {
             set_family_report(cs_report, ColumnFamily::UtxoMeta, count, digest);
         }
-        if let Some((undo_count, undo_digest)) = undo_digest {
-            set_family_report(cs_report, ColumnFamily::UndoData, undo_count, undo_digest);
-        }
+        set_family_report(cs_report, ColumnFamily::UndoData, undo_count, undo_digest);
     }
 
     cleanup_scratch(&roots.to_dir)?;
@@ -2495,9 +2640,6 @@ fn run_step_3_to_4(
         sync_dir(pool_to_dir)?;
     }
 
-    if let Some(extent) = unbound_head_extent {
-        return Err(unbound_extent(extent));
-    }
     let equal_head =
         durable_head.height == checkpoint_height && durable_head.tip == checkpoint_hash;
     let engine = open_destination_store(&cs_dst_path, target_engine)?;
@@ -2531,11 +2673,11 @@ fn run_step_3_to_4(
     let _snapshot_outcome =
         finalize_snapshot_base(roots, to_path, target_engine, &mut namespaces_report)?;
     let carried_markers = carry_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?;
-    publish_current_schema(&roots.to_dir, 7)?;
+    publish_current_schema(&roots.to_dir, CURRENT_SCHEMA_VERSION)?;
 
     Ok(ConversionReport {
         source_epoch: 3,
-        target_epoch: 7,
+        target_epoch: CURRENT_SCHEMA_VERSION,
         namespaces: namespaces_report,
         copied_files,
         recoded_block_files,
@@ -2724,7 +2866,7 @@ fn finalize_snapshot_base(
     })
 }
 
-fn run_step_4_to_6(
+fn run_step_4_to_8(
     args: &CliArgs,
     roots: &crate::fs_util::OpenedRoots,
     target_engine: StorageBackend,
@@ -2781,6 +2923,12 @@ fn run_step_4_to_6(
             assumeutxo_archive: false,
         },
     )?;
+    compact_live_undo_rows(
+        UndoBlockSource::Uncompressed(&roots.from_dir),
+        to_path,
+        target_engine,
+        &mut namespaces_report,
+    )?;
     let mut recoded_block_files = Vec::new();
     let (block_offsets, _) = recode_live_blocks(
         roots,
@@ -2820,10 +2968,10 @@ fn run_step_4_to_6(
     if let Some(pool_to_dir) = &roots.pool_to_dir {
         sync_dir(pool_to_dir)?;
     }
-    publish_current_schema(&roots.to_dir, 7)?;
+    publish_current_schema(&roots.to_dir, CURRENT_SCHEMA_VERSION)?;
     Ok(ConversionReport {
         source_epoch: 4,
-        target_epoch: 7,
+        target_epoch: CURRENT_SCHEMA_VERSION,
         namespaces: namespaces_report,
         copied_files,
         recoded_block_files,
@@ -2834,7 +2982,7 @@ fn run_step_4_to_6(
         published_checkpoint,
     })
 }
-fn run_step_5_to_6(
+fn run_step_5_to_8(
     args: &CliArgs,
     roots: &crate::fs_util::OpenedRoots,
     target_engine: StorageBackend,
@@ -2891,6 +3039,12 @@ fn run_step_5_to_6(
             assumeutxo_archive: false,
         },
     )?;
+    compact_live_undo_rows(
+        UndoBlockSource::Uncompressed(&roots.from_dir),
+        to_path,
+        target_engine,
+        &mut namespaces_report,
+    )?;
     let mut recoded_block_files = Vec::new();
     let (block_offsets, _) = recode_live_blocks(
         roots,
@@ -2930,10 +3084,10 @@ fn run_step_5_to_6(
     if let Some(pool_to_dir) = &roots.pool_to_dir {
         sync_dir(pool_to_dir)?;
     }
-    publish_current_schema(&roots.to_dir, 7)?;
+    publish_current_schema(&roots.to_dir, CURRENT_SCHEMA_VERSION)?;
     Ok(ConversionReport {
         source_epoch: 5,
-        target_epoch: 7,
+        target_epoch: CURRENT_SCHEMA_VERSION,
         namespaces: namespaces_report,
         copied_files,
         recoded_block_files,
@@ -3001,7 +3155,8 @@ mod tests {
             .put(
                 ColumnFamily::UndoData,
                 &block_undo_key(height, hash),
-                &encode_undo_record(&undo, hash),
+                &encode_undo_record(&undo, hash, &block_input_outpoints(&block))
+                    .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
         Ok((height, hash, block, overwritten, store))
@@ -3028,7 +3183,8 @@ mod tests {
             .get(ColumnFamily::UndoData, &block_undo_key(height, hash))
             .map_err(|e| e.to_string())?
             .ok_or("normalized row disappeared")?;
-        let batch = decode_undo_record(&stored, hash).map_err(|e| e.to_string())?;
+        let batch = decode_undo_record(&stored, hash, &block_input_outpoints(&block))
+            .map_err(|e| e.to_string())?;
         assert!(batch.restores().is_empty());
         assert!(batch.removes().is_empty());
         Ok(())
@@ -3080,24 +3236,15 @@ mod tests {
         let legacy = decode_legacy_undo_record(&old_bytes, hash).map_err(|e| e.to_string())?;
         assert_eq!(legacy.restores().len(), 2);
         assert_eq!(legacy.removes().len(), 1);
-        let recoded = encode_undo_record(&legacy, hash);
-        assert_eq!(recoded[0], 2);
-        let mut expected_len = 37_usize;
-        for add in legacy.restores() {
-            let script_len = add.txout.script_pubkey.len();
-            expected_len = expected_len
-                .saturating_add(36)
-                .saturating_add(8)
-                .saturating_add(1)
-                .saturating_add(script_len)
-                .saturating_add(1)
-                .saturating_add(4);
-        }
-        assert_eq!(recoded.len(), expected_len);
-        let decoded = decode_undo_record(&recoded, hash).map_err(|e| e.to_string())?;
+        let mut key = vec![0_u8; 5];
+        key.extend_from_slice(&hash.to_le_bytes());
+        let recoded = recode_legacy_undo_row(&key, &old_bytes, 5).map_err(|e| e.to_string())?;
+        assert_eq!(recoded[0], 3);
+        assert_eq!(recoded[33], 0, "a recoded row uses the explicit form");
+        let decoded = decode_undo_record(&recoded, hash, &[]).map_err(|e| e.to_string())?;
         assert_eq!(decoded.restores(), legacy.restores());
         assert!(decoded.removes().is_empty());
-        let copied = decode_undo_record(&old_bytes, hash);
+        let copied = decode_undo_record(&old_bytes, hash, &[]);
         assert!(copied.is_err());
         Ok(())
     }
@@ -3191,7 +3338,7 @@ mod tests {
             .put(
                 ColumnFamily::UndoData,
                 &block_undo_key(height, hash),
-                &encode_undo_record(&undo, hash),
+                &encode_undo_record(&undo, hash, &[]).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
 

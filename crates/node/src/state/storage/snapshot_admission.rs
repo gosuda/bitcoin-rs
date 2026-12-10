@@ -370,7 +370,7 @@ mod tests {
         drop(store);
         assert_eq!(
             std::fs::read(config.data_dir.join("CURRENT_SCHEMA"))?,
-            b"7\n"
+            b"8\n"
         );
         drop(NodeState::open(config, None)?);
         Ok(())

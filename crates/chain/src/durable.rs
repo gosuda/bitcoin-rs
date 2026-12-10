@@ -529,7 +529,12 @@ fn apply_replayed_gap_block(
     height: u32,
     hash: Hash256,
 ) -> Result<super::ConnectOutcome, ApplyError> {
-    let proven = match load_block_undo(handles.undo_store.as_ref(), height, hash) {
+    let proven = match load_block_undo(
+        handles.undo_store.as_ref(),
+        height,
+        hash,
+        &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(payload),
+    ) {
         Ok(undo) if restored.is_some() => Some(ProvenApply::AssumeValidSkipped(
             super::prepare::prepare_apply(
                 payload,

@@ -505,20 +505,22 @@ fn hash_merkle_bytes(left: &[u8; 32], right: &[u8; 32]) -> Hash256 {
 }
 
 pub(crate) fn merkle_root_and_mutation_borrowed(txids: &[Txid]) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_iter(txids.iter().copied())
+}
+
+fn merkle_root_and_mutation_iter(
+    txids: impl ExactSizeIterator<Item = Txid>,
+) -> Option<(Txid, bool)> {
     if txids.len() >= AVX2_MERKLE_MIN_LEAVES && detect_avx2().is_some() {
-        let mut hashes = txids.to_vec();
-        return merkle_root_and_mutation(&mut hashes);
+        return merkle_root_and_mutation(&mut txids.collect());
     }
     merkle_root_spine(txids)
 }
 
-fn merkle_root_spine(txids: &[Txid]) -> Option<(Txid, bool)> {
-    if txids.is_empty() {
-        return None;
-    }
+fn merkle_root_spine(txids: impl Iterator<Item = Txid>) -> Option<(Txid, bool)> {
     let mut spine: [Option<Txid>; 64] = [None; 64];
     let mut mutated = false;
-    for leaf in txids.iter().copied() {
+    for leaf in txids {
         let mut current = leaf;
         let mut height = 0;
         while let Some(left) = spine[height] {
@@ -751,18 +753,11 @@ pub fn check_block_body_binding(
     check_witness_malleation(block, context, &wtxids)
 }
 
-/// The image entry of the same body-binding gate for the download window:
-/// identities supply the transaction ids and the witness commitment reads
-/// the coinbase through its view.
-pub fn check_image_body_binding(
-    image: &BlockImage,
-    context: BlockRuleContext,
-) -> Result<(), ConsensusError> {
-    let txids: Vec<Txid> = image.identities().iter().map(|id| id.txid()).collect();
-    let (root, mutated) = merkle_root_and_mutation_borrowed(&txids)
-        .map(|(root, mutated)| (Hash256::from(root), mutated))
-        .ok_or(ConsensusError::MerkleRoot)?;
-    if image.header().merkle_root != root {
+/// Checks the header commitment to the non-witness transactions without checking witness data.
+pub fn check_image_transaction_commitment(image: &BlockImage) -> Result<(), ConsensusError> {
+    let txids = image.identities().iter().map(|identity| identity.txid());
+    let (root, mutated) = merkle_root_and_mutation_iter(txids).ok_or(ConsensusError::MerkleRoot)?;
+    if image.header().merkle_root != Hash256::from(root) {
         return Err(ConsensusError::MerkleRoot);
     }
     if mutated {
@@ -771,6 +766,17 @@ pub fn check_image_body_binding(
     if is_image_sixty_four_byte_mutation(image) {
         return Err(ConsensusError::SixtyFourByteMutation);
     }
+    Ok(())
+}
+
+/// The image entry of the same body-binding gate for the download window:
+/// identities supply the transaction ids and the witness commitment reads
+/// the coinbase through its view.
+pub fn check_image_body_binding(
+    image: &BlockImage,
+    context: BlockRuleContext,
+) -> Result<(), ConsensusError> {
+    check_image_transaction_commitment(image)?;
 
     let commitment = image_witness_commitment(image);
     if commitment.is_none() && !image.has_witness() {
@@ -1810,7 +1816,7 @@ mod tests {
                 }
                 let label = format!("leaf count {leaf_count} tail {tail}");
                 let mut in_place = leaves.clone();
-                let spine = merkle_root_spine(&leaves);
+                let spine = merkle_root_spine(leaves.iter().copied());
                 assert_eq!(merkle_root_and_mutation(&mut in_place), spine, "{label}");
                 assert_eq!(
                     merkle_root_and_mutation_borrowed(&leaves),
@@ -1853,7 +1859,10 @@ mod tests {
                 panic!("test Merkle tree must be nonempty");
             };
             assert_eq!(mutated, expected_mutated, "{leaves:?}");
-            assert_eq!(merkle_root_spine(&leaves), Some((root, mutated)));
+            assert_eq!(
+                merkle_root_spine(leaves.iter().copied()),
+                Some((root, mutated))
+            );
             assert_eq!(
                 merkle_root_and_mutation_borrowed(&leaves),
                 Some((root, mutated))

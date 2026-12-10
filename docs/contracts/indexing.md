@@ -217,6 +217,8 @@ Owners:
 - The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full-capability claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
+- Offline `rebuild-index` MUST check the transaction Merkle commitment of each canonical block before it decodes positional undo for that block. If a commitment check fails during preflight, the tool MUST keep the existing index.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::rebuild_index_refuses_a_body_not_bound_to_its_header` changes a transaction without changing the header and checks that the tool keeps an existing index row.
 - Offline `rebuild-index` MUST start `TxLookup` and `ScriptHistory` coverage at the executed prune frontier of `chainstate`. The published floor is then the floor that the worker uses for the same pruned history.
 - Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The fixture spends coins from below the frontier in the frontier block and in the block above it, so the test reads the retained undo rows and checks the spend rows.
 - Offline `rebuild-index` MUST NOT index an archived block below that frontier. The node treats the block as pruned, and the pruner can delete its undo row.
