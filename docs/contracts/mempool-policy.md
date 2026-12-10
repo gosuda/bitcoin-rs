@@ -201,19 +201,19 @@ The deviation notes in that registry carry the rationale.
 - Section 4 of the third-party draft `DarkincStudio/bitcoin-pq-softfork` at commit `486de72` lists non-standard P2MR cases.
 - The list has three cases: an annex, a depth-zero tree, and an unknown leaf version.
 - In a P2MR leaf with leaf version `0xc0`, an item below the leaf script that is larger than 80 bytes is a large item.
-- The consensus function `p2mr_pq_signature_opcodes` counts the post-quantum signature opcodes in the leaf script.
-- It returns zero when consensus does not run the leaf with post-quantum signature checks.
+- The consensus function `p2mr_pq_signature_opcodes` gives a static upper bound on the number of post-quantum signature checks.
+- It counts the post-quantum signature opcodes in the leaf script, including opcodes in branches that do not run.
+- It returns zero when consensus does not enable post-quantum signature checks for the leaf.
 - The number of large items must not be more than this count.
 - Each large item is at most the consensus element limit, `MAX_PQ_SCRIPT_ELEMENT_SIZE` (8,000 bytes).
 - Thus a leaf without post-quantum signature checks keeps the 80-byte item limit.
-- Each post-quantum signature opcode takes one signature from the stack, so a signed leaf needs one large item for each opcode.
+- An executed post-quantum signature opcode takes one signature from the stack.
 - A public key larger than 80 bytes in the witness also counts as a large item.
-- Thus a standard leaf keeps its ML-DSA-44 and Falcon-512 public keys in the leaf script.
+- Putting ML-DSA-44 and round-3 Falcon-512 public keys in the leaf script leaves the large-item allowance for signatures.
 - The draft applies no item limit to P2MR spends.
 - The 80-byte limit for leaves without post-quantum checks and the large-item count are bitcoin-rs deviations from the draft.
 - The draft lists unused 8,000-byte items in post-quantum leaves as open item R15.
 - The large-item count does not close R15.
-- The count includes opcodes that do not run.
 - No policy limit applies to the size of the leaf script.
 - No other policy limit applies to the P2MR witness size.
 - Consensus caps the stack at 1,000 items, and the standard transaction weight is at most 400,000.

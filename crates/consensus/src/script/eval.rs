@@ -1399,7 +1399,8 @@ mod consensus_tests {
     // SCR-07, POL-07
     #[cfg(feature = "p2mr-pqsig")]
     #[test]
-    fn p2mr_pq_signature_opcodes_counts_each_executed_draft_signature_opcode() {
+    fn p2mr_pq_signature_opcode_count_is_a_static_upper_bound() {
+        use crate::script::opcode::{OP_0, OP_ENDIF, OP_IF, OP_PUSHNUM_1};
         use crate::script::p2mr_pq_signature_opcodes;
         const P2MR: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
         const PROFILE: VerifyFlags = P2MR.union(VerifyFlags::P2MR_PQSIG);
@@ -1414,6 +1415,11 @@ mod consensus_tests {
             (
                 "one opcode after a push of its byte",
                 &[0x01, 0xd0, 0xd1],
+                1,
+            ),
+            (
+                "signature opcode in a branch that does not run",
+                &[OP_0, OP_IF, 0xd0, OP_ENDIF, OP_PUSHNUM_1],
                 1,
             ),
             ("OP_SUCCESS in the leaf", &[0xd0, 0x50], 0),
