@@ -778,23 +778,30 @@ mod tests {
         subscriber.connect(&endpoint)?;
 
         let hash = Hash256::from_le_bytes(&[0x22_u8; 32]);
-        thread::sleep(Duration::from_millis(100));
-        publisher.publish_sequence(SequenceEvent::Connected(hash));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            publisher.publish_sequence(SequenceEvent::Connected(hash));
+            if subscriber.poll(zmq::POLLIN, 25)? != 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ZMQ subscription timed out");
+        }
+        let mut connected = subscriber.recv_multipart(0)?;
+        while subscriber.poll(zmq::POLLIN, 50)? != 0 {
+            connected = subscriber.recv_multipart(0)?;
+        }
         publisher.publish_sequence(SequenceEvent::Disconnected(hash));
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut received = Vec::new();
-        while Instant::now() < deadline && received.len() < 2 {
+        let disconnected = loop {
             match subscriber.recv_multipart(zmq::DONTWAIT) {
-                Ok(frames) => received.push(frames),
-                Err(zmq::Error::EAGAIN) if Instant::now() < deadline => {
+                Ok(frames) => break frames,
+                Err(zmq::Error::EAGAIN) => {
+                    assert!(Instant::now() < deadline, "ZMQ disconnect frame timed out");
                     thread::sleep(Duration::from_millis(25));
                 }
                 Err(error) => return Err(error.into()),
             }
-        }
-        assert_eq!(received.len(), 2);
-        let connected = &received[0];
-        let disconnected = &received[1];
+        };
         assert_eq!(connected[0], b"sequence");
         assert_eq!(connected[1].len(), 33);
         assert_eq!(connected[1][..32], reversed_hash_body(hash.to_le_bytes()));
