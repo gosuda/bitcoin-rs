@@ -70,6 +70,12 @@ where
             && !outcome.as_ref().is_err_and(ReorgError::requires_recovery)
         {
             invalidated = invalidate_and_republish(handles, hash)?;
+            handles.record_block_rejection(
+                hash,
+                None,
+                crate::quarantine::RejectionCategory::OperatorInvalidated,
+                "invalidateblock".to_owned(),
+            );
         }
         if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {
             outcome

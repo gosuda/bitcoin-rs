@@ -18,7 +18,7 @@ pub const MAX_SCRIPT_SIZE: usize = 10_000;
 pub(crate) const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
 pub(crate) const MAX_OPS_PER_SCRIPT: usize = 201;
 pub(crate) const MAX_PUBKEYS_PER_MULTISIG: usize = 20;
-pub(crate) const MAX_STACK_SIZE: usize = Stack::MAX_DEPTH;
+pub(crate) const MAX_STACK_SIZE: usize = 1_000;
 pub(crate) const VALIDATION_WEIGHT_PER_SIGOP_PASSED: i64 = 50;
 pub(crate) const VALIDATION_WEIGHT_OFFSET: i64 = 50;
 
@@ -282,7 +282,7 @@ fn handle_push_bytes(
                 code: ScriptErrCode::MinimalData,
             });
         }
-        push_bytes(stack, data)?;
+        push_bytes(stack, data);
     }
     Ok(())
 }
@@ -319,12 +319,8 @@ fn check_opcode_rules(
     Ok(())
 }
 
-fn push_bytes(stack: &mut Stack<'_>, data: &[u8]) -> Result<(), ScriptError> {
-    stack
-        .push(ScriptItem::Bytes(SmallVec::from_slice(data)))
-        .map_err(|_| ScriptError::Invalid {
-            code: ScriptErrCode::StackSize,
-        })
+fn push_bytes(stack: &mut Stack<'_>, data: &[u8]) {
+    stack.push(ScriptItem::Bytes(SmallVec::from_slice(data)));
 }
 
 fn check_stack_depth(stack: &Stack<'_>, altstack: &Stack<'_>) -> Result<(), ScriptError> {
@@ -387,11 +383,11 @@ fn dispatch<'a>(
     script: &[u8],
 ) -> Result<(), ScriptError> {
     if op == OP_1NEGATE {
-        push_bytes(stack, &script_num_serialize(-1))?;
+        push_bytes(stack, &script_num_serialize(-1));
         return Ok(());
     }
     if let Some(value) = crate::script::opcode::decode_pushnum(op) {
-        push_bytes(stack, &script_num_serialize(i64::from(value)))?;
+        push_bytes(stack, &script_num_serialize(i64::from(value)));
         return Ok(());
     }
 
@@ -481,9 +477,7 @@ fn dispatch<'a>(
         OP_VERIFY => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
             if !cast_to_bool(&item_bytes(&top)) {
-                stack.push(top).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(top);
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::Verify,
                 });
@@ -496,15 +490,13 @@ fn dispatch<'a>(
         }
         OP_TOALTSTACK => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
-            altstack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::InvalidAltstackOperation,
-            })?;
+            altstack.push(top);
         }
         OP_FROMALTSTACK => {
             let top = altstack.pop().map_err(|_| ScriptError::Invalid {
                 code: ScriptErrCode::InvalidAltstackOperation,
             })?;
-            push_bytes(stack, &item_bytes(&top))?;
+            push_bytes(stack, &item_bytes(&top));
         }
         OP_2DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
@@ -513,36 +505,22 @@ fn dispatch<'a>(
         OP_2DUP => {
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
             let first = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(second);
+            stack.push(first);
         }
         OP_3DUP => {
             let third = stack.peek_at(2).map_err(|_| invalid_stack())?.clone();
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
             let first = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(third).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(third);
+            stack.push(second);
+            stack.push(first);
         }
         OP_2OVER => {
             let pair_first = stack.peek_at(3).map_err(|_| invalid_stack())?.clone();
             let pair_second = stack.peek_at(2).map_err(|_| invalid_stack())?.clone();
-            stack.push(pair_first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(pair_second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(pair_first);
+            stack.push(pair_second);
         }
         OP_2ROT => {
             let mut top_six = stack.drain(6).map_err(|_| invalid_stack())?.into_iter();
@@ -553,16 +531,10 @@ fn dispatch<'a>(
                 .next()
                 .unwrap_or_else(|| unreachable!("drain(6) yields six items"));
             for item in top_six {
-                stack.push(item).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(item);
             }
-            stack.push(x1).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(x2).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(x1);
+            stack.push(x2);
         }
         OP_2SWAP => {
             stack.swap_at(3, 1).map_err(|_| invalid_stack())?;
@@ -572,9 +544,7 @@ fn dispatch<'a>(
             let top = stack.peek().map_err(|_| invalid_stack())?;
             if cast_to_bool(&item_bytes(top)) {
                 let copy = top.clone();
-                stack.push(copy).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(copy);
             }
         }
         OP_DEPTH => {
@@ -583,31 +553,28 @@ fn dispatch<'a>(
                     code: ScriptErrCode::StackSize,
                 }
             })?);
-            push_bytes(stack, &depth)?;
+            push_bytes(stack, &depth);
         }
         OP_DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
         }
         OP_DUP => {
             let top = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(top);
         }
         OP_NIP => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
             stack.remove_at(0).map_err(|_| invalid_stack())?;
-            stack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(top);
         }
         OP_OVER => {
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(second);
         }
         OP_PICK | OP_ROLL => {
+            if stack.len() < 2 {
+                return Err(invalid_stack());
+            }
             let n_item = stack.pop().map_err(|_| invalid_stack())?;
             let n = script_num(&item_bytes(&n_item), require_minimal, 4)?;
             let depth = if n < 0 {
@@ -620,18 +587,14 @@ fn dispatch<'a>(
             }
             if op == OP_PICK {
                 let item = stack.peek_at(depth).map_err(|_| invalid_stack())?.clone();
-                stack.push(item).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(item);
             } else {
                 stack.roll(depth).map_err(|_| invalid_stack())?;
             }
         }
         OP_ROT => {
             let x1 = stack.remove_at(2).map_err(|_| invalid_stack())?;
-            stack.push(x1).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(x1);
         }
         OP_SWAP => {
             stack.swap_at(0, 1).map_err(|_| invalid_stack())?;
@@ -648,13 +611,13 @@ fn dispatch<'a>(
                         code: ScriptErrCode::PushSize,
                     }
                 })?);
-            push_bytes(stack, &size)?;
+            push_bytes(stack, &size);
         }
         OP_EQUAL | OP_EQUALVERIFY => {
             let second = stack.pop().map_err(|_| invalid_stack())?;
             let first = stack.pop().map_err(|_| invalid_stack())?;
             let equal = item_bytes(&first) == item_bytes(&second);
-            push_bytes(stack, if equal { &[1] } else { &[] })?;
+            push_bytes(stack, if equal { &[1] } else { &[] });
             if op == OP_EQUALVERIFY {
                 if equal {
                     stack.pop().map_err(|_| invalid_stack())?;
@@ -679,7 +642,7 @@ fn dispatch<'a>(
             .ok_or(ScriptError::Invalid {
                 code: ScriptErrCode::ScriptNum,
             })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
         }
         OP_ADD
         | OP_SUB
@@ -715,7 +678,7 @@ fn dispatch<'a>(
             .ok_or(ScriptError::Invalid {
                 code: ScriptErrCode::ScriptNum,
             })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
             if op == OP_NUMEQUALVERIFY {
                 let top = stack.peek().map_err(|_| invalid_stack())?;
                 if cast_to_bool(&item_bytes(top)) {
@@ -735,12 +698,12 @@ fn dispatch<'a>(
             let min = script_num(&item_bytes(&second), require_minimal, 4)?;
             let max = script_num(&item_bytes(&third), require_minimal, 4)?;
             let within = min <= x && x < max;
-            push_bytes(stack, if within { &[1] } else { &[] })?;
+            push_bytes(stack, if within { &[1] } else { &[] });
         }
         OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160 | OP_HASH256 => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
             let digest = hash_bytes(op, &item_bytes(&top));
-            push_bytes(stack, &digest)?;
+            push_bytes(stack, &digest);
         }
         OP_CODESEPARATOR => {
             code_separator.opcode_pos = opcode_pos;
@@ -760,7 +723,7 @@ fn dispatch<'a>(
                 validation_weight_left,
                 tapleaf_hash,
             )?;
-            push_bytes(stack, if success { &[1] } else { &[] })?;
+            push_bytes(stack, if success { &[1] } else { &[] });
             if op == OP_CHECKSIGVERIFY {
                 if success {
                     stack.pop().map_err(|_| invalid_stack())?;
@@ -797,7 +760,7 @@ fn dispatch<'a>(
                 .ok_or(ScriptError::Invalid {
                     code: ScriptErrCode::ScriptNum,
                 })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
         }
         OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
             if sigversion == SigVersion::Tapscript {
@@ -1070,7 +1033,7 @@ fn check_multisig<'a>(
     }
     stack.pop().map_err(|_| invalid_stack())?;
 
-    push_bytes(stack, if success { &[1] } else { &[] })?;
+    push_bytes(stack, if success { &[1] } else { &[] });
     if verify_only {
         if success {
             stack.pop().map_err(|_| invalid_stack())?;

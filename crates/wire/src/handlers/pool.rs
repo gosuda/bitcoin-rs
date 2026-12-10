@@ -3,6 +3,7 @@ use crate::mining::pool::ledger::{
     CancelBasis, Hash32, LedgerError, MinerId, PayoutBatch, PayoutPolicy, PayoutReceipt,
     PoolLedgerStore,
 };
+use bitcoin_rs_chain::quarantine::ClearGuard;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value, json};
 use std::sync::Arc;
 
@@ -14,6 +15,17 @@ fn ledger(ctx: &Context) -> Result<&dyn PoolLedgerStore, RpcError> {
         .as_ref()
         .map(|owner| owner.ledger())
         .ok_or(RpcError::MethodDisabled("Pool service is disabled"))
+}
+
+fn payout_ledger(ctx: &Context) -> Result<(&dyn PoolLedgerStore, ClearGuard<'_>), RpcError> {
+    let ledger = ledger(ctx)?;
+    let clear = ctx.chain.consensus_quarantine.clear_guard().ok_or_else(|| {
+        RpcError::Internal(
+            "consensus quarantine is set; this node refuses payout batch preparation, export, receipts, and cancellation until an operator clears it"
+                .to_owned(),
+        )
+    })?;
+    Ok((ledger, clear))
 }
 
 fn params(params: &Value, min: usize, max: usize) -> Result<&sonic_rs::Array, RpcError> {
@@ -126,7 +138,7 @@ pub(crate) fn registerpoolaccount(ctx: &Arc<Context>, input: &Value) -> Result<V
 }
 
 pub(crate) fn preparepayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let (ledger, _clear) = payout_ledger(ctx)?;
     let p = params(input, 3, 3)?;
     let policy = PayoutPolicy {
         min_payout_sat: number(&p[1])?,
@@ -161,7 +173,7 @@ pub(crate) fn preparepayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Va
 }
 
 pub(crate) fn getpayoutrequest(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let (ledger, _clear) = payout_ledger(ctx)?;
     let p = params(input, 1, 1)?;
     let request = ledger
         .request_for(&hash(&p[0])?)
@@ -173,7 +185,7 @@ pub(crate) fn getpayoutrequest(ctx: &Arc<Context>, input: &Value) -> Result<Valu
 }
 
 pub(crate) fn recordpayoutreceipt(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let (ledger, _clear) = payout_ledger(ctx)?;
     let p = params(input, 1, 1)?;
     let receipt = PayoutReceipt::decode(&bytes(&p[0], pool_ledger::MAX_RAW_TX_BYTES + 128)?)
         .map_err(|error| failure(&error))?;
@@ -195,7 +207,7 @@ pub(crate) fn getpayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value,
 }
 
 pub(crate) fn cancelpayoutbatch(ctx: &Arc<Context>, input: &Value) -> Result<Value, RpcError> {
-    let ledger = ledger(ctx)?;
+    let (ledger, _clear) = payout_ledger(ctx)?;
     let p = params(input, 2, 2)?;
     let basis = match p[1].as_str() {
         Some("never_handed_to_signer") => CancelBasis::NeverHandedToSigner,
@@ -299,12 +311,34 @@ mod tests {
         audits: Vec<pool_ledger::AuditRecord>,
     }
 
+    struct Hold {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    struct CallEnd<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for CallEnd<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     struct MockLedger {
         config: pool_ledger::PoolConfig,
         state: parking_lot::Mutex<MockState>,
+        hold: parking_lot::Mutex<Option<Hold>>,
+        call_ended: std::sync::atomic::AtomicBool,
     }
 
     impl MockLedger {
+        fn hold_call(&self) -> Option<CallEnd<'_>> {
+            let hold = self.hold.lock().take()?;
+            hold.entered.send(()).ok();
+            hold.release.recv().ok();
+            Some(CallEnd(&self.call_ended))
+        }
+
         fn new(config: pool_ledger::PoolConfig) -> Self {
             let mut state = MockState::default();
             state.audits.push(pool_ledger::AuditRecord {
@@ -319,6 +353,8 @@ mod tests {
             Self {
                 config,
                 state: parking_lot::Mutex::new(state),
+                hold: parking_lot::Mutex::new(None),
+                call_ended: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -357,6 +393,7 @@ mod tests {
             idempotency_key: Hash32,
             policy: PayoutPolicy,
         ) -> Result<Option<PayoutBatch>, LedgerError> {
+            let _end = self.hold_call();
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let mut outputs = Vec::new();
@@ -407,6 +444,7 @@ mod tests {
             &self,
             prepared_id: &Hash32,
         ) -> Result<pool_ledger::PayoutRequest, LedgerError> {
+            let _end = self.hold_call();
             self.state
                 .lock()
                 .requests
@@ -415,6 +453,7 @@ mod tests {
                 .ok_or(LedgerError::UnknownBatch(*prepared_id))
         }
         fn record_signed(&self, receipt: &PayoutReceipt) -> Result<PayoutBatch, LedgerError> {
+            let _end = self.hold_call();
             let mut state = self.state.lock();
             let batch = state
                 .batches
@@ -443,6 +482,7 @@ mod tests {
             id: &Hash32,
             basis: CancelBasis,
         ) -> Result<PayoutBatch, LedgerError> {
+            let _end = self.hold_call();
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let batch = state
@@ -671,10 +711,7 @@ mod tests {
         raw
     }
 
-    // POOL-08
-    #[test]
-    fn funded_external_payout_round_trip_preserves_reservations_on_rejection()
-    -> Result<(), crate::test_error::TestError> {
+    fn funded_ledger() -> Result<Arc<MockLedger>, crate::test_error::TestError> {
         let ledger = Arc::new(MockLedger::new(pool_ledger::PoolConfig::new(
             100,
             vec![0x51],
@@ -695,6 +732,14 @@ mod tests {
             claimed_coinbase_value_sat: 10_000,
         })?;
         ledger.reconcile_rounds(&FundedChain)?;
+        Ok(ledger)
+    }
+
+    // POOL-08
+    #[test]
+    fn funded_external_payout_round_trip_preserves_reservations_on_rejection()
+    -> Result<(), crate::test_error::TestError> {
+        let ledger = funded_ledger()?;
         let context = Arc::new(Context::from_handles(crate::context::ContextHandles {
             pool: crate::context::PoolHandles {
                 operator: Some(Arc::new(TestOperator(ledger))),
@@ -785,6 +830,275 @@ mod tests {
             accepted
         );
         Ok(())
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn the_payout_flow_is_refused_while_a_consensus_quarantine_is_set()
+    -> Result<(), crate::test_error::TestError> {
+        use bitcoin_rs_chain::quarantine::ConsensusQuarantine;
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence;
+
+        let quarantine = ConsensusQuarantine::detached(Network::Regtest);
+        let context = Arc::new(Context::from_handles(crate::context::ContextHandles {
+            chain: crate::context::ChainHandles {
+                consensus_quarantine: quarantine.reader(),
+                ..crate::context::ChainHandles::default()
+            },
+            pool: crate::context::PoolHandles {
+                operator: Some(Arc::new(TestOperator(funded_ledger()?))),
+            },
+            ..crate::context::ContextHandles::default()
+        }));
+        let hex = |label: u8| bitcoin_rs_consensus::primitives::hex::hex_encode(&[label; 32]);
+        let refusal =
+            |result: Result<Value, RpcError>| -> Result<i64, crate::test_error::TestError> {
+                Ok(result.err().ok_or("a refused payout call")?.code())
+            };
+        let set = |at: u64| {
+            quarantine
+                .set(
+                    ConsensusQuarantineEvidence {
+                        source: "operator".to_owned(),
+                        reason: "suspected split".to_owned(),
+                        block_hash: None,
+                        block_height: None,
+                        detail: String::new(),
+                    },
+                    at,
+                )
+                .map_err(|error| error.to_string())
+        };
+        registerpoolaccount(&context, &json!([7, "51"]))?;
+
+        set(1)?;
+        assert_eq!(
+            refusal(preparepayoutbatch(&context, &json!([hex(8), 546, 10])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        let balance = getpoolbalances(&context, &json!([7]))?;
+        assert_eq!(
+            (
+                balance["available_sat"].as_u64(),
+                balance["reserved_sat"].as_u64()
+            ),
+            (Some(10_000), Some(0)),
+            "a refused preparation reserves nothing"
+        );
+        assert!(getpayoutbatch(&context, &json!([hex(8)]))?.is_null());
+        getpoolinfo(&context, &json!([]))?;
+        getpoolrounds(&context, &json!([1, 10]))?;
+
+        quarantine
+            .clear("verified")
+            .map_err(|error| error.to_string())?;
+        let prepared = preparepayoutbatch(&context, &json!([hex(8), 546, 10]))?;
+        let batch_id = prepared["batch"]["batch_id"]
+            .as_str()
+            .ok_or("the prepared batch id")?
+            .to_owned();
+        let raw = legacy_payout_raw_tx();
+        let receipt = PayoutReceipt {
+            batch_id: hash(&json!(batch_id))?,
+            txid: pool_ledger::sha256d(&raw),
+            raw_tx: raw,
+        };
+        let receipt_hex = bitcoin_rs_consensus::primitives::hex::hex_encode(&receipt.encode()?);
+        let before = getpayoutbatch(&context, &json!([batch_id]))?;
+
+        set(2)?;
+        assert_eq!(
+            refusal(getpayoutrequest(&context, &json!([batch_id])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            refusal(recordpayoutreceipt(&context, &json!([receipt_hex])))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            refusal(cancelpayoutbatch(
+                &context,
+                &json!([batch_id, "never_handed_to_signer"])
+            ))?,
+            RpcError::INTERNAL_ERROR
+        );
+        assert_eq!(
+            getpayoutbatch(&context, &json!([batch_id]))?,
+            before,
+            "a refused call changes no batch"
+        );
+        assert_eq!(
+            getpoolbalances(&context, &json!([7]))?["reserved_sat"].as_u64(),
+            Some(10_000)
+        );
+
+        quarantine
+            .clear("verified")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            recordpayoutreceipt(&context, &json!([receipt_hex]))?["state"].as_str(),
+            Some("externally_signed"),
+            "the refused receipt is recorded once the quarantine is clear"
+        );
+        Ok(())
+    }
+
+    fn quarantine_evidence() -> bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+        bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            source: "operator".to_owned(),
+            reason: "suspected split".to_owned(),
+            block_hash: None,
+            block_height: None,
+            detail: String::new(),
+        }
+    }
+
+    fn hex32(label: u8) -> String {
+        bitcoin_rs_consensus::primitives::hex::hex_encode(&[label; 32])
+    }
+
+    struct PayoutCalls {
+        ledger: Arc<MockLedger>,
+        quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine,
+        context: Arc<Context>,
+    }
+
+    impl PayoutCalls {
+        fn open() -> Result<Self, crate::test_error::TestError> {
+            let ledger = funded_ledger()?;
+            let quarantine = bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                bitcoin_rs_consensus::primitives::Network::Regtest,
+            );
+            let operator: Arc<dyn PoolLedgerStore> = Arc::<MockLedger>::clone(&ledger);
+            let context = Arc::new(Context::from_handles(crate::context::ContextHandles {
+                chain: crate::context::ChainHandles {
+                    consensus_quarantine: quarantine.reader(),
+                    ..crate::context::ChainHandles::default()
+                },
+                pool: crate::context::PoolHandles {
+                    operator: Some(Arc::new(TestOperator(operator))),
+                },
+                ..crate::context::ContextHandles::default()
+            }));
+            registerpoolaccount(&context, &json!([7, "51"]))?;
+            Ok(Self {
+                ledger,
+                quarantine,
+                context,
+            })
+        }
+
+        fn prepared_batch(&self) -> Result<(String, String), crate::test_error::TestError> {
+            let prepared = preparepayoutbatch(&self.context, &json!([hex32(8), 546, 10]))?;
+            let batch_id = prepared["batch"]["batch_id"]
+                .as_str()
+                .ok_or("the prepared batch id")?
+                .to_owned();
+            let raw = legacy_payout_raw_tx();
+            let receipt = PayoutReceipt {
+                batch_id: hash(&json!(batch_id))?,
+                txid: pool_ledger::sha256d(&raw),
+                raw_tx: raw,
+            };
+            let receipt_hex = bitcoin_rs_consensus::primitives::hex::hex_encode(&receipt.encode()?);
+            Ok((batch_id, receipt_hex))
+        }
+
+        fn set_while_in_progress(
+            &self,
+            call: impl FnOnce(&Arc<Context>) -> Result<Value, RpcError> + Send,
+        ) -> Result<(), crate::test_error::TestError> {
+            use std::sync::atomic::Ordering;
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *self.ledger.hold.lock() = Some(Hold {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let reader = self.quarantine.reader();
+            let (called, set, returned_while_parked) = std::thread::scope(|scope| {
+                let called = scope.spawn(|| call(&self.context));
+                let staged: Result<_, crate::test_error::TestError> = (|| {
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| "the payout call never reached the ledger")?;
+                    let set = scope.spawn(|| {
+                        self.quarantine
+                            .set(quarantine_evidence(), 1)
+                            .map_err(|error| error.to_string())?;
+                        Ok::<_, String>(self.ledger.call_ended.load(Ordering::SeqCst))
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !reader.is_quarantined() {
+                        if Instant::now() >= deadline {
+                            return Err("the set did not start".into());
+                        }
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    let returned_while_parked = set.is_finished();
+                    Ok((set, returned_while_parked))
+                })();
+                release_tx.send(()).ok();
+                let (set, returned_while_parked) = staged?;
+                Ok::<_, crate::test_error::TestError>((
+                    called.join().map_err(|_| "the payout call panicked")?,
+                    set.join().map_err(|_| "the set panicked")?,
+                    returned_while_parked,
+                ))
+            })?;
+            assert!(
+                !returned_while_parked,
+                "a set answered while a payout call was still in its ledger write"
+            );
+            called?;
+            assert!(
+                set?,
+                "the set answered before the payout call's ledger write ended"
+            );
+            Ok(())
+        }
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_payout_batch_preparation_in_progress()
+    -> Result<(), crate::test_error::TestError> {
+        PayoutCalls::open()?.set_while_in_progress(|context| {
+            preparepayoutbatch(context, &json!([hex32(8), 546, 10]))
+        })
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_payout_request_export_in_progress()
+    -> Result<(), crate::test_error::TestError> {
+        let calls = PayoutCalls::open()?;
+        let (batch_id, _) = calls.prepared_batch()?;
+        calls.set_while_in_progress(|context| getpayoutrequest(context, &json!([batch_id])))
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_payout_receipt_in_progress() -> Result<(), crate::test_error::TestError> {
+        let calls = PayoutCalls::open()?;
+        let (_, receipt_hex) = calls.prepared_batch()?;
+        calls.set_while_in_progress(|context| recordpayoutreceipt(context, &json!([receipt_hex])))
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_payout_cancellation_in_progress()
+    -> Result<(), crate::test_error::TestError> {
+        let calls = PayoutCalls::open()?;
+        let (batch_id, _) = calls.prepared_batch()?;
+        calls.set_while_in_progress(|context| {
+            cancelpayoutbatch(context, &json!([batch_id, "never_handed_to_signer"]))
+        })
     }
 
     #[test]
