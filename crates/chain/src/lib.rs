@@ -6,7 +6,6 @@ use crate::chain::{
 };
 pub use crate::error::{ApplyError, DisconnectError};
 use arc_swap::ArcSwapOption;
-use assumeutxo::commit_error;
 use bitcoin_rs_consensus::ScriptExecutionCache;
 use bitcoin_rs_consensus::UtxoView;
 use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
@@ -17,16 +16,18 @@ pub use bitcoin_rs_storage::KvUndoStore;
 pub use bitcoin_rs_storage::UndoStore;
 use bitcoin_rs_storage::block_body::BlockBodyStore;
 use bitcoin_rs_storage::utxo::contract::SpentOutputLookup;
-use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoSet};
 use connect::apply_block_admitted;
 use disconnect::disconnect_block_admitted;
 pub use durable::recover_disconnect_marker;
 use hashbrown::HashMap;
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{
+    ArcMutexGuard, ArcRwLockReadGuard, Mutex, RawMutex, RawRwLock, RwLock, RwLockReadGuard,
+    RwLockWriteGuard,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use window::{PublishMode, apply_window_admitted};
+use window::PublishMode;
 
 mod block_spends;
 mod connect;
@@ -420,22 +421,13 @@ mod workspace;
 pub use prepare::bytes_are_block;
 pub use window::classify_apply_error;
 
-pub mod assumeutxo;
-pub mod manifest;
-pub use assumeutxo::{
-    ActivatedSnapshot, ActiveChainstateSummary, AssumeUtxoDiskStatus, AssumeUtxoError,
-    AssumeUtxoManager, ChainstateRole, ChainstatesReport, ChainstatesSummary,
-    HistoricalChainstateSummary, HistoricalCheckpointRef, recover_snapshot_activation,
-};
-
-mod assumeutxo_snapshot;
 mod checkpoint;
-pub use assumeutxo_snapshot::SnapshotAnchorError;
 pub use checkpoint::{CheckpointError, CheckpointSetupError};
 mod error;
 pub mod events;
 mod maintenance;
 pub use maintenance::MaintenanceError;
+pub mod quarantine;
 pub mod recovery;
 pub mod reorg;
 pub mod verify;
@@ -467,7 +459,8 @@ const LOCAL_OVERLAY_TXID_SET_THRESHOLD: usize = 8;
 
 pub(crate) struct ApplyAdmission {
     closed: LatchWriter,
-    barrier: RwLock<()>,
+    barrier: Arc<RwLock<()>>,
+    exclusive_waiters: core::sync::atomic::AtomicUsize,
     publication: Mutex<()>,
     #[cfg(test)]
     close_attempted: AtomicBool,
@@ -477,7 +470,8 @@ impl ApplyAdmission {
     pub(crate) fn new() -> Self {
         Self {
             closed: LatchWriter::new(),
-            barrier: RwLock::new(()),
+            barrier: Arc::new(RwLock::new(())),
+            exclusive_waiters: core::sync::atomic::AtomicUsize::new(0),
             publication: Mutex::new(()),
             #[cfg(test)]
             close_attempted: AtomicBool::new(false),
@@ -501,13 +495,36 @@ impl ApplyAdmission {
         Ok(permit)
     }
 
+    fn enter_owned(&self) -> Result<ArcRwLockReadGuard<RawRwLock, ()>, ApplyError> {
+        self.ensure_open()?;
+        let permit = self.barrier.read_arc();
+        if let Err(error) = self.ensure_open() {
+            drop(permit);
+            return Err(error);
+        }
+        Ok(permit)
+    }
+
     pub(crate) fn close(&self) -> RwLockWriteGuard<'_, ()> {
         self.close_permanently();
-        self.barrier.write()
+        self.exclusive()
     }
 
     pub(crate) fn pause(&self) -> RwLockWriteGuard<'_, ()> {
-        self.barrier.write()
+        self.exclusive()
+    }
+
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.barrier.try_write().unwrap_or_else(|| {
+            self.exclusive_waiters.fetch_add(1, Ordering::AcqRel);
+            let guard = self.barrier.write();
+            self.exclusive_waiters.fetch_sub(1, Ordering::AcqRel);
+            guard
+        })
+    }
+
+    fn exclusive_wanted(&self) -> bool {
+        self.exclusive_waiters.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn close_permanently(&self) {
@@ -580,16 +597,11 @@ pub struct PruneAuthority {
     admission: Arc<ApplyAdmission>,
     chain_transition: TransitionAuthority,
     applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
-    role: Arc<RwLock<ChainstateRole>>,
 }
 
 impl PruneAuthority {
     pub fn begin(&self) -> core::result::Result<PruneGuard<'_>, ApplyError> {
         let transition = begin_chain_transition(&self.admission, &self.chain_transition)?;
-        let role = *self.role.read();
-        if let Some(base_height) = role.base_height() {
-            return Err(ApplyError::PruneDuringHistoricalValidation { base_height });
-        }
         Ok(PruneGuard {
             _transition: transition,
             applied_tip: &self.applied_tip,
@@ -778,11 +790,11 @@ pub struct Chainstate {
     pub(crate) capture_block_bytes: bool,
     pub(crate) facts: Arc<FactsGate>,
     pub(crate) retention: bitcoin_rs_storage::MandatoryRetention,
-    pub(crate) window_limits: crate::window_limits::WindowLimitsSource,
+    pub(crate) epoch_limits: EpochLimits,
     pub(crate) prevout_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     pub(crate) history: bitcoin_rs_storage::pruning::HistoryAccess,
     ibd: Arc<crate::chain::InitialBlockDownload>,
-    pub(crate) role: Arc<RwLock<ChainstateRole>>,
+    pub(crate) consensus_quarantine: Arc<quarantine::ConsensusQuarantine>,
 }
 
 #[derive(Debug, Default)]
@@ -812,9 +824,8 @@ pub struct ChainstateParts {
     pub capture_rawtx: bool,
     pub capture_block_bytes: bool,
     pub retention: bitcoin_rs_storage::MandatoryRetention,
-    pub window_limits: crate::window_limits::WindowLimitsSource,
     pub history: bitcoin_rs_storage::pruning::HistoryAccess,
-    pub role: ChainstateRole,
+    pub consensus_quarantine: quarantine::ConsensusQuarantine,
 }
 
 pub struct AdmissionGuard<'a> {
@@ -853,23 +864,124 @@ impl<'a> ChainTransition<'a> {
         result
     }
 
+    /// Connects one window as one epoch: the window is durable and
+    /// published when this returns `Ok`.
     pub fn connect_window(
         &self,
         payloads: &[&BlockImage],
     ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
-        let mut result = apply_window_admitted(self.chainstate, payloads);
-        if let Err(error) = &mut result
-            && (error.disposition == WindowApplyDisposition::Fatal
-                || classify_apply_error(&error.source) == WindowApplyDisposition::Fatal)
-        {
-            error.disposition = WindowApplyDisposition::Fatal;
-            self.chainstate.fail_closed_for_recovery();
+        let mut epoch = Epoch {
+            chainstate: self.chainstate,
+            state: window::EpochState::new(self.chainstate),
+        };
+        let mut committed = epoch.connect_window(payloads)?;
+        committed.extend(epoch.close()?);
+        Ok(committed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_epoch(&mut self) -> Epoch<'_> {
+        Epoch {
+            chainstate: self.chainstate,
+            state: window::EpochState::new(self.chainstate),
         }
-        result
     }
 
     pub fn chainstate(&self) -> &'a Chainstate {
         self.chainstate
+    }
+}
+
+/// Verified windows above the durable head. Their coin changes are dirty
+/// records; one batch commits them. Validated blocks above the durable head
+/// are transient work and publish nothing (SYNC-02).
+///
+/// Invariant: an epoch commits before its transition ends. Dropping an
+/// epoch that still holds verified blocks drops them and closes the
+/// chainstate for recovery.
+pub(crate) struct Epoch<'a> {
+    chainstate: &'a Chainstate,
+    state: window::EpochState,
+}
+
+impl Epoch<'_> {
+    /// Returns the outcomes that a commit made durable during this call.
+    pub(crate) fn connect_window(
+        &mut self,
+        payloads: &[&BlockImage],
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.connect(self.chainstate, payloads)
+    }
+
+    pub(crate) fn close(mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.close(self.chainstate)
+    }
+}
+
+impl Drop for Epoch<'_> {
+    fn drop(&mut self) {
+        self.state.drop_open(self.chainstate);
+    }
+}
+
+/// Invariant: the same as `Epoch`, with the transition reservation owned.
+/// Verified blocks stay unpublished until a commit, and dropping it with
+/// verified blocks closes the chainstate for recovery.
+pub struct HeldEpoch {
+    state: window::EpochState,
+    _transition: ArcMutexGuard<RawMutex, ()>,
+    _admission: ArcRwLockReadGuard<RawRwLock, ()>,
+    chainstate: Arc<Chainstate>,
+}
+
+impl HeldEpoch {
+    pub fn connect_window(
+        &mut self,
+        payloads: &[&BlockImage],
+    ) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.connect(&self.chainstate, payloads)
+    }
+
+    pub fn commit(&mut self) -> core::result::Result<Vec<ConnectOutcome>, WindowApplyError> {
+        self.state.close(&self.chainstate)
+    }
+
+    #[must_use]
+    pub fn tip(&self) -> Option<&TipSnapshot> {
+        self.state.tip()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    #[must_use]
+    pub fn contended(&self) -> bool {
+        self.chainstate.chain_transition.contended() || self.chainstate.admission.exclusive_wanted()
+    }
+
+    #[must_use]
+    pub fn chainstate(&self) -> &Chainstate {
+        &self.chainstate
+    }
+
+    pub fn admit_headers(
+        &self,
+        headers: &[Header],
+    ) -> core::result::Result<HeaderAdmissionOutcome, HeaderAdmissionError> {
+        self.chainstate.admit_headers_held(headers)
+    }
+}
+
+impl Drop for HeldEpoch {
+    fn drop(&mut self) {
+        self.state.drop_open(&self.chainstate);
     }
 }
 
@@ -926,321 +1038,16 @@ impl Chainstate {
             capture_block_bytes: parts.capture_block_bytes,
             facts: Arc::new(FactsGate::default()),
             retention: parts.retention,
-            window_limits: parts.window_limits,
+            epoch_limits: EpochLimits::ceilings(),
             prevout_charge: None,
             history: parts.history,
             ibd,
-            role: Arc::new(RwLock::new(parts.role)),
+            consensus_quarantine: Arc::new(parts.consensus_quarantine),
         }
     }
 
     pub fn set_prevout_charge(&mut self, charge: bitcoin_rs_storage::budget::ChargeHandle) {
         self.prevout_charge = Some(charge);
-    }
-
-    #[must_use]
-    pub fn role(&self) -> ChainstateRole {
-        *self.role.read()
-    }
-
-    pub(crate) fn set_role(&self, role: ChainstateRole) {
-        let _transition = self.chain_transition.lock();
-        *self.role.write() = role;
-    }
-
-    pub(crate) fn install_snapshot<S, P>(
-        &self,
-        pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-        declared_coins: u64,
-        stream: S,
-        persist: P,
-    ) -> Result<(), AssumeUtxoError>
-    where
-        S: FnOnce(
-            &bitcoin_rs_storage::CoinStore,
-        ) -> Result<assumeutxo_snapshot::StreamedCoins, AssumeUtxoError>,
-        P: FnOnce(
-            &bitcoin_rs_storage::CoinStore,
-            &parking_lot::RwLock<BlockTree>,
-            &TipSnapshot,
-            Option<&bitcoin_rs_storage::DurableHead>,
-            &bitcoin_rs_storage::SnapshotActivationMarker,
-            &assumeutxo_snapshot::StreamedCoins,
-        ) -> Result<(), AssumeUtxoError>,
-    {
-        let _guard = self.admission.enter()?;
-        let _transition = self.chain_transition.lock();
-        let tip_snapshot = {
-            let tree = self.block_tree.read();
-            Self::snapshot_base_tip(&tree, pinned)?
-        };
-        let prior = self.durable_head.load().inspect_err(|_| {
-            self.fail_closed_for_recovery();
-        })?;
-        let applied = self.applied_tip_snapshot();
-        let durable_tip = prior.map(|head| (head.tip, head.height, head.chain_tx_count));
-        let applied_tip = applied
-            .as_ref()
-            .map(|tip| (tip.hash, tip.height, tip.chain_tx_count.to_wire()));
-        if durable_tip != applied_tip {
-            self.fail_closed_for_recovery();
-            return Err(AssumeUtxoError::SnapshotTipNotSettled {
-                durable_tip,
-                applied_tip,
-            });
-        }
-        if applied
-            .as_ref()
-            .is_some_and(|tip| tip_snapshot.chainwork <= tip.chainwork)
-        {
-            return Err(AssumeUtxoError::ActivationBehindTip);
-        }
-        let marker = bitcoin_rs_storage::SnapshotActivationMarker {
-            base_hash: pinned.block_hash,
-            coin_count: declared_coins,
-            coin_digest: pinned.hash_serialized,
-        };
-        self.commit_authority
-            .begin_snapshot_activation(prior.as_ref(), &marker)
-            .map_err(commit_error)
-            .inspect_err(|_| self.fail_closed_for_recovery())?;
-        self.coins
-            .wipe()
-            .inspect_err(|_| self.fail_closed_for_recovery())
-            .map_err(AssumeUtxoError::Storage)?;
-        let streamed = match stream(&self.coins) {
-            Ok(streamed) => streamed,
-            Err(error) => return Err(self.discard_partial_ingest(error, prior.as_ref())),
-        };
-        if let Err(error) = persist(
-            &self.coins,
-            &self.block_tree,
-            &tip_snapshot,
-            prior.as_ref(),
-            &marker,
-            &streamed,
-        ) {
-            return Err(self.discard_partial_ingest(error, prior.as_ref()));
-        }
-        let mut tree = self.block_tree.write();
-        tree.restore_chain_tx_count(tip_snapshot.tip_id, tip_snapshot.chain_tx_count)
-            .map_err(ApplyError::from)
-            .inspect_err(|_| self.fail_closed_for_recovery())?;
-        let mut stats = streamed.coin_stats;
-        stats.tx_count = pinned.chain_tx_count;
-        self.coin_stats.reset(stats);
-        self.publish_applied(&tip_snapshot, crate::events::HintKind::Connected);
-        *self.role.write() = ChainstateRole::AssumedActive {
-            base_height: pinned.height,
-            base_hash: pinned.block_hash,
-        };
-        Ok(())
-    }
-
-    fn discard_partial_ingest(
-        &self,
-        error: AssumeUtxoError,
-        prior: Option<&bitcoin_rs_storage::DurableHead>,
-    ) -> AssumeUtxoError {
-        match self.commit_authority.recover_snapshot_activation() {
-            Ok(_) => {
-                let rejected = matches!(
-                    error,
-                    AssumeUtxoError::SnapshotCommitmentMismatch { .. }
-                        | AssumeUtxoError::Codec(
-                            bitcoin_rs_storage::utxo::core_snapshot::SnapshotError::CommitmentMismatch { .. }
-                        )
-                );
-                if prior.is_some() || !rejected {
-                    self.fail_closed_for_recovery();
-                } else if let Err(discard) =
-                    self.commit_authority.clear_snapshot_activation_marker()
-                {
-                    self.fail_closed_for_recovery();
-                    return AssumeUtxoError::PartialIngestNotDiscarded {
-                        ingest: Box::new(error),
-                        discard: discard.to_string(),
-                    };
-                }
-                error
-            }
-            Err(discard) => {
-                self.fail_closed_for_recovery();
-                AssumeUtxoError::PartialIngestNotDiscarded {
-                    ingest: Box::new(error),
-                    discard: discard.to_string(),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn has_durable_head(&self) -> Result<bool, AssumeUtxoError> {
-        Ok(self.durable_head.load()?.is_some())
-    }
-
-    fn snapshot_base_tip(
-        tree: &BlockTree,
-        pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-    ) -> Result<TipSnapshot, AssumeUtxoError> {
-        let node_id = tree
-            .lookup(pinned.block_hash)
-            .ok_or(AssumeUtxoError::SnapshotHeaderMissing(pinned.block_hash))?;
-        let node = tree.node(node_id).map_err(ApplyError::from)?;
-        if node.status == crate::chain::NodeStatus::Invalid {
-            return Err(
-                ApplyError::from(crate::chain::ChainError::KnownInvalidHeader {
-                    hash: pinned.block_hash,
-                })
-                .into(),
-            );
-        }
-        if node.height != pinned.height {
-            return Err(AssumeUtxoError::SnapshotHeaderHeightMismatch {
-                expected: pinned.height,
-                found: node.height,
-            });
-        }
-        let best_header = tree.tip();
-        if best_header
-            .as_ref()
-            .and_then(|tip| tree.node_at_height_from(tip.tip_id, pinned.height))
-            != Some(node_id)
-        {
-            return Err(AssumeUtxoError::SnapshotBaseNotOnBestHeaderChain {
-                base_hash: pinned.block_hash,
-                base_height: pinned.height,
-                best_header: best_header.as_ref().map(|tip| tip.hash),
-            });
-        }
-        Ok(TipSnapshot {
-            tip_id: node_id,
-            height: pinned.height,
-            chainwork: node.chainwork,
-            hash: pinned.block_hash,
-            chain_tx_count: crate::chain::ChainTxCount::established(pinned.chain_tx_count),
-        })
-    }
-
-    fn create_historical_counterpart(
-        &self,
-        base_height: u32,
-        base_hash: Hash256,
-        engine: Option<Arc<dyn bitcoin_rs_storage::KvStore>>,
-        restored_tip: Option<TipSnapshot>,
-    ) -> Result<Arc<Self>, crate::AssumeUtxoError> {
-        let historical_stats = match (&restored_tip, &engine) {
-            (Some(tip), Some(image)) => crate::assumeutxo::engine_coin_stats(image.as_ref(), tip)?,
-            (Some(_), None) => {
-                return Err(crate::AssumeUtxoError::HistoricalCheckpointWithoutEngine);
-            }
-            (None, _) => CoinStats::new(),
-        };
-        let historical_coin_stats = Arc::new(CoinStatsListener::new(historical_stats));
-        let mut historical_utxo = UtxoSet::new();
-        historical_utxo.track_coin_stats((*historical_coin_stats).clone());
-
-        let fresh_store = Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default());
-        if let Some(image) = engine {
-            use bitcoin_rs_storage::KvStore;
-            let families = [
-                bitcoin_rs_storage::ColumnFamily::Coins,
-                bitcoin_rs_storage::ColumnFamily::UndoData,
-            ];
-            for family in families {
-                let mut batch = fresh_store.new_batch();
-                for item in image.iter_prefix(family, &[])? {
-                    let (key, value) = item?;
-                    batch.put_value(family, &key, bytes::Bytes::from(value));
-                }
-                fresh_store.write_durable(batch)?;
-            }
-        }
-        let historical_head = Arc::new(bitcoin_rs_storage::KvDurableHeadStore::new(Arc::clone(
-            &fresh_store,
-        )));
-        let dyn_hist_store: Arc<dyn bitcoin_rs_storage::KvStore> = fresh_store;
-        let historical_undo = Arc::new(bitcoin_rs_storage::KvUndoStore::new(Arc::clone(
-            &dyn_hist_store,
-        )));
-        let hist_coins = Arc::new(bitcoin_rs_storage::CoinStore::open(
-            Arc::clone(&dyn_hist_store),
-            64 * 1024 * 1024,
-        ));
-        hist_coins.track_coin_stats((*historical_coin_stats).clone());
-        let hist_commit_authority = Arc::new(bitcoin_rs_storage::CommitAuthority::new(
-            dyn_hist_store,
-            Arc::clone(&hist_coins),
-        ));
-        if let Some(restored_tip) = &restored_tip {
-            let head = bitcoin_rs_storage::DurableHead {
-                assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
-                commit_id: 0,
-                height: restored_tip.height,
-                tip: restored_tip.hash,
-                chain_tx_count: restored_tip.chain_tx_count.to_wire(),
-                body_extent: None,
-                undo_extent: None,
-            };
-            hist_commit_authority
-                .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                    expected_head: None,
-                    next_head: head,
-                    undo_rows: Vec::new(),
-                    body_rows: Vec::new(),
-                    attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                })
-                .map_err(crate::assumeutxo::commit_error)?;
-        }
-        let applied_tip = Arc::new(ArcSwapOption::new(restored_tip.map(Arc::new)));
-        let chain_tip = Arc::new(arc_swap::ArcSwapOption::empty());
-        let assume_valid_gate = Arc::new(AssumeValidGate::new(self.network, 0));
-        let ibd = Arc::new(crate::chain::InitialBlockDownload::new(
-            TipReader::new(Arc::clone(&applied_tip)),
-            BlockTreeReader::new(Arc::clone(&self.block_tree)),
-        ));
-
-        let historical = Self {
-            network: self.network,
-            chain_tip,
-            applied_tip,
-            block_tree: Arc::clone(&self.block_tree),
-            utxo: Arc::new(historical_utxo),
-            coin_stats: historical_coin_stats,
-            chain_events: Arc::new(crate::events::ChainEventPublisher::detached(
-                self.chain_events.epoch(),
-            )),
-            block_body_store: None,
-            undo_store: historical_undo,
-            durable_head: historical_head,
-            coins: hist_coins,
-            commit_authority: hist_commit_authority,
-            admission: Arc::new(ApplyAdmission::new()),
-            shutdown: Arc::new(LatchWriter::new()),
-            tip_notification: Arc::default(),
-            chain_transition: crate::chain::TransitionDomain::new().authority(),
-            assume_valid_height: 0,
-            assume_valid_gate,
-            validation_mode: ValidationMode::Full,
-            validation_engine: self.validation_engine,
-            script_cache: self.script_cache.clone(),
-            pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
-            tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
-            checkpoint_publisher: None,
-            capture_rawtx: false,
-            capture_block_bytes: false,
-            facts: Arc::new(FactsGate::default()),
-            retention: self.retention.clone(),
-            window_limits: crate::window_limits::default_window_limits_source(),
-            prevout_charge: self.prevout_charge.clone(),
-            history: self.history.clone(),
-            ibd,
-            role: Arc::new(RwLock::new(ChainstateRole::Historical {
-                base_height,
-                base_hash,
-            })),
-        };
-        Ok(Arc::new(historical))
     }
 
     #[must_use]
@@ -1252,6 +1059,68 @@ impl Chainstate {
         self.shutdown.trigger();
         let _gate = self.tip_notification.gate.lock();
         self.tip_notification.changed.notify_all();
+    }
+
+    #[must_use]
+    pub fn consensus_quarantine_reader(&self) -> quarantine::ConsensusQuarantineReader {
+        self.consensus_quarantine.reader()
+    }
+
+    pub fn set_consensus_quarantine(
+        &self,
+        evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> core::result::Result<quarantine::QuarantineTransition, quarantine::QuarantineError> {
+        self.consensus_quarantine
+            .set(evidence, bitcoin_rs_consensus::primitives::unix_time_secs())
+    }
+
+    pub fn clear_consensus_quarantine(
+        &self,
+        reason: &str,
+    ) -> core::result::Result<quarantine::QuarantineTransition, quarantine::QuarantineError> {
+        self.consensus_quarantine.clear(reason)
+    }
+
+    pub fn settle_consensus_quarantine_at_shutdown(&self) {
+        self.consensus_quarantine.settle_at_shutdown();
+    }
+
+    pub(crate) fn record_block_rejection(
+        &self,
+        hash: Hash256,
+        parent: Option<Hash256>,
+        category: quarantine::RejectionCategory,
+        reason: String,
+    ) {
+        let (height, parent) = {
+            let tree = self.block_tree.read();
+            match tree.lookup(hash).and_then(|id| tree.node(id).ok()) {
+                Some(node) => (
+                    Some(node.height),
+                    parent.or_else(|| {
+                        node.parent
+                            .and_then(|id| tree.node(id).ok())
+                            .map(|parent| parent.hash)
+                    }),
+                ),
+                None => (
+                    parent
+                        .and_then(|parent| tree.lookup(parent))
+                        .and_then(|id| tree.node(id).ok())
+                        .map(|node| node.height.saturating_add(1)),
+                    parent,
+                ),
+            }
+        };
+        self.consensus_quarantine
+            .record_rejection(quarantine::BlockRejection {
+                hash,
+                height,
+                parent,
+                category,
+                reason,
+                time: bitcoin_rs_consensus::primitives::unix_time_secs(),
+            });
     }
 
     pub fn fail_closed_for_recovery(&self) {
@@ -1431,6 +1300,13 @@ impl Chainstate {
         let _transition = self
             .lock_transition()
             .map_err(HeaderAdmissionError::Refused)?;
+        self.admit_headers_held(headers)
+    }
+
+    fn admit_headers_held(
+        &self,
+        headers: &[Header],
+    ) -> core::result::Result<HeaderAdmissionOutcome, HeaderAdmissionError> {
         let mut tree = self.block_tree.write();
         let acceptance = crate::chain::accept_headers(
             &mut tree,
@@ -1537,7 +1413,6 @@ impl Chainstate {
             admission: Arc::clone(&self.admission),
             chain_transition: self.chain_transition.clone(),
             applied_tip: Arc::clone(&self.applied_tip),
-            role: Arc::clone(&self.role),
         }
     }
 
@@ -1551,6 +1426,18 @@ impl Chainstate {
 
     pub fn begin_transition(&self) -> core::result::Result<ChainTransition<'_>, ApplyError> {
         Ok(self.lock_transition()?.into_transition())
+    }
+
+    pub fn hold_epoch(self: &Arc<Self>) -> core::result::Result<HeldEpoch, ApplyError> {
+        let admission = self.admission.enter_owned()?;
+        let transition = self.chain_transition.lock_owned();
+        self.admission.ensure_open()?;
+        Ok(HeldEpoch {
+            state: window::EpochState::new(self),
+            _transition: transition,
+            _admission: admission,
+            chainstate: Arc::clone(self),
+        })
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -1614,7 +1501,7 @@ impl Chainstate {
             capture_block_bytes: false,
             facts: Arc::new(FactsGate::default()),
             retention: bitcoin_rs_storage::MandatoryRetention::new(Arc::clone(&retention)),
-            window_limits: crate::window_limits::default_window_limits_source(),
+            epoch_limits: EpochLimits::ceilings(),
             prevout_charge: None,
             history: bitcoin_rs_storage::pruning::HistoryAccess::new(
                 retention,
@@ -1622,8 +1509,8 @@ impl Chainstate {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            role: Arc::new(RwLock::new(ChainstateRole::Ordinary)),
             ibd,
+            consensus_quarantine: Arc::new(quarantine::ConsensusQuarantine::detached(network)),
         }
     }
 
@@ -1784,9 +1671,7 @@ struct DisconnectPlan {
     tx_count_delta: u64,
 }
 
-pub use crate::window_limits::{
-    WindowLimits, WindowLimitsSource, default_window_limits_source, window_len_within,
-};
+pub use crate::window_limits::{EpochLimits, WindowLimits, window_len_within};
 
 #[derive(Debug)]
 pub struct WindowApplyError {
@@ -1948,16 +1833,11 @@ impl Drop for PrevoutHold {
     }
 }
 
-fn resolved_view_bytes(view: &ResolvedUtxoView) -> u64 {
+fn resolved_entry_bytes(coin: &UtxoCoin) -> u64 {
     let slot = u64::try_from(core::mem::size_of::<Option<TxOut>>()).unwrap_or(u64::MAX);
     let outpoint = u64::try_from(core::mem::size_of::<OutPoint>()).unwrap_or(u64::MAX);
-    view.external
-        .values()
-        .map(|coin| {
-            let script = u64::try_from(coin.txout.script_pubkey.len()).unwrap_or(u64::MAX);
-            slot.saturating_add(outpoint).saturating_add(script)
-        })
-        .fold(0_u64, u64::saturating_add)
+    let script = u64::try_from(coin.txout.script_pubkey.len()).unwrap_or(u64::MAX);
+    slot.saturating_add(outpoint).saturating_add(script)
 }
 
 pub(crate) fn prevout_slot_and_script_bytes(script_len: usize) -> u64 {
@@ -2073,15 +1953,16 @@ impl ResolvedUtxoView {
                 }
             }
             let entries = utxo.get_entries(&chunk);
-            let probe = Self {
-                external: chunk
-                    .into_iter()
-                    .zip(entries)
-                    .filter_map(|(outpoint, entry)| entry.map(|entry| (outpoint, entry)))
-                    .collect(),
-                _hold: None,
-            };
-            let chunk_bytes = resolved_view_bytes(&probe);
+            let mut chunk_bytes = 0_u64;
+            for (outpoint, entry) in chunk.into_iter().zip(entries) {
+                let Some(entry) = entry else {
+                    continue;
+                };
+                let entry_bytes = resolved_entry_bytes(&entry);
+                if external.insert(outpoint, entry).is_none() {
+                    chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+                }
+            }
             if let Some(handle) = charge.clone() {
                 match hold.as_mut() {
                     Some(held) => {
@@ -2095,7 +1976,6 @@ impl ResolvedUtxoView {
                     }
                 }
             }
-            external.extend(probe.external);
         }
         Ok(Self {
             external,
@@ -2295,6 +2175,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod test_fixtures {
+    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
     use std::sync::Arc;
 
     use crate::chain::{BlockTree, ChainTxCount, TipSnapshot};
@@ -2304,7 +2185,6 @@ mod test_fixtures {
         Witness,
     };
     use bitcoin_rs_storage::utxo::UtxoSet;
-    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
     use parking_lot::{Mutex, RwLock};
 
     use crate::{ApplyError, Chainstate, TipStagedHook};
@@ -2366,8 +2246,7 @@ mod test_fixtures {
                     bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN,
                 ),
             ),
-            role: crate::ChainstateRole::Ordinary,
-            window_limits: crate::window_limits::default_window_limits_source(),
+            consensus_quarantine: crate::quarantine::ConsensusQuarantine::detached(network),
         })
     }
 
@@ -2398,7 +2277,6 @@ mod test_fixtures {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|error| {
                 TestError::Storage(bitcoin_rs_storage::StorageError::backend(error.to_string()))
@@ -2479,8 +2357,6 @@ mod test_fixtures {
         #[error(transparent)]
         Fuzz(#[from] crate::fuzzing::FuzzError),
         #[error(transparent)]
-        AssumeUtxo(#[from] crate::assumeutxo::AssumeUtxoError),
-        #[error(transparent)]
         Checkpoint(#[from] crate::CheckpointError),
         #[error(transparent)]
         HeaderCheckpoint(#[from] crate::checkpoint::headers::HeaderCheckpointError),
@@ -2490,8 +2366,6 @@ mod test_fixtures {
         CheckpointSetup(#[from] crate::CheckpointSetupError),
         #[error(transparent)]
         DataDir(#[from] crate::events::DataDirError),
-        #[error(transparent)]
-        SnapshotAnchor(#[from] crate::SnapshotAnchorError),
         #[error(transparent)]
         BodyDecode(#[from] crate::verify::BodyDecodeError),
         #[error(transparent)]
@@ -2672,7 +2546,6 @@ mod test_fixtures {
         seed_durable_head(
             chain,
             bitcoin_rs_storage::DurableHead {
-                assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from(genesis.block_hash()),
@@ -2683,47 +2556,13 @@ mod test_fixtures {
         )
     }
 
-    const CHURN_PREFIX_BLOCKS: u32 = 200;
-    const CHURN_BLOCKS: u32 = 8;
-    const CHURN_SPENDS_PER_BLOCK: u32 = 12;
-
-    pub(crate) fn churn_corpus() -> TestResult<Corpus> {
-        let mut parent = Network::Regtest.genesis_block().block_hash();
-        let mut prefix = Vec::new();
-        for height in 1..=CHURN_PREFIX_BLOCKS {
-            let block = crate::chain::regtest_fixture::mined_regtest_child_at(parent, height)?;
-            parent = block.block_hash();
-            prefix.push(block);
-        }
-        let mut blocks = Vec::new();
-        for block_index in 0..CHURN_BLOCKS {
-            let height = CHURN_PREFIX_BLOCKS + 1 + block_index;
-            let mut block = crate::chain::regtest_fixture::mined_regtest_child_at(parent, height)?;
-            for spend in 0..CHURN_SPENDS_PER_BLOCK {
-                let funded = usize::try_from(block_index * CHURN_SPENDS_PER_BLOCK + spend)?;
-                let coinbase = prefix
-                    .get(funded)
-                    .ok_or(TestError::Missing("funded coinbase block"))?;
-                block
-                    .txs
-                    .push(corpus_spend_tx(OutPoint::new(coinbase.txs[0].txid(), 0)));
-            }
-            block.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&block.txs)
-                .ok_or(TestError::Missing("churn merkle root"))?;
-            crate::chain::regtest_fixture::mine_block_to_declared_target(&mut block)?;
-            parent = block.block_hash();
-            blocks.push(block);
-        }
-        Ok(Corpus { prefix, blocks })
-    }
-
     pub(crate) fn funded_chain(
         corpus: &Corpus,
-        limits: crate::window_limits::WindowLimits,
+        limits: crate::window_limits::EpochLimits,
     ) -> TestResult<Chainstate> {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         chain.set_capture_flags(false, true);
-        chain.window_limits = Arc::new(move || limits);
+        chain.epoch_limits = limits;
         seed_genesis(&chain)?;
         commit_genesis_head(&chain)?;
         for block in &corpus.prefix {
@@ -3445,7 +3284,7 @@ mod tests {
         use bitcoin_rs_storage::utxo::UtxoSet;
         use bitcoin_rs_storage::{
             BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
-            PrefixScan, PrefixScanLimit, StorageError, WindowDelta, WriteCondition,
+            PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
         };
         use parking_lot::Mutex;
 
@@ -3662,7 +3501,6 @@ mod tests {
                 .commit_prefix(AcceptedPrefix {
                     expected_head: None,
                     next_head: DurableHead {
-                        assumeutxo: crate::AssumeUtxoDiskStatus::Uninitialized,
                         commit_id: 1,
                         height: 0,
                         tip: Hash256::from(genesis.block_hash()),
@@ -3673,7 +3511,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: WindowDelta::default(),
                 })
                 .map_err(|error| {
                     TestError::Missing(match error {
@@ -3686,6 +3523,7 @@ mod tests {
                         bitcoin_rs_storage::CommitError::PreconditionFailed => {
                             "genesis head precondition"
                         }
+                        bitcoin_rs_storage::CommitError::EpochOpen => "genesis head epoch open",
                     })
                 })?;
             Ok(())
@@ -3724,6 +3562,8 @@ mod tests {
                 "expected a typed coin store read error, got: {error}"
             );
             assert_eq!(error.disposition, WindowApplyDisposition::Fatal);
+            let rejections = fixture.chain.consensus_quarantine_reader().rejections();
+            assert!(rejections.is_empty());
 
             let head = fixture
                 .chain
@@ -3770,6 +3610,19 @@ mod tests {
             assert_eq!(
                 head.height, 0,
                 "the refused window must not advance the head"
+            );
+            let rejections = fixture.chain.consensus_quarantine_reader().rejections();
+            let [rejection] = rejections.as_slice() else {
+                return Err(TestError::Missing(
+                    "rejection evidence for the failed block",
+                ));
+            };
+            assert_eq!(
+                (rejection.hash, rejection.category),
+                (
+                    fixture.block.block_hash().0,
+                    crate::quarantine::RejectionCategory::OperationalFailure,
+                ),
             );
             Ok(())
         }
@@ -3993,8 +3846,8 @@ mod tests {
 
         use crate::chain::regtest_fixture::mined_regtest_child_at as mined_child;
         use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
+        use bitcoin_rs_storage::DurableHead;
         use bitcoin_rs_storage::utxo::UtxoSet;
-        use bitcoin_rs_storage::{DurableHead, assumeutxo::AssumeUtxoDiskStatus};
 
         use super::Chainstate;
         use crate::test_fixtures::{TestResult, handles, seed_durable_head, seed_genesis};
@@ -4002,7 +3855,6 @@ mod tests {
         fn commit_genesis_head(chain: &Chainstate) -> TestResult<u64> {
             let genesis = Network::Regtest.genesis_block();
             let head = DurableHead {
-                assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from(genesis.block_hash()),
@@ -4260,7 +4112,7 @@ mod tests {
                 transition.connect_window(&payloads)?;
                 Ok(())
             })?;
-            for field in ["transition_held_us", "flush_wait_us"] {
+            for field in ["transition_held_us", "commit_us"] {
                 assert!(
                     fields.0.lock().contains(field),
                     "missing window diagnostic: {field}"
@@ -4327,8 +4179,7 @@ mod tests {
             for field in [
                 "contextual_header_us",
                 "script_verify_us",
-                "coinbase_maturity_us",
-                "bip68_us",
+                "spend_checks_us",
                 "utxo_changes_us",
             ] {
                 assert!(
@@ -4389,7 +4240,7 @@ mod tests {
             ));
             assert!(fields.0.lock().contains("script_resolution_us"));
             assert!(fields.0.lock().contains("script_verify_us"));
-            assert!(!fields.0.lock().contains("coinbase_maturity_us"));
+            assert!(!fields.0.lock().contains("spend_checks_us"));
             assert!(!fields.0.lock().contains("utxo_commit_us"));
             Ok(())
         }
@@ -4445,8 +4296,7 @@ mod tests {
         use crate::chain::regtest_fixture::{coinbase, mined_regtest_child_at as mined_child};
         use bitcoin_rs_consensus::MAX_SCRIPT_SIZE;
         use bitcoin_rs_consensus::primitives::{
-            AssumeUtxoData, Block, BlockHash, BlockImage, CompactTarget, Hash256, Header, Network,
-            OutPoint, Tx,
+            Block, BlockHash, BlockImage, CompactTarget, Hash256, Header, Network, OutPoint, Tx,
         };
         use bitcoin_rs_storage::utxo::UtxoSet;
         use bitcoin_rs_storage::utxo::contract::{BlockChangeInputs, build_block_changes};
@@ -4456,10 +4306,8 @@ mod tests {
 
         use hashbrown::HashMap;
 
-        use super::{ApplyError, AssumeUtxoError, ResolvedUtxoView};
-        use crate::test_fixtures::{
-            TestError, TestResult, handles, handles_with_store, seed_genesis,
-        };
+        use super::{ApplyError, ResolvedUtxoView};
+        use crate::test_fixtures::{TestError, TestResult, handles, seed_genesis};
 
         #[test]
         fn canonical_regtest_chain_connects_through_bip34_activation() -> TestResult {
@@ -4639,7 +4487,6 @@ mod tests {
             seed_genesis(&handles)?;
             let child = mined_child(genesis.block_hash(), 1)?;
             let incompatible = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: Hash256::from_le_bytes(&[0x66; 32]),
@@ -4764,123 +4611,6 @@ mod tests {
 
             std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"6\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
-            Ok(())
-        }
-
-        #[test]
-        fn fresh_node_rejected_snapshot_ingest_clears_marker_and_preserves_later_coins()
-        -> TestResult {
-            let network = Network::Regtest;
-            let genesis = network.genesis_block();
-            let genesis_header = genesis.header;
-            let store = Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::new());
-            let utxo = Arc::new(UtxoSet::new());
-            let chain = handles_with_store(network, utxo, Arc::clone(&store));
-
-            crate::chain::accept_headers(
-                &mut chain.block_tree.write(),
-                core::slice::from_ref(&genesis_header),
-                network,
-                crate::chain::current_unix_seconds(),
-                crate::chain::HeaderValidationMode::LiveAdmission,
-            )?;
-
-            let pinned = AssumeUtxoData {
-                height: 0,
-                block_hash: Hash256::from(genesis.block_hash()),
-                hash_serialized: Hash256::from_le_bytes(&[0x11; 32]),
-                chain_tx_count: 1,
-                index_commitments: [None; 4],
-            };
-
-            let outcome = chain.install_snapshot(
-                &pinned,
-                0,
-                |_coins| {
-                    Err(AssumeUtxoError::SnapshotCommitmentMismatch {
-                        expected: pinned.hash_serialized,
-                        found: Hash256::from_le_bytes(&[0x22; 32]),
-                    })
-                },
-                |_coins, _tree, _tip, _prior, _marker, _streamed| Ok(()),
-            );
-
-            assert!(matches!(
-                outcome,
-                Err(AssumeUtxoError::SnapshotCommitmentMismatch { .. })
-            ));
-            assert!(
-                chain
-                    .commit_authority
-                    .in_flight_snapshot_activation()?
-                    .is_none()
-            );
-            assert!(!chain.is_closed_for_recovery());
-            assert!(chain.begin_transition().is_ok());
-
-            chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
-            let first = mined_child(genesis.block_hash(), 1)?;
-            chain.apply_block(&BlockImage::from_local(first.clone()))?;
-            let first_outpoint = OutPoint::new(first.txs[0].txid(), 0);
-            assert!(chain.utxo_reader().get(&first_outpoint)?.is_some());
-
-            let store: Arc<dyn bitcoin_rs_storage::KvStore> = store;
-            let coins_reopened = Arc::new(bitcoin_rs_storage::CoinStore::open(
-                Arc::clone(&store),
-                64 * 1024 * 1024,
-            ));
-            let authority_reopened =
-                bitcoin_rs_storage::CommitAuthority::new(store, Arc::clone(&coins_reopened));
-            assert!(
-                matches!(authority_reopened.recover_snapshot_activation(), Ok(None)),
-                "no leftover marker must be recovered on restart"
-            );
-            let first_txid_le = first.txs[0].txid().0.to_le_bytes();
-            let first_key = bitcoin_rs_storage::CoinKey(first_txid_le);
-            let Some(encoded) = coins_reopened.get(&first_key)? else {
-                return Err(TestError::Missing(
-                    "coin committed after rejected ingest must survive restart/recovery",
-                ));
-            };
-            let record = bitcoin_rs_storage::utxo::UtxoRecord::from_encoded(
-                encoded.to_vec().into_boxed_slice(),
-            )?;
-            assert_eq!(
-                record.txid().to_le_bytes(),
-                first_txid_le,
-                "recovered coin row must carry the committed coinbase txid"
-            );
-            let expected = &first.txs[0].outputs[0];
-            let mut saw_vout_zero = false;
-            for output in record.outputs() {
-                if output.vout != 0 {
-                    continue;
-                }
-                saw_vout_zero = true;
-                assert_eq!(
-                    output.value,
-                    expected.value.to_sat(),
-                    "recovered coin value must match the committed block output"
-                );
-                assert_eq!(
-                    output.script_pubkey,
-                    expected.script_pubkey.as_bytes(),
-                    "recovered coin script must match the committed block output"
-                );
-                assert!(
-                    output.coinbase,
-                    "recovered coin must be the height-1 coinbase output"
-                );
-                assert_eq!(
-                    output.height, 1,
-                    "recovered coin must have creation height 1"
-                );
-            }
-            assert!(
-                saw_vout_zero,
-                "recovered coin record must contain the block's output 0"
-            );
-
             Ok(())
         }
     }
@@ -5305,6 +5035,7 @@ mod tests {
         }
     }
     mod recovery_marker_order_tests {
+        use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
         use std::fs;
         use std::path::Path;
 
@@ -5312,7 +5043,6 @@ mod tests {
         use bitcoin_rs_consensus::primitives::Network;
         use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
         use bitcoin_rs_storage::utxo::UtxoSet;
-        use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
         use parking_lot::RwLock;
 
         use crate::checkpoint;
@@ -5387,7 +5117,7 @@ mod tests {
 
             arm_full_revalidation_marker(data_dir);
 
-            let state = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let state = prepare_initial_chainstate(data_dir, NETWORK)?;
 
             assert!(
                 matches!(state.resume_source, ResumeSource::Cold),
@@ -5416,7 +5146,7 @@ mod tests {
             )?;
             drop(store);
 
-            let no_marker = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let no_marker = prepare_initial_chainstate(data_dir, NETWORK)?;
             assert!(
                 matches!(no_marker.resume_source, ResumeSource::Checkpoint),
                 "a valid checkpoint without a marker must restore to Checkpoint, got {:?}",
@@ -5425,7 +5155,7 @@ mod tests {
 
             arm_full_revalidation_marker(data_dir);
 
-            let state = prepare_initial_chainstate(data_dir, NETWORK, None, None)?;
+            let state = prepare_initial_chainstate(data_dir, NETWORK)?;
 
             assert!(
                 matches!(state.resume_source, ResumeSource::Cold),
@@ -5436,8 +5166,7 @@ mod tests {
         }
 
         #[test]
-        fn older_published_checkpoint_with_activation_marker_returns_cold_and_no_engine_image()
-        -> TestResult {
+        fn published_checkpoint_restores_with_engine_image() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
             crate::events::initialize_data_dir(data_dir)?;
@@ -5454,7 +5183,7 @@ mod tests {
             )?;
             drop(store);
 
-            let restored = prepare_initial_state_with_engine(data_dir, NETWORK, None, None)?;
+            let restored = prepare_initial_state_with_engine(data_dir, NETWORK)?;
             assert!(
                 matches!(restored.initial.resume_source, ResumeSource::Checkpoint),
                 "marker-free checkpoint must restore to Checkpoint, got {:?}",
@@ -5463,24 +5192,6 @@ mod tests {
             assert!(
                 restored.engine.is_some(),
                 "marker-free checkpoint must restore with its engine image"
-            );
-
-            let in_flight = bitcoin_rs_storage::SnapshotActivationMarker {
-                base_hash: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x42; 32]),
-                coin_count: 100,
-                coin_digest: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x77; 32]),
-            };
-
-            let in_flight_state =
-                prepare_initial_state_with_engine(data_dir, NETWORK, None, Some(&in_flight))?;
-            assert!(
-                matches!(in_flight_state.initial.resume_source, ResumeSource::Cold),
-                "in-flight activation marker must select Cold resume, got {:?}",
-                in_flight_state.initial.resume_source
-            );
-            assert!(
-                in_flight_state.engine.is_none(),
-                "in-flight activation marker must return no engine image (None)"
             );
 
             Ok(())
@@ -6782,6 +6493,14 @@ mod tests {
         #[derive(Default)]
         struct RecordingCharge {
             balance: parking_lot::Mutex<(u64, u64)>,
+            history: parking_lot::Mutex<Vec<u64>>,
+        }
+
+        fn peak_before_epoch_charge(history: &[u64]) -> u64 {
+            history
+                .split_last()
+                .and_then(|(_, window)| window.iter().copied().max())
+                .unwrap_or(0)
         }
 
         impl bitcoin_rs_storage::budget::BudgetCharge for RecordingCharge {
@@ -6801,6 +6520,7 @@ mod tests {
                 let mut balance = self.balance.lock();
                 balance.0 += bytes;
                 balance.1 = balance.1.max(balance.0);
+                self.history.lock().push(balance.0);
                 Ok(())
             }
 
@@ -6936,9 +6656,7 @@ mod tests {
             apply_headers(&chain, &[&b2])?;
             let b2_payload = BlockImage::from_local(b2);
 
-            let mut group = crate::window::WindowGroup::new(
-                crate::window_limits::default_window_limits_source()(),
-            );
+            let mut epoch = crate::window::EpochState::default();
             let outcome = crate::connect::apply_block_admitted(
                 &chain,
                 &b2_payload,
@@ -6950,7 +6668,7 @@ mod tests {
                     staged: None,
                 },
                 crate::ApplyIntent::Commit,
-                crate::window::PublishMode::Grouped(&mut group),
+                crate::window::PublishMode::Epoch(&mut epoch),
             );
             assert!(
                 outcome.is_ok(),
@@ -7431,7 +7149,8 @@ mod tests {
             let unlimited = Arc::new(RecordingCharge::default());
             let unlimited_chain = staged_chain(unlimited.clone())?;
             unlimited_chain.apply_window(&payload_refs)?;
-            let (settled, total_peak) = *unlimited.balance.lock();
+            let settled = unlimited.balance.lock().0;
+            let total_peak = peak_before_epoch_charge(&unlimited.history.lock());
             assert_eq!(
                 settled, 0,
                 "the committed window releases its prevout charge"
@@ -7496,7 +7215,248 @@ mod tests {
             );
             Ok(())
         }
+
+        struct LimitCharge {
+            limit: parking_lot::Mutex<u64>,
+            current: parking_lot::Mutex<u64>,
+            peak: parking_lot::Mutex<u64>,
+            history: parking_lot::Mutex<Vec<u64>>,
+        }
+
+        impl LimitCharge {
+            fn new(limit: u64) -> Self {
+                Self {
+                    limit: parking_lot::Mutex::new(limit),
+                    current: parking_lot::Mutex::new(0),
+                    peak: parking_lot::Mutex::new(0),
+                    history: parking_lot::Mutex::new(Vec::new()),
+                }
+            }
+
+            fn current(&self) -> u64 {
+                *self.current.lock()
+            }
+
+            fn peak(&self) -> u64 {
+                *self.peak.lock()
+            }
+        }
+
+        impl bitcoin_rs_storage::budget::BudgetCharge for LimitCharge {
+            fn reserve_bytes(
+                &self,
+                _owner: bitcoin_rs_storage::budget::BudgetOwner,
+                bytes: u64,
+            ) -> Result<(), bitcoin_rs_storage::budget::BudgetError> {
+                let mut current = self.current.lock();
+                if current.saturating_add(bytes) > *self.limit.lock() {
+                    return Err(bitcoin_rs_storage::budget::BudgetError::BudgetExhausted);
+                }
+                *current += bytes;
+                let mut peak = self.peak.lock();
+                *peak = (*peak).max(*current);
+                self.history.lock().push(*current);
+                Ok(())
+            }
+
+            fn allocate_bytes(
+                &self,
+                _owner: bitcoin_rs_storage::budget::BudgetOwner,
+                _bytes: u64,
+            ) -> Result<(), bitcoin_rs_storage::budget::BudgetError> {
+                Ok(())
+            }
+
+            fn release_bytes(&self, _owner: bitcoin_rs_storage::budget::BudgetOwner, bytes: u64) {
+                let mut current = self.current.lock();
+                *current = current.saturating_sub(bytes);
+            }
+
+            fn available_bytes(&self, _owner: bitcoin_rs_storage::budget::BudgetOwner) -> u64 {
+                self.limit.lock().saturating_sub(*self.current.lock())
+            }
+        }
+
+        fn charged_chain(
+            blocks: &[&Block],
+            charge: Arc<LimitCharge>,
+            engine_coin: Option<bitcoin_rs_consensus::primitives::Txid>,
+        ) -> TestResult<Chainstate> {
+            let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            if let Some(txid) = engine_coin {
+                insert_engine_coin(&chain, txid)?;
+            }
+            apply_headers(&chain, blocks)?;
+            chain.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
+                charge,
+                bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
+            ));
+            Ok(chain)
+        }
+
+        // BUD-06, BUD-07, RCV-02
+        #[test]
+        fn the_epoch_charges_its_dirty_records_and_closes_when_the_charge_is_refused() -> TestResult
+        {
+            let mut blocks = Vec::new();
+            let mut parent = Network::Regtest.genesis_block().block_hash();
+            for height in 1..=6 {
+                let block = mined_child(parent, height)?;
+                parent = block.block_hash();
+                blocks.push(block);
+            }
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let payloads = dump_payloads(&blocks);
+
+            let unbounded = Arc::new(LimitCharge::new(u64::MAX));
+            let chain = charged_chain(&refs, unbounded.clone(), None)?;
+            let per_block = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                let dirty = u64::try_from(chain.coins.dirty_bytes())?;
+                assert!(dirty > 0, "the coinbase output must stage a dirty record");
+                assert!(
+                    unbounded.current() >= dirty,
+                    "the open epoch must hold a staged-image charge for its dirty records: charged {}, dirty {dirty}",
+                    unbounded.current()
+                );
+                let per_block = unbounded.current();
+                assert_eq!(epoch.close()?.len(), 1);
+                per_block
+            };
+            assert_eq!(unbounded.current(), 0, "a commit releases the epoch charge");
+
+            let limit = per_block * 5 / 2;
+            let bounded = Arc::new(LimitCharge::new(limit));
+            let chain = charged_chain(&refs, bounded.clone(), None)?;
+            let mut committed = 0_usize;
+            {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                for payload in &payloads {
+                    committed += epoch.connect_window(&[payload])?.len();
+                }
+                assert!(
+                    committed > 0,
+                    "six blocks of about {per_block} charged bytes each exceed the {limit} byte cap, so a refused charge must close an epoch before the owner ends it"
+                );
+                committed += epoch.close()?.len();
+            }
+            assert_eq!(committed, payloads.len());
+            assert!(bounded.peak() <= limit);
+            assert_eq!(bounded.current(), 0);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, 6);
+            assert_eq!(head.tip, Hash256::from(blocks[5].block_hash()));
+            Ok(())
+        }
+
+        // BUD-07, WIN-08
+        #[test]
+        fn a_refused_window_charge_commits_the_epoch_and_retries_the_window() -> TestResult {
+            let genesis = Network::Regtest.genesis_block();
+            let owner_txid = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(genesis.txs[0].txid(), 0),
+                    script_sig: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            }
+            .txid();
+            let spend_tx = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(owner_txid, 0),
+                    script_sig: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(40_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let b1 = mined_child(genesis.block_hash(), 1)?;
+            let mut b2 = mined_child(b1.block_hash(), 2)?;
+            b2.txs.push(spend_tx);
+            remine(&mut b2)?;
+            let blocks = [b1, b2];
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let payloads = dump_payloads(&blocks);
+
+            let unbounded = Arc::new(LimitCharge::new(u64::MAX));
+            let chain = charged_chain(&refs, unbounded.clone(), Some(owner_txid))?;
+            let epoch_charge = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                let held = unbounded.current();
+                assert_eq!(epoch.close()?.len(), 1);
+                held
+            };
+            assert!(
+                epoch_charge > 0,
+                "the open epoch must charge its first block"
+            );
+            let window_charge = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                unbounded.history.lock().clear();
+                assert!(epoch.connect_window(&[&payloads[1]])?.is_empty());
+                let history = unbounded.history.lock().clone();
+                assert_eq!(history.last().copied(), Some(unbounded.current()));
+                assert_eq!(epoch.close()?.len(), 1);
+                peak_before_epoch_charge(&history)
+            };
+            assert!(window_charge > 0, "the spend must charge its prevouts");
+
+            let limit = epoch_charge.max(window_charge);
+            let bounded = Arc::new(LimitCharge::new(limit));
+            let chain = charged_chain(&refs, bounded.clone(), Some(owner_txid))?;
+            {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
+                assert!(epoch.connect_window(&[&payloads[0]])?.is_empty());
+                assert_eq!(bounded.current(), epoch_charge);
+                let mut committed = epoch.connect_window(&[&payloads[1]])?;
+                assert_eq!(
+                    committed.first().map(|outcome| outcome.height),
+                    Some(1),
+                    "the epoch charge and the window charge exceed the {limit} byte cap together, so block 1 commits before block 2 retries"
+                );
+                committed.extend(epoch.close()?);
+                assert_eq!(
+                    committed
+                        .iter()
+                        .map(|outcome| outcome.height)
+                        .collect::<Vec<_>>(),
+                    vec![1, 2]
+                );
+            }
+            assert_eq!(bounded.current(), 0);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, 2);
+            Ok(())
+        }
     }
+
     mod window_disposition_tests {
         use crate::chain::ChainError;
         use bitcoin_rs_consensus::primitives::Hash256;
@@ -7594,93 +7554,209 @@ mod tests {
             }
         }
     }
-    mod window_flush_budget_tests {
-        use std::sync::Arc;
+    mod epoch_commit_tests {
+        use std::time::Duration;
 
-        use bitcoin_rs_consensus::primitives::BlockImage;
-        use bitcoin_rs_storage::commit::{AcceptedPrefix, CommitError, CommitFault};
-        use parking_lot::Mutex;
+        use bitcoin_rs_consensus::primitives::{Amount, BlockImage};
+        use bitcoin_rs_storage::ColumnFamily;
 
-        use crate::test_fixtures::{TestResult, churn_corpus, funded_chain};
-        use crate::window_limits::WindowLimits;
+        use crate::test_fixtures::{
+            Corpus, CorpusBlockPlan, CorpusSpend, CorpusSpendPlan, TestError, TestResult,
+            apply_headers, coin_scan, funded_chain,
+        };
+        use crate::{Chainstate, EpochLimits, WindowApplyDisposition};
 
-        #[derive(Default)]
-        struct BatchRecorder {
-            carried: Mutex<Vec<usize>>,
+        const NEVER: EpochLimits = EpochLimits {
+            max_bytes: usize::MAX,
+            max_age: Duration::MAX,
+        };
+        const EVERY_WINDOW: EpochLimits = EpochLimits {
+            max_bytes: 0,
+            max_age: Duration::MAX,
+        };
+
+        fn chained_spends(blocks: u32) -> TestResult<Corpus> {
+            Corpus::build(&chained_plans(blocks))
         }
 
-        impl CommitFault for BatchRecorder {
-            fn before_commit(&self, prefix: &AcceptedPrefix) -> Result<(), CommitError> {
-                self.carried.lock().push(carried_bytes(prefix));
-                Ok(())
-            }
-        }
-
-        fn carried_bytes(prefix: &AcceptedPrefix) -> usize {
-            let undo: usize = prefix
-                .undo_rows
-                .iter()
-                .map(|(_, _, bytes)| bytes.len())
-                .sum();
-            let coins: usize = prefix
-                .coin_delta
-                .records
-                .iter()
-                .map(|(key, record)| {
-                    key.as_bytes().len() + record.as_ref().map_or(0, bytes::Bytes::len)
+        fn chained_plans(blocks: u32) -> Vec<CorpusBlockPlan> {
+            (0..blocks)
+                .map(|index| {
+                    let mut spends = vec![
+                        CorpusSpendPlan {
+                            spend: CorpusSpend::MatureCoinbase { height: index + 1 },
+                        },
+                        CorpusSpendPlan {
+                            spend: CorpusSpend::SameBlock { tx: 0 },
+                        },
+                    ];
+                    if index > 0 {
+                        spends.push(CorpusSpendPlan {
+                            spend: CorpusSpend::EarlierBlock {
+                                block: usize::try_from(index - 1).unwrap_or(usize::MAX),
+                                tx: 1,
+                            },
+                        });
+                    }
+                    CorpusBlockPlan { spends }
                 })
-                .sum();
-            undo + coins
+                .collect()
         }
 
-        // BUD-06
+        fn reused_coinbase_corpus() -> TestResult<Corpus> {
+            const REUSE: usize = 4;
+            let mut plans = chained_plans(12);
+            plans.resize_with(REUSE + 100, CorpusBlockPlan::default);
+            plans.push(CorpusBlockPlan {
+                spends: vec![CorpusSpendPlan {
+                    spend: CorpusSpend::MatureCoinbase { height: 1 },
+                }],
+            });
+            let mut corpus = Corpus::build(&plans)?;
+            corpus.blocks[REUSE].txs[0] = corpus.prefix[0].txs[0].clone();
+            let mut parent = corpus.blocks[REUSE - 1].block_hash();
+            for block in &mut corpus.blocks[REUSE..] {
+                block.header.prev_blockhash = parent;
+                block.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&block.txs)
+                    .ok_or(TestError::Missing("merkle root"))?;
+                crate::chain::regtest_fixture::mine_block_to_declared_target(block)?;
+                parent = block.block_hash();
+            }
+            Ok(corpus)
+        }
+
+        fn family(chain: &Chainstate, family: ColumnFamily) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            chain
+                .commit_authority
+                .store()
+                .iter_prefix(family, &[])?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(TestError::Storage)
+        }
+
+        fn connect_one_epoch(chain: &Chainstate, payloads: &[BlockImage]) -> TestResult {
+            let mut transition = chain.begin_transition()?;
+            let mut epoch = transition.open_epoch();
+            for payload in payloads {
+                epoch.connect_window(&[payload])?;
+            }
+            epoch.close()?;
+            Ok(())
+        }
+
+        fn durable_commit_id(chain: &Chainstate) -> TestResult<u64> {
+            Ok(chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?
+                .commit_id)
+        }
+
+        // WIN-04, WIN-05, RCV-03, CMT-02
         #[test]
-        fn window_batches_stay_within_ceiling_under_undo_and_coin_churn() -> TestResult {
-            let corpus = churn_corpus()?;
-            let payloads: Vec<BlockImage> = corpus.payloads();
-            let block_total: usize = payloads.iter().map(|payload| payload.bytes().len()).sum();
-            let limits = WindowLimits {
-                max_bytes: block_total + 1,
-                ..WindowLimits::durable_head_defaults()
-            };
+        fn one_epoch_and_one_epoch_per_window_leave_byte_equal_coins_and_undo() -> TestResult {
+            let corpus = reused_coinbase_corpus()?;
+            let payloads = corpus.payloads();
+            let per_window = funded_chain(&corpus, EVERY_WINDOW)?;
+            let single = funded_chain(&corpus, NEVER)?;
+            let start = durable_commit_id(&single)?;
 
-            let windowed = funded_chain(&corpus, limits)?;
-            let recorder = Arc::new(BatchRecorder::default());
-            windowed.set_commit_fault(recorder.clone());
-            let refs: Vec<&BlockImage> = payloads.iter().collect();
-            windowed.apply_window(&refs)?;
-            let batches = recorder.carried.lock().clone();
+            connect_one_epoch(&per_window, &payloads)?;
+            connect_one_epoch(&single, &payloads)?;
 
-            let oracle = funded_chain(&corpus, limits)?;
-            let single = Arc::new(BatchRecorder::default());
-            oracle.set_commit_fault(single.clone());
-            for payload in &payloads {
+            assert_eq!(
+                durable_commit_id(&per_window)? - start,
+                u64::try_from(payloads.len())?,
+                "a zero epoch limit commits every window"
+            );
+            assert_eq!(
+                durable_commit_id(&single)? - start,
+                1,
+                "an unbounded epoch commits once, when it closes"
+            );
+            assert_eq!(coin_scan(&single)?, coin_scan(&per_window)?);
+            assert_eq!(
+                family(&single, ColumnFamily::UndoData)?,
+                family(&per_window, ColumnFamily::UndoData)?
+            );
+
+            for block in corpus.blocks.iter().rev().take(3) {
+                per_window.disconnect_block(block)?;
+                single.disconnect_block(block)?;
+            }
+            assert_eq!(coin_scan(&single)?, coin_scan(&per_window)?);
+            assert_eq!(
+                family(&single, ColumnFamily::UndoData)?,
+                family(&per_window, ColumnFamily::UndoData)?
+            );
+            Ok(())
+        }
+
+        // WIN-08, RCV-02, SYNC-02
+        #[test]
+        fn a_failing_block_inside_an_open_epoch_commits_the_prefix_before_it() -> TestResult {
+            let corpus = chained_spends(5)?;
+            let mut payloads = corpus.payloads();
+            let mut invalid = corpus.blocks[3].clone();
+            invalid.txs[0].outputs[0].value = Amount::from_sat(500_000_000_000);
+            invalid.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&invalid.txs)
+                .ok_or(TestError::Missing("merkle root"))?;
+            crate::chain::regtest_fixture::mine_block_to_declared_target(&mut invalid)?;
+            payloads.truncate(3);
+            payloads.push(BlockImage::from_local(invalid.clone()));
+
+            let oracle = funded_chain(&corpus, EVERY_WINDOW)?;
+            apply_headers(&oracle, &[&invalid])?;
+            for payload in &payloads[..3] {
                 oracle.apply_window(&[payload])?;
             }
-            let single_batches = single.carried.lock().clone();
-            assert_eq!(
-                single_batches.len(),
-                payloads.len(),
-                "each single-block window must commit exactly one batch"
-            );
+            let Err(expected) = oracle.apply_window(&[&payloads[3]]) else {
+                return Err(TestError::UnexpectedSuccess(
+                    "the oracle connects the invalid block",
+                ));
+            };
 
-            let largest_block_charge = payloads
-                .iter()
-                .zip(&single_batches)
-                .map(|(payload, carried)| payload.bytes().len() + carried)
-                .max()
-                .unwrap_or(0);
-            let ceiling = limits.max_bytes + largest_block_charge;
-            assert!(
-                !batches.is_empty(),
-                "the window must commit at least one batch"
-            );
-            for (index, carried) in batches.iter().enumerate() {
+            let chain = funded_chain(&corpus, NEVER)?;
+            apply_headers(&chain, &[&invalid])?;
+            let before = durable_commit_id(&chain)?;
+            let error = {
+                let mut transition = chain.begin_transition()?;
+                let mut epoch = transition.open_epoch();
                 assert!(
-                    *carried <= ceiling,
-                    "batch {index} carries {carried} undo and coin bytes, above the ceiling {ceiling}"
+                    epoch
+                        .connect_window(&[&payloads[0], &payloads[1]])?
+                        .is_empty()
                 );
-            }
+                assert!(epoch.connect_window(&[&payloads[2]])?.is_empty());
+                assert_eq!(
+                    durable_commit_id(&chain)?,
+                    before,
+                    "verified windows stay above the durable head while the epoch is open"
+                );
+                let Err(error) = epoch.connect_window(&[&payloads[3]]) else {
+                    return Err(TestError::UnexpectedSuccess(
+                        "the epoch connects the invalid block",
+                    ));
+                };
+                error
+            };
+
+            assert_eq!(error.source.to_string(), expected.source.to_string());
+            assert_eq!(error.disposition, expected.disposition);
+            assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
+            assert_eq!(error.applied, 0);
+            assert_eq!(error.committed.len(), 3);
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.commit_id, before + 1);
+            assert_eq!(head.tip, payloads[2].block_hash().0);
+            assert_eq!(
+                chain.applied_tip.load_full().map(|tip| tip.hash),
+                Some(payloads[2].block_hash().0)
+            );
+            assert_eq!(coin_scan(&chain)?, coin_scan(&oracle)?);
             Ok(())
         }
     }
@@ -7900,7 +7976,6 @@ mod tests {
             seed_durable_head(
                 &chainstate,
                 bitcoin_rs_storage::DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: genesis_hash,
@@ -8287,6 +8362,7 @@ mod tests {
                 Some(0),
                 "a failed undo write publishes no applied tip"
             );
+            assert!(chain.consensus_quarantine_reader().rejections().is_empty());
             Ok(())
         }
 
@@ -8643,9 +8719,9 @@ mod tests {
             Ok(())
         }
 
-        // RCV-02
+        // RCV-02, RCV-04
         #[test]
-        fn a_window_crash_at_a_group_commit_boundary_keeps_the_last_complete_group() -> TestResult {
+        fn a_failed_epoch_commit_keeps_the_last_committed_epoch() -> TestResult {
             let body_blocks = u32::try_from(GROUP_BLOCKS.saturating_add(1))?;
             let mut blocks = Vec::new();
             let mut parent = Network::Regtest.genesis_block().block_hash();
@@ -8655,9 +8731,21 @@ mod tests {
                 blocks.push(block);
             }
             let payloads = dump_payloads(&blocks);
+            let half = GROUP_BLOCKS / 2;
 
-            for (fail_on_commit, committed_blocks) in [(2_u64, 0_usize), (3, GROUP_BLOCKS)] {
-                let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            for (limits, fail_on_commit, committed_blocks) in [
+                (crate::EpochLimits::ceilings(), 2_u64, 0_usize),
+                (
+                    crate::EpochLimits {
+                        max_bytes: 0,
+                        max_age: crate::EpochLimits::ceilings().max_age,
+                    },
+                    3,
+                    half,
+                ),
+            ] {
+                let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+                chain.epoch_limits = limits;
                 seed_genesis(&chain)?;
                 chain
                     .commit_authority
@@ -8667,9 +8755,35 @@ mod tests {
                 apply_headers(&chain, &refs)?;
                 let window: Vec<&BlockImage> = payloads.iter().collect();
 
-                let error = chain.apply_window(&window).err().ok_or(TestError::Missing(
-                    "a failed durable head commit must abort the window",
-                ))?;
+                let error = {
+                    let mut transition = chain.begin_transition()?;
+                    let mut epoch = transition.open_epoch();
+                    let mut committed = Vec::new();
+                    let mut failure = None;
+                    for part in [
+                        &window[..half],
+                        &window[half..GROUP_BLOCKS],
+                        &window[GROUP_BLOCKS..],
+                    ] {
+                        match epoch.connect_window(part) {
+                            Ok(outcomes) => committed.extend(outcomes),
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    match failure {
+                        Some(error) => (committed, error),
+                        None => (
+                            committed,
+                            epoch.close().err().ok_or(TestError::Missing(
+                                "a failed durable head commit must abort the epoch",
+                            ))?,
+                        ),
+                    }
+                };
+                let (committed, error) = error;
 
                 assert_eq!(
                     error.disposition,
@@ -8677,13 +8791,9 @@ mod tests {
                     "a failed durable head commit is unrecoverable without restart"
                 );
                 assert_eq!(
-                    error.applied, committed_blocks,
-                    "a crash on commit {fail_on_commit} leaves exactly the groups committed before it"
-                );
-                assert_eq!(
-                    error.committed.len(),
+                    committed.len(),
                     committed_blocks,
-                    "only flushed groups count as committed after a crash on commit {fail_on_commit}"
+                    "a crash on commit {fail_on_commit} leaves exactly the epochs committed before it"
                 );
                 let head = chain
                     .durable_head
@@ -8703,14 +8813,259 @@ mod tests {
                 assert_eq!(
                     (head.height, head.tip),
                     (expected_height, expected_hash),
-                    "the durable head after a crash on commit {fail_on_commit} names the last complete group"
+                    "the durable head after a crash on commit {fail_on_commit} names the last committed epoch"
                 );
                 assert_eq!(
                     (applied.height, applied.hash),
                     (expected_height, expected_hash),
                     "the published tip after a crash on commit {fail_on_commit} agrees with the durable head"
                 );
+                assert!(
+                    !chain.coins.has_dirty(),
+                    "a failed epoch commit drops the dirty coin records"
+                );
             }
+            Ok(())
+        }
+
+        fn quarantine_evidence()
+        -> bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                source: "operator".to_owned(),
+                reason: "suspected consensus split".to_owned(),
+                block_hash: None,
+                block_height: None,
+                detail: String::new(),
+            }
+        }
+
+        type ChainPosition = (Option<(u32, Hash256)>, Option<(u32, Hash256)>, usize);
+
+        fn chain_position(chain: &Chainstate) -> TestResult<ChainPosition> {
+            let header = chain
+                .chain_tip
+                .load_full()
+                .map(|tip| (tip.height, tip.hash));
+            let applied = chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash));
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("a durable head"))?;
+            assert_eq!(
+                applied,
+                Some((head.height, head.tip)),
+                "the published tip agrees with the durable head"
+            );
+            Ok((
+                header,
+                applied,
+                chain.block_tree.read().leaf_node_ids().len(),
+            ))
+        }
+
+        // ARCH-09
+        #[test]
+        fn a_block_connects_while_consensus_quarantine_is_set_and_set_or_clear_moves_no_tip()
+        -> TestResult {
+            let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            let first = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
+            apply_headers(&chain, &[&first])?;
+            let before = chain_position(&chain)?;
+
+            let set = chain
+                .set_consensus_quarantine(quarantine_evidence())
+                .map_err(|_| TestError::Missing("set must succeed"))?;
+            assert!(set.changed);
+            assert_eq!(chain_position(&chain)?, before, "setting moves no tip");
+            assert!(!chain.is_closed_for_recovery());
+            assert!(!chain.shutdown_reader().is_triggered());
+
+            let payloads = dump_payloads(std::slice::from_ref(&first));
+            let window: Vec<&BlockImage> = payloads.iter().collect();
+            chain.apply_window(&window)?;
+            let connected = chain_position(&chain)?;
+            assert_eq!(
+                connected.1,
+                Some((1, Hash256::from(first.block_hash()))),
+                "a valid block still connects while the quarantine is set"
+            );
+            assert!(chain.consensus_quarantine_reader().is_quarantined());
+
+            let cleared = chain
+                .clear_consensus_quarantine("verified")
+                .map_err(|_| TestError::Missing("clear must succeed"))?;
+            assert!(cleared.changed);
+            assert_eq!(chain_position(&chain)?, connected, "clearing moves no tip");
+            Ok(())
+        }
+
+        // ARCH-09, SYNC-04
+        #[test]
+        fn a_failed_prefix_commit_preserves_the_rejected_block_evidence() -> TestResult {
+            use crate::quarantine::RejectionCategory;
+
+            let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            let genesis = Network::Regtest.genesis_block().block_hash();
+            let first = mined_child(genesis, 1)?;
+            let parent = mined_child(first.block_hash(), 2)?;
+            let rejected = coinbase_less_block(parent.block_hash(), 3, 0)?;
+            let trailing = mined_child(rejected.block_hash(), 4)?;
+            let rejected_hash = rejected.block_hash().0;
+            let parent_hash = parent.block_hash().0;
+            apply_headers(&chain, &[&first, &parent, &rejected, &trailing])?;
+            chain
+                .commit_authority
+                .set_fault(Arc::new(CrashOnCommitFault { fail_on_commit: 2 }));
+
+            let payloads = [first, parent, rejected, trailing].map(BlockImage::from_local);
+            let Err(error) = chain.apply_window(&payloads.each_ref()) else {
+                return Err(TestError::UnexpectedSuccess(
+                    "the prefix committed despite its fault",
+                ));
+            };
+            assert!(matches!(
+                error.source.as_ref(),
+                ApplyError::DurableHeadCommit(StorageError::InvalidOperation(_))
+            ));
+            assert_eq!(error.disposition, WindowApplyDisposition::Fatal);
+            assert!(error.committed.is_empty());
+            assert!(error.invalidated.is_empty());
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("the genesis head"))?;
+            assert_eq!((head.height, head.tip), (0, genesis.0));
+
+            let rejections = chain.consensus_quarantine_reader().rejections();
+            let [rejection] = rejections.as_slice() else {
+                return Err(TestError::Missing(
+                    "rejection evidence after prefix commit failure",
+                ));
+            };
+            assert_eq!(
+                (rejection.hash, rejection.parent, rejection.category),
+                (
+                    rejected_hash,
+                    Some(parent_hash),
+                    RejectionCategory::OperationalFailure
+                ),
+            );
+
+            let reader = chain.block_tree_reader();
+            let tree = reader.read();
+            let rejected_node = tree
+                .lookup(rejected_hash)
+                .and_then(|id| tree.node(id).ok())
+                .ok_or(TestError::Missing("the rejected header"))?;
+            assert_ne!(
+                rejected_node.status,
+                crate::chain::NodeStatus::Invalid,
+                "a failed prefix commit must not invalidate the rejected header"
+            );
+            Ok(())
+        }
+
+        // ARCH-09
+        #[test]
+        fn rejections_name_the_failing_block_and_keep_verdicts_apart_from_operational_failures()
+        -> TestResult {
+            use crate::quarantine::RejectionCategory;
+
+            let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&chain)?;
+            commit_genesis_head(&chain)?;
+            let first = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
+            let second = mined_child(first.block_hash(), 2)?;
+            let invalid = coinbase_less_block(second.block_hash(), 3, 0)?;
+            let trailing = mined_child(invalid.block_hash(), 4)?;
+            let mutated = coinbase_less_block(second.block_hash(), 3, 4)?;
+            let blocks = [first.clone(), second.clone(), invalid.clone(), trailing];
+            let refs: Vec<&Block> = blocks.iter().chain([&mutated]).collect();
+            apply_headers(&chain, &refs)?;
+
+            let payloads = dump_payloads(&blocks);
+            let window: Vec<&BlockImage> = payloads.iter().collect();
+            let Err(error) = chain.apply_window(&window) else {
+                return Err(TestError::UnexpectedSuccess(
+                    "the coinbase-less block committed",
+                ));
+            };
+            assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
+            assert!(error.invalidated.contains(&invalid.block_hash().0));
+            let mutated_payloads = dump_payloads(std::slice::from_ref(&mutated));
+            let mutated_window: Vec<&BlockImage> = mutated_payloads.iter().collect();
+            let Err(error) = chain.apply_window(&mutated_window) else {
+                return Err(TestError::UnexpectedSuccess("the mutated body committed"));
+            };
+            assert_eq!(error.disposition, WindowApplyDisposition::BodyMutated);
+            assert!(error.invalidated.is_empty());
+
+            let summary = |chain: &Chainstate| {
+                chain
+                    .consensus_quarantine_reader()
+                    .rejections()
+                    .into_iter()
+                    .map(|entry| (entry.hash, entry.height, entry.parent, entry.category))
+                    .collect::<Vec<_>>()
+            };
+            let second_hash = Hash256::from(second.block_hash());
+            assert_eq!(
+                summary(&chain),
+                vec![
+                    (
+                        Hash256::from(invalid.block_hash()),
+                        Some(3),
+                        Some(second_hash),
+                        RejectionCategory::ConsensusInvalid,
+                    ),
+                    (
+                        Hash256::from(mutated.block_hash()),
+                        Some(3),
+                        Some(second_hash),
+                        RejectionCategory::OperationalFailure,
+                    ),
+                ],
+                "only the failing block is consensus-invalid; a mutated body is no verdict on its header"
+            );
+
+            let mutated_hash = Hash256::from(mutated.block_hash());
+            crate::reorg::invalidate_block(
+                &chain,
+                &mut NoopObserver,
+                mutated_hash,
+                |_, outcome| outcome,
+            )?;
+            assert_eq!(
+                summary(&chain).first(),
+                Some(&(
+                    mutated_hash,
+                    Some(3),
+                    Some(second_hash),
+                    RejectionCategory::OperatorInvalidated,
+                )),
+                "an operator invalidation is its own category"
+            );
+            crate::reorg::invalidate_block(
+                &chain,
+                &mut NoopObserver,
+                mutated_hash,
+                |_, outcome| outcome,
+            )?;
+            assert_eq!(
+                summary(&chain)
+                    .iter()
+                    .filter(|entry| entry.0 == mutated_hash
+                        && entry.3 == RejectionCategory::OperatorInvalidated)
+                    .count(),
+                1,
+                "a repeated invalidation keeps one entry"
+            );
             Ok(())
         }
     }
@@ -8737,7 +9092,6 @@ mod tests {
             seed_durable_head(
                 &handles,
                 DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: Hash256::from(genesis.block_hash()),
@@ -8820,7 +9174,6 @@ mod tests {
             seed_durable_head(
                 &handles,
                 DurableHead {
-                    assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                     commit_id: 1,
                     height: 0,
                     tip: genesis_hash,

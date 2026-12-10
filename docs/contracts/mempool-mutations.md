@@ -110,7 +110,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - `MempoolGateway` carries a `chain_generation` atomic counter.
 - Even values mean that the chain is stable and admission is open.
 - Odd values mean that a chain change is in progress and admission is closed.
-- Chain changes include connect, disconnect, reorg, or snapshot activation.
+- Chain changes include connect, disconnect, or reorg.
 - `stable_generation()` returns `Some(even)` when the chain is stable.
 - It returns `None` when a chain change is active.
 - `begin_chain_change` takes the pool write lock.
@@ -121,22 +121,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Admission therefore stays closed.
 - Only `finish` can compare-exchange the odd value to the reserved even value to reopen admission.
 - One `ChainChangeGuard` covers one externally coherent chain operation.
-- Snapshot activation requires empty membership under the node-owned generation fence.
-- The gateway refuses a populated pool.
-- It settles the fence without removing transactions or operator fee deltas.
-- Successful activation retains the existing pool, prioritisation overlays (including absent txids), fee history, and orphans.
-- Successful activation clears the old settlement commit ID to match the new snapshot epoch. Membership and fee-priority revisions remain unchanged. Proof: `snapshot::tests::successful_snapshot_import_preserves_nonresident_fee_prioritisation` in `crates/node/src/snapshot.rs` checks the cleared settlement commit ID and the retained membership and fee-priority revisions.
-- `snapshot_changed` requires this gateway's active `ChainChangeGuard`. A foreign guard returns `ForeignGuard`, a stale generation returns `GenerationMoved`, and populated membership returns `SnapshotMempoolNotEmpty`. Refusal leaves the pool and admission lifecycle unchanged, including the settlement commit and the membership and fee-priority revisions. Proof: `admission::tests::snapshot_settlement_requires_its_live_guard_and_empty_membership` in `crates/mempool/src/admission.rs` checks these refusals and successful settlement while admission remains closed.
-- The gateway's `snapshot_changed` event invalidates chain-bound reject entries.
-- It marks each resident witness identity ready once.
-- Existing orphan residency limits bound that pass.
-- The existing ready-identity set coalesces pending work.
-- No retry claim is consumed while the generation is odd.
-- After settlement, the normal retry driver checks current coins, policy, and announcer before admission.
-- Still-missing entries remain held without self-rescheduling.
-- This snapshot-wide wakeup is native policy (Core 31.1's tip notification only resets rejection filters).
-- Activation emits no fabricated transaction removals.
-- Neither snapshot activation nor ordinary reconnect/reorg recovery uses a wholesale reset.
+- Ordinary reconnect and reorganization recovery do not use a wholesale reset.
 - The reorg owner settles both sync branch switches and RPC invalidation.
 - A clean refusal finishes at the fully committed disconnect/connect prefix.
 - It finishes after reconsidering its disconnected transactions under the odd generation.

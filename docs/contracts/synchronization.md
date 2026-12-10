@@ -46,7 +46,6 @@ New features and refactors MUST preserve the guarantees here even when component
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Header tip | Header admission inside the chainstate transition (`ARCH-07`) | `SyncChain::chain_tip` readers; P2P frontier planning | A newer admitted header supersedes it | Invalid header rejected per `P2P-10`; ancestry not admitted | `SYNC-01` / `P2P-10` |
 | Applied-tip commit | Chainstate transition owning mutation and durability (`EVT-02` steps 1 to 5) | `SyncChain::applied_tip`; status RPC snapshots; generation-fenced readers | A newer durable commit publishes | Commit failure publishes nothing; crash replays via `RCV-04` | `SYNC-02`, `SYNC-05` / `EVT-02`; `crates/node/crash_recovery_tests.rs` |
-| AssumeUTXO historical frontier | `AssumeUtxoManager` historical role (`ARCH-07b`) | `getchainstates` readers (`API-33`) | Historical validation advances or terminates | Terminal validation failure stops the role; never converts into success | `SYNC-01`, `SYNC-04` / `ARCH-07b` |
 | Reorg | Chainstate transition branch switch (`RCV-05`, `RCV-08`) | Chain tip and applied-tip readers observe the new best only after commit | A heavier valid branch commits | Invalid branch poisons the block and descendants; transient failures hand over | `SYNC-04` / `crates/chain/src/reorg.rs` |
 | Post-commit followers | Committed chain effects in commit order (`EVT-02` step 7) | Index worker wakes; mining/announce; mempool followers | The next commit supersedes the prior outcome | Settlement failure closes admission for recovery; the committed outcome is retained | `SYNC-06` / `crates/node/src/chain_effects.rs` |
 | Index watermark/backfill | `IndexWriter` atomic commit paths (`IDX-01`–`IDX-10`) | Watermark-gated queries; RPC readiness projections | A new capability commit or rollback moves the watermark | Worker failure renders queries `Unavailable`; backfill resumes and never signals complete when disabled | `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07` / `crates/index/src/runtime.rs` |
@@ -56,7 +55,7 @@ New features and refactors MUST preserve the guarantees here even when component
 ## Existing authoritative contracts
 
 These contracts remain authoritative. This page adds no second source of truth for their content:
-- [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a`/`ARCH-07b` chainstate transitions and AssumeUTXO roles; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
+- [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a` chainstate transitions; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
 - [p2p-wire.md](p2p-wire.md) (`P2P-03`/`P2P-05`/`P2P-06`/`P2P-10` capability, frontier recovery, admission, presync gating).
 - [recovery.md](recovery.md) (`RCV-01`–`RCV-15`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
 - [indexing.md](indexing.md) (`IDX-01`–`IDX-10`).
@@ -68,24 +67,23 @@ These contracts remain authoritative. This page adds no second source of truth f
 ## Clauses
 ### `SYNC-01`: Independent progress authorities
 
-- The header tip, applied tip, AssumeUTXO historical validation frontier, and each derived-index watermark describe different facts.
+- The header tip, applied tip, and each derived-index watermark describe different facts.
 - One authority does not prove the others.
 - Header admission inside the chainstate transition publishes the header tip (`ARCH-07`), read through `SyncChain::chain_tip`.
 - The chainstate transition publishes the applied tip through `EVT-02` steps 1 to 5 and is read through `SyncChain::applied_tip`.
 - `P2P-05` owns only selection of the next required body.
-- The `AssumeUtxoManager` historical role (`ARCH-07b`) owns the historical frontier, reported through `getchainstates` (`API-33`).
 - `IndexWriter` atomic commit paths own publication of capability watermarks.
 - Publication uses `commit_block` for selected capabilities, and `seed_script_live_stream` with bounded batch commits for `ScriptLive`.
 - Serving-visible readiness projections are RPC reads of those watermarks, not a second publication.
 - No consumer may derive "fully synchronized", "validated", or "ready" from a different frontier.
 - `sync_progress` reports blocks and headers separately for this reason (`crates/wire/src/context.rs`).
-- A `blocks == headers` projection is not validation progress when an AssumeUTXO historical role is still replaying.
 
 ### `SYNC-02`: Canonical applied progress; transient work is a hint
 
-- The selected header ancestry plus the chainstate's committed applied frontier decide what block must be applied next.
+- The selected header ancestry plus the connected frontier decide what block must be applied next. The connected frontier is the newest verified block of the open live epoch, or the committed applied frontier when no epoch is open.
 - Download-window cursors, scheduled requests, peer claims, staged bodies, and cached snapshots are transient work.
 - Transient work MUST NOT act as a chain authority.
+- Verified blocks above the durable head are transient work. They do not publish progress. When the epoch that holds them fails or a crash drops them, the connected frontier falls back to the durable head.
 - `P2P-05` owns the rule that an unowned frontier becomes discoverable again after cancellation, peer replacement, rejection, rollback, or reorg.
 - A stalled or cancelled scheduler run never leaves the node without a discoverable next block.
 - No transient completed state is read back as chain progress.
@@ -94,14 +92,23 @@ These contracts remain authoritative. This page adds no second source of truth f
 
 ### `SYNC-03`: Foreground progress, resource, and failure isolation
 
-- Optional subsystems (historical validation, derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
+- Optional subsystems (derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
 - Optional components acquire no authority to publish active-chain transitions.
 - Optional components never route historical effects through live mempool, mining, RPC/ZMQ, or index-event publication.
-- The historical chainstate's events are detached (`ARCH-07b`).
 - Resource use and backpressure have an owner and a bound (`CONSTRAINTS.md`).
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
 - Known bounded holds: apply holds both fences only around the mutation window (`EVT-02`).
+- The live sync epoch holds the chain transition reservation across apply passes (`RCV-02`). The epoch keeps the blocks that the passes took from the block stager. Each pass takes at most the received-block limits of the sync budget (256 blocks and 512 MiB by default). The epoch limits of `RCV-02` bound the epoch; its retained-byte limit counts block, undo, and dirty-coin bytes. A `StagedImages` charge refusal and a non-fatal block failure also close an epoch.
+- The sync owner ends the live epoch when one listed condition is observed, either after an apply pass or on a sync tick:
+  - Another thread waits for the transition domain (a transition or a stable read) or for the admission barrier.
+  - Staged-image reclaim asks for memory (`BUD-06`).
+  - The node is not in initial block download.
+  - No block connected during the last second.
+  The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter waits for the current apply pass, or for at most one sync tick (1 second) when no pass runs. It then waits for the epoch commit and the follower settlement of the epoch blocks. This hold is longer than one apply pass: on a loopback sync to height 150,000, one epoch commit took 0.9 to 1.7 seconds.
+- A reader that only tries the stable read without a wait (`chain_feed`) does not count as a waiter. It answers `Unavailable` while the live epoch is open.
+- Header admission by the sync owner runs under the reservation that the live epoch holds.
+- The sync owner schedules downloads from the connected tip: the newest block of the open epoch, or the durable head. The connected tip is never published (`SYNC-02`).
 - `ScriptLive` seeding never holds the live UTXO stable-view lock.
 - Seeding consumes an accepted immutable snapshot artifact or replays retained block bodies and undo records through the existing worker.
 - Missing history produces a scoped `ScriptLive` `Unavailable` response.
@@ -119,20 +126,17 @@ Distinguish, and never conflate:
 - **Unavailable history**: missing or pruned bodies; reported as unavailable or recoverable, never as an empty successful answer.
   - `RCV-07` missing-body recovery owns the canonical rebuild.
   - `IDX-03` reports `TxQueryError::Unavailable`.
-- **Durable corruption**: fail closed with the owning recovery story (`RCV-01`; assumeutxo mismatch fails closed across both roles).
+- **Durable corruption**: fail closed with the owning recovery story (`RCV-01`).
 - **Unusable storage engine**: a failed undo, block-body, coin, or durable-head write, and a failed recovery checkpoint publication settle `Fatal`. `fail_closed_for_recovery` closes the chainstate admission latch, schedules no retry, and the event loop requests node shutdown; a supervisor restart replays the durable state with a clean engine (`SYNC-06`). Teardown of a closed chainstate publishes no checkpoint and saves no mempool snapshot, the process exits nonzero, and `getblockchaininfo` reports `is_apply_halted` until the process exits.
-- **Terminal validation failure**: the historical role stops; it never silently converts into successful synchronization.
 - Every outstanding work item ends in one of these outcomes or is retried under the owning mechanism (`RCV-08` reconnection, `RCV-07` reconstruction).
 - This is the recovery-closure obligation of `CONV-1`.
 - Failed validation publishes nothing.
-- Settlement failure closes admission for recovery and stays an error even when the anchor committed (`API-33`).
 
 ### `SYNC-05`: Validated/durable progress and coherent cross-consumer views
 
 - Received, staged, and decoded bytes are not validated or committed progress.
 - Only authoritative validation plus durable commit publishes applied state and corresponding ordered events.
 - Durability precedes publication (`EVT-02` step 4–5: durability before publication).
-- Historical validated progress has its own durability authority and cannot advance the active tip (`ARCH-07b`).
 - **Status RPC** (`getblockchaininfo`, mining info, wait responses) retain one applied publication and answer from it.
 - A later commit behind the capture is not an error, and the response stays coherent at that snapshot.
 - **Generation-fenced reads** (wallet-facing/Esplora reads under `WF-02`) return the declared unavailable response when the chain generation moves between capture and read.
@@ -159,7 +163,7 @@ Distinguish, and never conflate:
 - **Liveness distinction** (observability and assumptions, not a proof):
 - **Safety**: invalid or uncommitted states are never promoted, and stale cross-domain views are refused; unconditional.
 - **Conditional liveness**: under `CONV-1`'s assumptions, bounded failed requests and lost work eventually permit fresh scheduling and progress.
-- This is not promised with unavailable block history (a `MissingBody` needs the fetch path, `crates/node/src/p2p/sync/historical.rs`), unusable peers, or terminal fail-closed conditions.
+- This is not promised with unavailable block history, unusable peers, or terminal fail-closed conditions.
 - Progress is observable through `getchainstates`, `getindexinfo`, and `getblockchaininfo`.
 - No new global sync manager, mirrored cursor, persistent verdict, or extra state machine is implied.
 - Cross-crate composition proof: `crates/node/tests.rs::tick_recovers_rejected_frontier_without_publishing_unapplied_blocks` feeds admitted headers and a malformed frontier body through the real delivery channels.
@@ -174,10 +178,10 @@ Distinguish, and never conflate:
 - New features, optional indexes, snapshots, or pruning MUST NOT discard block bodies, undo records, validated historical receipts, or other required history.
 - This rule protects that history while an authoritative, currently required synchronization/recovery operation still depends on it.
 - Retained bytes alone do not certify historical validity.
-- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07b`).
+- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07`).
 - A missing prerequisite is reported as unavailable/recoverable (`RCV-07` owns the missing-body rule), never as successful progress or a proven-absent object.
 - The retention/pruning authority stays in `ARCH-08`/storage; the index-specific consequences stay in `IDX-*`.
-- This clause owns only the system-level consequence: a feature MUST NOT destroy the prerequisites of already-supported sync, reorg, AssumeUTXO historical validation, or authorized catch-up/recovery.
+- This clause owns only the system-level consequence: a feature MUST NOT destroy the prerequisites of already-supported sync, reorg, or authorized catch-up/recovery.
 - Explicitly permitted pruning and a documented inability to serve pruned history are not violations; do not promise archival availability on a pruned node.
 
 ## Review guidance by change class

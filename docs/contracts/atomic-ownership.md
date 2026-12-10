@@ -113,7 +113,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-01`: Ordered transaction resolution
 
-- The execution owner must resolve transactions in consensus order against the published coin state plus window-local creations and spends.
+- The execution owner must resolve transactions in consensus order. It reads the window-local creations and spends, then the dirty coin records of the open epoch, then the committed coin state.
 - Input lookups must read through the bounded coin cache and batched engine coin lookups.
 
 ### `WIN-02`: Immutable input borrowing for script workers
@@ -125,15 +125,19 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - Window execution must produce two outputs: ordered block transitions, and one window delta for the valid prefix.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
+- The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
 ### `WIN-04`: Ephemeral output suppression
 
-- An output that is created and spent inside the valid prefix must appear in the ordered transitions.
-- An output that is created and spent inside the valid prefix must not enter the persistent coin store.
+- An output that is created and spent inside one epoch must appear in the ordered transitions.
+- An output that is created and spent inside one epoch must not enter the persistent coin store.
+- Only a dirty coin record whose key has no engine row MAY leave the epoch without a delete. A key has no engine row only when one of these is true:
+  - The read of its writer found no record in the dirty coin records or the engine.
+  - A non-coinbase transaction of the window created the key, and the window read no record for it. Only a coinbase transaction can repeat a txid, so Bitcoin Core adds the outputs of a non-coinbase transaction as fresh (`AddCoins`).
 
 ### `WIN-05`: Packed coin record coalescing
 
-- Several changes to one packed coin record inside a window must produce one final replacement of that record.
+- Several changes to one packed coin record inside an epoch must produce one final record in the epoch batch.
 - Intermediate versions of the packed record must not write to persistent storage.
 
 ### `WIN-06`: Valid prefix delta bounds
@@ -148,7 +152,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 ### `WIN-08`: Partial window prefix commitment
 
-- If block j of a window fails validation, the engine can commit the valid prefix that ends at block j-1.
+- If block j of a window has a non-fatal failure, the engine can commit the valid prefix that ends at block j-1.
+- For a non-fatal failure of block j, the engine must commit the open epoch through block j-1 before it marks block j.
+- A fatal storage or state failure must abandon the epoch, discard speculative and dirty state, close mutation admission, and commit no prefix.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
 ### `CMT-01`: Single commit authority
@@ -159,11 +165,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `CMT-02`: Atomic commit sequence
 
 - The commit protocol must execute in this exact sequence:
-  1. Prepare the valid prefix and reserve cache installation capacity.
-  2. Append the block bytes and the recovery records to persistent files.
-  3. Flush and synchronize the referenced block files and directory entries.
-  4. Commit atomically in one write batch: net coin changes in the engine coins keyspace, the new chain head, the script attestation, recovery references, and body index records.
-  5. Install the matching resident coin cache records.
+  1. Verify each window. Staging accumulates ordered transitions and undo records. At flush, `WindowWorkspace` builds the final `WindowDelta` for the valid prefix. `CoinStore::stage` folds its records into the dirty coin records of the open epoch.
+  2. Append the block bytes to persistent files.
+  3. At epoch close, flush and synchronize the referenced block files and directory entries.
+  4. Commit atomically in one write batch: the dirty coin records in the engine coins keyspace, the undo records, the body index records, the script attestation, and the new chain head. Add the coin-statistics row only for a tracked coin store whose batch writes a new head.
+  5. Mark the committed coin records clean in the resident coin cache. Add the listener update only when the batch wrote that row.
   6. Publish the applied epoch.
 
 ### `CMT-03`: Durability before publication
@@ -258,10 +264,10 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Filter construction must not consume only the window delta.
 - A create-and-spend pair that cancels in the delta must remain in the filter input set per BIP158.
 
-### `PRJ-13`: Three independent progress positions
+### `PRJ-13`: Two independent progress positions
 
-- Active-chain application, historical validation, and projection coverage are three distinct facts.
-- The node must report these as three independent positions.
+- Canonical chain application and derived projection coverage are distinct facts.
+- The node must report these as two independent positions.
 - The node must not collapse these positions into one number.
 
 ### `PRJ-05`: Immutable sorted segments and mutable tail
@@ -326,7 +332,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `QRY-04`: Provenance metadata in query responses
 
 - Each query answer must report the block hash, height, coverage range, and verification state of its serving view.
-- At view capture, read the current committed historical validation position. If that position is below the captured epoch, report `AssumedHistory` with its height and hash. If no historical chainstate exists, report `ChainVerified`. Do not use the applied tip as the historical validation position.
+- Every answer reports `ChainVerified` against the captured canonical chain. This label does not imply that AssumeValid was disabled.
 
 ### `QRY-05`: Explicit coverage and unavailable status
 
@@ -355,35 +361,6 @@ Nothing below the owner facade can interpret or copy the same data again.
 - `ScriptLive` must not acquire the chain-transition authority.
 - `ScriptLive` must not resolve output locators through the consensus coin store.
 
-### `SNP-01`: Core AssumeUTXO format reuse
-
-- The node must reuse Bitcoin Core AssumeUTXO formats and compiled trust anchors as the sole UTXO bootstrap mechanism.
-- The node must not create a secondary UTXO snapshot system.
-
-### `SNP-02`: Snapshot manifest contents
-
-- The snapshot manifest must declare `manifest_version`. The node accepts only version 1.
-- The snapshot manifest must declare the network name and the genesis block hash.
-- The snapshot manifest must declare the base block hash and the base block height.
-- The snapshot manifest must declare one index format schema version for all index artifacts. The node refuses a manifest whose schema version is not its compiled index format version.
-- The snapshot manifest must declare the UTXO commitment, and the SHA-256 hash and size in bytes of the UTXO artifact.
-- For each index capability that the manifest commits, the snapshot manifest must declare the SHA-256 hash and size in bytes of the artifact. The node refuses a manifest whose artifact hash differs from its index commitment.
-- For each index capability, the snapshot manifest must declare a coverage floor. The coverage range of the capability runs from the floor to the base height, inclusive. A missing coverage floor counts as 0.
-- The snapshot manifest must declare `historical_verified_height` as validation provenance. The node refuses a manifest whose `historical_verified_height` is greater than the base height.
-- The coverage floor of the compact filter index must be 0. The node refuses to attach a compact filter artifact whose coverage floor is not 0.
-
-### `SNP-03`: Independent artifact authentication
-
-- The UTXO artifact and each index artifact share one base block identity.
-- Each artifact must maintain independent cryptographic authentication.
-- A UTXO hash does not authenticate transaction history, script history, or compact filters.
-
-### `SNP-04`: Manifest agreement versus trusted activation
-
-- A file checksum proves agreement with the manifest.
-- A file checksum does not prove consensus trust.
-- Activation requires an independently trusted commitment compiled into the node software.
-
 ### `SNP-05`: Streaming index segment re-encode
 
 - A verified index artifact attaches through one streaming re-encode into a sealed segment.
@@ -391,32 +368,9 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The node must not write artifact rows one by one into the live store.
 - Digest, header, and base verification precede the attach.
 
-### `SNP-06`: Unified streaming decode for coin store and live index
-
-- The live-output projection base must be constructed during the same streaming snapshot decode that populates the coin store.
-- The node must not traverse snapshot coins a second time.
-- Snapshot seed staging MUST bound resident rows and use fixed-size spill cursors. Spilled rows MUST NOT retain resident descriptors for each row. Delivery MUST preserve decode order.
-
-### `SNP-07`: Atomically gated snapshot publication
-
-- Neither the coin store nor the index base can be published before the UTXO commitment is verified.
-- The node must discard temporary data from an invalid snapshot.
-- Closing a rejected seed session MUST wake the worker after the abort transition, and requesting publish MUST wake it after the pending transition is visible; closing a session MUST wake the worker after `closed` is stored even when the phase already left `Seeding`. The callback MUST run without the phase, queue, or wake lock held.
-- An aborted or rejected seed MUST preserve an already-published ScriptLive base; a seed whose tip exceeds the published watermark replaces that base only at publish time.
-
-### `SNP-08`: Single historical block interpreter
-
-- Historical indexes (`TxLookup`, `ScriptHistory`, `CompactFilters`) must be built from facts produced during background historical validation.
-- The node must not implement a second historical block interpreter.
-
-### `SNP-09`: Three independent reported positions
-
-- The node must report three independent positions: active-chain application, historical verification progress, and complete coverage for each projection.
-
 ### `SNP-10`: Isolated failure domain for index commitments
 
 - A failed index commitment invalidates that projection only.
-- A failed UTXO assumption closes the affected chainstate.
 
 ### `SNP-11`: Absence of historical transaction bodies
 
@@ -441,11 +395,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 
 - CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
-- Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 32 checks. Otherwise they run on the calling thread.
+- Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- UTXO statistics MuHash lanes run on the global pool for large batches.
+- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch only for a tracked coin store whose batch writes a new head, as required by `RCV-19`. The map runs before the batch is written.
+- A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
-- Historical validation holds one background permit while it runs, when one is free. Otherwise it runs without a permit.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
@@ -453,7 +407,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `BUD-05`: Reserved foreground progress
 
 - Foreground chain progress must have reserved execution capacity.
-- Historical validation and background projections receive bounded, fair service.
+- Background projections receive bounded, fair service.
 - Let `S` be the configured staged-images allocation. `PeerReceive` owns `R = min(64 MiB, S / 8)` and `StagedImages` owns `I = S - R`. This split must not increase the configured node total.
 - Image ingress must leave `F = min(foreground_reserve, I - R)` outside its admission ceiling. Its capacity is `I - F`. Global background exclusion continues to use the configured `foreground_reserve`.
 - The ingress check must use current `StagedImages` charges and reservations. The check and reservation must occur under one ledger lock.
@@ -464,7 +418,11 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 
 ### `BUD-06`: Unified retained memory budget
 
-- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, verification scratch, coin cache, projection buffers, query snapshots, and backend caches.
+- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, the epoch batch, verification scratch, coin cache, projection buffers, query snapshots, and backend caches.
+- The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks for its own charge. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until the epoch that holds it commits. The drained blocks of a live epoch thus count against `StagedImages`. When ingress needs staged-image bytes, the reclaimer evicts staged blocks other than the frontier, requeues them for download, and asks the sync owner to end the live epoch at the end of the current apply pass or on the next sync tick (`SYNC-03`). The commit releases the credits of the epoch blocks. On a loopback sync to height 150,000, this request ended the first live epoch at about 124,000 blocks.
+- The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds. These ceilings are not exhaustive. A non-fatal block failure closes the epoch after committing the valid prefix. The live sync owner can close the epoch after an apply pass or on a sync tick when a `SYNC-03` condition is observed.
+- Gap: an offline import buffers raw corpus blocks without a charge. The buffer stops at the staged-image headroom at the start of the import, and at most at 1 GiB. The import has no peers, so no live image ingress uses this headroom at the same time. Each buffer goes to one `SyncChain::connect_window` call, followed by `SyncChain::close_epoch` for the remainder. `connect_window` can close multiple epochs at internal limits before the final close.
+- Proof: `crates/chain/src/lib.rs::the_epoch_charges_its_dirty_records_and_closes_when_the_charge_is_refused` checks the epoch charge, its release at commit, and the close on refusal under a fixed cap.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.
 - Local mining uses the same node `BlockMemory` owner. Generated and witness-rebuilt images reserve their conservative decode bound before serialization. Submitted images reserve their metadata and raw allocation before entering the commit transition. Metadata stays charged through the local image owner. A committed duplicate needs no new reservation.
@@ -482,14 +440,16 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 - A refused receive allocation must end the connection with a local resource error and release partial backing. It must not report a resumable socket poll timeout or blame the peer.
 - A completed receive frame that cannot reserve distinct decoder memory must be refused as terminal local resource exhaustion. It must not wait while holding raw memory, blame the peer, or report a resumable poll timeout after consuming the frame.
 - A refused coin-cache charge MUST release eligible resident records before one retry. Eviction MUST release their ledger charges before the retry.
+- Dirty coin records are not resident cache records. Eviction never removes a dirty coin record. The epoch charge and the epoch byte limit bound them.
+- When a `StagedImages` charge of a window is refused while the epoch holds verified blocks, the epoch commits and the window tries again once from its first block that is not applied. A second refusal fails the window with a local resource error. `crates/chain/src/lib.rs::a_refused_window_charge_commits_the_epoch_and_retries_the_window` checks this.
 - An owner-cap refusal must reclaim only charges of that owner. If the owner cap has room, a shared background-ceiling refusal may reclaim background owners. A refusal caused only by the node total may reclaim any registered owner. A request above its applicable owner or background ceiling or unsupported by its backend must not reclaim queued work.
 - Receive-to-image transfer preserves the node total and must reclaim only staged images. Reclaim callbacks must run without the ledger lock, and the final reservation or transfer retry decides admission.
-- Staged-image reclamation must stop once the requested ledger release or attributed eviction work is reached. Active and historical stagers share this work limit. Attributed eviction bytes are not released credit; admission still requires the ledger's reservation retry.
+- Staged-image reclamation must stop once the requested ledger release or attributed eviction work is reached. Attributed eviction bytes are not released credit; admission still requires the ledger's reservation retry.
 - The component must not add unbounded memory buffering.
 
 The node-total fallback is defensive. `BudgetCaps::total` is the sum of the owner caps, including the receive/image partition in `BUD-05`. Every public ledger mutation preserves each owner's combined charge and reservation bound. `sample_engine_cache` also caps its charge at the owner cap minus live reservations. A request that fits its owner therefore fits the node total. If the configured total saturates, the final saturating sum cannot exceed `u64::MAX`. Total-only pressure has no public-API fixture under these invariants.
 
-Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pressure_once_and_releases_partial_backing` checks terminal local receive refusal and released partial backing for both transports. `crates/p2p/src/inbound/block_memory.rs::decode_admission_refuses_without_waiting_on_retained_raw_memory` checks terminal decoder refusal without waiting on retained raw memory. `crates/p2p/src/inbound/block_memory.rs::cancellation_precedes_typed_decode_and_malformed_decode_releases_credit` checks cancellation before decoder admission and credit release after malformed decoding. `crates/node/src/p2p/block_stager.rs::reclaim_work_stays_bounded_when_admissions_replace_released_credit` checks the eviction work limit under replacement charges and zero requests. `crates/node/src/p2p/sync.rs::shared_staged_backing_bounds_reclaim_before_historical_eviction` and `crates/node/src/p2p/sync.rs::reclaimed_credit_preserves_historical_bodies_after_the_target_is_met` check historical preservation when either the work limit or actual release target is reached. `crates/node/src/budget.rs::transfer_reclaims_staged_image_and_retries_once` checks the authoritative transfer retry and conserved receive credit on refusal. `crates/node/src/facts_queue.rs::image_and_permanent_refusals_do_not_reclaim_queued_facts` checks that unrelated and permanent refusals preserve queued facts. `crates/node/src/facts_queue.rs::shared_background_pressure_reclaims_facts_for_another_owner` and `crates/node/src/facts_queue.rs::ensure_available_reclaims_queued_facts` check applicable shared and owner pressure.
+Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pressure_once_and_releases_partial_backing` checks terminal local receive refusal and released partial backing for both transports. `crates/p2p/src/inbound/block_memory.rs::decode_admission_refuses_without_waiting_on_retained_raw_memory` checks terminal decoder refusal without waiting on retained raw memory. `crates/p2p/src/inbound/block_memory.rs::cancellation_precedes_typed_decode_and_malformed_decode_releases_credit` checks cancellation before decoder admission and credit release after malformed decoding. `crates/node/src/p2p/block_stager.rs::reclaim_work_stays_bounded_when_admissions_replace_released_credit` checks the eviction work limit under replacement charges and zero requests. `crates/node/src/budget.rs::transfer_reclaims_staged_image_and_retries_once` checks the authoritative transfer retry and conserved receive credit on refusal. `crates/node/src/facts_queue.rs::image_and_permanent_refusals_do_not_reclaim_queued_facts` checks that unrelated and permanent refusals preserve queued facts. `crates/node/src/facts_queue.rs::shared_background_pressure_reclaims_facts_for_another_owner` and `crates/node/src/facts_queue.rs::ensure_available_reclaims_queued_facts` check applicable shared and owner pressure.
 
 ### `MPS-01`: Mempool dependency graph and settlement
 
@@ -505,9 +465,7 @@ Proof: `crates/p2p/src/inbound/block_memory.rs::message_loop_refuses_receive_pre
 
 - Mining template generation must consume a matched pair: one applied epoch and one settled mempool generation.
 - A template must never combine a new chain state with an obsolete dependency graph.
-- Snapshot activation replaces both the applied epoch and the empty pool's settlement commit before it reopens admission.
 
-Proof: `crates/node/src/snapshot.rs::mining_resumes_after_snapshot_replaces_a_settled_tip` builds a template and generates a block after importing a snapshot over a previously settled tip. `crates/node/src/chain_effects.rs::snapshot_reconciles_empty_pool_and_index_without_fabricating_block_events` checks that the previous nonzero settlement commit becomes zero while admission remains closed, then explicitly finishes the guard. `crates/node/src/chain_effects.rs::snapshot_clears_the_cached_epoch_with_the_block_log` checks removal of the previous applied epoch.
 
 ### `MPS-04`: Event delivery
 

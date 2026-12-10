@@ -98,7 +98,6 @@ pub struct NodeState {
     shutdown: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     _p2p_shutdown_guard: bitcoin_rs_consensus::latch::HookGuard,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
-    #[cfg(any(test, feature = "test-seam"))]
     budget: Arc<crate::budget::NodeBudget>,
 }
 
@@ -112,6 +111,7 @@ impl Drop for NodeState {
             tracing::warn!(%error, "failed to shut down derived index during node state drop");
         }
         self.chainstate.request_shutdown();
+        self.sync.close_epoch_now("node state dropped");
         let _admission = self.chainstate.close();
         self.p2p.shutdown();
         if let Err(error) = self.p2p.join() {
@@ -135,6 +135,11 @@ impl NodeState {
     #[must_use]
     pub fn block_memory(&self) -> Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory> {
         Arc::clone(&self.block_memory)
+    }
+
+    pub(crate) fn staged_image_headroom(&self) -> u64 {
+        self.budget
+            .available(bitcoin_rs_storage::budget::BudgetOwner::StagedImages)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -334,29 +339,6 @@ impl NodeState {
         self.chainstate.start_maintenance()
     }
 
-    pub fn chainstates_summary(
-        &self,
-    ) -> Result<bitcoin_rs_chain::ChainstatesSummary, bitcoin_rs_chain::AssumeUtxoError> {
-        self.snapshots.manager.chainstates_summary()
-    }
-
-    pub fn import_manifest(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> core::result::Result<crate::snapshot::SnapshotImport, crate::snapshot::SnapshotImportError>
-    {
-        self.snapshots.import_manifest(path.as_ref())
-    }
-
-    pub fn three_positions(
-        &self,
-    ) -> core::result::Result<
-        crate::snapshot::ThreePositions,
-        bitcoin_rs_wire::context::SnapshotControlError,
-    > {
-        self.snapshots.three_positions()
-    }
-
     #[must_use]
     pub fn derived_index_query(
         &self,
@@ -409,22 +391,7 @@ impl NodeState {
 
     pub fn start_index_workers(&mut self) -> core::result::Result<(), IndexWorkerError> {
         let history = self.storage.bounded_history();
-        let manager = Arc::clone(&self.snapshots.manager);
-        let historical_verified = Arc::new(move || {
-            manager
-                .status()
-                .map(|status| match status {
-                    bitcoin_rs_chain::AssumeUtxoDiskStatus::Validating {
-                        historical_height,
-                        historical_hash,
-                        ..
-                    } => Some((historical_height, historical_hash)),
-                    _ => None,
-                })
-                .map_err(|error| bitcoin_rs_index::TxQueryError::Storage(error.to_string().into()))
-        });
-        self.derived_index
-            .start(&self.chainstate, history, historical_verified)
+        self.derived_index.start(&self.chainstate, history)
     }
 
     #[must_use]
@@ -518,103 +485,11 @@ fn index_bundle_directive(
         network: config.network,
     };
     match (&config.indexes.bundle_import, &config.indexes.bundle_export) {
-        (None, None) => match config.assumeutxo_manifest.as_deref() {
-            Some(path) => {
-                let path = config.data_dir.join(path);
-                Ok(manifest_attach_directive(
-                    &path,
-                    config.network,
-                    derived_index_capabilities(config),
-                ))
-            }
-            None => Ok(IndexBundleDirective::None),
-        },
+        (None, None) => Ok(IndexBundleDirective::None),
         (Some(dir), None) => Ok(IndexBundleDirective::Restore(request(dir))),
         (None, Some(dir)) => Ok(IndexBundleDirective::Export(request(dir))),
         (Some(_), Some(_)) => Err(ConfigError::IndexBundleImportExportExclusive),
     }
-}
-fn manifest_attach_directive(
-    manifest_path: &std::path::Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    enabled: bitcoin_rs_index::IndexCapabilities,
-) -> bitcoin_rs_index::portable::IndexBundleDirective {
-    use bitcoin_rs_chain::manifest::CapabilityTrust;
-    use bitcoin_rs_consensus::primitives::IndexArtifactCapability;
-    use bitcoin_rs_index::IndexCapability;
-    use bitcoin_rs_index::portable::{IndexBundleDirective, ManifestArtifactTarget};
-    let bytes = match crate::snapshot::read_bounded_manifest(manifest_path) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::debug!(path = %manifest_path.display(), %err, "could not read manifest for index directive");
-            return IndexBundleDirective::None;
-        }
-    };
-    let manifest = match bitcoin_rs_chain::manifest::SnapshotManifest::parse(&bytes) {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::debug!(path = %manifest_path.display(), %err, "could not parse manifest for index directive");
-            return IndexBundleDirective::None;
-        }
-    };
-    if manifest.schema != bitcoin_rs_index::index_format_version() {
-        tracing::debug!(
-            path = %manifest_path.display(),
-            manifest_schema = manifest.schema,
-            "manifest schema differs from the node index format; no index artifact attach"
-        );
-        return IndexBundleDirective::None;
-    }
-    let Some(anchor) = network.assume_utxo_for_height(manifest.base_height) else {
-        return IndexBundleDirective::None;
-    };
-    let genesis = network.genesis_block_hash().to_le_bytes();
-    let Ok(trust) = manifest.verify_against_anchor(network, genesis, anchor) else {
-        return IndexBundleDirective::None;
-    };
-    let dir = manifest_path.parent().unwrap_or(manifest_path);
-    let mut attachments = Vec::new();
-    for (index, cap_trust) in trust.capability_trust.iter().enumerate() {
-        let CapabilityTrust::Trusted(_) = cap_trust else {
-            continue;
-        };
-        let Some(capability) = IndexArtifactCapability::from_index(index) else {
-            continue;
-        };
-        let Ok(artifact_path) = manifest.artifact_path(dir, index + 1) else {
-            continue;
-        };
-        let target = Box::new(ManifestArtifactTarget {
-            artifact_path,
-            base_height: manifest.base_height,
-            base_hash: manifest.base_hash,
-            floor: manifest.coverage[index].unwrap_or(0),
-            network,
-            index_format: manifest.schema,
-            sha256: manifest.artifact_sha256(capability),
-            size_bytes: manifest.artifact_size(capability),
-            chain_tx_count: anchor.chain_tx_count,
-        });
-        let (projection, directive) = match capability {
-            IndexArtifactCapability::TxLookup => (
-                IndexCapability::TxLookup,
-                IndexBundleDirective::AttachManifestArtifact(target),
-            ),
-            IndexArtifactCapability::ScriptHistory => (
-                IndexCapability::ScriptHistory,
-                IndexBundleDirective::AttachManifestScriptHistory(target),
-            ),
-            IndexArtifactCapability::CompactFilters => (
-                IndexCapability::CompactFilters,
-                IndexBundleDirective::AttachManifestCompactFilters(target),
-            ),
-            IndexArtifactCapability::ScriptLive => continue,
-        };
-        if enabled.contains(projection) {
-            attachments.push(directive);
-        }
-    }
-    IndexBundleDirective::Manifest(attachments)
 }
 
 struct DerivedIndexComposer {
@@ -909,6 +784,97 @@ mod tests {
                 expected_stats
             );
             assert_eq!(resumed_tip.chain_tx_count, expected_tx_count);
+            Ok(())
+        }
+
+        // RCV-19
+        #[test]
+        fn durable_head_replay_scans_coins_when_the_stats_row_is_absent() -> Result<(), TestError> {
+            use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut, Txid};
+            use bitcoin_rs_storage::utxo::contract::{
+                BlockChanges, UtxoAdd, populate_block_changes,
+            };
+
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().join("checkpoint-resume-without-stats-row");
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = data_dir;
+            config.p2p.listen.clear();
+
+            let genesis = BlockImage::from_local(
+                bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
+            );
+            let first = NodeState::open(config.clone(), None)?;
+            first.apply_block(&genesis)?;
+            let _ = first.publish_checkpoint()?;
+            drop(first);
+
+            let child = regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1)?;
+            let funded_outputs = [7_500, 1_250].map(|sats| TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            });
+            let expected_outputs: Vec<u64> = child
+                .txs
+                .iter()
+                .flat_map(|tx| &tx.outputs)
+                .chain(&funded_outputs)
+                .map(|output| output.value.to_sat())
+                .collect();
+            let expected_amount = expected_outputs.iter().sum::<u64>();
+            let expected_count = u64::try_from(expected_outputs.len())?;
+
+            let base = NodeState::open(config.clone(), None)?;
+            assert_eq!(base.resume_source(), ResumeSource::Checkpoint);
+            let expected_tip = base.apply_block(&BlockImage::from_local(child))?;
+            let head = base
+                .durable_head()
+                .load()?
+                .ok_or_else(|| std::io::Error::other("applied block published no durable head"))?;
+            let funded_txid = Txid::from(Hash256::from_le_bytes(&[0xA5; 32]));
+            let mut funded = BlockChanges::with_capacity(funded_outputs.len(), 0);
+            for (vout, txout) in funded_outputs.iter().enumerate() {
+                funded.add(UtxoAdd::new(
+                    OutPoint::new(funded_txid, u32::try_from(vout)?),
+                    txout.clone(),
+                    false,
+                    expected_tip.height,
+                ));
+            }
+            assert!(
+                base.coins().committed_stats(&head)?.is_some(),
+                "an applied head publishes its coin statistics row"
+            );
+            populate_block_changes(&base.coins(), &funded)?;
+            assert!(
+                base.coins().committed_stats(&head)?.is_none(),
+                "a fixture coin write removes the derived coin statistics row"
+            );
+            drop(base);
+
+            let resumed = NodeState::open(config, None)?;
+            assert_eq!(resumed.resume_source(), ResumeSource::Checkpoint);
+            let resumed_tip = resumed
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or_else(|| std::io::Error::other("checkpoint replay did not publish a tip"))?;
+            assert_eq!(resumed_tip.as_ref(), &expected_tip);
+            let resumed_head = resumed.durable_head().load()?;
+            assert_eq!(
+                resumed_head,
+                Some(head),
+                "the gap replay must keep the durable head"
+            );
+            assert!(
+                resumed.coins().committed_stats(&head)?.is_none(),
+                "a gap replay batch must not write a coin statistics row"
+            );
+            let served = resumed.chainstate().coin_stats_handle().snapshot();
+            assert_eq!(
+                (served.height, served.total_amount, served.utxo_count),
+                (expected_tip.height, expected_amount, expected_count),
+                "recovery must scan the committed coins when the coin statistics row is absent"
+            );
             Ok(())
         }
 
@@ -2765,97 +2731,6 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
-            Ok(())
-        }
-
-        #[test]
-        fn assumeutxo_validating_blocks_prefix_pruning_even_above_base_height()
-        -> Result<(), TestError> {
-            use bitcoin_rs_chain::AssumeUtxoManager;
-            use bitcoin_rs_consensus::primitives::Network;
-            use bitcoin_rs_storage::FlatFileBlockStore;
-            use std::sync::atomic::AtomicU32;
-
-            let dir = tempfile::tempdir()?;
-            let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
-            config.data_dir = dir.path().join("node");
-            config.p2p.listen.clear();
-            let state = NodeState::open(config, None)?;
-            publish_applied_tip_height(&state, 200 + CORE_REORG_SAFETY_MARGIN);
-
-            let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                dir.path().join("chainstate"),
-                0,
-            )?);
-            let block_files = Arc::new(FlatFileBlockStore::open(dir.path())?);
-
-            let pinned = Network::Regtest
-                .assume_utxo_for_height(110)
-                .ok_or_else(|| TestError::message("pinned 110 missing"))?;
-            let status = bitcoin_rs_chain::AssumeUtxoDiskStatus::Validating {
-                base_height: pinned.height,
-                base_hash: pinned.block_hash,
-                expected_hash_serialized: pinned.hash_serialized,
-                chain_tx_count: pinned.chain_tx_count,
-                historical_height: 0,
-                historical_hash: Network::Regtest.genesis_block_hash(),
-                pending: None,
-                checkpoint: None,
-            };
-            let head_store = state.durable_head();
-            let prior = head_store.load()?;
-            let tip = state
-                .chainstate()
-                .applied_tip_snapshot()
-                .ok_or_else(|| TestError::message("missing fixture tip"))?;
-            state
-                .chainstate()
-                .commit_authority()
-                .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                    expected_head: prior,
-                    next_head: bitcoin_rs_storage::DurableHead {
-                        assumeutxo: status,
-                        commit_id: 1,
-                        tip: tip.hash,
-                        height: tip.height,
-                        chain_tx_count: tip.chain_tx_count.to_wire(),
-                        body_extent: None,
-                        undo_extent: None,
-                    },
-                    undo_rows: Vec::new(),
-                    body_rows: Vec::new(),
-                    attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                })
-                .map_err(|error| bitcoin_rs_storage::StorageError::backend(error.to_string()))?;
-            let _assumeutxo = AssumeUtxoManager::open(
-                Network::Regtest,
-                state.chainstate(),
-                dir.path().to_path_buf(),
-            )?;
-
-            let service = Arc::new(super::super::storage::NodePruneService::new(
-                store,
-                block_files,
-                state.chainstate().prune_authority(),
-                Arc::new(AtomicU32::new(200 + CORE_REORG_SAFETY_MARGIN)),
-                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-            )?);
-
-            for height in [100, 110, 111, 200] {
-                let Err(error) = service.prune_to_height(height) else {
-                    return Err(TestError::message(format!(
-                        "expected prune failure at height {height}"
-                    )));
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("historical validation is required")
-                );
-                assert_eq!(service.status().pruneheight, None);
-            }
-
             Ok(())
         }
     }

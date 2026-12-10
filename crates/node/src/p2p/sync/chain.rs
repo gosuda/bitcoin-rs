@@ -1,5 +1,4 @@
 pub use bitcoin_rs_chain::WindowApplyDisposition;
-pub use bitcoin_rs_chain::assumeutxo::HistoricalAdvance;
 use bitcoin_rs_chain::chain::BlockTree;
 pub use bitcoin_rs_chain::chain::HeaderAdmission;
 use bitcoin_rs_chain::chain::NodeId;
@@ -17,8 +16,6 @@ use std::sync::Arc;
 pub enum SyncChainError {
     #[error(transparent)]
     Apply(#[from] bitcoin_rs_chain::ApplyError),
-    #[error(transparent)]
-    AssumeUtxo(#[from] bitcoin_rs_chain::assumeutxo::AssumeUtxoError),
     #[error(transparent)]
     BodyBinding(#[from] bitcoin_rs_consensus::ConsensusError),
     #[error(transparent)]
@@ -64,10 +61,6 @@ impl core::fmt::Debug for WindowCommitError {
 }
 
 pub trait SyncChain: Send + Sync {
-    fn historical_base(&self) -> Option<Hash256> {
-        None
-    }
-
     /// True once the chain authority closed for recovery: apply must stop
     /// scheduling and planning new work, because the only recovery is a
     /// supervised restart that replays durable state.
@@ -75,20 +68,16 @@ pub trait SyncChain: Send + Sync {
         false
     }
 
-    fn advance_historical(&self) -> Result<HistoricalAdvance, SyncChainError> {
-        Ok(HistoricalAdvance::Complete)
-    }
-
-    fn connect_historical(&self, _payload: &BlockImage) -> Result<(), SyncChainError> {
-        Err("historical validation is not configured".into())
-    }
     fn network(&self) -> Network;
 
     fn block_tree(&self) -> RwLockReadGuard<'_, BlockTree>;
 
     fn chain_tip(&self) -> Option<Arc<TipSnapshot>>;
 
-    fn applied_tip(&self) -> Option<Arc<TipSnapshot>>;
+    /// The head of the verified chain that the sync owner has connected: the
+    /// durable head, or the newest block of the open epoch. It is never
+    /// published (SYNC-02).
+    fn connected_tip(&self) -> Option<Arc<TipSnapshot>>;
 
     fn bootstrap_genesis(&self);
 
@@ -102,10 +91,21 @@ pub trait SyncChain: Send + Sync {
 
     fn check_body_binding(&self, block: &BlockImage) -> Result<(), SyncChainError>;
 
-    fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize;
-
+    /// `payloads` holds the blocks of the open epoch in connect order, then
+    /// the blocks to connect. Returns how many leading payloads are durable.
+    /// The open epoch stays open until `close_epoch` or an epoch limit.
     #[expect(clippy::result_large_err)]
-    fn commit_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError>;
+    fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowCommitError>;
+
+    /// Commits the open epoch. `payloads` holds its blocks in connect order.
+    #[expect(clippy::result_large_err)]
+    fn close_epoch(&self, _payloads: &[&BlockImage]) -> Result<(), WindowCommitError> {
+        Ok(())
+    }
+
+    fn epoch_contended(&self) -> bool {
+        false
+    }
 
     fn switch_to_branch(
         &self,

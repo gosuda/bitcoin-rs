@@ -26,54 +26,32 @@ Block bodies do not go through the key-value store. `FlatFileBlockStore` appends
 
 ## The durable head
 
-`DurableHead` carries the commit id, height, tip hash, cumulative transaction count, body extent, undo extent, and the assumeutxo disk status. It is one versioned, CRC-framed row in `UtxoMeta`.
+`DurableHead` carries the commit id, height, tip hash, cumulative transaction count, body extent, and undo extent. It is one versioned, CRC-framed row in `UtxoMeta`.
 
-A connect commits in this order:
+A connect stages blocks in an epoch first and commits the epoch only at close, in this order:
 
-1. Consensus gates pass before any write.
-2. The undo row is persisted and the body appended.
-3. The applied header tip advances and the window workspace builds the block's coin effects (`WindowWorkspace`, `WindowDelta`).
-4. Block files are synced.
-5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
-6. The batch receipt returns. Only then does `CoinStore::install_committed` update the byte-bounded `CoinCache`, and chainstate publishes the tip.
+1. Consensus gates pass before any write, including before a block body is appended.
+2. Per verified block, staging only: the body is appended to the flat block file, the undo record is retained in the epoch, the applied header tip advances only as the staged workspace tip, and the block's coin effects accumulate in `WindowWorkspace`. No undo row, body locator, or coin row is durable yet.
+3. At each window end, `WindowWorkspace::build_flush_delta` builds the final `WindowDelta` for the valid prefix, and `CoinStore::stage` folds its records into the epoch's dirty coin records. The body files are not synced and the epoch is not published yet.
+4. At epoch close, block files are synced first, so every body extent the batch is about to certify is durable.
+5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, the coin statistics row when the store tracks coin statistics and the batch writes a new head, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
+6. Only after the batch receipt does `CoinStore::install_committed` update the byte-bounded `CoinCache` and, when the batch wrote a coin statistics row, the coin statistics listener. Chainstate then publishes each committed tip in order.
 
 Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
-Body and undo records are retained under the head's certified extents. When a batch reaches 64 blocks or 8 MiB, the group flushes as one head commit; the limits are `DURABLE_HEAD_GROUP_BLOCKS` and `DURABLE_HEAD_GROUP_MAX_BYTES` in `crates/chain/src/window_limits.rs`.
+Body and undo records are retained under the head's certified extents. Verified blocks collect in one epoch, and the epoch closes for one head commit when any of these triggers fires: retained block and undo bytes plus dirty coin bytes reach `EPOCH_MAX_BYTES`; a `StagedImages` charge for undo and dirty coin records is refused; the epoch reaches `EPOCH_MAX_AGE` (600 seconds); a non-fatal block failure commits the valid prefix; or the owner closes the epoch. The byte and age ceilings are `EPOCH_MAX_BYTES` and `EPOCH_MAX_AGE` in `crates/chain/src/window_limits.rs`. A fatal storage or state failure abandons the epoch and its dirty records.
 
 ## Undo and the atomic batch
 
 Undo records are keyed by `(height, block_hash)`, never by height alone. A rollback applies the inverse under a durable disconnect marker, rewinds coin statistics, and completes the marker; the inverse commits in the same atomic batch as the head advance.
 
-The engine resolves an outstanding batch to the prior root or the wholly proposed root, never a mixture. When a prefix fails at block j, the committed prefix before j stands and the failed block is not applied. An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome. The [recovery contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) owns the exact frame layout and commit rules.
+The engine resolves an outstanding batch to the prior root or the wholly proposed root, never a mixture. When a non-fatal failure at block j ends window application, the valid prefix through j-1 is committed, and block j or later blocks in that attempt are not applied, installed, or published. A fatal storage/state failure instead abandons the uncommitted epoch and its dirty records (staged coins, retained undo, and uncommitted body locators), leaving the durable head and coins at the last committed state. An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome. The [recovery contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) owns the exact frame layout and commit rules.
 
 ## Recovery on open
 
 Startup picks the strongest available restore source and says which one it used. A matching durable head needs no replay: the stored tip and the head row agree, so the node opens at that tip. Otherwise it restores the newest complete checkpoint and replays the certified suffix from canonical block files and undo rows. With no complete checkpoint, it reports `restore_source=cold` and reconciles the durable head from the block bodies. Coins are read from the engine `Coins` keyspace.
 
 An accepted checkpoint is an accelerator, not proof. Replay still validates that the frontier body hashes to the head identity, and a mismatch is a replay gap rather than a silent resume. `committed_gap_body_must_hash_to_the_head_identity` pins that check.
-
-## Assumeutxo
-
-A snapshot-loaded node runs two chainstates:
-
-| Role | What it does |
-| --- | --- |
-| `Ordinary` | Fully validated chainstate |
-| `AssumedActive` | Snapshot-loaded chainstate driving the tip; keeps its base height and hash |
-| `Historical` | Background chainstate validating from genesis or an accepted checkpoint to the base height |
-
-Exactly one chainstate is active. Only the active one drives mempool admission, mining, RPC and ZMQ effects, indexing, and pruning. Historical events are detached.
-
-One entry point owns activation:
-
-- `loadtxoutset` reads Core's portable v2 file. Manifest bundles enter through the same Core v2 activation owner.
-
-Trust comes from the `hash_serialized_3` commitment over the imported coins matching the compiled `assume_utxo_for_height` anchor. Caller-supplied digests and file trailers do not establish trust. Mainnet anchors exist at heights 840,000, 880,000, 910,000, 935,000, and 965,000.
-
-The on-disk status is one of `Uninitialized`, `Validating`, `Finalized`, or `Failed`. The historical chainstate validates up to the base height and compares the reconstructed commitment and transaction count with the pinned metadata. On a match, the active role moves to `Ordinary`, the historical chainstate retires, and the status becomes `Finalized`. On a mismatch, the status becomes `Failed` and the active chainstate is marked permanently closed for recovery.
-
-Reorgs on `AssumedActive` cannot disconnect at or below the snapshot base. Prefix pruning is refused while either chainstate holds a snapshot role. The [architecture contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/architecture.md#arch-07b-assumeutxo-chainstate-roles-and-single-active-authority) owns the details (`ARCH-07b`).
 
 ## Attestation levels
 

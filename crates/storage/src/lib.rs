@@ -20,7 +20,7 @@ pub use cache_budget::{
 pub use column_families::ColumnFamily;
 
 pub mod committed_facts;
-pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStatsFeed, CoinStore, WindowDelta};
+pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStore, PriorCoin, WindowDelta};
 #[cfg(any(test, feature = "test-seam"))]
 pub use commit::CommitFault;
 pub use commit::{AcceptedPrefix, CommitAuthority, CommitError, DurableReceipt};
@@ -31,7 +31,6 @@ pub use committed_facts::{
 pub use bytes::Bytes;
 pub use error::{BoundedReadError, StorageError};
 pub use memory_kv::MemoryKvStore;
-pub use snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
 
 #[cfg(any(test, feature = "test-seam"))]
 pub use trait_::PersistFault;
@@ -128,10 +127,11 @@ mod column_families;
 pub mod commit;
 pub mod durable_head;
 mod error;
+#[doc(hidden)]
+pub mod legacy_durable_head;
 pub mod memory_kv;
 pub mod pruning;
 pub mod recovery_evidence;
-pub mod snapshot_activation;
 mod trait_;
 pub mod undo;
 
@@ -142,6 +142,8 @@ mod rocksdb_impl;
 mod surrealkv_impl;
 
 pub mod checkpoint;
+#[cfg(any(test, kani))]
+pub(crate) mod coins_model;
 #[cfg(any(test, verification, kani))]
 pub mod schema_model;
 #[cfg(test)]

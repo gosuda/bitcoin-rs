@@ -6,13 +6,10 @@ use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 use bitcoin_rs_storage::utxo::UtxoSet;
 use std::path::{Path, PathBuf};
 
-use crate::assumeutxo_snapshot::SnapshotAnchorError;
-
 pub const STALE_RESTORE_ERROR_THRESHOLD: u32 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeSource {
-    Snapshot,
     Cold,
     Checkpoint,
 }
@@ -27,8 +24,6 @@ pub enum RecoveryError {
     Chain(#[from] crate::chain::ChainError),
     #[error(transparent)]
     Utxo(#[from] bitcoin_rs_storage::utxo::UtxoError),
-    #[error(transparent)]
-    Snapshot(#[from] SnapshotAnchorError),
     #[error(transparent)]
     Storage(#[from] bitcoin_rs_storage::StorageError),
     #[error("read the script attestation of the durable head")]
@@ -53,10 +48,6 @@ pub enum RecoveryError {
         #[source]
         source: std::io::Error,
     },
-    #[error("snapshot-base checkpoint does not match the pinned commitment/count")]
-    PinnedCheckpointMismatch,
-    #[error("snapshot-base checkpoint is missing")]
-    SnapshotBaseCheckpointMissing,
     #[error(
         "runtime checkpoint is missing its engine image; recover a complete checkpoint or resync into a new datadir"
     )]
@@ -65,10 +56,6 @@ pub enum RecoveryError {
         "full validation requires an unpruned datadir; restart with --validation-mode assume-valid or resync"
     )]
     PrunedDatadirNeedsFullValidation,
-    #[error(
-        "full validation cannot revalidate an assumeutxo datadir that is still validating its historical suffix; restart with --validation-mode assume-valid or resync"
-    )]
-    AssumeUtxoValidatingNeedsFullValidation,
 }
 
 pub fn requires_full_revalidation(data_dir: &Path) -> bool {
@@ -102,12 +89,6 @@ pub fn require_full_script_attestation(
         .map_err(|source| RecoveryError::AttestationRead { source })?;
     if attested >= ScriptAttestation::Full {
         return Ok(());
-    }
-    if matches!(
-        head.assumeutxo,
-        bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-    ) {
-        return Err(RecoveryError::AssumeUtxoValidatingNeedsFullValidation);
     }
     if pruned {
         return Err(RecoveryError::PrunedDatadirNeedsFullValidation);
@@ -260,9 +241,10 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// durable head over an engine that already holds the committed coin rows of
 /// the head. A replayed commit cannot advance seeded stats correctly: its
 /// stored pre-image is already the post-image. When the restored base differs
-/// from the durable head, the listener is reseeded from a full scan of the
-/// committed coin set at the head before boot recovery publishes a checkpoint
-/// or the next commit advances it by the committed pre and post images.
+/// from the durable head, the listener is reseeded from the coin statistics row
+/// of the head, or from a full scan of the committed coin set at the head when
+/// recovery does not accept the row (RCV-19), before boot recovery publishes a
+/// checkpoint or the next commit advances it.
 pub fn settle_restored_coin_stats(
     chainstate: &crate::Chainstate,
     restored_tip: Option<&TipSnapshot>,
@@ -278,21 +260,52 @@ pub fn settle_restored_coin_stats(
     let Some(applied) = applied.as_ref().filter(|tip| tip.hash == head.tip) else {
         return Ok(());
     };
-    let stats = crate::assumeutxo::engine_coin_stats(chainstate.coins.store().as_ref(), applied)
-        .map_err(|error| match error {
-            crate::AssumeUtxoError::Storage(source) => RecoveryError::Storage(source),
-            crate::AssumeUtxoError::Utxo(source) => RecoveryError::Utxo(source),
-            other => {
-                RecoveryError::Storage(bitcoin_rs_storage::StorageError::backend(other.to_string()))
-            }
-        })?;
+    let stats = match chainstate.coins.committed_stats(&head)? {
+        Some(stats) => stats,
+        None => engine_coin_stats(chainstate.coins.store().as_ref(), applied)?,
+    };
     chainstate.coin_stats.reset(stats);
     Ok(())
 }
 
+fn engine_coin_stats(
+    engine: &dyn bitcoin_rs_storage::KvStore,
+    tip: &crate::chain::TipSnapshot,
+) -> Result<bitcoin_rs_storage::utxo::stats::CoinStats, RecoveryError> {
+    use bitcoin_rs_storage::utxo::SnapshotCoinObserver;
+    let mut accumulator =
+        bitcoin_rs_storage::utxo::stats::CoinStatsAccumulator::with_parallel_muhash(tip.height);
+    for item in engine.iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])? {
+        let (key, value) = item?;
+        let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+            RecoveryError::Storage(bitcoin_rs_storage::StorageError::InvalidOperation(
+                "coin key is not a 32-byte txid",
+            ))
+        })?;
+        let txid = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&key);
+        let record =
+            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(value.into_boxed_slice())?;
+        if record.txid() != txid {
+            return Err(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord.into());
+        }
+        for out in record.outputs() {
+            accumulator.observe_coin(bitcoin_rs_storage::utxo::SnapshotCoin {
+                txid,
+                vout: out.vout,
+                value: out.value,
+                script_pubkey: out.script_pubkey,
+                height: out.height,
+                coinbase: out.coinbase,
+            });
+        }
+    }
+    let mut stats = accumulator.into_stats();
+    stats.tx_count = tip.chain_tx_count.to_wire();
+    Ok(stats)
+}
+
 fn restored_state(restored: crate::checkpoint::RestoredChainstate) -> RestoredState {
     let crate::checkpoint::RestoredChainstate {
-        generation: _,
         utxo,
         coin_stats,
         tree,
@@ -311,59 +324,6 @@ fn restored_state(restored: crate::checkpoint::RestoredChainstate) -> RestoredSt
         engine,
         _scratch: engine_scratch,
     }
-}
-
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) fn restore_snapshot(
-    data_dir: &Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<InitialChainstate, RecoveryError> {
-    Ok(restore_snapshot_with_engine(data_dir, network, pinned)?.initial)
-}
-
-fn restore_snapshot_with_engine(
-    data_dir: &Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<RestoredState, RecoveryError> {
-    let config = header_checkpoint_config(network);
-    let data = bitcoin_rs_storage::checkpoint::fs::open_data_dir(data_dir)?;
-    if let crate::checkpoint::CheckpointLoad::Complete(restored) =
-        crate::checkpoint::load_checkpoint_from_dir_with_path(
-            &data,
-            Some(data_dir),
-            config,
-            bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
-        )?
-    {
-        let compatible = restored
-            .tree
-            .node_at_height_from(restored.applied_tip.tip_id, pinned.height)
-            .and_then(|id| restored.tree.node(id).ok())
-            .is_some_and(|node| node.hash == pinned.block_hash);
-        if !compatible {
-            return Err(RecoveryError::PinnedCheckpointMismatch);
-        }
-        let image = restored
-            .engine
-            .as_ref()
-            .ok_or(RecoveryError::CheckpointEngineImageMissing)?;
-        if restored.applied_tip.height == pinned.height {
-            let snap = image.snapshot().map_err(RecoveryError::Storage)?;
-            let coins_match = bitcoin_rs_storage::utxo::snapshot::hash_serialized_3_snapshot(
-                snap.as_ref(),
-                Some(pinned.height),
-            )? == pinned.hash_serialized;
-            if !coins_match
-                || restored.applied_tip.chain_tx_count.to_wire() != pinned.chain_tx_count
-            {
-                return Err(RecoveryError::PinnedCheckpointMismatch);
-            }
-        }
-        return Ok(restored_state(*restored));
-    }
-    Err(RecoveryError::SnapshotBaseCheckpointMissing)
 }
 
 fn cold_initial_chainstate(
@@ -430,30 +390,15 @@ fn full_revalidation_cold_start(
 pub fn prepare_initial_chainstate(
     data_dir: &Path,
     network: bitcoin_rs_consensus::primitives::Network,
-    durable_head: Option<&bitcoin_rs_storage::DurableHead>,
-    in_flight: Option<&bitcoin_rs_storage::SnapshotActivationMarker>,
 ) -> Result<InitialChainstate, RecoveryError> {
-    Ok(prepare_initial_state_with_engine(data_dir, network, durable_head, in_flight)?.initial)
+    Ok(prepare_initial_state_with_engine(data_dir, network)?.initial)
 }
 
 pub fn prepare_initial_state_with_engine(
     data_dir: &Path,
     network: bitcoin_rs_consensus::primitives::Network,
-    durable_head: Option<&bitcoin_rs_storage::DurableHead>,
-    in_flight: Option<&bitcoin_rs_storage::SnapshotActivationMarker>,
 ) -> Result<RestoredState, RecoveryError> {
-    if in_flight.is_some() {
-        return Ok(RestoredState {
-            initial: no_checkpoint_cold_start(data_dir, network)?,
-            engine: None,
-            _scratch: None,
-        });
-    }
     let checkpoint_data_dir = open_checkpoint_data_dir(data_dir)?;
-    let anchor = durable_head
-        .map(|head| crate::assumeutxo_snapshot::trusted_anchor(network, &head.assumeutxo))
-        .transpose()?
-        .flatten();
     let checkpoint_config = header_checkpoint_config(network);
     if requires_full_revalidation(data_dir) {
         return Ok(RestoredState {
@@ -461,9 +406,6 @@ pub fn prepare_initial_state_with_engine(
             engine: None,
             _scratch: None,
         });
-    }
-    if let Some(pinned) = anchor {
-        return restore_snapshot_with_engine(data_dir, network, pinned);
     }
     let checkpoint_load = crate::checkpoint::load_checkpoint_from_dir_with_path(
         &checkpoint_data_dir,
