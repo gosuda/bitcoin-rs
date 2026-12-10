@@ -151,23 +151,23 @@ impl CoinView {
 
     pub(crate) fn commit(&mut self) -> Batch {
         let mut batch = [None; KEYS];
-        for key in 0..KEYS {
+        for (slot, entry) in batch.iter_mut().zip(&mut self.entries) {
             if let Some(Entry {
                 record,
                 state: State::Dirty { .. },
-            }) = self.entries[key]
+            }) = *entry
             {
-                batch[key] = Some(record.map_or(Row::Delete, Row::Put));
-                self.entries[key] = record.map(|record| Entry {
+                *slot = Some(record.map_or(Row::Delete, Row::Put));
+                *entry = record.map(|record| Entry {
                     record: Some(record),
                     state: State::Clean,
                 });
             }
         }
-        for key in 0..KEYS {
-            match batch[key] {
-                Some(Row::Put(record)) => self.engine[key] = Some(record),
-                Some(Row::Delete) => self.engine[key] = None,
+        for (row, coin) in batch.iter().zip(&mut self.engine) {
+            match *row {
+                Some(Row::Put(record)) => *coin = Some(record),
+                Some(Row::Delete) => *coin = None,
                 None => {}
             }
         }
