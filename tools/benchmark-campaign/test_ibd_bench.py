@@ -28,6 +28,7 @@ from ibd_bench import (  # noqa: E402
     _binary_temp_mount,
     _mount_identity,
     _probe_binary_identity,
+    _require_genesis_corpus_work,
     _require_terminal_tip,
     _run_binary_p2p_arm,
     _seed_boundary,
@@ -69,6 +70,13 @@ class Rpc(http.server.BaseHTTPRequestHandler):
 
 http.server.HTTPServer((rpc[0], int(rpc[1])), Rpc).serve_forever()
 '''
+
+
+_MAINNET_GENESIS_HEADER = bytes.fromhex(
+    "01000000" + "00" * 32 + "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
+    + "29ab5f49ffff001d1dac2b7c"
+)
+_MAINNET_GENESIS_WORK = 0x100010001
 
 
 def _sample_report(
@@ -253,6 +261,73 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 _probe_binary_identity(cmd, "cd" * 32)
         self.assertEqual(run.call_args.args[0], [*cmd, "--benchmark-identity"])
 
+    def test_mainnet_genesis_work_meets_exact_work_floor(self) -> None:
+        header = _MAINNET_GENESIS_HEADER
+        block_hash = bytes.fromhex(
+            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        )[::-1]
+        corpus = ArchiveCorpus(
+            network="mainnet", magic=bytes.fromhex("f9beb4d9"), genesis_hash_le=block_hash,
+            blocks_by_hash_le={}, ordered_hashes_le=[block_hash], headers_by_height={0: header},
+            ordered_hashes_by_height={0: block_hash}, heights_by_hash_le={block_hash: 0},
+            start_height=0, stop_height=0, stop_hash_hex=block_hash[::-1].hex(),
+            total_payload_bytes=0, total_txs=0,
+        )
+        _require_genesis_corpus_work(corpus, f"{_MAINNET_GENESIS_WORK:064x}")
+        with self.assertRaises(ContractError):
+            _require_genesis_corpus_work(corpus, f"{_MAINNET_GENESIS_WORK + 1:064x}")
+
+    def test_public_archive_refuses_low_or_unreported_work_before_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive, manifest, binary = root / "archive", root / "manifest", root / "bitcoin-rs"
+            output, started = root / "result.json", root / "replay-started"
+            block = _MAINNET_GENESIS_HEADER + b"\x01"
+            magic = bytes.fromhex("f9beb4d9")
+            archive.write_bytes(magic + struct.pack("<I", len(block)) + block)
+            manifest.write_text(json.dumps({
+                "network": "mainnet", "network_magic": magic.hex(),
+                "blocks": [{"height": 0, "offset": 0}],
+            }), encoding="utf-8")
+            args = [
+                "run-binary", "--binary", str(binary), "--archive", str(archive),
+                "--manifest", str(manifest), "--output", str(output), "--runs", "1",
+            ]
+            for floor in (None, "unknown", "00" * 32, f"{1 << 64:064x}"):
+                with self.subTest(floor=floor):
+                    floor_field = f"    'minimum_chain_work': {floor!r},\n" if floor is not None else ""
+                    binary.write_text(
+                        f"#!{sys.executable}\n"
+                        "import hashlib, json, sys\n"
+                        "from pathlib import Path\n"
+                        "if '--benchmark-identity' not in sys.argv:\n"
+                        f"    Path({str(started)!r}).touch()\n"
+                        "    sys.exit(1)\n"
+                        "print(json.dumps({\n"
+                        "    'identity': {\n"
+                        "        'binary_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),\n"
+                        "        'config_sha256': 'ab' * 32, 'hardware': 'fixture CPU', 'durability': 'atomic',\n"
+                        "    },\n"
+                        "    'toolchain': dict.fromkeys(('profile', 'opt_level', 'rustc_version',\n"
+                        "        'features', 'allocator', 'os', 'arch'), 'fixture'),\n"
+                        f"{floor_field}"
+                        "}))\n",
+                        encoding="utf-8",
+                    )
+                    binary.chmod(0o700)
+                    stderr = StringIO()
+                    with redirect_stderr(stderr):
+                        self.assertEqual(ibd_main(args), 2)
+                    self.assertIn("minimum chain work", stderr.getvalue())
+                    self.assertFalse(started.exists())
+                    self.assertFalse(output.exists())
+            stderr = StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(ibd_main([*args, "--diagnostic-no-identity"]), 2)
+            self.assertIn("minimum chain work", stderr.getvalue())
+            self.assertFalse(started.exists())
+            self.assertFalse(output.exists())
+
     def test_binary_reports_bind_the_probe_and_exclude_genesis_from_throughput(self) -> None:
         skip_unless_tempdir_publishable(self)
         from hashlib import sha256
@@ -302,7 +377,8 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                     "device": "/dev/sda", "mount_point": "/", "fstype": "ext4", "options": "rw",
                 }),
                 patch(
-                    "ibd_bench._probe_binary_identity", return_value=(expected_identity, toolchain)
+                    "ibd_bench._probe_binary_identity",
+                    return_value=(expected_identity, toolchain, "00" * 32),
                 ) as probe,
                 patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
             ):

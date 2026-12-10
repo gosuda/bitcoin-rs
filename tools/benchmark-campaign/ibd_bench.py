@@ -992,9 +992,41 @@ def _require_terminal_tip(height: Any, tip_hash: Any, corpus: ArchiveCorpus, arm
         )
 
 
+def _require_genesis_corpus_work(corpus: ArchiveCorpus, floor_hex: object) -> None:
+    if (
+        not isinstance(floor_hex, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", floor_hex)
+        or (minimum_work := int(floor_hex, 16)) == 0
+    ):
+        raise ContractError("binary did not report valid public-network minimum chain work")
+    target_space = 1 << 256
+    chain_work = 0
+    previous_hash = bytes(32)
+    for height, header in corpus.headers_by_height.items():
+        if header[4:36] != previous_hash:
+            raise ContractError(f"corpus headers are not continuous at height {height}")
+        bits = struct.unpack_from("<I", header, 72)[0]
+        mantissa = bits & 0x7fffff
+        shift = 8 * ((bits >> 24) - 3)
+        target = mantissa << shift if shift >= 0 else mantissa >> -shift
+        block_hash = corpus.ordered_hashes_by_height[height]
+        if (
+            bits & 0x800000
+            or not 0 < target < target_space
+            or int.from_bytes(block_hash, "little") > target
+        ):
+            raise ContractError(f"invalid corpus header proof of work at height {height}")
+        chain_work += target_space // (target + 1)
+        previous_hash = block_hash
+    if chain_work < minimum_work:
+        raise ContractError(
+            f"{corpus.network} corpus ends at height {corpus.stop_height} below minimum chain work"
+        )
+
+
 def _probe_binary_identity(
     cmd: list[str], binary_sha256: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], object]:
     try:
         completed = subprocess.run(
             [*cmd, "--benchmark-identity"], capture_output=True, text=True, timeout=30, check=False
@@ -1025,7 +1057,7 @@ def _probe_binary_identity(
                 raise ContractError(f"binary did not report benchmark identity {key}")
     if not re.fullmatch(r"[0-9a-f]{64}", identity["config_sha256"]):
         raise ContractError("binary reported an invalid configuration SHA-256")
-    return identity, toolchain
+    return identity, toolchain, doc.get("minimum_chain_work")
 
 
 def _run_binary_command(args: argparse.Namespace) -> int:
@@ -1040,6 +1072,18 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     manifest_sha256 = hash_regular_file(manifest)
     corpus = load_core_framed_corpus(archive, manifest)
 
+    if corpus.network not in NETWORK_MAGICS:
+        raise ContractError(f"unsupported network: {corpus.network}")
+    if corpus.network != "regtest" and corpus.start_height == 0:
+        if args.diagnostic_no_identity:
+            raise ContractError(
+                "public-network genesis replay requires the binary minimum chain work probe"
+            )
+        _, _, floor_hex = _probe_binary_identity(
+            [str(binary), "--network", corpus.network], binary_sha256
+        )
+        _require_genesis_corpus_work(corpus, floor_hex)
+
     seed_dir = Path(args.seed_datadir).resolve() if args.seed_datadir else None
     seed_tip = _seed_boundary(seed_dir, corpus)
     temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
@@ -1050,7 +1094,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
     def capture_identity(mode: str, cmd: list[str]) -> None:
         if args.diagnostic_no_identity:
             return
-        identity, toolchain = _probe_binary_identity(cmd, binary_sha256)
+        identity, toolchain, _ = _probe_binary_identity(cmd, binary_sha256)
         if build_identity and build_identity != toolchain:
             raise ContractError("binary build identity changed within the campaign")
         if args.profile is not None and args.profile != toolchain["profile"]:

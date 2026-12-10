@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use bitcoin_rs_consensus::primitives::hex::hex_encode;
 use bitcoin_rs_node::{NodeConfig, metrics::EvidenceIdentity};
 
 fn normalize_loopback_port(address: &mut SocketAddr) {
@@ -36,6 +37,7 @@ pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()
         "{}",
         sonic_rs::json!({
             "identity": identity,
+            "minimum_chain_work": hex_encode(&config.network.minimum_chain_work()),
             "toolchain": {
                 "rustc_version": env!("IBD_RUSTC_VERSION"),
                 "profile": env!("IBD_BUILD_PROFILE"),
