@@ -1,0 +1,12 @@
+apiVersion: v2
+name: bitcoin-rs
+description: Experimental bitcoin-rs full node as a single-replica StatefulSet
+type: application
+version: 0.1.0
+appVersion: "0.15.0"
+home: https://gosuda.github.io/bitcoin-rs/
+sources:
+  - https://github.com/gosuda/bitcoin-rs
+keywords:
+  - bitcoin
+  - full-node

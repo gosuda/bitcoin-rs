@@ -206,6 +206,9 @@ The Docker image also keeps RPC on loopback. To serve RPC outside the
 container, explicitly set `BITCOIN_RS_RPC_BIND=0.0.0.0:8332` together
 with operator-specific credentials. Publish the port only to trusted
 clients; Basic auth is not encrypted without a TLS-terminating proxy.
+The book chapters [Run with Docker Compose](book/src/run/docker-compose.md)
+and [Run on Kubernetes with Helm](book/src/run/kubernetes.md) give complete
+deployments with these settings.
 
 `--txindex` is the explicit Core-compatible txindex promise. `--scriptindex=utxo` enables the live script view; `--scriptindex=full` also enables confirmed script history. `--rest=true` enables the unauthenticated Core REST routes on the RPC listener.
 
