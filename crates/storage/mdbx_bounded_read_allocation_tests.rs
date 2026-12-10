@@ -4,7 +4,7 @@
 mod error;
 
 use bitcoin_rs_storage::{
-    BoundedReadError, ColumnFamily, KvStore, MdbxStore, RocksDbStore, StorageError,
+    BoundedReadError, ColumnFamily, KvPair, KvStore, MdbxStore, RocksDbStore, StorageError,
 };
 use error::TestResult;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -137,5 +137,45 @@ fn bounded_snapshot_locator_and_prefix_reads_reject_before_rust_copy() -> TestRe
             }
         }
     }
+    Ok(())
+}
+
+// BUD-01
+#[test]
+fn mdbx_bounded_prefix_seeks_return_the_cursor_contract_rows() -> TestResult {
+    fn row(key: &[u8], value: &[u8]) -> Option<KvPair> {
+        Some((key.to_vec(), value.to_vec()))
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = MdbxStore::open(dir.path())?;
+    let cf = ColumnFamily::TxConfirmed;
+    for (key, value) in [
+        (b"p:1".as_slice(), b"large".as_slice()),
+        (b"p:2", b"x"),
+        (b"p:2x", b"y"),
+        (b"q:0", b"z"),
+    ] {
+        store.put(cf, key, value)?;
+    }
+    let snapshot = store.snapshot()?;
+    let first = |prefix: &[u8], start: &[u8], limit: usize| {
+        snapshot.first_prefix_from_bounded(cf, prefix, start, limit)
+    };
+    let last = |prefix: &[u8], start: &[u8], limit: usize| {
+        snapshot.last_prefix_from_bounded(cf, prefix, start, limit)
+    };
+
+    assert_eq!(first(b"p:", b"o", 8), Ok(row(b"p:1", b"large")));
+    assert_eq!(first(b"p:", b"p:2", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(first(b"p:", b"p:2j", 5), Ok(row(b"p:2x", b"y")));
+    assert_eq!(first(b"p:", b"q:0", 8), Ok(None));
+    assert_eq!(first(b"r:", b"", 8), Ok(None));
+
+    assert_eq!(last(b"p:", b"o", 8), Ok(None));
+    assert_eq!(last(b"p:", b"p:2", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(last(b"p:", b"p:2j", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(last(b"p:", b"z", 5), Ok(row(b"p:2x", b"y")));
+    assert_eq!(last(b"r:", b"z", 8), Ok(None));
     Ok(())
 }

@@ -7733,7 +7733,7 @@ mod state_storage {
             config,
             ExpectedCacheAllocation {
                 coin_allowance_bytes: 6_710_887,
-                engine_capacity_bytes: 6_710_886,
+                engine_capacity_bytes: 10_066_329,
             },
         )
     }
@@ -7817,7 +7817,7 @@ mod state_storage {
         assert_capacity_eq(
             &gauges,
             "storage.cache_capacity_bytes{backend=\"rocksdb\"}",
-            expected.engine_capacity_bytes,
+            expected.engine_capacity_bytes - expected.engine_capacity_bytes / 4,
         );
         drop(state);
         Ok(())

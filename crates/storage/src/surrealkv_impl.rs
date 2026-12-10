@@ -404,7 +404,7 @@ pub struct SurrealKvStore {
     path: PathBuf,
     #[cfg(any(test, feature = "test-seam"))]
     faults: crate::trait_::PersistFaultSlot,
-    cache_charge: Option<EngineCacheCharge>,
+    _cache_charge: Option<EngineCacheCharge>,
     guard: Option<crate::StoreGuard>,
 }
 
@@ -501,7 +501,7 @@ impl SurrealKvStore {
             path,
             #[cfg(any(test, feature = "test-seam"))]
             faults: crate::trait_::PersistFaultSlot::default(),
-            cache_charge,
+            _cache_charge: cache_charge,
             guard: None,
         })
     }
@@ -674,11 +674,7 @@ impl SurrealKvStore {
     }
 
     pub fn engine_cache_bytes(&self) -> u64 {
-        let memtables = if self.cache_charge.is_some() {
-            u64::from(LIVE_MEMTABLE_SLOTS)
-        } else {
-            1
-        };
+        let memtables = u64::from(LIVE_MEMTABLE_SLOTS);
         self.configured_cache_capacity.saturating_add(
             u64::try_from(self.configured_max_memtable_size)
                 .unwrap_or(u64::MAX)
@@ -1282,4 +1278,20 @@ fn count_write(durability: &'static str, encoded_bytes: usize) {
             u64::try_from(encoded_bytes).unwrap_or(u64::MAX),
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES, SurrealKvStore};
+    use crate::test_support::TestResult;
+
+    #[test]
+    fn unbudgeted_store_reports_every_live_memtable() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let cache_bytes = 8 * 1024 * 1024;
+        let store = SurrealKvStore::open_with_cache(dir.path(), cache_bytes)?;
+        let memtable_bytes = u64::try_from(SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES)? * 3;
+        assert_eq!(store.engine_cache_bytes(), cache_bytes + memtable_bytes);
+        Ok(())
+    }
 }

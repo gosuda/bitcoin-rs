@@ -2,6 +2,7 @@ use hashbrown::{HashMap, HashSet};
 use std::borrow::Borrow;
 
 use crate::{StorageError, UndoStore};
+use bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE;
 use bitcoin_rs_consensus::primitives::{
     Block, BlockImage, Hash256, OutPoint, Script, TransactionView, Tx, TxOut, Txid,
 };
@@ -189,10 +190,22 @@ pub fn resolve_coin_entries(
     )
 }
 
+/// Largest encoded coin record that one valid transaction can produce.
+///
+/// A coin record holds the outputs of one transaction, and the serialized outputs of a valid
+/// transaction fit in [`MAX_BLOCK_SERIALIZED_SIZE`] bytes. Each serialized output spends at least
+/// 9 of those bytes (an 8-byte value and a script-length byte) and adds at most 41 record bytes
+/// around its script: 8 directory bytes and a 33-byte payload prologue. A record therefore exceeds
+/// the block budget by at most 32 bytes per output, for at most `MAX_BLOCK_SERIALIZED_SIZE / 9`
+/// outputs, plus its 38-byte header.
+const MAX_COIN_RECORD_BYTES: u64 =
+    38 + 32 * (MAX_BLOCK_SERIALIZED_SIZE / 9) + MAX_BLOCK_SERIALIZED_SIZE;
+
 pub fn resolve_snapshot_coin_entries(
     snapshot: &dyn crate::KvSnapshot,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    let max_record_bytes = usize::try_from(MAX_COIN_RECORD_BYTES).unwrap_or(usize::MAX);
     resolve_coin_entries_with(
         outpoints,
         |keys| {
@@ -202,7 +215,9 @@ pub fn resolve_snapshot_coin_entries(
                 .iter()
                 .map(|(_, key)| key.as_bytes().as_slice())
                 .collect();
-            let rows = snapshot.get_many_sorted(crate::ColumnFamily::Coins, &sorted)?;
+            let rows = snapshot
+                .get_many_sorted_bounded(crate::ColumnFamily::Coins, &sorted, max_record_bytes)
+                .map_err(coin_row_read_error)?;
             let mut in_input_order = vec![None; keys.len()];
             for ((position, _), row) in ordered.into_iter().zip(rows) {
                 in_input_order[position] = row;
@@ -211,6 +226,15 @@ pub fn resolve_snapshot_coin_entries(
         },
         Vec::into_boxed_slice,
     )
+}
+
+fn coin_row_read_error(error: crate::BoundedReadError) -> StorageError {
+    match error {
+        error @ crate::BoundedReadError::Limit { .. } => {
+            StorageError::IncompatibleData(error.to_string())
+        }
+        error => StorageError::backend(error.to_string()),
+    }
 }
 
 fn resolve_coin_entries_with<Row>(
@@ -1456,6 +1480,52 @@ mod tests {
             });
             assert_eq!(got_removes, expected_removes);
         }
+        Ok(())
+    }
+
+    // BUD-01
+    #[test]
+    fn snapshot_coin_entries_refuse_an_oversized_record_row() -> TestResult {
+        use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use crate::{KvStore, MemoryKvStore};
+
+        const OVERSIZED: OutPoint = OutPoint {
+            txid: Txid(Hash256::from_le_bytes(&[0x24; 32])),
+            vout: 0,
+        };
+
+        let record = UtxoRecord::from_owned_outputs(
+            CREATED.txid.0,
+            &[OwnedUtxoOut::new(0, 700, vec![0x51], false, HEIGHT)],
+        )?;
+        let oversized_len = usize::try_from(MAX_COIN_RECORD_BYTES)? + 1;
+        let store = MemoryKvStore::new();
+        store.put(crate::ColumnFamily::Coins, &[0x42; 32], record.bytes())?;
+        store.put(
+            crate::ColumnFamily::Coins,
+            &[0x24; 32],
+            &vec![0_u8; oversized_len],
+        )?;
+        let snapshot = store.snapshot()?;
+
+        for outpoints in [[OVERSIZED, CREATED], [CREATED, OVERSIZED]] {
+            assert!(matches!(
+                resolve_snapshot_coin_entries(snapshot.as_ref(), &outpoints),
+                Err(CoinEntryError::Read(StorageError::IncompatibleData(_)))
+            ));
+        }
+        let Ok(resolved) = resolve_snapshot_coin_entries(snapshot.as_ref(), &[CREATED]) else {
+            return Err(TestError::Missing("a valid small coin record must resolve"));
+        };
+        assert_eq!(
+            resolved,
+            vec![Some(UtxoCoin {
+                outpoint: CREATED,
+                txout: coin(700),
+                coinbase: false,
+                height: HEIGHT,
+            })]
+        );
         Ok(())
     }
 }

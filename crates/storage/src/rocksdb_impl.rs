@@ -38,8 +38,11 @@ impl RocksDbResources {
         }
         charge.charge(bytes).map_err(StorageError::backend)?;
         let cache_bytes = native_bytes - write_bytes;
-        metrics::gauge!("storage.cache_capacity_bytes", "backend" => "rocksdb")
-            .set(bitcoin_rs_consensus::primitives::u64_to_f64(bytes));
+        metrics::gauge!("storage.cache_capacity_bytes", "backend" => "rocksdb").set(
+            bitcoin_rs_consensus::primitives::u64_to_f64(
+                u64::try_from(cache_bytes).unwrap_or(u64::MAX),
+            ),
+        );
         Ok(Self {
             cache: Cache::new_lru_cache(cache_bytes),
             write_buffers: WriteBufferManager::new_write_buffer_manager(write_bytes, true),
