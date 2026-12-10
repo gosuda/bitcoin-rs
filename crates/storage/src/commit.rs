@@ -257,7 +257,8 @@ impl CommitAuthority {
             (Some(bytes), None) => Ok(HeadFence {
                 expected: Some(bytes),
             }),
-            (None, Some(_)) | (None, None) => Ok(HeadFence { expected: None }),
+            (None, Some(_)) => Err(CommitError::PreconditionFailed),
+            (None, None) => Ok(HeadFence { expected: None }),
         }
     }
 
@@ -368,10 +369,7 @@ impl CommitAuthority {
                     expected: bytes,
                 }
             }
-            None => WriteCondition::Absent {
-                cf: ColumnFamily::UtxoMeta,
-                key: DURABLE_HEAD_KEY,
-            },
+            None => return Err(CommitError::PreconditionFailed),
         };
         let mut batch = self.store.new_batch();
         self.stage_attestation_rows(&mut batch, Some(expected_head), next_head, None)?;
@@ -411,7 +409,7 @@ impl CommitAuthority {
             return Err(CommitError::EpochOpen);
         }
         let Some(head_bytes) = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)? else {
-            return Ok(());
+            return Err(CommitError::PreconditionFailed);
         };
         let condition = WriteCondition::Equals {
             cf: ColumnFamily::UtxoMeta,
@@ -510,5 +508,63 @@ mod tests {
             .unwrap_or_else(|| panic!("head row is present"));
         let stored = DurableHead::decode(&row);
         assert_eq!(stored.as_ref(), Some(&next));
+    }
+
+    fn empty_authority() -> (Arc<dyn KvStore>, CommitAuthority) {
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+        (store, authority)
+    }
+
+    fn fenced_head(commit_id: u64) -> DurableHead {
+        DurableHead {
+            commit_id,
+            height: 5,
+            tip: Hash256::from_le_bytes(&[7_u8; 32]),
+            chain_tx_count: 42,
+            body_extent: None,
+            undo_extent: None,
+        }
+    }
+
+    fn assert_head_absent(store: &Arc<dyn KvStore>) {
+        let row = store
+            .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)
+            .unwrap_or_else(|error| panic!("head read: {error}"));
+        assert!(row.is_none());
+    }
+
+    // CMT-02
+    #[test]
+    fn missing_head_row_refuses_guarded_writes() {
+        let expected = fenced_head(1);
+        let next = fenced_head(2);
+
+        let (store, authority) = empty_authority();
+        assert!(matches!(
+            authority.commit_prefix(AcceptedPrefix {
+                expected_head: Some(expected),
+                next_head: next,
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            }),
+            Err(CommitError::PreconditionFailed)
+        ));
+        assert_head_absent(&store);
+
+        let (store, authority) = empty_authority();
+        assert!(matches!(
+            authority.commit_disconnect(&expected, &next, WindowDelta::default()),
+            Err(CommitError::PreconditionFailed)
+        ));
+        assert_head_absent(&store);
+
+        let (_, authority) = empty_authority();
+        assert!(matches!(
+            authority.rewind_coins(&WindowDelta::default()),
+            Err(CommitError::PreconditionFailed)
+        ));
     }
 }
