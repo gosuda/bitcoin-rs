@@ -5,7 +5,8 @@ Owners:
 - Durable commit and stable publication:
   `crates/chain/src/lib.rs` and its connect/disconnect/window modules
 - Mempool reconciliation and canonical lifecycle:
-  `crates/mempool/src/gateway.rs`, `crates/mempool/src/mutation.rs`
+  `crates/mempool/src/gateway.rs`, `crates/mempool/src/pool.rs`
+- Node dispatch: `crates/node/src/chain_effects.rs`
 - Bounded observer delivery and gap accounting:
   `crates/wire/src/zmq.rs`, `crates/mempool/src/mutation.rs`
 - Index wake and consumer reconciliation:
@@ -33,7 +34,7 @@ Owners:
   3. Append required body and undo frames. Sync files and required directory entries.
   4. Apply one atomic storage batch containing coins, metadata, and the new durable head. Wait for durable completion.
   5. Publish the committed chain and coin view.
-  6. Chainstate delivers the committed outcome to `ChainFollowers`. `ChainFollowers` is the node's `ConnectObserver`. It settles the mempool synchronously through `MempoolGateway::settle_block_facts`. It removes confirmed transactions. It keeps valid children of confirmed parents. It removes mined conflicts and descendants and updates the graph, fee state, and fee estimator.
+  6. Chainstate delivers the committed outcome to its `ConnectObserver`. The node's `ChainFollowers::on_connect` calls `MempoolGateway::settle_block_facts` synchronously. The gateway calls `Mempool::settle_for_block` to record the commit. `Mempool::remove_for_block` updates the fee estimator, removes confirmed transactions, and removes transactions that conflict with the block and their descendants. It updates the graph and fee state. Valid children of confirmed transactions stay in the mempool.
   7. The observer dispatches node-owned effects in commit order while chainstate holds the reservation. During reorg it also reconsiders disconnected transactions before it settles the mempool generation.
   8. Chainstate calls the observer to publish the stable mempool generation after alignment and reconsideration.
   9. Release the chainstate transition. Disconnect checkpoint debt is published only after both the mempool generation and chain transition are stable, so checkpoint I/O does not extend the mutation fence.
@@ -42,7 +43,7 @@ Owners:
 - The commit path MAY enqueue an observer record while the transition is held to preserve ordering.
 - A slow consumer drains on its own thread.
 - It MUST NOT hold the mempool writer, chain transition reservation, or a storage lock while doing slow downstream work.
-- The settlement in step 6, including estimator accounting, is part of the canonical mempool lifecycle. `ChainFollowers` runs it synchronously. It is not a `MempoolObserver` delivery and it is never dropped.
+- The mempool MUST complete the settlement and estimator accounting in step 6 before it publishes a stable generation. `MempoolObserver` delivers mutation notifications. It does not perform settlement or estimator accounting.
 
 ### `EVT-03`: Consumer cursor and positional reconciliation
 
