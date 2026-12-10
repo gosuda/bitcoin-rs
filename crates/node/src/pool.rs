@@ -179,9 +179,18 @@ impl PoolService {
             let mut config = ServerConfig::new(difficulty_debug);
             config.max_connections = usize::try_from(self.config.max_connections)?;
             config.max_connections_per_ip = usize::try_from(self.config.max_connections_per_ip)?;
-            let server_deps = ServerDeps { pool: Arc::clone(&self.core), accounts: self.host.clone(), observer: None };
+            let server_deps = ServerDeps {
+                pool: Arc::clone(&self.core),
+                accounts: self.host.clone(),
+                observer: None,
+            };
             self.v1 = Some(match self.v1_listener.take() {
-                Some(listener) => Server::bind_with_limiter_on_listener(listener, config, server_deps, Arc::clone(&limiter))?,
+                Some(listener) => Server::bind_with_limiter_on_listener(
+                    listener,
+                    config,
+                    server_deps,
+                    Arc::clone(&limiter),
+                )?,
                 None => Server::bind_with_limiter(bind, config, server_deps, Arc::clone(&limiter))?,
             });
         }
