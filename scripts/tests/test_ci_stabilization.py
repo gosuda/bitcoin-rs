@@ -155,5 +155,14 @@ class NightlyPinTest(unittest.TestCase):
                 self.assertNotIn("RUSTUP_TOOLCHAIN=nightly", text)
 
 
+class InstallerChecksumTest(unittest.TestCase):
+    def test_every_installer_line_has_a_full_sha256_digest(self):
+        pins = re.findall(r"^\s*\w+\)\s+(?:tool|binary)\s+(\S+)\s+\"[^\"]+\"\s+([0-9a-f]+)\s*;;", CI_SETUP.read_text(), re.M)
+        self.assertEqual(sorted(name for name, _ in pins), ["cargo-deny", "cargo-fuzz", "cargo-nextest", "helm", "kind", "kubeconform", "mdbook"])
+        for name, digest in pins:
+            with self.subTest(tool=name):
+                self.assertRegex(digest, r"\A[0-9a-f]{64}\Z", name)
+
+
 if __name__ == "__main__":
     unittest.main()
