@@ -6,6 +6,7 @@ import {
   LEVEL_COLORS,
   LEVEL_LABELS,
   LEVEL_SHORT_CODES,
+  LEVEL_TEXT_COLORS,
   SOURCE_LABELS,
   formatBtcExact,
   formatInteger,
@@ -104,6 +105,7 @@ export function ScriptTypeBreakdown({
     chart.setOption({
       backgroundColor: 'transparent',
       textStyle: { fontFamily: CHART_FONT_FAMILY },
+      aria: { enabled: true, label: { enabled: false }, decal: { show: true } },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
@@ -166,21 +168,30 @@ export function ScriptTypeBreakdown({
           name: HIDDEN_UNTIL_SPENT,
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: LEVEL_COLORS.EXPOSED_ON_SPEND },
+          itemStyle: {
+            color: LEVEL_COLORS.EXPOSED_ON_SPEND,
+            decal: { color: LEVEL_TEXT_COLORS.EXPOSED_ON_SPEND },
+          },
           data: aggregates.map((a) => val(a.byLevel.EXPOSED_ON_SPEND)),
         },
         {
           name: 'Not Exposed',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: LEVEL_COLORS.NOT_EXPOSED },
+          itemStyle: {
+            color: LEVEL_COLORS.NOT_EXPOSED,
+            decal: { color: LEVEL_TEXT_COLORS.NOT_EXPOSED },
+          },
           data: aggregates.map((a) => val(a.byLevel.NOT_EXPOSED)),
         },
         {
           name: 'Undetermined',
           type: 'bar',
           stack: 'exposure',
-          itemStyle: { color: LEVEL_COLORS.UNDETERMINED },
+          itemStyle: {
+            color: LEVEL_COLORS.UNDETERMINED,
+            decal: { color: LEVEL_TEXT_COLORS.UNDETERMINED },
+          },
           data: aggregates.map((a) => val(a.byLevel.UNDETERMINED)),
         },
       ],
@@ -258,7 +269,7 @@ export function ScriptTypeBreakdown({
           className="chart-box-compact"
           role="img"
           aria-label="Stacked bar chart of exposure by script type and disclosure source"
-          aria-description="Categories are distinguished by marker shape: triangle markers mean Exposed at Rest (Direct), rectangle markers mean Exposed at Rest (Historical), circle markers mean Hidden until spent, diamond markers mean Not Exposed, and arrow markers mean Undetermined. Markers distinguish categories without relying on color alone."
+          aria-description="Legend markers use triangle, rectangle, circle, diamond, and arrow forms for Exposed at Rest (Direct), Exposed at Rest (Historical), Hidden until spent, Not Exposed, and Undetermined respectively, and the stacked bars themselves use distinct built-in texture patterns with light marks on the dark fills for each category. Marker form and bar texture distinguish categories without relying on color alone."
         />
       )}
 
