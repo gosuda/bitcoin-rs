@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck disable=SC2329
 cleanup() {
     trap - EXIT INT TERM
 }

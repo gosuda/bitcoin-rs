@@ -975,7 +975,7 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         self.shims.mkdir()
         curl = self.shims / "curl"
         curl.write_text(
-            '#!/bin/sh\n: > "$DOWNLOAD_SENTINEL"\nexit 97\n',
+            '#!/bin/sh\necho attempt >> "$DOWNLOAD_SENTINEL"\nexit 97\n',
             encoding="utf-8",
         )
         curl.chmod(0o755)
@@ -1023,10 +1023,11 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
             "JAVA_HOME": str(self.java_home),
             "JAVA_HOME_25_X64": str(self.java_home),
             "DOWNLOAD_SENTINEL": str(self.sentinel),
+            "CI_RETRY_DELAY": "0",
             "PYTHON": sys.executable if python is None else python,
         }
         if isolated:
-            for tool in ("dirname", "mkdir", "sed"):
+            for tool in ("dirname", "mkdir", "sed", "sleep"):
                 resolved = shutil.which(tool)
                 if resolved is not None:
                     link = self.shims / tool
@@ -1083,8 +1084,12 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         for runtime in ("25.0.5+8", "25.0.5+8-LTS"):
             with self.subTest(runtime=runtime):
                 result = self.provision(runtime)
-                self.assertEqual(result.returncode, 97, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(self.sentinel.exists())
+                self.assertEqual(
+                    self.sentinel.read_text(encoding="utf-8").splitlines(),
+                    ["attempt"] * 3,
+                )
 
     def test_provision_anchors_relative_python_to_calling_directory(self) -> None:
         outside = Path(tempfile.mkdtemp(prefix="formal-python-caller-"))
@@ -1093,15 +1098,23 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         venv_python.parent.mkdir(parents=True)
         venv_python.symlink_to(sys.executable)
         result = self.provision("25.0.5+8", python="venv/bin/python", cwd=outside)
-        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertTrue(self.sentinel.exists())
+        self.assertEqual(
+            self.sentinel.read_text(encoding="utf-8").splitlines(),
+            ["attempt"] * 3,
+        )
 
     def test_provision_uses_calling_interpreter_without_path_python(self) -> None:
         for runtime in ("25.0.5+8", "25.0.5+8-LTS"):
             with self.subTest(runtime=runtime):
                 result = self.provision(runtime, isolated=True)
-                self.assertEqual(result.returncode, 97, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(self.sentinel.exists())
+                self.assertEqual(
+                    self.sentinel.read_text(encoding="utf-8").splitlines(),
+                    ["attempt"] * 3,
+                )
 
     def test_same_release_wrong_build_refuses_before_download(self) -> None:
         for runtime in ("25.0.5+9", "25.0.5+9-LTS"):
