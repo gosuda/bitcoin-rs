@@ -16,8 +16,10 @@ interface ShareSheetProps {
 
 export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: ShareSheetProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [image, setImage] = useState<{ report: CensusReport; url: string | null } | null>(null);
   const [copied, setCopied] = useState(false);
+  const currentImage = image?.report === report ? image : null;
+  const imageUrl = currentImage?.url;
 
   const pageUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
   const shareText = buildShareText(report);
@@ -47,10 +49,14 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
     void renderShareCard({ report, segments, usdPerBtc, host: cardHost })
       .then((canvas) => {
         if (!cancelled) {
-          setImageUrl(canvas.toDataURL('image/png'));
+          setImage({ report, url: canvas.toDataURL('image/png') });
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) {
+          setImage({ report, url: null });
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -94,6 +100,7 @@ export function ShareSheet({ open, onClose, report, segments, usdPerBtc }: Share
         </div>
         <div className="share-preview">
           {imageUrl && <img src={imageUrl} alt={shareText} width={1200} height={675} />}
+          {currentImage && !imageUrl && <p role="status">Could not generate the share image.</p>}
         </div>
         <div className="share-link">
           <label htmlFor="share-link-input">Share link</label>

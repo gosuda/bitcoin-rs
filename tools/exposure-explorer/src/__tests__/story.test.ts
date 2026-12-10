@@ -59,7 +59,7 @@ describe('exposure segments', () => {
     expect(sum((atRest) => atRest)).toEqual(report.by_level.EXPOSED_AT_REST);
   });
 
-  it('drill-down sums each segment from the same rows by canonical precedence', () => {
+  it('partitions historical P2PK before reuse and reuse before Taproot in the ledger and drill-down', () => {
     const rows: CensusRow[] = [
       row({ output_type: 'p2pk', source: 'direct', outputs: 1n, sats: 10n }),
       row({ output_type: 'p2pk', source: 'historical', outputs: 2n, sats: 20n }),
@@ -68,8 +68,18 @@ describe('exposure segments', () => {
       row({ output_type: 'bare_multisig', source: 'direct', outputs: 16n, sats: 160n }),
     ];
     const segments = buildExposureSegments(rows);
-    for (const segment of segments) {
-      expect(sumRows(rowsForSegment(rows, segment.id))).toEqual(segment.total);
+    const expected = {
+      p2pk: { outputs: 3n, sats: 30n },
+      reused: { outputs: 8n, sats: 80n },
+      taproot: { outputs: 4n, sats: 40n },
+      other_at_rest: { outputs: 16n, sats: 160n },
+      on_spend: { outputs: 0n, sats: 0n },
+      not_exposed: { outputs: 0n, sats: 0n },
+      undetermined: { outputs: 0n, sats: 0n },
+    };
+    expect(Object.fromEntries(segments.map(({ id, total }) => [id, total]))).toEqual(expected);
+    for (const { id } of segments) {
+      expect(sumRows(rowsForSegment(rows, id))).toEqual(expected[id]);
     }
   });
 });

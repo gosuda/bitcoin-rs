@@ -151,11 +151,17 @@ export function tileSegments(segments: readonly ExposureSegment[]): TiledSegment
     .filter((entry) => entry.tiles > 0);
 }
 
+export function formatAtRestShare(report: CensusReport): string {
+  const share = formatRatioPercent(report.by_level.EXPOSED_AT_REST.sats, report.total.sats);
+  const qualification = report.history_complete ? '' : ' (lower bound; incomplete history)';
+  return `${share} of the UTXO set${qualification}`;
+}
+
 export function buildShareText(report: CensusReport): string {
   const atRest = report.by_level.EXPOSED_AT_REST;
   return [
-    `${formatBtcWhole(atRest.sats)} BTC sits behind public keys anyone can already read on-chain.`,
-    `That is ${formatRatioPercent(atRest.sats, report.total.sats)} of the UTXO set, counted at block ${formatInteger(BigInt(report.height))} with bitcoin-rs.`,
+    `The census found ${formatBtcWhole(atRest.sats)} BTC behind public keys anyone can already read on-chain.`,
+    `That is ${formatAtRestShare(report)}, counted at block ${formatInteger(BigInt(report.height))} with bitcoin-rs.`,
   ].join('\n');
 }
 

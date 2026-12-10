@@ -9,7 +9,7 @@ import type * as echarts from 'echarts';
 
 interface ProvenanceFooterProps {
   dataset: DatasetDescriptor;
-  treemapChart: echarts.ECharts | null;
+  treemapChart: Pick<echarts.ECharts, 'getDataURL'> | null;
 }
 
 export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProps) {
@@ -18,7 +18,7 @@ export function ProvenanceFooter({ dataset, treemapChart }: ProvenanceFooterProp
 
   const handleDownloadJson = () => {
     triggerDownload(
-      `exposure-census-${report.network}-${report.height}.json`,
+      `exposure-census-${report.network}-${report.height}${sampleSuffix}.json`,
       JSON.stringify(rawJson, null, 2) + '\n',
       'application/json',
     );

@@ -1,7 +1,7 @@
 import type { CensusReport } from '../types/census';
 import { BITCOIN_RS_LOGO_URL, BITCOIN_RS_REPO_LABEL } from './brand';
-import { formatBtcWhole, formatInteger, formatRatioPercent, formatUsdApprox } from './format';
-import { tileSegments, type ExposureSegment } from './story';
+import { formatBtcWhole, formatInteger, formatUsdApprox } from './format';
+import { formatAtRestShare, tileSegments, type ExposureSegment } from './story';
 
 const WIDTH = 1200;
 const HEIGHT = 675;
@@ -59,7 +59,7 @@ export async function renderShareCard({
   canvas.height = HEIGHT * SCALE;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    return canvas;
+    throw new Error('Canvas 2D is unavailable');
   }
   ctx.scale(SCALE, SCALE);
 
@@ -109,15 +109,15 @@ export async function renderShareCard({
 
   ctx.font = `500 36px ${TEXT_FONT}`;
   ctx.fillStyle = INK;
-  ctx.fillText('sits behind public keys anyone can already read on-chain.', MARGIN, 318);
+  ctx.fillText('detected behind public keys anyone can already read on-chain.', MARGIN, 318);
 
-  const stats = [`${formatRatioPercent(atRest.sats, report.total.sats)} of the UTXO set`];
+  const stats = [formatAtRestShare(report)];
   if (usdPerBtc !== null) {
     stats.push(`≈ ${formatUsdApprox(atRest.sats, usdPerBtc)}`);
   }
   ctx.font = `400 26px ${TEXT_FONT}`;
   ctx.fillStyle = INK_SOFT;
-  ctx.fillText(stats.join('   ·   '), MARGIN, 368);
+  ctx.fillText(stats.join('   ·   '), MARGIN, 368, WIDTH - MARGIN * 2);
 
   const tileTopAtRest = 418;
   const captionBaselineAtRest = 545;
