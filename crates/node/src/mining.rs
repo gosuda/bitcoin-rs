@@ -66,6 +66,7 @@ pub struct MiningCoordinator {
     block_tree: BlockTreeReader,
     followers: ChainFollowers,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantineReader,
     service: MiningService,
 }
 
@@ -105,14 +106,31 @@ impl MiningCoordinator {
             shutdown.clone(),
         );
         let block_tree = chainstate.block_tree_reader();
+        let quarantine = chainstate.consensus_quarantine_reader();
         Self {
             chainstate,
             block_memory,
             block_tree,
             followers,
             shutdown,
+            quarantine,
             service,
         }
+    }
+
+    fn hold_clear(
+        &self,
+    ) -> Result<bitcoin_rs_chain::quarantine::ClearGuard<'_>, MiningControlError> {
+        self.quarantine
+            .clear_guard()
+            .ok_or(MiningControlError::Quarantined)
+    }
+
+    fn refuse_while_quarantined(&self) -> Result<(), MiningControlError> {
+        if self.quarantine.is_quarantined() {
+            return Err(MiningControlError::Quarantined);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "test-seam")]
@@ -505,10 +523,14 @@ impl MiningControl for MiningCoordinator {
                 let payload = BlockImage::from_local(block);
                 Ok(BlockTemplateResult::Proposal(self.propose(&payload)?))
             }
-            BlockTemplateMode::Template => Ok(BlockTemplateResult::Template(
-                self.service
-                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)?,
-            )),
+            BlockTemplateMode::Template => {
+                self.refuse_while_quarantined()?;
+                let template = self
+                    .service
+                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)?;
+                self.refuse_while_quarantined()?;
+                Ok(BlockTemplateResult::Template(template))
+            }
         }
     }
 
@@ -603,6 +625,14 @@ impl MiningControl for MiningCoordinator {
         self.submit(&payload, None)
     }
 
+    fn submit_pool_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError> {
+        let _clear = self.hold_clear()?;
+        self.submit_block(payload)
+    }
+
     fn submit_header(&self, header: Header) -> Result<(), MiningControlError> {
         {
             let tree = self.block_tree.read();
@@ -659,6 +689,7 @@ impl MiningControl for MiningCoordinator {
                         "node is shutting down",
                     )));
                 }
+                self.refuse_while_quarantined()?;
                 let generation = matches!(request.selection, GenerateSelection::Mempool)
                     .then(|| self.service.live_generation_key());
                 let assembled = match generation {
@@ -713,7 +744,10 @@ impl MiningControl for MiningCoordinator {
                     continue;
                 }
                 if request.submit {
-                    match self.submit(&payload, generation) {
+                    let clear = self.hold_clear()?;
+                    let submitted = self.submit(&payload, generation);
+                    drop(clear);
+                    match submitted {
                         Ok(BlockValidationResult::Accepted) => {}
                         Err(error)
                             if generation.is_some() && error.is_template_generation_race() =>
@@ -738,6 +772,7 @@ impl MiningControl for MiningCoordinator {
                             "generated block failed validation: {validation:?}"
                         ))));
                     }
+                    self.refuse_while_quarantined()?;
                 }
                 generated.push(GeneratedBlock { hash, hex });
                 continue 'blocks;
@@ -841,11 +876,7 @@ fn bip22_reject_reason(error: &ApplyError) -> Result<CompactString, MiningContro
         | ApplyError::RecoveryPublication(_)
         | ApplyError::RecoveryCoinStats(_)
         | ApplyError::CoinStoreRead(_)
-        | ApplyError::CoinStatsRewind(_)
-        | ApplyError::DisconnectBelowSnapshotBase { .. }
-        | ApplyError::PruneDuringHistoricalValidation { .. }
-        | ApplyError::ConnectPastHistoricalTarget { .. }
-        | ApplyError::HistoricalTargetHashMismatch { .. } => {
+        | ApplyError::CoinStatsRewind(_) => {
             return Err(MiningControlError::Failed(CompactString::from(
                 error.to_string(),
             )));
@@ -893,6 +924,203 @@ mod tests {
             bitcoin_rs_wire::mining::CoinbaseReserve::default(),
         );
         Ok((directory, state, mining))
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn consensus_quarantine_refuses_local_production_but_applies_an_operator_block()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin::hex::FromHex as _;
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::{
+            BlockTemplateMode, BlockTemplateRequest, BlockTemplateResult, GenerateRequest,
+            GenerateSelection, MiningControl,
+        };
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let template_request = || BlockTemplateRequest {
+            mode: BlockTemplateMode::Template,
+            capabilities: Vec::new(),
+            rules: Vec::new(),
+            long_poll_id: None,
+            coinbase_budget: None,
+        };
+        let generate_request = |submit| GenerateRequest {
+            payout: vec![0x51],
+            count: 1,
+            max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+            selection: GenerateSelection::Mempool,
+            submit,
+        };
+        assert!(matches!(
+            mining.get_block_template(template_request())?,
+            BlockTemplateResult::Template(_)
+        ));
+        let prepared = mining.generate(generate_request(false))?;
+        let raw = Vec::<u8>::from_hex(&prepared[0].hex)
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated hex"))?;
+        let image = || {
+            BlockImage::from_raw(raw.clone().into())
+                .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated block"))
+        };
+
+        state
+            .chainstate()
+            .set_consensus_quarantine(
+                bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                },
+            )
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("quarantine set"))?;
+        let genesis_tip = state
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash);
+
+        assert_eq!(
+            mining.get_block_template(template_request()).err(),
+            Some(MiningControlError::Quarantined)
+        );
+        assert_eq!(
+            mining.generate(generate_request(true)).err(),
+            Some(MiningControlError::Quarantined)
+        );
+        assert_eq!(
+            mining.submit_pool_block(image()?).err(),
+            Some(MiningControlError::Quarantined),
+            "a block prepared before the quarantine is not accepted for local production after it"
+        );
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            genesis_tip
+        );
+
+        assert_eq!(
+            mining.submit_block(image()?)?,
+            BlockValidationResult::Accepted
+        );
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            Some(Hash256::from(prepared[0].hash))
+        );
+        Ok(())
+    }
+
+    fn set_while_a_commit_is_parked<Commit: Send>(
+        state: &crate::state::NodeState,
+        commit: impl FnOnce() -> Commit + Send,
+    ) -> Result<
+        crate::test_support::SetWhileParked<
+            Commit,
+            Result<Option<Hash256>, crate::test_support::TestError>,
+        >,
+        crate::test_support::TestError,
+    > {
+        let (point, handle) = crate::test_support::park_point();
+        state
+            .chainstate()
+            .set_pow_valid_block(std::sync::Arc::new(move |_, _, _| point.park()))
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("one raw owner hook"))?;
+        let chain = state.chainstate();
+        let quarantine = chain.consensus_quarantine_reader();
+        handle.set_while_parked(
+            || quarantine.is_quarantined(),
+            commit,
+            || {
+                chain
+                    .set_consensus_quarantine(
+                        bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                            source: "operator".to_owned(),
+                            reason: "suspected split".to_owned(),
+                            block_hash: None,
+                            block_height: None,
+                            detail: String::new(),
+                        },
+                    )
+                    .map_err(|_| {
+                        crate::test_support::TestError::ExpectationFailed("quarantine set")
+                    })?;
+                Ok(chain.applied_tip_snapshot().map(|tip| tip.hash))
+            },
+        )
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_a_pool_block_submission_in_progress()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin::hex::FromHex as _;
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::{GenerateRequest, GenerateSelection, MiningControl};
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+        let prepared = mining.generate(GenerateRequest {
+            payout: vec![0x51],
+            count: 1,
+            max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+            selection: GenerateSelection::Mempool,
+            submit: false,
+        })?;
+        let raw = Vec::<u8>::from_hex(&prepared[0].hex)
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated hex"))?;
+        let image = BlockImage::from_raw(raw.into())
+            .map_err(|_| crate::test_support::TestError::ExpectationFailed("generated block"))?;
+
+        let staged = set_while_a_commit_is_parked(&state, || mining.submit_pool_block(image))?;
+
+        assert!(
+            !staged.returned_while_parked,
+            "a set answered while a pool block was still being applied"
+        );
+        assert_eq!(staged.guarded?, BlockValidationResult::Accepted);
+        assert_eq!(
+            staged.set?,
+            Some(Hash256::from(prepared[0].hash)),
+            "the set answered before the pool block committed"
+        );
+        Ok(())
+    }
+
+    // API-39
+    #[test]
+    fn a_set_waits_for_a_generated_block_submission_in_progress()
+    -> Result<(), crate::test_support::TestError> {
+        use bitcoin_rs_wire::mining::{GenerateRequest, GenerateSelection, MiningControl};
+
+        let (_directory, state, mining) = mining_state_at_genesis()?;
+
+        let staged = set_while_a_commit_is_parked(&state, || {
+            mining.generate(GenerateRequest {
+                payout: vec![0x51],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Mempool,
+                submit: true,
+            })
+        })?;
+
+        assert!(
+            !staged.returned_while_parked,
+            "a set answered while a generated block was still being applied"
+        );
+        let generated = staged.guarded?;
+        assert_eq!(generated.len(), 1);
+        assert_eq!(
+            staged.set?,
+            Some(Hash256::from(generated[0].hash)),
+            "the set answered before the generated block committed"
+        );
+        Ok(())
     }
 
     // API-30, BUD-01, BUD-02, BUD-06
@@ -1619,20 +1847,6 @@ mod tests {
         fn failures() -> Vec<ApplyError> {
             use bitcoin_rs_storage::StorageError;
             vec![
-                ApplyError::PruneDuringHistoricalValidation { base_height: 110 },
-                ApplyError::DisconnectBelowSnapshotBase {
-                    height: 110,
-                    base_height: 110,
-                },
-                ApplyError::ConnectPastHistoricalTarget {
-                    height: 111,
-                    base_height: 110,
-                },
-                ApplyError::HistoricalTargetHashMismatch {
-                    base_height: 110,
-                    expected: Hash256::default(),
-                    found: Hash256::from_le_bytes(&[1; 32]),
-                },
                 ApplyError::UtxoCommit(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord),
                 ApplyError::BlockBodyPersistence(StorageError::InvalidOperation(
                     "body write failed",
@@ -1783,5 +1997,148 @@ mod tests {
             ),
             "an in-flight chain change is a transient refusal"
         );
+    }
+
+    // POOL-03
+    #[cfg(feature = "pool")]
+    #[test]
+    fn submit_block_on_half_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block()
+    -> Result<(), crate::test_support::TestError> {
+        use crate::test_support::TestError;
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::hex::FromHex as _;
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+        use bitcoin::taproot::{LeafVersion, TapLeafHash, TaprootBuilder};
+        use bitcoin::{ScriptBuf, opcodes::all};
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_wire::mining::pool::stratum::sv1::{DifficultyPolicy, ServerConfig};
+        use bitcoin_rs_wire::mining::{
+            GenerateRequest, GenerateSelection, GenerateTx, MiningControl,
+        };
+
+        let policy = DifficultyPolicy::new("1", "1", "1")
+            .map_err(|_| TestError::ExpectationFailed("difficulty policy"))?;
+        let half_default_stack = ServerConfig::new(policy).thread_stack_bytes / 2;
+
+        let secp = Secp256k1::new();
+        let key = |byte| {
+            SecretKey::from_slice(&[byte; 32])
+                .map(|secret| Keypair::from_secret_key(&secp, &secret))
+                .map_err(|_| TestError::ExpectationFailed("secret key"))
+        };
+        let signer = key(1)?;
+        let mut leaf = bitcoin::script::Builder::new()
+            .push_x_only_key(&signer.x_only_public_key().0)
+            .push_opcode(all::OP_CHECKSIGVERIFY)
+            .push_opcode(all::OP_PUSHNUM_1)
+            .into_bytes();
+        leaf.extend(std::iter::repeat_n(all::OP_DUP.to_u8(), 998));
+        leaf.extend([all::OP_PUSHDATA2.to_u8(), 0x08, 0x02]);
+        leaf.extend([0x42; 520]);
+        leaf.extend([all::OP_SHA256.to_u8(), all::OP_DROP.to_u8()]);
+        leaf.extend(std::iter::repeat_n(all::OP_DROP.to_u8(), 998));
+        let leaf = ScriptBuf::from_bytes(leaf);
+        let mut tree = TaprootBuilder::new();
+        for depth in 1..=128_u8 {
+            let filler = bitcoin::script::Builder::new()
+                .push_opcode(all::OP_RETURN)
+                .push_int(i64::from(depth))
+                .into_script();
+            tree = tree
+                .add_leaf(depth, filler)
+                .map_err(|_| TestError::ExpectationFailed("filler leaf"))?;
+        }
+        let tree = tree
+            .add_leaf(128, leaf.clone())
+            .map_err(|_| TestError::ExpectationFailed("spent leaf"))?
+            .finalize(&secp, key(2)?.x_only_public_key().0)
+            .map_err(|_| TestError::ExpectationFailed("complete tree"))?;
+        let control = tree
+            .control_block(&(leaf.clone(), LeafVersion::TapScript))
+            .ok_or(TestError::Missing("control block"))?
+            .serialize();
+        assert_eq!(control.len(), 33 + 32 * 128, "BIP341 maximum control block");
+        let p2tr = ScriptBuf::new_p2tr_tweaked(tree.output_key());
+
+        let (_directory, _state, mining) = mining_state_at_genesis()?;
+        let mine = |payout: Vec<u8>, count, selection, submit| {
+            mining.generate(GenerateRequest {
+                payout,
+                count,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection,
+                submit,
+            })
+        };
+        let funded = mine(
+            p2tr.to_bytes(),
+            1,
+            GenerateSelection::Ordered(Vec::new()),
+            true,
+        )?;
+        let funded: bitcoin::Block =
+            bitcoin::consensus::deserialize(&Vec::<u8>::from_hex(&funded[0].hex)?)?;
+        let vout = funded.txdata[0]
+            .output
+            .iter()
+            .position(|output| output.script_pubkey == p2tr)
+            .ok_or(TestError::Missing("taproot coinbase output"))?;
+        let prevout = funded.txdata[0].output[vout].clone();
+        mine(
+            vec![0x51],
+            100,
+            GenerateSelection::Ordered(Vec::new()),
+            true,
+        )?;
+
+        let mut spend = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(
+                    funded.txdata[0].compute_txid(),
+                    u32::try_from(vout)?,
+                ),
+                ..bitcoin::TxIn::default()
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        };
+        let sighash = SighashCache::new(&spend)
+            .taproot_script_spend_signature_hash(
+                0,
+                &Prevouts::All(&[prevout]),
+                TapLeafHash::from_script(&leaf, LeafVersion::TapScript),
+                TapSighashType::Default,
+            )
+            .map_err(|_| TestError::ExpectationFailed("taproot sighash"))?;
+        let signature =
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &signer);
+        spend.input[0].witness =
+            bitcoin::Witness::from_slice(&[signature.as_ref().to_vec(), leaf.to_bytes(), control]);
+        let spend =
+            bitcoin_rs_consensus::primitives::deserialize(&bitcoin::consensus::serialize(&spend))?;
+        let solved = mine(
+            vec![0x51],
+            1,
+            GenerateSelection::Ordered(vec![GenerateTx::Raw(spend)]),
+            false,
+        )?;
+        let image = BlockImage::from_raw(bytes::Bytes::from(Vec::<u8>::from_hex(&solved[0].hex)?))?;
+
+        let submitted = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("pool-03-sv1-stack".into())
+                .stack_size(half_default_stack)
+                .spawn_scoped(scope, || mining.submit_block(image))
+                .map_err(TestError::Io)?
+                .join()
+                .map_err(|_| TestError::ThreadPanicked)
+        })??;
+        assert_eq!(submitted, BlockValidationResult::Accepted);
+        Ok(())
     }
 }

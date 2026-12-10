@@ -7,6 +7,7 @@ use bitcoin_rs_consensus::primitives::{
     Amount, Block, BlockHash, Network, TxOut, consensus_bytes, deserialize,
     hex::{hex_decode, hex_encode},
 };
+use serde::Deserialize;
 use sonic_rs::{Value, json};
 use tempfile::tempdir;
 use thiserror::Error;
@@ -14,6 +15,7 @@ use thiserror::Error;
 const BASE: &str = "385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9";
 const COMMITMENT: &str = "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a";
 const BLOCKS: &str = include_str!("../../../testdata/storage/fixtures/core-v2/blocks200.json");
+const VECTORS: &str = include_str!("../../../testdata/exposure-census/bip362-v0.8.0.json");
 
 #[derive(Debug, Error)]
 enum TestError {
@@ -31,6 +33,32 @@ enum TestError {
     Snapshot(#[from] bitcoin_rs_storage::utxo::core_snapshot::SnapshotError),
     #[error(transparent)]
     Utxo(#[from] bitcoin_rs_storage::utxo::UtxoError),
+    #[error("pinned vector {0} is missing")]
+    MissingVector(&'static str),
+    #[error("pinned vector {0} states no expected_p2mr_pre_activation")]
+    MissingPreActivationFlag(&'static str),
+    #[error("no block template for script {0}")]
+    MissingTemplate(usize),
+}
+
+#[derive(Deserialize)]
+struct Vectors {
+    script_vectors: Vec<ScriptVector>,
+}
+
+#[derive(Deserialize)]
+struct ScriptVector {
+    id: String,
+    script_pubkey: String,
+    evidence: Evidence,
+    expected: String,
+    expected_p2mr_pre_activation: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Evidence {
+    complete: bool,
+    bip360_active: bool,
 }
 
 fn command(height: &str, hash: &str) -> Command {
@@ -147,6 +175,7 @@ fn reconciles_every_coin_in_the_core_regtest_snapshot() -> Result<(), TestError>
     assert_eq!(first.stdout, run()?.stdout);
     let full = report(first)?;
     let expected = json!({"outputs":200, "sats":872500000000_u64});
+    assert_eq!(full["schema_version"], "bip362-census.v1");
     assert_eq!(full["total"], expected);
     assert_eq!(full["snapshot"]["hash_serialized_3"], COMMITMENT);
     assert_eq!(full["hash_serialized_3"], COMMITMENT);
@@ -203,17 +232,14 @@ fn native_snapshot_uses_the_independent_state_commitment() -> Result<(), TestErr
     Ok(())
 }
 
-#[test]
-fn disclosure_before_funding_is_counted_once() -> Result<(), TestError> {
+fn chain(scripts: impl IntoIterator<Item = String>) -> Result<(Vec<String>, BlockHash), TestError> {
     let templates: Vec<String> = sonic_rs::from_str(BLOCKS)?;
     let mut blocks = Vec::new();
     let mut parent = BlockHash::from(Network::Regtest.genesis_block_hash());
-    let key_push = "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    let scripts = [
-        format!("6a{key_push}{key_push}"),
-        "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_owned(),
-    ];
-    for (template, script) in templates.iter().zip(scripts) {
+    for (index, script) in scripts.into_iter().enumerate() {
+        let template = templates
+            .get(index)
+            .ok_or(TestError::MissingTemplate(index))?;
         let mut block: Block = deserialize(&hex_decode(template)?)?;
         block.txs[0].outputs = vec![TxOut {
             value: Amount::from_sat(12_345),
@@ -224,18 +250,56 @@ fn disclosure_before_funding_is_counted_once() -> Result<(), TestError> {
         parent = block.block_hash();
         blocks.push(hex_encode(&consensus_bytes(&block)));
     }
+    Ok((blocks, parent))
+}
+
+fn census(scripts: impl IntoIterator<Item = String>) -> Result<Value, TestError> {
+    let (blocks, tip) = chain(scripts)?;
     let dir = tempdir()?;
     let path = dir.path().join("blocks.hex");
     archive(&mut File::create(&path)?, &blocks)?;
-    let r = report(
-        command("2", &parent.to_string())
+    report(
+        command(&blocks.len().to_string(), &tip.to_string())
             .arg("--blocks")
             .arg(&path)
             .output()?,
-    )?;
+    )
+}
+
+#[test]
+fn disclosure_before_funding_is_counted_once() -> Result<(), TestError> {
+    let key_push = "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let r = census([
+        format!("6a{key_push}{key_push}"),
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_owned(),
+    ])?;
     assert_eq!(r["total"], json!({"outputs":1,"sats":12345}));
     assert_eq!(r["rows"][0]["level"], "EXPOSED_AT_REST");
     assert_eq!(r["rows"][0]["source"], "historical");
     assert_eq!(r["rows"][0]["output_type"], "p2wpkh");
+    Ok(())
+}
+
+#[test]
+fn unspent_p2mr_output_takes_its_pinned_level_and_pre_activation_flag() -> Result<(), TestError> {
+    let vectors: Vectors = sonic_rs::from_str(VECTORS)?;
+    let vector = vectors
+        .script_vectors
+        .into_iter()
+        .find(|vector| vector.id == "S11")
+        .ok_or(TestError::MissingVector("S11"))?;
+    let pre_activation = vector
+        .expected_p2mr_pre_activation
+        .ok_or(TestError::MissingPreActivationFlag("S11"))?;
+    assert_eq!(
+        (vector.evidence.complete, vector.evidence.bip360_active),
+        (true, false),
+        "S11 must describe a complete run before BIP 360 activation"
+    );
+    let r = census([vector.script_pubkey])?;
+    assert_eq!(r["total"], json!({"outputs":1,"sats":12345}));
+    assert_eq!(r["rows"][0]["output_type"], "p2mr");
+    assert_eq!(r["rows"][0]["level"], vector.expected.as_str());
+    assert_eq!(r["rows"][0]["p2mr_pre_activation"], pre_activation);
     Ok(())
 }

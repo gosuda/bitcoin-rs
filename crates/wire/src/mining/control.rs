@@ -137,6 +137,10 @@ pub enum MiningControlError {
     Failed(CompactString),
     #[error("{0}")]
     Rejected(CompactString),
+    #[error(
+        "consensus quarantine is set; this node produces no block template, generated block, or pool block until an operator clears it"
+    )]
+    Quarantined,
 }
 
 pub const GENERATION_RACE: &str = "generation key changed during candidate assembly";
@@ -198,6 +202,13 @@ pub trait MiningControl: Send + Sync {
         &self,
         payload: BlockImage,
     ) -> Result<BlockValidationResult, MiningControlError>;
+
+    fn submit_pool_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError> {
+        self.submit_block(payload)
+    }
 
     fn submit_header(&self, header: Header) -> Result<(), MiningControlError>;
 

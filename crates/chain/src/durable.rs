@@ -90,14 +90,6 @@ pub(super) fn commit_disconnect_head(
         });
     }
     let next = DurableHead {
-        assumeutxo: match head.assumeutxo {
-            crate::AssumeUtxoDiskStatus::Finalized { base_height, .. }
-                if parent_tip.height < base_height =>
-            {
-                crate::AssumeUtxoDiskStatus::Uninitialized
-            }
-            status => status,
-        },
         commit_id: head.commit_id + 1,
         height: parent_tip.height,
         tip: parent_tip.hash,
@@ -854,18 +846,9 @@ mod tests {
             mode: ValidationMode,
             marker: Option<&[u8]>,
         ) -> TestResult<tempfile::TempDir> {
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
             let dir = if let Some(dir) = checkpoint_dir {
                 if let Some(marker) = marker {
-                    let baseline = prepare_initial_chainstate(
-                        dir.path(),
-                        Network::Regtest,
-                        Some(&head),
-                        None,
-                    )?;
+                    let baseline = prepare_initial_chainstate(dir.path(), Network::Regtest)?;
                     assert_eq!(baseline.resume_source, ResumeSource::Checkpoint);
                     assert_eq!(baseline.applied_tip.as_ref().map(|t| t.height), Some(100));
                     write_full_revalidation_marker(dir.path(), marker)?;
@@ -879,8 +862,7 @@ mod tests {
                 }
                 dir
             };
-            let restored =
-                prepare_initial_state_with_engine(dir.path(), Network::Regtest, Some(&head), None)?;
+            let restored = prepare_initial_state_with_engine(dir.path(), Network::Regtest)?;
             assert_eq!(restored.initial.resume_source, ResumeSource::Cold);
             assert!(restored.initial.applied_tip.is_none());
             install_restored_state(chain, restored, mode)?;
@@ -892,16 +874,8 @@ mod tests {
             checkpoint_dir: tempfile::TempDir,
             mode: ValidationMode,
         ) -> TestResult<tempfile::TempDir> {
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
-            let restored = prepare_initial_state_with_engine(
-                checkpoint_dir.path(),
-                Network::Regtest,
-                Some(&head),
-                None,
-            )?;
+            let restored =
+                prepare_initial_state_with_engine(checkpoint_dir.path(), Network::Regtest)?;
             assert_eq!(restored.initial.resume_source, ResumeSource::Checkpoint);
             let tip = restored
                 .initial
@@ -1134,12 +1108,7 @@ mod tests {
                 false,
             )?;
             assert!(!requires_full_revalidation(checkpoint_dir.path()));
-            let warm = prepare_initial_chainstate(
-                checkpoint_dir.path(),
-                Network::Regtest,
-                Some(&head),
-                None,
-            )?;
+            let warm = prepare_initial_chainstate(checkpoint_dir.path(), Network::Regtest)?;
             assert_eq!(
                 warm.resume_source,
                 ResumeSource::Checkpoint,
@@ -1237,58 +1206,6 @@ mod tests {
             assert!(!requires_full_revalidation(checkpoint_dir.path()));
             Ok(())
         }
-
-        // RCV-02
-        #[test]
-        fn full_start_over_a_validating_assumeutxo_head_names_the_way_out() -> TestResult {
-            let (chain, _block, _funding, checkpoint_dir) =
-                commit_chain_with_checkpoint(OP_PUSHNUM_1)?;
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
-            let validating = bitcoin_rs_storage::DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
-                    base_height: head.height,
-                    base_hash: head.tip,
-                    expected_hash_serialized:
-                        bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x52; 32]),
-                    chain_tx_count: head.chain_tx_count,
-                    historical_height: 0,
-                    historical_hash: Network::Regtest.genesis_block_hash(),
-                    pending: None,
-                    checkpoint: None,
-                },
-                ..head
-            };
-            let error = require_full_script_attestation(
-                checkpoint_dir.path(),
-                ValidationMode::Full,
-                Some(&validating),
-                chain.durable_head.as_ref(),
-                false,
-            )
-            .err()
-            .ok_or(TestError::UnexpectedSuccess(
-                "a validating assumeutxo datadir cannot rebuild with full validation",
-            ))?;
-            assert!(
-                matches!(
-                    error,
-                    crate::recovery::RecoveryError::AssumeUtxoValidatingNeedsFullValidation
-                ),
-                "{error}"
-            );
-            assert!(!requires_full_revalidation(checkpoint_dir.path()));
-            require_full_script_attestation(
-                checkpoint_dir.path(),
-                ValidationMode::AssumeValid,
-                Some(&validating),
-                chain.durable_head.as_ref(),
-                false,
-            )?;
-            Ok(())
-        }
     }
 
     #[test]
@@ -1361,7 +1278,6 @@ mod tests {
     ) -> Result<DurableHead, StorageError> {
         let hash = Hash256::from(child.block_hash());
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: hash,
@@ -1468,7 +1384,6 @@ mod tests {
             &consensus_bytes(&child),
         )?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: Hash256::from(child.block_hash()),
@@ -1631,7 +1546,6 @@ mod tests {
             .load_full()
             .ok_or(TestError::Missing("restored tip missing"))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 3,
             height: restored.height,
             tip: restored.hash,
@@ -1660,7 +1574,6 @@ mod tests {
             .load_full()
             .ok_or(TestError::Missing("restored tip missing"))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 4,
             height: restored.height,
             tip: Hash256::from(child.block_hash()),
@@ -1682,7 +1595,7 @@ mod tests {
     #[test]
     fn wide_authenticated_gap_replays_to_durable_head() -> TestResult {
         let (mut handles, first) = restored_chainstate()?;
-        let width = crate::window_limits::DURABLE_HEAD_GROUP_BLOCKS + 1;
+        let width = 65_usize;
         let bodies = Arc::new(MemoryBodies::default());
         let mut tip_hash = Hash256::from(first.block_hash());
         bodies.persist_block_body(1, tip_hash, &consensus_bytes(&first))?;
@@ -1692,7 +1605,6 @@ mod tests {
             bodies.persist_block_body(height, tip_hash, &consensus_bytes(&block))?;
         }
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 5,
             height: u32::try_from(width)?,
             tip: tip_hash,
@@ -1736,7 +1648,6 @@ mod tests {
         bodies.persist_block_body(1, claimed, &consensus_bytes(&child))?;
         handles.block_body_store = Some(bodies);
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 6,
             height: 1,
             tip: claimed,
@@ -1769,7 +1680,6 @@ mod tests {
         bodies.persist_block_body(1, child_hash, &consensus_bytes(&child))?;
         handles.block_body_store = Some(bodies);
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: child_hash,
@@ -1800,7 +1710,6 @@ mod tests {
         let bodies = Arc::new(MemoryBodies::default());
         bodies.persist_block_body(1, child_hash, &consensus_bytes(&child))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 9,
             height: 1,
             tip: child_hash,
@@ -1838,13 +1747,6 @@ mod tests {
             head: &DurableHead,
         ) -> Result<bitcoin_rs_storage::ScriptAttestation, StorageError> {
             self.inner.load_attestation(head)
-        }
-
-        fn load_suffix_attestation(
-            &self,
-            head: &DurableHead,
-        ) -> Result<bitcoin_rs_storage::ScriptAttestation, StorageError> {
-            self.inner.load_suffix_attestation(head)
         }
 
         fn attest(
@@ -1941,7 +1843,6 @@ mod tests {
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
 
             let genesis_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: genesis_hash,
@@ -1973,7 +1874,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2101,7 +2001,6 @@ mod tests {
         let genesis_hash = Hash256::from(genesis.block_hash());
         bodies.persist_block_body(0, genesis_hash, &consensus_bytes(&genesis))?;
         let genesis_head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 0,
             tip: genesis_hash,
@@ -2110,6 +2009,7 @@ mod tests {
             undo_extent: None,
         };
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
         chain
             .commit_authority
             .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
@@ -2118,10 +2018,10 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;
+        chain.coin_stats.finish_block(0, 1);
         let shared_bodies = Arc::clone(&bodies);
         let body_store: Arc<dyn BlockBodyStore> = shared_bodies;
         chain.block_body_store = Some(body_store);
@@ -2154,6 +2054,23 @@ mod tests {
                 "coin set after rewind must equal the set before connect",
             ));
         }
+        let scanned = chain.utxo_reader().with_stable_view(|view| {
+            bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, 0, true)
+        })??;
+        let listener = chain.coin_stats.snapshot();
+        assert_eq!(
+            (
+                listener.utxo_count,
+                listener.total_amount,
+                listener.bogo_size
+            ),
+            (scanned.utxo_count, scanned.total_amount, scanned.bogo_size),
+            "a rewind moves the listener with its coin rows"
+        );
+        assert_eq!(
+            listener.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
         Ok(())
     }
 }

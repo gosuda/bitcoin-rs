@@ -11067,6 +11067,64 @@ mod mining_pool_sv1 {
         }
     }
 
+    // POOL-05, POOL-10
+    #[test]
+    fn a_consensus_quarantine_refusal_retires_the_job_and_closes_sv1_sessions() {
+        let prev = Hash256::from_le_bytes(&[0x33; 32]);
+        let candidate = Arc::new(sample_candidate(
+            prev,
+            CompactTarget::from_consensus(0x207f_ffff),
+            2,
+        ));
+        let fake_control = Arc::new(FakeMiningControl::default());
+        let pool = build_pool(fake_control.clone(), Arc::new(TestLedger::default()));
+        pool.install(candidate, Vec::new())
+            .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let accounts = Arc::new(
+            StaticAccountResolver::new()
+                .with_account("alice", "secret123")
+                .unwrap_or_else(|error| panic!("test operation failed: {error:?}")),
+        );
+        let diff_policy = DifficultyPolicy::new("0.0000000001", "0.00000000001", "1000")
+            .unwrap_or_else(|error| panic!("test operation failed: {error:?}"));
+        let server = Server::bind(
+            "127.0.0.1:0",
+            ServerConfig::new(diff_policy),
+            ServerDeps {
+                pool: pool.clone(),
+                accounts,
+                observer: None,
+            },
+        )
+        .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let mut client = TestClient::connect(server.local_addr());
+        client.send("{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"miner/1.0.0\"]}\n");
+        assert!(client.read_line().contains("\"id\":1"));
+        client.send(
+            "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"alice.worker1\",\"secret123\"]}\n",
+        );
+        assert_eq!(
+            client.read_line(),
+            "{\"id\":2,\"result\":true,\"error\":null}\n"
+        );
+        assert!(client.read_line().contains("mining.set_difficulty"));
+        assert!(client.read_line().contains("mining.notify"));
+
+        *fake_control.fail.lock() = Some(MiningControlError::Quarantined);
+        assert!(matches!(
+            pool.refresh(None, Vec::new()),
+            Err(crate::mining::pool::RefreshError::Template(
+                MiningControlError::Quarantined
+            ))
+        ));
+        assert!(
+            pool.current_job().is_none(),
+            "the refused refresh retires the active job at once"
+        );
+        client.expect_eof();
+        server.shutdown();
+    }
+
     #[test]
     fn shared_connection_limiter_enforces_total_and_per_ip_caps() -> TestResult {
         let total_limiter = Arc::new(ConnectionLimiter::new(1, 1)?);
@@ -11692,6 +11750,21 @@ mod mining_pool_sv1 {
             assert_eq!(report.sessions_panicked, 0);
             drop(first);
         }
+    }
+
+    // POOL-03
+    #[test]
+    fn connection_stack_default_and_minimum_are_two_mib() {
+        let policy = DifficultyPolicy::new("10.0", "1.0", "100.0")
+            .unwrap_or_else(|error| panic!("test operation failed: {error:?}"));
+        let mut config = ServerConfig::new(policy);
+        assert_eq!(config.thread_stack_bytes, 2 * 1024 * 1024);
+        assert_eq!(config.validate(), Ok(()));
+        config.thread_stack_bytes -= 1;
+        assert_eq!(
+            config.validate().map_err(|error| error.field),
+            Err("thread_stack_bytes")
+        );
     }
 
     const ROLLED: [u8; 4] = [0, 0, 0, 1];
@@ -17411,7 +17484,11 @@ mod support {
             }
         }
 
-        const CHAININFO_EXTENSION_KEYS: [&str; 2] = ["is_closed_for_recovery", "is_apply_halted"];
+        const CHAININFO_EXTENSION_KEYS: [&str; 3] = [
+            "is_closed_for_recovery",
+            "is_apply_halted",
+            "is_consensus_quarantined",
+        ];
 
         pub(crate) fn typed_getblockchain_info(
             body: &[u8],

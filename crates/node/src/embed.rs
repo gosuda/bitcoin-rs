@@ -32,8 +32,6 @@ pub enum NodeError {
     NotFound(String),
     #[error("transaction broadcast failed: {0}")]
     Broadcast(String),
-    #[error("snapshot activation failed: {0}")]
-    Snapshot(String),
 }
 
 pub struct Node {
@@ -62,26 +60,6 @@ impl Node {
             .mining_control
             .as_deref()
             .ok_or_else(|| NodeError::Unavailable("mining control is not attached".to_owned()))
-    }
-
-    pub fn chainstates_summary(&self) -> Result<bitcoin_rs_chain::ChainstatesSummary, NodeError> {
-        self.state
-            .chainstates_summary()
-            .map_err(|error| NodeError::Unavailable(error.to_string()))
-    }
-
-    pub async fn import_manifest(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> Result<bitcoin_rs_wire::context::SnapshotImport, NodeError> {
-        self.state
-            .import_manifest(path)
-            .map_err(|error| NodeError::Snapshot(error.to_string()))
-    }
-    pub fn three_positions(&self) -> Result<crate::snapshot::ThreePositions, NodeError> {
-        self.state
-            .three_positions()
-            .map_err(|error| NodeError::Snapshot(error.to_string()))
     }
 
     #[must_use]
