@@ -3271,7 +3271,7 @@ mod tests {
             );
             let genesis_hex = config.network.genesis_block_hash().to_string_be();
             let witness =
-                bitcoin_rs_storage::recovery_evidence::read_witness(&data_dir, &genesis_hex)
+                bitcoin_rs_storage::recovery_evidence::read_witness(&data_dir, &genesis_hex)?
                     .ok_or(TestError::Missing("durable witness"))?;
             assert_eq!(witness.height, tip.height);
             assert_eq!(witness.block_hash, tip.hash.to_string_be());
