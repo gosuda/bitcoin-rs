@@ -42,7 +42,11 @@ Useful options:
 
 ## Reading the output
 
-Each poll writes one JSON line to standard output. Alarms go to the log on standard error. The line holds the overall `status`, the local tip, each reference's tip, chainwork and software version, the settings that grade the poll (`confirm_depth`, `stall_polls`, `poll_budget_secs`, `set_quarantine`), and one entry per finding. A node's tip, chainwork and version appear only when the monitor could read that node in this poll. If it could not read your node, `local` holds only an `error`. If it could not read a reference, that reference's `node` is `null`. The monitor cuts any text that a node sends to 256 bytes and replaces control characters with `?`. A finding names the block (hash, height, parent), what each side thinks of it, and how deep it is. The `local` object always shows whether your node is quarantined and whether it holds the quarantine in memory only (`unsaved_record`). With `--set-quarantine`, a `confirmed` poll in which your node is clear, or holds the quarantine in memory only, also gives a `quarantine` object for the request. In each other poll, `quarantine` is `null`. If the request fails and the monitor then cannot read the state back, `quarantine.quarantined` is `null`: the state is unknown, so call `getconsensusquarantine` on your node.
+Each poll writes one JSON line to standard output. Alarms go to the log on standard error. The line includes the overall status, entries for the local node and each configured reference, the findings, and the settings that grade the poll (`confirm_depth`, `stall_polls`, `poll_budget_secs`, `set_quarantine`). When the monitor reads a node, it shows that node's tip, chainwork, and software version. A successful local read also shows `quarantined` and `unsaved_record`. If the local read fails, `local` holds only `error`. Each reference still has a named entry, but it is `inconclusive` and its `node` is `null` because the monitor skips the comparisons. If it could not read a reference, that reference's `node` is `null`. The monitor cuts text from a node to 256 bytes and replaces control characters with `?`.
+
+A verdict conflict shows the block hash, height, and parent, both verdicts, and `accepting_confirmations`. A `chains-differ-at-buried-height` finding gives the height, both hashes, and the last common ancestor. A `local-tip-stalled` finding gives both tip heights and the number of polls in the stall.
+
+With `--set-quarantine`, a `confirmed` poll in which your node is clear or holds the quarantine in memory only also gives a `quarantine` object. It reports the request result or explains why the monitor sent no request. In each other poll, `quarantine` is `null`. If the request fails and the monitor then cannot read the state back, `quarantine.quarantined` is `null`: the state is unknown, so call `getconsensusquarantine` on your node.
 
 | Status | Meaning | Exit code |
 | --- | --- | --- |
@@ -51,7 +55,7 @@ Each poll writes one JSON line to standard output. Alarms go to the log on stand
 | `suspected` | Something looks wrong but the evidence is not strong enough to call it a split. | 4 |
 | `confirmed` | Both sides gave conflicting verdicts on the same block, and the accepting side has buried it. | 5 |
 
-Exit code 1 means the monitor could not start, for example an unreadable auth file. Exit code 2 means a bad command line. Exit codes 3 to 5 only appear with `--polls`.
+Exit code 1 means the monitor could not start, for example because an auth file is unreadable. Exit code 2 means a bad command line. When the monitor completes `--polls`, it exits with the worst status it saw. If it cannot write a status line, it stops and logs the error, even without `--polls`. It exits with the worst non-clear status it saw (3 to 5), including the poll it could not write. If all polls were clear, it exits with code 6.
 
 ### What does not raise an alarm
 
