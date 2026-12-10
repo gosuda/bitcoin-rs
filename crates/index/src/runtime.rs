@@ -643,10 +643,15 @@ impl crate::SpentCoins for UndoScripts {
         })
     }
 
-    fn bind_block(&self, image: &bitcoin_rs_consensus::primitives::BlockImage) {
+    fn bind_block(
+        &self,
+        image: &bitcoin_rs_consensus::primitives::BlockImage,
+    ) -> Result<(), bitcoin_rs_consensus::ConsensusError> {
         if let Some((bytes, hash)) = &self.record {
+            bitcoin_rs_consensus::verify_block::check_image_transaction_commitment(image)?;
             self.coins.get_or_init(|| Self::decode(bytes, *hash, image));
         }
+        Ok(())
     }
 }
 
@@ -7529,6 +7534,42 @@ mod recovery_tests {
             );
         }
         Ok(())
+    }
+
+    // IDX-06
+    #[test]
+    fn catch_up_rejects_transactions_not_committed_by_the_header() {
+        for capabilities in [
+            IndexCapabilities::SCRIPT_HISTORY,
+            IndexCapabilities::SCRIPT_LIVE,
+        ] {
+            let f = ForkFixture::new(3);
+            f.persist_undo();
+            let h = Harness::with_enabled(&f, u32::MAX, capabilities);
+            h.set_tip(&f.tip(f.a[1]));
+            h.settle(&mut None);
+            let watermarks = h.watermarks();
+            let key = f.a_key(3);
+            let original = f.bodies.bodies.lock()[&key].clone();
+            let mut block: Block = bitcoin::consensus::deserialize(&original)
+                .unwrap_or_else(|error| panic!("fixture block must decode: {error}"));
+            block.txdata[1].output[0].value = Amount::from_sat(2);
+            f.bodies.bodies.lock().insert(key, serialize(&block));
+            let target = f.tip(f.a[2]);
+            h.set_tip(&target);
+            let mut pending = None;
+            assert!(matches!(
+                h.worker.reconcile_once(&mut pending),
+                Err(DerivedIndexWorkerError::Index(_))
+            ));
+            assert_eq!(h.watermarks(), watermarks);
+            f.bodies.bodies.lock().insert(key, original);
+            h.settle(&mut pending);
+            assert!(matches!(
+                h.watermarks().selected(capabilities),
+                Ok(Some(mark)) if mark == at(&target)
+            ));
+        }
     }
 
     // IDX-06

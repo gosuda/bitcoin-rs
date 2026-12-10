@@ -514,8 +514,7 @@ impl<S: KvStore> IndexWriter<S> {
             });
         }
         let image = parse_body(body)?;
-        let header = image.header_bytes();
-        let actual_hash = encode::double_sha256(header.as_slice()).to_le_bytes();
+        let actual_hash = image.block_hash().0.to_le_bytes();
         if actual_hash != hash {
             return Err(IndexError::BlockIdentityMismatch {
                 height,
@@ -523,10 +522,12 @@ impl<S: KvStore> IndexWriter<S> {
                 actual: actual_hash,
             });
         }
-        spent_scripts.bind_block(&image);
+        spent_scripts
+            .bind_block(&image)
+            .map_err(|source| IndexError::BlockTransactionCommitment { height, source })?;
         let mut rows = pending_rows_for_image(&image, height, capabilities, spent_scripts)?;
         let mut parent_hash = [0_u8; 32];
-        parent_hash.copy_from_slice(&header[4..36]);
+        parent_hash.copy_from_slice(&image.header_bytes()[4..36]);
         rows.sort();
         let row_count = rows.total();
         let needs_scripts = capabilities.contains(IndexCapability::ScriptHistory)

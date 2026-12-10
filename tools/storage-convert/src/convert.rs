@@ -27,6 +27,7 @@ use bitcoin_rs_consensus::primitives::{
     Amount, AssumeUtxoData, Block, BlockImage, ConsensusDecode, Hash256, Header, Network, OutPoint,
     Script, TxOut, Txid, deserialize, hex::hex_encode,
 };
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_storage::checkpoint::{
     CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CURRENT_FORMAT, CURRENT_VERSION,
     CheckpointManifestV1, CheckpointOpen, CheckpointReference, CurrentV1, HEADERS_FILE,
@@ -42,7 +43,7 @@ use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::UtxoCoin;
 use bitcoin_rs_storage::utxo::contract::{
-    BlockChangeInputs, SpentOutputLookup, block_bytes_input_outpoints, block_input_outpoints,
+    BlockChangeInputs, SpentOutputLookup, block_image_input_outpoints, block_input_outpoints,
     block_spent_outputs, build_block_changes, decode_undo_record, decode_undo_record_for_block,
     encode_undo_record, rewrite_overwrite_restores,
 };
@@ -53,7 +54,7 @@ use bitcoin_rs_storage::utxo::{
     SnapshotCoin, SnapshotCoinObserver, UtxoError, read_snapshot_strict_v4_observed,
 };
 use bitcoin_rs_storage::{
-    BlockFilePosition, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
+    BlockFilePosition, Bytes, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
 };
 use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
@@ -483,8 +484,8 @@ fn recode_legacy_undo_row(
 /// `blocks_dir`. It reads the block files and changes none of them.
 ///
 /// A row without a body position, or whose block file is absent, keeps the explicit
-/// form. A block record that is present but unreadable stops the run with
-/// `MissingBlockData`.
+/// form. A body must match the undo key and authenticate its non-witness transactions
+/// before it can supply input positions.
 fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), ConvertError> {
     let mut keys = Vec::new();
     for row in store.iter_prefix(ColumnFamily::UndoData, &[])? {
@@ -516,12 +517,34 @@ fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), Conve
         let Some(value) = store.get(ColumnFamily::UndoData, &key)? else {
             continue;
         };
+        let image = BlockImage::from_raw(Bytes::from(body)).map_err(|error| {
+            ConvertError::UnparseableBlock {
+                height,
+                hash: hash.to_string_be(),
+                reason: error.to_string(),
+            }
+        })?;
+        let computed = Hash256::from(image.block_hash());
+        if computed != hash {
+            return Err(ConvertError::BlockHashMismatch {
+                height,
+                recorded: hash.to_string_be(),
+                computed: computed.to_string_be(),
+            });
+        }
+        check_image_transaction_commitment(&image).map_err(|source| {
+            ConvertError::BlockTransactionCommitment {
+                height,
+                hash: hash.to_string_be(),
+                source,
+            }
+        })?;
         let unreadable = |error: bitcoin_rs_storage::utxo::contract::UndoCodecError| {
             ConvertError::IncompatibleData(format!(
                 "undo record at height {height} does not match its block: {error}"
             ))
         };
-        let inputs = block_bytes_input_outpoints(&body).map_err(unreadable)?;
+        let inputs = block_image_input_outpoints(&image);
         let batch = decode_undo_record(&value, hash, &inputs).map_err(unreadable)?;
         let compact = encode_undo_record(&batch, hash, &inputs).map_err(unreadable)?;
         if compact != value {

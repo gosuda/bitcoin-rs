@@ -46,7 +46,7 @@ fn spending_block(prev: [OutPoint; 2]) -> Block {
         value: Amount::from_sat(1),
         script_pubkey: Script::from_bytes(vec![0x51]),
     };
-    Block {
+    let mut block = Block {
         header: Header {
             version: 1,
             prev_blockhash: BlockHash(Hash256::default()),
@@ -69,7 +69,13 @@ fn spending_block(prev: [OutPoint; 2]) -> Block {
                 lock_time: LockTime::ZERO,
             },
         ],
-    }
+    };
+    let mut merkle_pair = [0_u8; 64];
+    merkle_pair[..32].copy_from_slice(block.txs[0].txid().as_bytes());
+    merkle_pair[32..].copy_from_slice(block.txs[1].txid().as_bytes());
+    block.header.merkle_root =
+        bitcoin_rs_consensus::primitives::encode::double_sha256(&merkle_pair);
+    block
 }
 
 fn path_str(path: &Path) -> TestResult<&str> {
@@ -84,7 +90,10 @@ struct Epoch6Source {
     without_body: Hash256,
 }
 
-fn write_epoch6_source(from: &Path) -> TestResult<Epoch6Source> {
+fn write_epoch6_source(
+    from: &Path,
+    alter_body: impl FnOnce(&mut Block),
+) -> TestResult<Epoch6Source> {
     write_schema_marker(from, 6)?;
 
     let prev = [
@@ -111,8 +120,9 @@ fn write_epoch6_source(from: &Path) -> TestResult<Epoch6Source> {
             12,
         ),
     ];
-    let block = spending_block(prev);
+    let mut block = spending_block(prev);
     let with_body = Hash256::from(block.block_hash());
+    alter_body(&mut block);
     let without_body = Hash256::from_le_bytes(&[0xee; 32]);
     let mut body = Vec::new();
     block.consensus_encode(&mut body);
@@ -156,7 +166,7 @@ fn epoch6_undo_rows_lose_their_outpoints_when_the_block_body_is_present() -> Tes
         coins,
         with_body,
         without_body,
-    } = write_epoch6_source(from)?;
+    } = write_epoch6_source(from, |_| {})?;
 
     let report = parse_report(&run_converter(&[
         "--from",
@@ -213,7 +223,7 @@ fn epoch6_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> Tes
     let target = tempdir()?;
     let from = source.path();
     let to = target.path().join("converted");
-    write_epoch6_source(from)?;
+    write_epoch6_source(from, |_| {})?;
 
     let block_file = from.join("blocks/blk00000.dat");
     let mut bytes = fs::read(&block_file)?;
@@ -226,5 +236,25 @@ fn epoch6_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> Tes
         String::from_utf8_lossy(&output.stderr).contains("missing block or undo data at height 20")
     );
     assert!(!to.join("CURRENT_SCHEMA").exists());
+    Ok(())
+}
+
+// CMT-06
+#[test]
+fn epoch6_undo_compaction_refuses_a_body_not_bound_to_its_row() -> TestResult<()> {
+    let alterations: [fn(&mut Block); 2] = [
+        |block| block.header.nonce ^= 1,
+        |block| block.txs[1].outputs[0].value = Amount::from_sat(2),
+    ];
+    for alter_body in alterations {
+        let source = tempdir()?;
+        let target = tempdir()?;
+        let from = source.path();
+        let to = target.path().join("converted");
+        write_epoch6_source(from, alter_body)?;
+        let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
+        assert!(!output.status.success());
+        assert!(!to.join("CURRENT_SCHEMA").exists());
+    }
     Ok(())
 }

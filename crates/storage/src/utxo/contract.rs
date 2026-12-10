@@ -10,8 +10,8 @@ use crate::utxo::set::{UtxoCoin, UtxoError, UtxoSet};
 use crate::utxo::undo_codec;
 
 pub use crate::utxo::undo_codec::{
-    UndoCodecError, block_bytes_input_outpoints, block_image_input_outpoints,
-    block_input_outpoints, decode as decode_undo_record, encode as encode_undo_record,
+    UndoCodecError, block_image_input_outpoints, block_input_outpoints,
+    decode as decode_undo_record, encode as encode_undo_record,
     record_size_limit as undo_record_size_limit,
 };
 

@@ -84,34 +84,6 @@ pub fn block_image_input_outpoints(image: &BlockImage) -> Vec<OutPoint> {
         .collect()
 }
 
-/// `block_input_outpoints` for serialized block bytes. It parses the block and
-/// computes no transaction id.
-pub fn block_bytes_input_outpoints(body: &[u8]) -> Result<Vec<OutPoint>, UndoCodecError> {
-    let malformed = UndoCodecError::BlockMismatch {
-        reason: "block bytes do not parse",
-    };
-    let parsed = bitcoin_rs_consensus::primitives::layout::ParsedBlock::parse_exact(body)
-        .map_err(|_| malformed.clone())?;
-    let mut outpoints = Vec::new();
-    for tx in parsed.transactions() {
-        let start = outpoints.len();
-        for input in tx.inputs() {
-            let bytes: [u8; 36] = tx
-                .span_bytes(input.outpoint())
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| malformed.clone())?;
-            let mut txid = [0_u8; 32];
-            txid.copy_from_slice(&bytes[..32]);
-            let vout = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-            outpoints.push(OutPoint::new(Hash256::from_le_bytes(&txid).into(), vout));
-        }
-        if outpoints.len() == start + 1 && outpoints[start].is_null() {
-            outpoints.truncate(start);
-        }
-    }
-    Ok(outpoints)
-}
-
 /// Encodes the spent coins of one block.
 ///
 /// `inputs` is `block_input_outpoints` of the block. A restored coin that is an input
@@ -557,8 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn block_bytes_give_the_same_inputs_as_the_decoded_block() -> Result<(), UndoCodecError> {
-        use bitcoin_rs_consensus::primitives::ConsensusEncode as _;
+    fn block_image_gives_the_same_inputs_as_the_decoded_block() {
         let mut block = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
         let mut spend = block.txs[0].clone();
         spend.inputs[0].previous_output = outpoint(1, 4);
@@ -568,19 +539,15 @@ mod tests {
         second.inputs[1].previous_output = outpoint(3, 1);
         block.txs.push(spend);
         block.txs.push(second);
-        let mut body = Vec::new();
-        block.consensus_encode(&mut body);
 
         let expected = vec![outpoint(1, 4), outpoint(2, 0), outpoint(3, 1)];
         assert_eq!(super::block_input_outpoints(&block), expected);
-        assert_eq!(super::block_bytes_input_outpoints(&body)?, expected);
         assert_eq!(
             super::block_image_input_outpoints(
                 &bitcoin_rs_consensus::primitives::BlockImage::from_local(block)
             ),
             expected
         );
-        Ok(())
     }
 
     #[test]
