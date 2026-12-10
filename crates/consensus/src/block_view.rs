@@ -302,6 +302,14 @@ impl<'b> BlockView<'b> {
             .unwrap_or_else(|| unreachable!("witness IDs were just computed"))
     }
 
+    pub fn take_order_wtxids(&mut self) -> Vec<Wtxid> {
+        match self.facts().wtxids().map(<[Wtxid]>::to_vec) {
+            Some(wtxids) => wtxids,
+            None if self.facts().has_witness() => self.witness_ids().to_vec(),
+            None => self.txids().iter().map(|txid| Wtxid(txid.0)).collect(),
+        }
+    }
+
     pub fn set_resolved(&mut self, resolved: Vec<Vec<Option<TxOut>>>) {
         self.resolved = resolved;
     }

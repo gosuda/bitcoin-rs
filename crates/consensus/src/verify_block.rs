@@ -688,7 +688,10 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
 enum ImageWitnessBinding<'a> {
     Absent,
     Malformed,
-    Present { commitment: &'a [u8], nonce: &'a [u8] },
+    Present {
+        commitment: &'a [u8],
+        nonce: &'a [u8],
+    },
 }
 
 fn image_witness_binding(image: &BlockImage) -> ImageWitnessBinding<'_> {
@@ -730,10 +733,7 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
         return false;
     }
     let (commitment, nonce) = match image_witness_binding(image) {
-        ImageWitnessBinding::Present {
-            commitment,
-            nonce,
-        } => (commitment, nonce),
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
         ImageWitnessBinding::Absent => return !image.has_witness(),
         ImageWitnessBinding::Malformed => return false,
     };
@@ -752,18 +752,12 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
 }
 
 #[must_use]
-pub fn block_image_witness_commitment_matches_root(
-    image: &BlockImage,
-    root: &Txid,
-) -> bool {
+pub fn block_image_witness_commitment_matches_root(image: &BlockImage, root: &Txid) -> bool {
     if image.tx_count() == 0 {
         return false;
     }
     let (commitment, nonce) = match image_witness_binding(image) {
-        ImageWitnessBinding::Present {
-            commitment,
-            nonce,
-        } => (commitment, nonce),
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
         ImageWitnessBinding::Absent => return !image.has_witness(),
         ImageWitnessBinding::Malformed => return false,
     };

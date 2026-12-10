@@ -398,6 +398,7 @@ enum ScriptCacheLookup<'a, 'b> {
         wtxids: Vec<Wtxid>,
     },
     ReadForMining(&'b ScriptExecutionCache),
+    Decided(&'a [bool]),
 }
 
 pub fn prepare_block_script_checks<'tx, 'checks>(
@@ -469,6 +470,50 @@ where
         flags,
         script_source,
         lookup,
+    );
+    Ok(BlockScriptChecks {
+        prepared,
+        checks,
+        flags,
+    })
+}
+
+pub fn prepare_block_script_checks_decided<'tx, 'checks>(
+    view: &mut BlockView<'tx>,
+    height: u32,
+    locktime_cutoff: u32,
+    flags: VerifyFlags,
+    script_source: &'checks BlockScriptSource,
+    hits: &[bool],
+) -> Result<BlockScriptChecks<'checks>, ConsensusError>
+where
+    'tx: 'checks,
+{
+    let (source, resolved) = view.parts_mut();
+    let tx_count = match source {
+        BlockViewSource::Txs(txs) => txs.len(),
+        BlockViewSource::Image(img) => img.tx_count(),
+    };
+    if tx_count != resolved.len() {
+        return Err(ConsensusError::PrevoutMatrixSize {
+            expected: tx_count,
+            actual: resolved.len(),
+        });
+    }
+    if tx_count != hits.len() {
+        return Err(ConsensusError::PrevoutMatrixSize {
+            expected: tx_count,
+            actual: hits.len(),
+        });
+    }
+    let (prepared, checks) = prepare_block_input_checks(
+        source,
+        resolved,
+        height,
+        locktime_cutoff,
+        flags,
+        script_source,
+        ScriptCacheLookup::Decided(hits),
     );
     Ok(BlockScriptChecks {
         prepared,
@@ -611,6 +656,7 @@ fn prepare_block_input_checks<'b>(
             ScriptCacheLookup::ReadForMining(cache) => {
                 matches!(tx, TxView::View(tx) if cache.contains(tx.wtxid(), flags))
             }
+            ScriptCacheLookup::Decided(hits) => hits[tx_index],
         };
         if hit {
             let post_error = finalize_tx_value_and_sigops(tx, &prep, flags).err();
