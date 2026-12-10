@@ -218,13 +218,21 @@ impl ChainFollowers {
         transition: bitcoin_rs_chain::ChainTransition<'_>,
         mempool_change: Option<ChainChangeGuard>,
     ) -> core::result::Result<(), bitcoin_rs_chain::ApplyError> {
+        Self::finish_chain_change(handles, mempool_change)?;
+        drop(transition);
+        Ok(())
+    }
+
+    pub(crate) fn finish_chain_change(
+        handles: &bitcoin_rs_chain::Chainstate,
+        mempool_change: Option<ChainChangeGuard>,
+    ) -> core::result::Result<(), bitcoin_rs_chain::ApplyError> {
         if let Some(change) = mempool_change
             && change.finish().is_err()
         {
             handles.fail_closed_for_recovery();
             return Err(bitcoin_rs_chain::ApplyError::Shutdown);
         }
-        drop(transition);
         Ok(())
     }
 
