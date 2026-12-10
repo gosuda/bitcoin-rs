@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use rayon::prelude::*;
 
 use crate::batch::BufferedWriteBatch;
@@ -63,6 +63,7 @@ pub use cache::CoinCache;
 
 pub const COIN_KEY_LEN: usize = 32;
 const INGEST_BATCH_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+const STATS_CHANGE_KEYS_PER_READ: usize = 4096;
 
 /// Exclusive upper bound for full-keyspace scans over the `coins` family.
 pub const COIN_KEYSPACE_END: &[u8] = &[0xff_u8; 64];
@@ -302,7 +303,9 @@ impl CoinStore {
     }
 
     /// Coin statistics change from the committed rows to the final rows of
-    /// `delta`. When a key repeats, its last row counts.
+    /// `delta`. When a key repeats, its last row counts. The calling thread
+    /// reads the committed rows; the global pool only decodes and hashes them
+    /// (BUD-04).
     pub fn stats_change(&self, delta: &WindowDelta) -> Result<StatsDelta, StorageError> {
         let mut seen = HashSet::with_capacity(delta.records.len());
         let rows: Vec<(CoinKey, Option<Bytes>, bool)> = delta
@@ -355,26 +358,40 @@ impl CoinStore {
         &self,
         rows: &[(CoinKey, Option<Bytes>, bool)],
     ) -> Result<StatsDelta, StorageError> {
-        rows.par_iter()
-            .try_fold(StatsDelta::default, |mut stats, (key, record, absent)| {
-                let before = if *absent {
-                    None
-                } else {
-                    self.get_committed(key)?
-                };
-                let txid = Hash256::from_le_bytes(key.as_bytes());
-                record_stats_change(
-                    &mut stats,
-                    txid,
-                    decode_row(txid, before.as_ref())?.as_ref(),
-                    decode_row(txid, record.as_ref())?.as_ref(),
-                );
-                Ok(stats)
-            })
-            .try_reduce(StatsDelta::default, |mut stats, part| {
-                stats.combine(&part);
-                Ok(stats)
-            })
+        let mut total = StatsDelta::default();
+        for chunk in rows.chunks(STATS_CHANGE_KEYS_PER_READ) {
+            let known: Vec<CoinKey> = chunk.iter().filter(|row| !row.2).map(|row| row.0).collect();
+            let mut before = self.read_rows(&known, None)?.into_iter();
+            let images: Vec<(&CoinKey, Option<Bytes>, &Option<Bytes>)> = chunk
+                .iter()
+                .map(|(key, record, absent)| {
+                    let before = if *absent {
+                        None
+                    } else {
+                        before.next().flatten()
+                    };
+                    (key, before, record)
+                })
+                .collect();
+            let part = images
+                .par_iter()
+                .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
+                    let txid = Hash256::from_le_bytes(key.as_bytes());
+                    record_stats_change(
+                        &mut stats,
+                        txid,
+                        decode_row(txid, before.as_ref())?.as_ref(),
+                        decode_row(txid, record.as_ref())?.as_ref(),
+                    );
+                    Ok::<_, StorageError>(stats)
+                })
+                .try_reduce(StatsDelta::default, |mut stats, part| {
+                    stats.combine(&part);
+                    Ok(stats)
+                })?;
+            total.combine(&part);
+        }
+        Ok(total)
     }
 
     /// Point-in-time image of the `coins` keyspace for streaming scans.
@@ -411,33 +428,39 @@ impl CoinStore {
     }
 
     pub fn multi_get(&self, keys: &[CoinKey]) -> Result<Vec<Option<Bytes>>, StorageError> {
+        self.read_rows(keys, Some(self.dirty.lock()))
+    }
+
+    fn read_rows(
+        &self,
+        keys: &[CoinKey],
+        dirty: Option<MutexGuard<'_, DirtyCoins>>,
+    ) -> Result<Vec<Option<Bytes>>, StorageError> {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut missed_keys: Vec<&[u8]> = Vec::new();
         let mut missed: Vec<(usize, u64)> = Vec::new();
         #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
         let mut cache_hits = 0_u64;
-        {
-            let dirty = self.dirty.lock();
-            for (position, key) in keys.iter().enumerate() {
-                if let Some(entry) = dirty.entries.get(key) {
-                    results[position].clone_from(&entry.record);
-                    continue;
+        for (position, key) in keys.iter().enumerate() {
+            if let Some(entry) = dirty.as_ref().and_then(|dirty| dirty.entries.get(key)) {
+                results[position].clone_from(&entry.record);
+                continue;
+            }
+            match self.cache.lookup(key) {
+                Some(value) => {
+                    results[position] = Some(value);
+                    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+                    {
+                        cache_hits += 1;
+                    }
                 }
-                match self.cache.lookup(key) {
-                    Some(value) => {
-                        results[position] = Some(value);
-                        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
-                        {
-                            cache_hits += 1;
-                        }
-                    }
-                    None => {
-                        missed_keys.push(key.as_bytes());
-                        missed.push((position, self.cache.epoch(key.shard())));
-                    }
+                None => {
+                    missed_keys.push(key.as_bytes());
+                    missed.push((position, self.cache.epoch(key.shard())));
                 }
             }
         }
+        drop(dirty);
         #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
         metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
         if !missed_keys.is_empty() {
@@ -546,8 +569,13 @@ impl CoinStore {
     }
 
     /// One final row for each dirty key, sorted by key.
-    pub fn dirty_delta(&self) -> WindowDelta {
+    pub(crate) fn dirty_delta(&self) -> WindowDelta {
         self.dirty.lock().delta()
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn dirty_rows(&self) -> WindowDelta {
+        self.dirty_delta()
     }
 
     /// Drops the dirty records. The engine and the clean cache keep the
@@ -877,6 +905,179 @@ mod commitment_tests {
             coin_store.commitment(10, None),
             Err(UtxoError::CorruptRecord)
         ));
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test fixtures panic on setup failure")]
+mod stats_change_tests {
+    use super::*;
+    use crate::utxo::record::OwnedUtxoOut;
+    use crate::{
+        KvIter, KvSnapshot, MemoryKvStore, PersistFault, PrefixScan, PrefixScanLimit,
+        WriteCondition,
+    };
+    use std::path::Path;
+    use std::thread::ThreadId;
+
+    struct ReadThreads {
+        inner: MemoryKvStore,
+        coin_reads: Mutex<Vec<ThreadId>>,
+    }
+
+    impl ReadThreads {
+        fn note(&self, cf: ColumnFamily) {
+            if cf == ColumnFamily::Coins {
+                self.coin_reads.lock().push(std::thread::current().id());
+            }
+        }
+    }
+
+    impl KvStore for ReadThreads {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.note(cf);
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Bytes>>, StorageError> {
+            self.note(cf);
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    fn row(seed: u8, amount: u64) -> (CoinKey, Bytes) {
+        let txid = Hash256::from_le_bytes(&[seed; 32]);
+        let record = UtxoRecord::from_owned_outputs(
+            txid,
+            &[OwnedUtxoOut::new(0, amount, vec![0x51, seed], false, 9)],
+        )
+        .expect("record");
+        (
+            CoinKey(txid.to_le_bytes()),
+            Bytes::copy_from_slice(record.bytes()),
+        )
+    }
+
+    // BUD-04
+    #[test]
+    fn committed_reads_of_the_stats_change_run_on_the_calling_thread() {
+        let store = Arc::new(ReadThreads {
+            inner: MemoryKvStore::new(),
+            coin_reads: Mutex::new(Vec::new()),
+        });
+        let committed: Vec<(CoinKey, Bytes)> = (1..=64).map(|seed| row(seed, 1_000)).collect();
+        for (key, bytes) in &committed {
+            store
+                .put(ColumnFamily::Coins, key.as_bytes(), bytes)
+                .expect("engine row");
+        }
+        let engine: Arc<dyn KvStore> = Arc::<ReadThreads>::clone(&store);
+        let coins = CoinStore::open(engine, 1 << 20);
+        let delta = WindowDelta {
+            records: committed
+                .iter()
+                .take(32)
+                .map(|(key, _)| (*key, Some(row(key.0[0], 2_000).1)))
+                .collect(),
+        };
+        let caller = std::thread::current().id();
+        let all_on_caller = || {
+            let reads = store.coin_reads.lock();
+            !reads.is_empty() && reads.iter().all(|thread| *thread == caller)
+        };
+        coins.stats_change(&delta).expect("batch change");
+        assert!(
+            all_on_caller(),
+            "every committed read of a batch change runs on the calling thread"
+        );
+        store.coin_reads.lock().clear();
+        let (fresh_key, fresh_row) = row(200, 5);
+        coins.stage(fresh_key, Some(fresh_row), PriorCoin::Absent);
+        for (key, _) in committed.iter().skip(32) {
+            coins.stage(*key, None, PriorCoin::Present);
+        }
+        coins.dirty_stats_change().expect("epoch change");
+        assert!(
+            all_on_caller(),
+            "every committed read of an epoch change runs on the calling thread"
+        );
     }
 }
 
