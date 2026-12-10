@@ -669,10 +669,17 @@ impl LedgerHost {
         let mut round_after: Option<u64> = None;
         let mut payout_after: Option<u64> = None;
         let mut attempts = 0;
+        let quarantine = chain.chainstate.consensus_quarantine_reader();
         let reconcile_result = loop {
+            let Some(_clear) = quarantine.clear_guard() else {
+                break Ok(());
+            };
             let before = chain.tip_generation();
             let observation = RawChainView(chain);
-            let aborted = || !tip_unchanged(before.as_ref(), chain.tip_generation().as_ref());
+            let aborted = || {
+                quarantine.is_quarantined()
+                    || !tip_unchanged(before.as_ref(), chain.tip_generation().as_ref())
+            };
             let result: Result<(bool, bool, Option<u64>, Option<u64>), pool_ledger::LedgerError> =
                 (|| {
                     let (_, round_more, round_next) = self.ledger.reconcile_rounds_checked_limit(

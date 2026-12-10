@@ -7,6 +7,7 @@ use super::{
 };
 use crate::chain::{NodeStatus, TipSnapshot};
 use crate::error::ApplyError;
+use crate::quarantine::RejectionCategory;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Txid};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -420,7 +421,16 @@ pub(super) fn apply_window_admitted(
         ) {
             restore_uncommitted_takes(takes.take(), &take_starts, staged);
             let disposition = classify_apply_error(&source);
+            let record_rejection = |category: RejectionCategory| {
+                handles.record_block_rejection(
+                    block_hash,
+                    Some(payload.header().prev_blockhash.into()),
+                    category,
+                    source.to_string(),
+                );
+            };
             if disposition == WindowApplyDisposition::Fatal {
+                record_rejection(RejectionCategory::OperationalFailure);
                 epoch.abandon(handles);
                 return Err(fatal_window_error(staged, source));
             }
@@ -429,6 +439,7 @@ pub(super) fn apply_window_admitted(
             {
                 Ok(committed) => committed,
                 Err(commit_error) => {
+                    record_rejection(RejectionCategory::OperationalFailure);
                     epoch.abandon(handles);
                     return Err(fatal_window_error(staged, commit_error));
                 }
@@ -438,6 +449,12 @@ pub(super) fn apply_window_admitted(
             } else {
                 (Box::default(), disposition)
             };
+            let category = if disposition == WindowApplyDisposition::Permanent {
+                RejectionCategory::ConsensusInvalid
+            } else {
+                RejectionCategory::OperationalFailure
+            };
+            record_rejection(category);
             return Err(WindowApplyError {
                 applied: staged,
                 committed,
