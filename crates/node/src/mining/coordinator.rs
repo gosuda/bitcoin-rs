@@ -35,7 +35,6 @@ use parking_lot::Mutex;
 const CANDIDATE_CACHE_LIMIT: usize = 8;
 pub(super) const CANDIDATE_GENERATION_RETRIES: usize = 8;
 const GENERATION_RACE: &str = "generation key changed during candidate assembly";
-const ASSEMBLY_BUSY: &str = "budgeted candidate assembly is busy";
 const LONG_POLL_SLICE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -830,7 +829,6 @@ impl MiningService {
             generation,
             budget: Some(budget),
         };
-        let mut deadline = None;
         let flight_id = loop {
             if self.shutdown.is_triggered() {
                 return Err(MiningControlError::Unavailable(CompactString::from(
@@ -850,16 +848,14 @@ impl MiningService {
                 state.budgeted = Some(flight_id);
                 break flight_id;
             }
-            let until = *deadline.get_or_insert_with(|| Instant::now() + LONG_POLL_SLICE);
-            let now = Instant::now();
-            if now >= until {
-                return Err(assembly_busy());
+            if self.live_generation_key() != generation {
+                return Err(generation_race());
             }
             #[cfg(any(test, feature = "test-seam"))]
             {
                 state.budgeted_waiters += 1;
             }
-            let _timed_out = self.wake.wait_for(&mut state, until - now);
+            let _timed_out = self.wake.wait_for(&mut state, LONG_POLL_SLICE);
             #[cfg(any(test, feature = "test-seam"))]
             {
                 state.budgeted_waiters -= 1;
@@ -1508,10 +1504,6 @@ pub(super) fn generation_race() -> MiningControlError {
     MiningControlError::Unavailable(CompactString::from(GENERATION_RACE))
 }
 
-fn assembly_busy() -> MiningControlError {
-    MiningControlError::Unavailable(CompactString::from(ASSEMBLY_BUSY))
-}
-
 #[must_use]
 fn parse_long_poll_id(id: &str) -> Option<GenerationKey> {
     let (id, _budget) = CoinbaseBudget::split_qualifier(id)?;
@@ -2154,26 +2146,35 @@ mod tests {
         }
 
         #[test]
-        fn budgeted_walks_are_serialized_and_a_blocked_caller_gives_up_after_one_slice()
-        -> TestResult {
+        fn distinct_budget_waiter_waits_for_the_slot_then_walks_its_own_budget() -> TestResult {
             let (service, pool, generation, _shutdown) = gated_service();
             pool.hold.store(true, Ordering::SeqCst);
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
 
-            let started = Instant::now();
-            let blocked = service.budgeted_candidate(generation, BUDGET_B);
+            let waiter = spawn_budgeted(&service, generation, BUDGET_B);
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the distinct-budget waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&blocked, Err(error) if error.is_template_generation_race()),
-                "{blocked:?}"
+                !waiter.is_finished(),
+                "the waiter must still be parked behind the held slot"
             );
-            assert!(started.elapsed() < WAKE_PROOF_TIMEOUT);
+            let parked_at = Instant::now();
+            while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
+                assert_eq!(service.budgeted_waiters(), 1);
+                assert!(
+                    !waiter.is_finished(),
+                    "the waiter must stay parked behind the held slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(pool.budgeted_calls(), 1);
-
-            let ordinary = service.candidate_for_key(generation)?;
-            assert_eq!(ordinary.template_id, generation.template_id());
-            assert_eq!(pool.ordinary_calls.load(Ordering::SeqCst), 1);
-            assert!(service.state.lock().budgeted.is_some());
 
             pool.release.store(true, Ordering::SeqCst);
             let held = holder.join().map_err(|_| "the holder panicked")??;
@@ -2186,29 +2187,43 @@ mod tests {
                 }
                 .template_id()
             );
+            let waited = waiter.join().map_err(|_| "the waiter panicked")??;
+            waited.admits(BUDGET_B)?;
+            assert_eq!(pool.budgeted_calls(), 2);
             assert!(service.state.lock().budgeted.is_none());
-
-            let reused = service.budgeted_candidate(generation, BUDGET_B)?;
-            assert_eq!(reused.template_id, generation.template_id());
-            reused.admits(BUDGET_B)?;
-            assert_eq!(pool.budgeted_calls(), 1);
             Ok(())
         }
 
         #[test]
-        fn a_caller_behind_a_held_slot_ends_with_a_retryable_error_not_a_hang() -> TestResult {
+        fn live_candidate_behind_a_held_slot_blocks_until_release_then_serves() -> TestResult {
             let (service, pool, generation, _shutdown) = gated_service();
             pool.hold.store(true, Ordering::SeqCst);
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
 
-            let started = Instant::now();
-            let outcome = service.live_candidate(Some(BUDGET_B));
+            let waiter_service = Arc::clone(&service);
+            let waiter = std::thread::spawn(move || waiter_service.live_candidate(Some(BUDGET_B)));
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the live candidate never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&outcome, Err(error) if error.is_template_generation_race()),
-                "{outcome:?}"
+                !waiter.is_finished(),
+                "the waiter must still be parked behind the held slot"
             );
-            assert!(started.elapsed() >= LONG_POLL_SLICE, "it must have waited");
+            let parked_at = Instant::now();
+            while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
+                assert_eq!(service.budgeted_waiters(), 1);
+                assert!(
+                    !waiter.is_finished(),
+                    "the waiter must stay parked behind the held slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(
                 pool.budgeted_calls(),
                 1,
@@ -2217,7 +2232,7 @@ mod tests {
 
             pool.release.store(true, Ordering::SeqCst);
             holder.join().map_err(|_| "the holder panicked")??;
-            let served = service.live_candidate(Some(BUDGET_B))?;
+            let served = waiter.join().map_err(|_| "the waiter panicked")??;
             served.admits(BUDGET_B)?;
             Ok(())
         }
@@ -2264,10 +2279,18 @@ mod tests {
                 mempool_sequence: 6,
                 ..generation
             };
-            let blocked = service.budgeted_candidate(next, BUDGET_A);
+            let waiter = spawn_budgeted(&service, next, BUDGET_A);
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the next-generation waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&blocked, Err(error) if error.is_template_generation_race()),
-                "{blocked:?}"
+                !waiter.is_finished(),
+                "the next-generation waiter must stay parked while the slot is held"
             );
             assert_eq!(
                 pool.budgeted_calls(),
@@ -2281,6 +2304,9 @@ mod tests {
                 matches!(&stale, Err(error) if error.is_template_generation_race()),
                 "the stale assembly must be refused: {stale:?}"
             );
+            let next_candidate = waiter.join().map_err(|_| "the waiter panicked")??;
+            assert_eq!(next_candidate.mempool_sequence, 6);
+            next_candidate.admits(BUDGET_A)?;
             {
                 let state = service.state.lock();
                 assert!(
@@ -2307,7 +2333,18 @@ mod tests {
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
             let waiter = spawn_budgeted(&service, generation, BUDGET_B);
-            std::thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the waiter must still be parked when shutdown lands"
+            );
             shutdown.trigger();
             let outcome = waiter.join().map_err(|_| "the waiter panicked")?;
             assert!(
@@ -2822,16 +2859,12 @@ mod tests {
     #[test]
     fn template_generation_race_classification_excludes_other_failures() {
         assert!(generation_race().is_template_generation_race());
-        assert!(assembly_busy().is_template_generation_race());
         for error in [
             MiningControlError::Unavailable("node is shutting down".into()),
             MiningControlError::Unavailable("applied tip is not available".into()),
             MiningControlError::InvalidRequest(GENERATION_RACE.into()),
             MiningControlError::Failed(GENERATION_RACE.into()),
             MiningControlError::Rejected(GENERATION_RACE.into()),
-            MiningControlError::InvalidRequest(ASSEMBLY_BUSY.into()),
-            MiningControlError::Failed(ASSEMBLY_BUSY.into()),
-            MiningControlError::Rejected(ASSEMBLY_BUSY.into()),
         ] {
             assert!(!error.is_template_generation_race(), "{error:?}");
         }
@@ -4222,7 +4255,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when the pool releases"
+        );
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
             0,
@@ -4271,7 +4308,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when shutdown lands"
+        );
         shutdown.trigger();
         let outcome = waiter
             .join()
@@ -4321,7 +4362,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when the pool releases"
+        );
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
             0,
