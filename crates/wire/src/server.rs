@@ -731,6 +731,88 @@ impl Read for RequestDeadlineStream {
     }
 }
 
+const DISCONNECT_WATCH_STACK_BYTES: usize = 256 * 1_024;
+
+struct DisconnectWatch {
+    disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    socket: Option<TcpStream>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DisconnectWatch {
+    fn spawn(
+        socket: &TcpStream,
+        disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+        shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Self {
+        let peek = socket.try_clone().ok();
+        let waker = peek.as_ref().and_then(|peek| peek.try_clone().ok());
+        let handle = peek.and_then(|peek| {
+            let disconnect = Arc::clone(&disconnect);
+            thread::Builder::new()
+                .name("rpc-conn-watch".to_owned())
+                .stack_size(DISCONNECT_WATCH_STACK_BYTES)
+                .spawn(move || disconnect_watch(peek, disconnect, shutdown))
+                .ok()
+        });
+        Self {
+            disconnect,
+            socket: waker,
+            handle,
+        }
+    }
+}
+
+impl Drop for DisconnectWatch {
+    fn drop(&mut self) {
+        self.disconnect.trigger();
+        if let Some(socket) = self.socket.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Read);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn disconnect_watch(
+    stream: TcpStream,
+    disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    shutdown: bitcoin_rs_consensus::latch::LatchReader,
+) {
+    let cancelled = disconnect.reader();
+    let mut probe = [0_u8; 1];
+    loop {
+        if shutdown.is_triggered() || cancelled.is_triggered() {
+            return;
+        }
+        let probed = stream.peek(&mut probe);
+        if peek_ends_watch(&probed) {
+            disconnect.trigger();
+            return;
+        }
+        if probed.is_ok() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn peek_ends_watch(probed: &io::Result<usize>) -> bool {
+    match probed {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 fn serve_connection_with_policy(
     stream: TcpStream,
     auth: &Auth,
@@ -742,7 +824,17 @@ fn serve_connection_with_policy(
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(idle_timeout))?;
+    let shutdown_watch = shutdown.clone();
     let mut reader = BufReader::new(RequestDeadlineStream::new(stream, idle_timeout, shutdown));
+    let disconnect = Arc::new(handler.stop_reader().child());
+    let _watch = DisconnectWatch::spawn(
+        reader.get_mut().socket_mut(),
+        Arc::clone(&disconnect),
+        shutdown_watch,
+    );
+    let cancel = disconnect.reader();
+    let born = Instant::now();
+    let mut served = 0_usize;
     loop {
         reader.get_mut().reset_deadline(idle_timeout);
         if reader.fill_buf()?.is_empty() {
@@ -956,6 +1048,7 @@ fn dispatch_http_request(
     handler: &Handler,
     rest_enabled: bool,
     policy: &PublicPolicy,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> io::Result<bool> {
     let keep_alive = request.keep_alive;
     match classify(&request.method, &request.path) {
@@ -1033,7 +1126,7 @@ fn dispatch_http_request(
             write_not_found(stream, keep_alive, CorsPolicy::Disabled)?;
         }
         HttpRoute::JsonRpc => {
-            let response = handle_json(handler, &request.body);
+            let response = handle_json_with_cancel(handler, &request.body, cancel);
             let keep_alive = keep_alive && !response.close;
             if let Some(body) = response.body.as_ref() {
                 write_json(stream, response.status, response.reason, body, keep_alive)?;
@@ -1504,6 +1597,18 @@ fn check_json_depth(body: &[u8]) -> Result<(), RpcError> {
 }
 
 pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
+    handle_json_with_cancel(
+        handler,
+        body,
+        &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+    )
+}
+
+pub(crate) fn handle_json_with_cancel(
+    handler: &Handler,
+    body: &[u8],
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> JsonResponse {
     let body_str = match core::str::from_utf8(body) {
         Ok(body) => body,
         Err(error) => {
@@ -1520,7 +1625,7 @@ pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
         }
     };
 
-    handle_decoded_json(handler, &request)
+    handle_decoded_json(handler, &request, cancel)
 }
 
 const MAX_BATCH_ELEMENTS: usize = 1_000;
@@ -1529,7 +1634,11 @@ fn v2_notification(request: &Value) -> bool {
     request.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && request.get("id").is_none()
 }
 
-fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
+fn handle_decoded_json(
+    handler: &Handler,
+    request: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> JsonResponse {
     if let Some(requests) = request.as_array() {
         if requests.len() > MAX_BATCH_ELEMENTS {
             return legacy_error_response(
@@ -1549,7 +1658,7 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
         let mut worker_held = false;
         for request in requests {
             let notification = v2_notification(request);
-            let response = handle_single_json(handler, request);
+            let response = handle_single_json(handler, request, cancel);
             let blocked =
                 crate::registry::blocking_request(request) && !response.pre_reservation_refusal();
             match response {
@@ -1587,7 +1696,7 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
         );
     }
 
-    let response = handle_single_json(handler, request);
+    let response = handle_single_json(handler, request, cancel);
     let status = response.http_status();
     let close = close && !response.pre_reservation_refusal();
     match response {
@@ -1607,7 +1716,11 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
     }
 }
 
-fn handle_single_json(handler: &Handler, request: &Value) -> CallResponse {
+fn handle_single_json(
+    handler: &Handler,
+    request: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> CallResponse {
     let id = request.get("id").cloned().unwrap_or_else(Value::new_null);
     if !request.is_object() {
         let error = RpcError::InvalidRequest("Invalid Request object");
@@ -1649,7 +1762,7 @@ fn handle_single_json(handler: &Handler, request: &Value) -> CallResponse {
     } else {
         params
     };
-    let result = handler.dispatch(method, params);
+    let result = handler.dispatch_with_cancel(method, params, cancel);
     let pre_reservation_refusal = matches!(&result, Err(RpcError::ScanInProgress(_)));
     if v2_notification(request) {
         return CallResponse::Notification {
@@ -3235,6 +3348,25 @@ mod tests {
     }
 
     #[test]
+    fn watcher_ignores_transient_peek_errors() {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, Interrupted, TimedOut, WouldBlock};
+        assert!(peek_ends_watch(&Ok(0)));
+        assert!(!peek_ends_watch(&Ok(1)));
+        for kind in [Interrupted, WouldBlock, TimedOut] {
+            assert!(
+                !peek_ends_watch(&Err(io::Error::new(kind, "transient"))),
+                "{kind:?}"
+            );
+        }
+        for kind in [ConnectionReset, BrokenPipe] {
+            assert!(
+                peek_ends_watch(&Err(io::Error::new(kind, "fatal"))),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn split_path_query_preserves_path_and_query() {
         assert_eq!(
             split_path_query("/rest/headers/hash.json?count=10"),
@@ -3924,7 +4056,11 @@ mod tests {
         let at_limit = (0..MAX_BATCH_ELEMENTS)
             .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"getblockcount","params":[]}))
             .collect::<Vec<_>>();
-        let accepted = handle_decoded_json(&handler, &Value::from(at_limit));
+        let accepted = handle_decoded_json(
+            &handler,
+            &Value::from(at_limit),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(accepted.status, 200, "a batch at the limit is served");
         assert_eq!(
             accepted
@@ -3946,7 +4082,11 @@ mod tests {
             "method": "setnetworkactive",
             "params": [false],
         }));
-        let refused = handle_decoded_json(&handler, &Value::from(too_many));
+        let refused = handle_decoded_json(
+            &handler,
+            &Value::from(too_many),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(
             refused.status, 400,
             "an over-limit batch is refused as a request error"
@@ -5001,7 +5141,11 @@ mod tests {
         let at_limit_minus_one = (0..MAX_BATCH_ELEMENTS - 1)
             .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"getblockcount","params":[]}))
             .collect::<Vec<_>>();
-        let accepted = handle_decoded_json(&handler, &Value::from(at_limit_minus_one));
+        let accepted = handle_decoded_json(
+            &handler,
+            &Value::from(at_limit_minus_one),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(accepted.status, 200);
         assert_eq!(
             accepted
@@ -5020,7 +5164,11 @@ mod tests {
             {"jsonrpc":"2.0","id":"duplicate-id","method":"getblockcount","params":[]},
             {"jsonrpc":"2.0","id":"duplicate-id","method":"getblockcount","params":[]}
         ]);
-        let response = handle_decoded_json(&handler, &batch);
+        let response = handle_decoded_json(
+            &handler,
+            &batch,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(response.status, 200);
         let items = response
             .body
@@ -5043,7 +5191,11 @@ mod tests {
     fn rejects_non_object_members_in_batch_as_invalid_request() {
         let handler = Handler::new(Arc::new(Context::new()));
         let batch = json!([1, "not-an-object", true, Value::new_null()]);
-        let response = handle_decoded_json(&handler, &batch);
+        let response = handle_decoded_json(
+            &handler,
+            &batch,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(response.status, 200);
         let items = response
             .body
@@ -5072,12 +5224,20 @@ mod tests {
         valid_tx_hex.push_str("ffffffff00ffffffff010100000000000000015100000000");
 
         let array_params = json!({"jsonrpc":"2.0","id":1,"method":"decoderawtransaction","params":[valid_tx_hex.as_str()]});
-        let resp_arr = handle_decoded_json(&handler, &array_params);
+        let resp_arr = handle_decoded_json(
+            &handler,
+            &array_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp_arr.status, 200);
         assert!(resp_arr.body.as_ref().expect("body").get("error").is_none());
 
         let object_params = json!({"jsonrpc":"2.0","id":2,"method":"decoderawtransaction","params":{"hexstring":valid_tx_hex.as_str()}});
-        let resp_obj = handle_decoded_json(&handler, &object_params);
+        let resp_obj = handle_decoded_json(
+            &handler,
+            &object_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp_obj.status, 200);
         assert!(resp_obj.body.as_ref().expect("body").get("error").is_none());
         assert_eq!(
@@ -5087,7 +5247,11 @@ mod tests {
 
         let primitive_params =
             json!({"jsonrpc":"2.0","id":3,"method":"getblockcount","params":123});
-        let resp = handle_decoded_json(&handler, &primitive_params);
+        let resp = handle_decoded_json(
+            &handler,
+            &primitive_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp.status, 400);
         assert_eq!(
             resp.body

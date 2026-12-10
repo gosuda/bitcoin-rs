@@ -387,9 +387,21 @@ impl MiningService {
     fn wait_for_generation_change(
         &self,
         waited: GenerationKey,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<GenerationKey, MiningControlError> {
+        let _cancel_guard = cancel.map(|cancel| {
+            let wake = Arc::clone(&self.wake);
+            cancel.on_cancel(move || {
+                wake.notify_all();
+            })
+        });
         let mut state = self.state.lock();
         loop {
+            if cancel.is_some_and(|cancel| cancel.is_triggered()) {
+                return Err(MiningControlError::Unavailable(CompactString::from(
+                    "request cancelled",
+                )));
+            }
             if self.shutdown.is_triggered() {
                 return Err(MiningControlError::Unavailable(CompactString::from(
                     "node is shutting down",
@@ -416,6 +428,15 @@ impl MiningService {
         long_poll_id: Option<&str>,
         coinbase_budget: Option<CoinbaseBudget>,
     ) -> Result<BlockTemplate, MiningControlError> {
+        self.get_block_template_cancel(long_poll_id, coinbase_budget, None)
+    }
+
+    pub fn get_block_template_cancel(
+        &self,
+        long_poll_id: Option<&str>,
+        coinbase_budget: Option<CoinbaseBudget>,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
+    ) -> Result<BlockTemplate, MiningControlError> {
         let waited = if let Some(long_poll_id) = long_poll_id {
             let waited = parse_long_poll_id(long_poll_id).ok_or_else(|| {
                 MiningControlError::InvalidRequest(CompactString::from("longpollid is malformed"))
@@ -425,7 +446,7 @@ impl MiningService {
                 self.ensure_published(&mut state)
             };
             if live.matches_template(waited) {
-                self.wait_for_generation_change(waited)?;
+                self.wait_for_generation_change(waited, cancel)?;
             }
             Some(waited)
         } else {
@@ -3139,6 +3160,264 @@ mod tests {
             CoinbaseReserve::default(),
             shutdown,
         )
+    }
+
+    struct ServiceControl {
+        service: Arc<MiningService>,
+    }
+
+    impl bitcoin_rs_wire::mining::MiningControl for ServiceControl {
+        fn get_block_template(
+            &self,
+            request: bitcoin_rs_wire::mining::BlockTemplateRequest,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockTemplateResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            match request.mode {
+                bitcoin_rs_wire::mining::BlockTemplateMode::Proposal(_) => {
+                    Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                        CompactString::from("proposal unused"),
+                    ))
+                }
+                bitcoin_rs_wire::mining::BlockTemplateMode::Template => self
+                    .service
+                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)
+                    .map(bitcoin_rs_wire::mining::BlockTemplateResult::Template),
+            }
+        }
+
+        fn get_block_template_cancel(
+            &self,
+            request: bitcoin_rs_wire::mining::BlockTemplateRequest,
+            cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockTemplateResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            match request.mode {
+                bitcoin_rs_wire::mining::BlockTemplateMode::Proposal(_) => {
+                    Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                        CompactString::from("proposal unused"),
+                    ))
+                }
+                bitcoin_rs_wire::mining::BlockTemplateMode::Template => self
+                    .service
+                    .get_block_template_cancel(
+                        request.long_poll_id.as_deref(),
+                        request.coinbase_budget,
+                        Some(cancel),
+                    )
+                    .map(bitcoin_rs_wire::mining::BlockTemplateResult::Template),
+            }
+        }
+
+        fn mining_info(
+            &self,
+        ) -> Result<bitcoin_rs_wire::mining::MiningInfo, bitcoin_rs_wire::mining::MiningControlError>
+        {
+            self.service.mining_info(0.0, Vec::new(), None)
+        }
+
+        fn network_hash_ps(
+            &self,
+            _lookup: i64,
+            _height: i64,
+        ) -> Result<f64, bitcoin_rs_wire::mining::MiningControlError> {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn submit_block(
+            &self,
+            _payload: bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockValidationResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn submit_header(
+            &self,
+            _header: bitcoin_rs_consensus::primitives::Header,
+        ) -> Result<(), bitcoin_rs_wire::mining::MiningControlError> {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn publish_generation(&self) {
+            self.service.publish_generation();
+        }
+
+        fn publish_fee_delta_generation(&self, fee_delta_sequence: u64) {
+            self.service
+                .publish_fee_delta_generation(fee_delta_sequence);
+        }
+
+        fn generate(
+            &self,
+            _request: bitcoin_rs_wire::mining::GenerateRequest,
+        ) -> Result<
+            Vec<bitcoin_rs_wire::mining::GeneratedBlock>,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+    }
+
+    fn gbt_request(id: u64, params: &str) -> Vec<u8> {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"getblocktemplate","params":[{params}]}}"#
+        );
+        format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWxpY2U6c2VjcmV0\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn read_http_response(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
+        use std::io::{BufRead as _, Read as _};
+        let mut reader = std::io::BufReader::new(&mut *stream);
+        let mut head = String::new();
+        let mut length = 0_usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "missing HTTP head",
+                ));
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad length")
+                })?;
+            }
+            let end = line == "\r\n";
+            head.push_str(&line);
+            if end {
+                break;
+            }
+        }
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body)?;
+        head.push_str(&String::from_utf8_lossy(&body));
+        Ok(head)
+    }
+
+    fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool, what: &str) {
+        while !condition() {
+            if Instant::now() >= deadline {
+                panic!("{what}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn disconnect_unparks_long_poll_without_generation_change() {
+        use std::io::Write as _;
+        let tip = Hash256::from_le_bytes(&[0x33; 32]);
+        let pool = Arc::new(StaticPool::new(5, 2));
+        let service = Arc::new(service_with_chain(
+            Some(tip_snapshot(tip)),
+            Arc::clone(&pool),
+            Arc::new(ResolvedChain),
+        ));
+        let control = ServiceControl {
+            service: Arc::clone(&service),
+        };
+        let mut context = bitcoin_rs_wire::context::Context::new();
+        context.chain.chain_network = Network::Regtest;
+        let context = Arc::new(context.with_mining_control(Arc::new(control)));
+        let server = bitcoin_rs_wire::RpcServer::bind(
+            "127.0.0.1:0",
+            Arc::new(bitcoin_rs_wire::Auth::basic("alice", "secret")),
+            Arc::new(bitcoin_rs_wire::Handler::new(Arc::clone(&context))),
+            16,
+            Duration::from_secs(5),
+            true,
+        )
+        .unwrap_or_else(|error| panic!("bind failed: {error}"));
+        let address = server
+            .local_addr()
+            .unwrap_or_else(|_| panic!("no local addr"));
+        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let stop = shutdown.reader();
+        let server_thread = std::thread::spawn(move || {
+            server.serve_surface_with_shutdown(stop, bitcoin_rs_wire::RpcSurface::Shared)
+        });
+        let mut stream =
+            std::net::TcpStream::connect(address).unwrap_or_else(|_| panic!("connect failed"));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap_or_else(|_| panic!("timeout failed"));
+        stream
+            .write_all(&gbt_request(1, r#"{"rules":["segwit"]}"#))
+            .unwrap_or_else(|_| panic!("write failed"));
+        let first = read_http_response(&mut stream).unwrap_or_else(|_| panic!("read failed"));
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        let key = "\"longpollid\":\"";
+        let start = first
+            .find(key)
+            .unwrap_or_else(|| panic!("no longpollid: {first}"))
+            + key.len();
+        let end = start
+            + first[start..]
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated id"));
+        let longpollid = first[start..end].to_owned();
+        stream
+            .write_all(&gbt_request(
+                2,
+                &format!(r#"{{"rules":["segwit"],"longpollid":"{longpollid}"}}"#),
+            ))
+            .unwrap_or_else(|_| panic!("write failed"));
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 1,
+            "long poll never parked",
+        );
+        drop(stream);
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 0,
+            "disconnect never unparked the long poll",
+        );
+        let mut again =
+            std::net::TcpStream::connect(address).unwrap_or_else(|_| panic!("connect failed"));
+        again
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap_or_else(|_| panic!("timeout failed"));
+        again
+            .write_all(&gbt_request(
+                3,
+                &format!(r#"{{"rules":["segwit"],"longpollid":"{longpollid}"}}"#),
+            ))
+            .unwrap_or_else(|_| panic!("write failed"));
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 1,
+            "stale longpollid did not park; generation changed",
+        );
+        pool.set(6, 2);
+        service.publish_generation();
+        let third = read_http_response(&mut again).unwrap_or_else(|_| panic!("read failed"));
+        assert!(third.starts_with("HTTP/1.1 200"), "{third}");
+        shutdown.trigger();
+        match server_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("rpc server exited with error: {error}"),
+            Err(_) => panic!("rpc server thread panicked"),
+        }
     }
 
     const WAKE_PROOF_TIMEOUT: Duration = Duration::from_secs(10);

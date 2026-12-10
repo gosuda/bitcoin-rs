@@ -67,6 +67,10 @@ impl Handler {
         self.stop.reader().is_triggered()
     }
 
+    pub(crate) fn stop_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.stop.reader()
+    }
+
     pub(crate) fn stop(&self) {
         self.stop.trigger();
         if let Some(owner) = &self.ctx.chain.active_tip_wait {
@@ -80,6 +84,19 @@ impl Handler {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.dispatch_with_cancel(
+            method,
+            params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        )
+    }
+
+    pub(crate) fn dispatch_with_cancel(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Value, RpcError> {
         let row = crate::registry::REGISTRY
             .iter()
             .find(|row| row.entry.name == method);
@@ -116,6 +133,7 @@ impl Handler {
             crate::registry::Dispatch::Cancellable(handler) => {
                 handler(&self.ctx, params, &cancellation)
             }
+            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, cancel),
         }
     }
 }
