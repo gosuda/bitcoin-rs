@@ -127,7 +127,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
-Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. `crates/storage/src/utxo/stats/coin_stats.rs::permuted_block_deltas_fold_to_the_sequential_statistics` checks that the order of delta aggregation does not change the statistics. `crates/chain/src/lib.rs::every_committed_prefix_equals_sequential_execution` compares the head and coin rows of each committed prefix with sequential execution.
+Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. `crates/storage/src/utxo/stats/coin_stats.rs::partial_stats_changes_combine_in_any_order` checks that the order of delta aggregation does not change the statistics. `crates/chain/src/lib.rs::every_committed_prefix_equals_sequential_execution` compares the head and coin rows of each committed prefix with sequential execution.
 
 ### `WIN-04`: Ephemeral output suppression
 
@@ -195,8 +195,12 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - Recovery records MUST contain only spent coins.
 - Recovery records MUST NOT contain created outpoints.
 - The node MUST derive created outputs from block bytes.
-- The undo codec version MUST be 2.
-- The converter MUST recode version 1 rows to version 2 offline.
+- The undo codec version MUST be 3.
+- A version 3 record MUST NOT store the outpoint of a coin that an input of its block spends. The record holds one bit for each non-coinbase input of the block, in block order, and the coins of the set bits in the same order.
+- The decoder MUST take the outpoints from the block inputs. It MUST NOT compute a transaction id to decode a record.
+- A coin that is not an input of the block MUST keep its outpoint in the record.
+- A record with an input count of zero is the explicit form. Each coin in the explicit form keeps its outpoint. Only the offline converter writes the explicit form, for a record whose block body is absent.
+- The converter MUST recode version 1 and version 2 rows to version 3 offline.
 ### `CMT-07`: Publication protocol in configured engine
 
 - The block archive, the recovery records, and the index segments can live in separate physical streams.

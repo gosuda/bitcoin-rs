@@ -23,6 +23,108 @@ const LEGACY_HEADER_LEN_U64: u64 = 44;
 const BODY_KEY_LEN: usize = 37;
 const POSITION_LEN: usize = 16;
 
+pub(crate) struct LegacyBlockReader {
+    dir: Dir,
+    file: Option<LegacyBlockFile>,
+}
+
+struct LegacyBlockFile {
+    number: u32,
+    len: u64,
+    reader: BufReader<cap_std::fs::File>,
+}
+
+impl LegacyBlockReader {
+    pub(crate) fn open(root: &Dir) -> io::Result<Option<Self>> {
+        match root.open_dir_nofollow(BLOCKS_DIR) {
+            Ok(dir) => Ok(Some(Self { dir, file: None })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        position: BlockFilePosition,
+        height: u32,
+        hash: [u8; 32],
+    ) -> io::Result<Option<Vec<u8>>> {
+        if self
+            .file
+            .as_ref()
+            .is_none_or(|file| file.number != position.file_no)
+        {
+            let name = format!("blk{:05}.dat", position.file_no);
+            let metadata = match self.dir.symlink_metadata(&name) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy block file is not a regular file",
+                ));
+            }
+            let file = match open_file_read_no_follow(&self.dir, &name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            self.file = Some(LegacyBlockFile {
+                number: position.file_no,
+                len: metadata.len(),
+                reader: BufReader::new(file),
+            });
+        }
+        let file = self
+            .file
+            .as_mut()
+            .filter(|file| {
+                position
+                    .offset
+                    .checked_add(LEGACY_HEADER_LEN_U64 + u64::from(position.len))
+                    .is_some_and(|end| end <= file.len)
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy block record exceeds file bounds",
+                )
+            })?;
+        file.reader.seek(SeekFrom::Start(position.offset))?;
+        let mut header = [0_u8; LEGACY_HEADER_LEN];
+        file.reader.read_exact(&mut header)?;
+        if !legacy_header_matches(&header, position.len, height.to_le_bytes(), &hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy block record does not match position",
+            ));
+        }
+        let len = usize::try_from(position.len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy block record length exceeds usize",
+            )
+        })?;
+        let mut body = vec![0_u8; len];
+        file.reader.read_exact(&mut body)?;
+        Ok(Some(body))
+    }
+}
+
+fn legacy_header_matches(
+    header: &[u8; LEGACY_HEADER_LEN],
+    len: u32,
+    height: [u8; 4],
+    hash: &[u8],
+) -> bool {
+    header[..4] == LEGACY_MAGIC
+        && header[4..8] == len.to_le_bytes()
+        && header[8..12] == height
+        && &header[12..] == hash
+}
+
 /// Maps each record of the retired `BRSB` block files to its place in the recoded files.
 ///
 /// File numbers do not change. `starts` maps a record start and `ends` maps a record
@@ -71,10 +173,7 @@ impl BlockOffsetMap {
         let mut height = [0_u8; 4];
         height.copy_from_slice(&key[1..5]);
         height.reverse();
-        let named = header[..4] == LEGACY_MAGIC
-            && header[4..8] == position.len.to_le_bytes()
-            && header[8..12] == height
-            && header[12..] == key[5..];
+        let named = legacy_header_matches(&header, position.len, height, &key[5..]);
         Ok(named.then_some(source.start))
     }
 }

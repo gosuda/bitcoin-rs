@@ -125,6 +125,12 @@ pub(crate) enum BootstrapError {
         #[source]
         source: bitcoin_rs_storage::utxo::contract::UndoCodecError,
     },
+    #[error("undo record at height {height} could not be encoded: {source}")]
+    UndoEncode {
+        height: u32,
+        #[source]
+        source: bitcoin_rs_storage::utxo::contract::UndoCodecError,
+    },
     #[error("undo archive is invalid: {0}")]
     UndoArchive(&'static str),
     #[error("a live coin value does not encode: {0}")]
@@ -282,6 +288,7 @@ impl BootstrapError {
             Self::UndoCoverage { .. } => "undo_coverage",
             Self::UndoBlockMismatch { .. } => "undo_block_mismatch",
             Self::UndoDecode { .. } => "undo_decode",
+            Self::UndoEncode { .. } => "undo_encode",
             Self::UndoArchive(_) => "undo_archive",
             Self::LiveCoinEncode(_) => "live_coin_encode",
             Self::IndexBundle(_) => "index_artifact",
