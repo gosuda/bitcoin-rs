@@ -5431,6 +5431,64 @@ mod rocksdb_txindex {
         k
     }
 
+    #[test]
+    fn index_family_point_read_repeats_from_the_block_cache() -> TestResult<()> {
+        use rust_rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+        use sha2::{Digest, Sha256};
+
+        const ROWS: u32 = 1_000_000;
+        let cache_bytes = bitcoin_rs_storage::split_cache_budget_with_txindex(
+            bitcoin_rs_storage::cache_budget::MIN_DBCACHE_BYTES,
+        )[1]
+        .bytes;
+        let key = |counter: u32| -> [u8; 43] {
+            let mut key = [0u8; 43];
+            key[..32].copy_from_slice(&Sha256::digest(counter.to_le_bytes()));
+            key
+        };
+        const FAMILIES: [ColumnFamily; 8] = [
+            ColumnFamily::IdxMeta,
+            ColumnFamily::TxDir,
+            ColumnFamily::ScriptDict,
+            ColumnFamily::ScriptPost,
+            ColumnFamily::SpendDir,
+            ColumnFamily::ScriptStats,
+            ColumnFamily::Filters,
+            ColumnFamily::ScriptLive,
+        ];
+        let temp = tempfile::TempDir::new()?;
+        {
+            let store = RocksDbStore::open_with_cache(temp.path(), cache_bytes)?;
+            for cf in FAMILIES {
+                let mut batch = store.new_batch();
+                for counter in 0..ROWS {
+                    batch.put(cf, &key(counter), b"");
+                }
+                store.write_durable(batch)?;
+            }
+        }
+        let store = RocksDbStore::open_with_cache(temp.path(), cache_bytes)?;
+        let probe = key(ROWS / 2);
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        for cf in FAMILIES {
+            let mut perf = PerfContext::default();
+            perf.reset();
+            assert_eq!(store.get(cf, &probe)?, Some(Vec::new()));
+            assert!(
+                perf.metric(PerfMetric::BlockReadCount) > 0,
+                "{cf:?} first read"
+            );
+            perf.reset();
+            assert_eq!(store.get(cf, &probe)?, Some(Vec::new()));
+            assert_eq!(
+                perf.metric(PerfMetric::BlockReadCount),
+                0,
+                "{cf:?} repeat read"
+            );
+        }
+        Ok(())
+    }
+
     fn row_count<S: KvStore>(store: &S, cf: ColumnFamily) -> Result<usize, StorageError> {
         store
             .scan_prefix_bounded(cf, &[], MAX_SCAN)

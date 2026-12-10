@@ -10,6 +10,12 @@ pub const MAX_FILE_BYTES: usize = 4096;
 const FORMAT: &str = "1";
 const WITNESS_FILE: &str = "applied-tip-witness.json";
 const MARKER_FILE: &str = "chain-rollback-event.json";
+const CONSENSUS_QUARANTINE_FILE: &str = "consensus-quarantine.json";
+const CONSENSUS_QUARANTINE_CLEARED_FILE: &str = "consensus-quarantine.cleared.json";
+pub const QUARANTINE_SOURCE_MAX_BYTES: usize = 64;
+pub const QUARANTINE_REASON_MAX_BYTES: usize = 512;
+pub const QUARANTINE_DETAIL_MAX_BYTES: usize = 1024;
+const QUARANTINE_UNSPECIFIED: &str = "unspecified";
 pub const FULL_REVALIDATION_MARKER: &str = "full-revalidation";
 
 pub fn mark_full_revalidation_at(data_dir: &Path) -> Result<(), EvidenceError> {
@@ -73,6 +79,10 @@ pub enum EvidenceError {
     },
     #[error("evidence payload fails its own read validation")]
     InvalidRecord,
+    #[error("consensus quarantine {0} is empty, too long, or not valid text")]
+    InvalidQuarantineField(&'static str),
+    #[error("a consensus quarantine record is already present")]
+    QuarantineRecordPresent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +253,195 @@ pub(crate) fn write_marker(dir: &Path, event: &ChainRollbackEvent) -> Result<(),
     write_sidecar(dir, MARKER_FILE, &sonic_rs::to_string(event)?, |data| {
         ChainRollbackEvent::decode(data, &event.genesis_hash).is_some()
     })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsensusQuarantineRecord {
+    pub format: String,
+    pub genesis_hash: String,
+    pub set_at: u64,
+    pub source: String,
+    pub reason: String,
+    pub block_hash: Option<String>,
+    pub block_height: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusQuarantineEvidence {
+    pub source: String,
+    pub reason: String,
+    pub block_hash: Option<String>,
+    pub block_height: Option<u32>,
+    pub detail: String,
+}
+
+impl ConsensusQuarantineEvidence {
+    #[must_use]
+    pub fn cleaned(self) -> Self {
+        Self {
+            source: cleaned_text(&self.source, QUARANTINE_SOURCE_MAX_BYTES, true),
+            reason: cleaned_text(&self.reason, QUARANTINE_REASON_MAX_BYTES, true),
+            detail: cleaned_text(&self.detail, QUARANTINE_DETAIL_MAX_BYTES, false),
+            ..self
+        }
+    }
+}
+
+fn cleaned_text(text: &str, max_bytes: usize, required: bool) -> String {
+    let mut cleaned = String::new();
+    for character in text.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        if cleaned.len() + character.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(character);
+    }
+    if required && cleaned.trim().is_empty() {
+        return QUARANTINE_UNSPECIFIED.to_owned();
+    }
+    cleaned
+}
+
+impl std::fmt::Display for ConsensusQuarantineRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "source={:?} reason={:?} block={:?} height={:?} detail={:?} set_at={}",
+            self.source, self.reason, self.block_hash, self.block_height, self.detail, self.set_at
+        )
+    }
+}
+
+impl ConsensusQuarantineRecord {
+    pub fn new(
+        genesis_hash: impl Into<String>,
+        set_at: u64,
+        evidence: ConsensusQuarantineEvidence,
+    ) -> Result<Self, EvidenceError> {
+        let record = Self {
+            format: FORMAT.to_owned(),
+            genesis_hash: genesis_hash.into(),
+            set_at,
+            source: evidence.source,
+            reason: evidence.reason,
+            block_hash: evidence.block_hash,
+            block_height: evidence.block_height,
+            detail: evidence.detail,
+        };
+        record.check_fields()?;
+        Ok(record)
+    }
+
+    fn check_fields(&self) -> Result<(), EvidenceError> {
+        let text = |value: &str, max: usize, empty_ok: bool| {
+            (empty_ok || !value.is_empty())
+                && value.len() <= max
+                && !value.chars().any(char::is_control)
+        };
+        if !text(&self.source, QUARANTINE_SOURCE_MAX_BYTES, false) {
+            return Err(EvidenceError::InvalidQuarantineField("source"));
+        }
+        if !text(&self.reason, QUARANTINE_REASON_MAX_BYTES, false) {
+            return Err(EvidenceError::InvalidQuarantineField("reason"));
+        }
+        if !text(&self.detail, QUARANTINE_DETAIL_MAX_BYTES, true) {
+            return Err(EvidenceError::InvalidQuarantineField("detail"));
+        }
+        if self.block_hash.as_deref().is_some_and(|hash| {
+            hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(EvidenceError::InvalidQuarantineField("block_hash"));
+        }
+        Ok(())
+    }
+
+    fn decode(data: &[u8], genesis_hash: &str) -> Option<Self> {
+        if data.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let record: Self = sonic_rs::from_slice(data.strip_suffix(b"\n").unwrap_or(data)).ok()?;
+        (record.format == FORMAT
+            && record.genesis_hash == genesis_hash
+            && record.check_fields().is_ok())
+        .then_some(record)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsensusQuarantineRead {
+    Clear,
+    Set(ConsensusQuarantineRecord),
+    Unreadable(String),
+}
+
+pub fn read_consensus_quarantine(dir: &Path, genesis_hash: &str) -> ConsensusQuarantineRead {
+    let data = match std::fs::read(dir.join(CONSENSUS_QUARANTINE_FILE)) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConsensusQuarantineRead::Clear;
+        }
+        Err(error) => {
+            return ConsensusQuarantineRead::Unreadable(format!(
+                "the consensus quarantine record could not be read: {error}"
+            ));
+        }
+    };
+    match ConsensusQuarantineRecord::decode(&data, genesis_hash) {
+        Some(record) => ConsensusQuarantineRead::Set(record),
+        None => ConsensusQuarantineRead::Unreadable(format!(
+            "the consensus quarantine record ({} bytes) is corrupt, has an unknown format, \
+             or belongs to another network",
+            data.len()
+        )),
+    }
+}
+
+pub fn write_consensus_quarantine(
+    dir: &Path,
+    record: &ConsensusQuarantineRecord,
+) -> Result<(), EvidenceError> {
+    record.check_fields()?;
+    match std::fs::symlink_metadata(dir.join(CONSENSUS_QUARANTINE_FILE)) {
+        Ok(_) => {
+            return match read_consensus_quarantine(dir, &record.genesis_hash) {
+                ConsensusQuarantineRead::Set(on_disk) if on_disk == *record => {
+                    let capability =
+                        cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+                    crate::checkpoint::fs::sync_dir(&capability)?;
+                    Ok(())
+                }
+                _ => Err(EvidenceError::QuarantineRecordPresent),
+            };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    write_sidecar(
+        dir,
+        CONSENSUS_QUARANTINE_FILE,
+        &sonic_rs::to_string(record)?,
+        |data| ConsensusQuarantineRecord::decode(data, &record.genesis_hash).is_some(),
+    )
+}
+
+pub fn clear_consensus_quarantine(dir: &Path) -> Result<(), EvidenceError> {
+    match std::fs::rename(
+        dir.join(CONSENSUS_QUARANTINE_FILE),
+        dir.join(CONSENSUS_QUARANTINE_CLEARED_FILE),
+    ) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let capability = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+    crate::checkpoint::fs::sync_dir(&capability)?;
+    Ok(())
 }
 
 pub fn checkpoint_fallback(
@@ -1090,5 +1289,199 @@ mod tests {
             ),
             "creating a marker in a missing data dir must fail, not be skipped"
         );
+    }
+
+    fn quarantine_evidence() -> ConsensusQuarantineEvidence {
+        ConsensusQuarantineEvidence {
+            source: "monitor".to_owned(),
+            reason: "reference accepts a block this node rejects".to_owned(),
+            block_hash: Some("ab".repeat(32)),
+            block_height: Some(840_000),
+            detail: String::new(),
+        }
+    }
+
+    // RCV-16
+    #[test]
+    fn consensus_quarantine_record_survives_reopen_until_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        write_consensus_quarantine(dir.path(), &record).expect("write");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record.clone())
+        );
+        let second = ConsensusQuarantineRecord::new(G, 1_700_000_001, quarantine_evidence())
+            .expect("second record");
+        assert!(matches!(
+            write_consensus_quarantine(dir.path(), &second),
+            Err(EvidenceError::QuarantineRecordPresent)
+        ));
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record)
+        );
+        clear_consensus_quarantine(dir.path()).expect("clear");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        clear_consensus_quarantine(dir.path()).expect("clear when clear");
+    }
+
+    // RCV-16
+    #[test]
+    fn the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        write_consensus_quarantine(dir.path(), &record).expect("first write");
+
+        write_consensus_quarantine(dir.path(), &record)
+            .expect("the same record on disk is written again");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record.clone())
+        );
+
+        let other = ConsensusQuarantineRecord::new(G, 1_700_000_001, quarantine_evidence())
+            .expect("other record");
+        assert!(matches!(
+            write_consensus_quarantine(dir.path(), &other),
+            Err(EvidenceError::QuarantineRecordPresent)
+        ));
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record)
+        );
+    }
+
+    // RCV-16
+    #[test]
+    fn cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged() {
+        assert_eq!(quarantine_evidence().cleaned(), quarantine_evidence());
+        for text in [
+            String::new(),
+            "\n\t\r".to_owned(),
+            "line\nbreak".to_owned(),
+            "\u{7f}\u{85}ok".to_owned(),
+            "x".repeat(4 * QUARANTINE_DETAIL_MAX_BYTES),
+            "€".repeat(QUARANTINE_DETAIL_MAX_BYTES),
+        ] {
+            let evidence = ConsensusQuarantineEvidence {
+                source: text.clone(),
+                reason: text.clone(),
+                detail: text,
+                ..quarantine_evidence()
+            };
+            assert!(
+                ConsensusQuarantineRecord::new(G, 1, evidence.clone().cleaned()).is_ok(),
+                "cleaned evidence must pass the record check: {evidence:?}"
+            );
+        }
+    }
+
+    // RCV-16
+    #[test]
+    fn unreadable_consensus_quarantine_record_never_reads_as_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CONSENSUS_QUARANTINE_FILE);
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        let valid = sonic_rs::to_string(&record).expect("encode");
+        let unknown_format = valid.replace("\"format\":\"1\"", "\"format\":\"9\"");
+        for bytes in [
+            b"{not json".to_vec(),
+            unknown_format.into_bytes(),
+            vec![b' '; MAX_FILE_BYTES + 1],
+        ] {
+            std::fs::write(&path, &bytes).expect("plant record");
+            assert!(
+                matches!(
+                    read_consensus_quarantine(dir.path(), G),
+                    ConsensusQuarantineRead::Unreadable(_)
+                ),
+                "{} planted bytes must not read as clear or set",
+                bytes.len()
+            );
+        }
+        std::fs::write(&path, valid.as_bytes()).expect("plant valid");
+        assert!(matches!(
+            read_consensus_quarantine(dir.path(), "bbbb"),
+            ConsensusQuarantineRead::Unreadable(_)
+        ));
+        std::fs::write(&path, b"{not json").expect("plant corrupt");
+        clear_consensus_quarantine(dir.path()).expect("clear");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(CONSENSUS_QUARANTINE_CLEARED_FILE)).expect("set aside"),
+            b"{not json"
+        );
+    }
+
+    // RCV-16
+    #[test]
+    fn consensus_quarantine_evidence_is_bounded() {
+        let over = |max: usize| "x".repeat(max + 1);
+        for (evidence, field) in [
+            (
+                ConsensusQuarantineEvidence {
+                    source: String::new(),
+                    ..quarantine_evidence()
+                },
+                "source",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    source: over(QUARANTINE_SOURCE_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "source",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    reason: over(QUARANTINE_REASON_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "reason",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    reason: "line\nbreak".to_owned(),
+                    ..quarantine_evidence()
+                },
+                "reason",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    detail: over(QUARANTINE_DETAIL_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "detail",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    block_hash: Some("AB".repeat(32)),
+                    ..quarantine_evidence()
+                },
+                "block_hash",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    ConsensusQuarantineRecord::new(G, 1, evidence),
+                    Err(EvidenceError::InvalidQuarantineField(name)) if name == field
+                ),
+                "{field} must be refused"
+            );
+        }
     }
 }
