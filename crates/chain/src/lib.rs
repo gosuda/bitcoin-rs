@@ -6892,26 +6892,25 @@ mod tests {
                 .split_once("::")
                 .ok_or(TestError::Missing("comparison test name"))?;
             let child_args = ["--ignored", "--exact", test_name, "--nocapture"];
-            let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) else {
-                let dir = tempfile::tempdir()?;
-                let status = std::process::Command::new(std::env::current_exe()?)
-                    .args(child_args)
-                    .env(CHILD_DIR_ENV, dir.path())
-                    .status()?;
-                assert!(status.success(), "comparison child exited with {status}");
-                assert!(
-                    dir.path().join("completed").try_exists()?,
-                    "the comparison child did not complete"
-                );
-                return Ok(());
+            let has_child_args = std::env::args_os()
+                .skip(1)
+                .eq(child_args.map(std::ffi::OsString::from));
+            let dir = match (has_child_args, std::env::var_os(CHILD_DIR_ENV)) {
+                (true, Some(dir)) => std::path::PathBuf::from(dir),
+                _ => {
+                    let dir = tempfile::tempdir()?;
+                    let status = std::process::Command::new(std::env::current_exe()?)
+                        .args(child_args)
+                        .env(CHILD_DIR_ENV, dir.path())
+                        .status()?;
+                    assert!(status.success(), "comparison child exited with {status}");
+                    assert!(
+                        dir.path().join("completed").try_exists()?,
+                        "the comparison child did not complete"
+                    );
+                    return Ok(());
+                }
             };
-            assert!(
-                std::env::args_os()
-                    .skip(1)
-                    .eq(child_args.map(std::ffi::OsString::from)),
-                "the comparison child must run alone"
-            );
-            let dir = std::path::PathBuf::from(child_dir);
 
             let measurements = PrefetchMeasurements::install();
             let seed = Arc::new(RocksDbStore::open(dir.join("seed"))?);
