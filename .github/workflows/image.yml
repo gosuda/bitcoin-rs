@@ -75,12 +75,21 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          push_tag() {
+            local tag="$1" delay="${PUSH_RETRY_DELAY:-5}" attempt
+            for attempt in 1 2 3; do
+              if docker push "$tag"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then sleep "$delay"; delay=$((delay * 2)); fi
+            done
+            echo "push failed for $tag after 3 attempts" >&2
+            return 1
+          }
           gunzip -c image.tar.gz | docker load
           echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$REGISTRY_USER" --password-stdin
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             docker tag bitcoin-rs:candidate "$tag"
-            docker push "$tag"
+            push_tag "$tag"
           done <<< "$TAGS"
           first="$(head -n 1 <<< "$TAGS")"
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$first")"
