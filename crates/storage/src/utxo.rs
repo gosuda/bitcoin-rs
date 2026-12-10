@@ -43,6 +43,7 @@ pub(crate) mod test_support {
     pub(crate) type TestResult<T = ()> = Result<T, TestError>;
 }
 mod undo_codec;
+pub use undo_codec::UNDO_FORMAT_VERSION;
 
 pub use compress::{
     compress_amount, decompress_amount, read_varint, varint_len, write_varint_into,
