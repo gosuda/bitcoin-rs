@@ -1,3 +1,5 @@
+//! A witness counts operations only on the thread that arms it.
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -87,4 +89,17 @@ pub(crate) fn count_deallocations<T>(size: usize, run: impl FnOnce() -> T) -> (T
 
 pub(crate) fn observed_deallocations() -> usize {
     DEALLOCATIONS.with(|deallocations| deallocations.get().1)
+}
+
+#[test]
+fn allocation_witness_excludes_rayon_worker_allocations() -> Result<(), rayon::ThreadPoolBuildError>
+{
+    const MINIMUM: usize = 1 << 20;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let ((_allocation, worker_allocations), caller_allocations) = count_at_least(MINIMUM, || {
+        pool.install(|| count_at_least(MINIMUM, || std::hint::black_box(vec![0_u8; MINIMUM])))
+    });
+    assert!(worker_allocations > 0);
+    assert_eq!(caller_allocations, 0);
+    Ok(())
 }
