@@ -15,6 +15,7 @@ pub(crate) mod mining;
 pub(crate) mod network;
 #[cfg(feature = "pool")]
 pub(crate) mod pool;
+pub(crate) mod quarantine;
 #[cfg(feature = "silent-payments")]
 pub(crate) mod silent_payments;
 pub(crate) mod tx;
