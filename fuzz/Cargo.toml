@@ -140,3 +140,7 @@ path = "fuzz_targets/pool_payout_codec.rs"
 [[bin]]
 name = "compressed_tx_decompress"
 path = "fuzz_targets/compressed_tx_decompress.rs"
+
+[[bin]]
+name = "signet_solution"
+path = "fuzz_targets/signet_solution.rs"
