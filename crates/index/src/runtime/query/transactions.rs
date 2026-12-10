@@ -193,12 +193,23 @@ impl DerivedIndexQueryEngine {
         let positions = Self::validated_positions(&row.value)?;
         let hash = self.resolve_hash_at_height(height, prefix)?;
         if let Some(positions) = positions {
-            if let Some(transaction) =
-                self.resolve_positioned_transaction(budget, height, hash, positions[0])?
-            {
-                if transaction.txid() == *txid {
+            let mut needs_full_block = false;
+            for &position in positions {
+                let Some(transaction) =
+                    self.resolve_positioned_transaction(budget, height, hash, position)?
+                else {
+                    needs_full_block = true;
+                    continue;
+                };
+                let candidate_txid = transaction.txid();
+                if candidate_txid == *txid {
                     return Ok(Some(transaction));
                 }
+                needs_full_block =
+                    needs_full_block || !candidate_txid.as_bytes().starts_with(&row.row.prefix);
+            }
+            if !needs_full_block {
+                return Ok(None);
             }
         }
         self.transaction_from_full_block(budget, height, hash, txid)

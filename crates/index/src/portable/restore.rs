@@ -328,17 +328,23 @@ fn order_tx_lookup_runs(
         let height = u32::from_be_bytes(height);
         let offset = u32::from_be_bytes(offset);
         let byte_len = u32::from_be_bytes(byte_len);
-        let dir_key = crate::segment::format::encode_tx_dir_key(0, &txid, height).to_vec();
+        let dir_key = crate::segment::format::encode_tx_dir_key(0, &txid, ordinal).to_vec();
         let dir_value =
-            crate::segment::format::encode_tx_dir_value(&block_hash, ordinal, offset, byte_len)
-                .to_vec();
+            crate::segment::format::encode_tx_dir_value(height, offset, byte_len).to_vec();
         dir.push(dir_key, dir_value)
             .map_err(|error| io_error(path, error))?;
         rows += 1;
         let ordinal_key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let ordinal_value =
-            crate::segment::format::encode_tx_ordinal_value(&txid, height, offset, byte_len)
-                .to_vec();
+        let ordinal_value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid,
+                block_hash,
+                height,
+                offset,
+                len: byte_len,
+            },
+        )
+        .to_vec();
         dir.push(ordinal_key, ordinal_value)
             .map_err(|error| io_error(path, error))?;
         rows += 1;
@@ -544,17 +550,18 @@ impl ScriptHistoryStream<'_> {
                     }
                     ScriptFamily::Spending => {
                         spending_records += 1;
-                        let spend = decode_spend_record(&record.key, &record.value)?;
-                        let mut key = [0_u8; 12];
-                        key[..4].copy_from_slice(&spend.height.to_be_bytes());
-                        key[4..8].copy_from_slice(&spend.offset.to_be_bytes());
-                        key[8..12].copy_from_slice(&spend.len.to_be_bytes());
-                        let mut value = [0_u8; 36];
-                        value[..32].copy_from_slice(&spend.txid);
-                        value[32..36].copy_from_slice(&spend.vout.to_be_bytes());
-                        spending
-                            .push(key.to_vec(), value.to_vec())
-                            .map_err(|error| io_error(path, error))?;
+                        for spend in decode_spend_record(&record.key, &record.value)? {
+                            let mut key = [0_u8; 12];
+                            key[..4].copy_from_slice(&spend.height.to_be_bytes());
+                            key[4..8].copy_from_slice(&spend.offset.to_be_bytes());
+                            key[8..12].copy_from_slice(&spend.len.to_be_bytes());
+                            let mut value = [0_u8; SPEND_ROW_VALUE_LEN];
+                            value[..SPEND_PREFIX_LEN].copy_from_slice(&spend.txid_prefix);
+                            value[SPEND_PREFIX_LEN..].copy_from_slice(&spend.vout.to_be_bytes());
+                            spending
+                                .push(key.to_vec(), value.to_vec())
+                                .map_err(|error| io_error(path, error))?;
+                        }
                     }
                 }
             }
@@ -570,30 +577,36 @@ impl ScriptHistoryStream<'_> {
     }
 }
 
+const SPEND_PREFIX_LEN: usize = crate::segment::format::SPEND_DIR_TXID_PREFIX_LEN;
+const SPEND_ROW_VALUE_LEN: usize = SPEND_PREFIX_LEN + 4;
+const SPEND_JOIN_KEY_LEN: usize = SPEND_PREFIX_LEN + 8;
+
 struct DecodedSpend {
-    txid: [u8; 32],
+    txid_prefix: [u8; SPEND_PREFIX_LEN],
     vout: u32,
     height: u32,
     offset: u32,
     len: u32,
 }
 
-fn decode_spend_record(key: &[u8], value: &[u8]) -> Result<DecodedSpend, IndexBundleError> {
+/// Decodes one spending record: an outpoint prefix, an output index, a spending
+/// height, and one position for each spending transaction with that identity.
+fn decode_spend_record(key: &[u8], value: &[u8]) -> Result<Vec<DecodedSpend>, IndexBundleError> {
     let mut height_bytes = [0_u8; 4];
     height_bytes.copy_from_slice(&key[key.len() - 4..]);
     let height = u32::from_be_bytes(height_bytes);
     let positions = crate::types::TxPositionValue::decode(value)
         .ok_or_else(|| script_record_error(height, "entries are not positions"))?;
-    let [position] = positions else {
+    if positions.is_empty() {
         return Err(script_record_error(
             height,
-            "a spent outpoint names exactly one spending transaction",
+            "a spent outpoint names no spending transaction",
         ));
-    };
-    let mut txid = [0_u8; 32];
-    txid.copy_from_slice(&key[..32]);
+    }
+    let mut txid_prefix = [0_u8; SPEND_PREFIX_LEN];
+    txid_prefix.copy_from_slice(&key[..SPEND_PREFIX_LEN]);
     let mut vout_bytes = [0_u8; 4];
-    vout_bytes.copy_from_slice(&key[32..36]);
+    vout_bytes.copy_from_slice(&key[SPEND_PREFIX_LEN..SPEND_PREFIX_LEN + 4]);
     let vout = u32::from_be_bytes(vout_bytes);
     if vout > crate::types::U24_MAX {
         return Err(script_record_error(
@@ -601,13 +614,16 @@ fn decode_spend_record(key: &[u8], value: &[u8]) -> Result<DecodedSpend, IndexBu
             "vout exceeds the spend directory range",
         ));
     }
-    Ok(DecodedSpend {
-        txid,
-        vout,
-        height,
-        offset: position.offset(),
-        len: position.byte_len(),
-    })
+    Ok(positions
+        .iter()
+        .map(|position| DecodedSpend {
+            txid_prefix,
+            vout,
+            height,
+            offset: position.offset(),
+            len: position.byte_len(),
+        })
+        .collect())
 }
 
 type MergeRow = (Vec<u8>, Vec<u8>);
@@ -716,22 +732,22 @@ fn take_funded_group(
 }
 fn take_spend_row(
     cursor: &mut MergeCursor<'_>,
-) -> Result<([u8; 12], [u8; 32], u32), IndexBundleError> {
+) -> Result<([u8; 12], [u8; SPEND_PREFIX_LEN], u32), IndexBundleError> {
     let Some((key, value)) = cursor.take()? else {
         return Err(IndexBundleError::Identity(
             "the spending merge ended inside a row".to_owned(),
         ));
     };
-    if key.len() != 12 || value.len() != 36 {
+    if key.len() != 12 || value.len() != SPEND_ROW_VALUE_LEN {
         return Err(io_error(cursor.path, truncated_run()));
     }
     let mut identity = [0_u8; 12];
     identity.copy_from_slice(&key);
-    let mut txid = [0_u8; 32];
-    txid.copy_from_slice(&value[..32]);
+    let mut txid_prefix = [0_u8; SPEND_PREFIX_LEN];
+    txid_prefix.copy_from_slice(&value[..SPEND_PREFIX_LEN]);
     let mut vout = [0_u8; 4];
-    vout.copy_from_slice(&value[32..36]);
-    Ok((identity, txid, u32::from_be_bytes(vout)))
+    vout.copy_from_slice(&value[SPEND_PREFIX_LEN..]);
+    Ok((identity, txid_prefix, u32::from_be_bytes(vout)))
 }
 
 fn skip_spend_group(
@@ -747,12 +763,12 @@ fn skip_spend_group(
 fn push_spend2_row(
     spend2: &mut SpillSorter,
     path: &Path,
-    spent_txid: &[u8; 32],
+    spent_txid: &[u8; SPEND_PREFIX_LEN],
     spending: u32,
     vout: u32,
     height: u32,
 ) -> Result<(), IndexBundleError> {
-    let mut key = Vec::with_capacity(40);
+    let mut key = Vec::with_capacity(SPEND_JOIN_KEY_LEN);
     key.extend_from_slice(spent_txid);
     key.extend_from_slice(&spending.to_be_bytes());
     key.extend_from_slice(&height.to_be_bytes());
@@ -1013,17 +1029,23 @@ impl ScriptEmission<'_> {
             ));
         };
         let path = self.path;
-        let dir_key = crate::segment::format::encode_tx_dir_key(0, tx.txid, tx.height).to_vec();
+        let dir_key = crate::segment::format::encode_tx_dir_key(0, tx.txid, ordinal).to_vec();
         let dir_value =
-            crate::segment::format::encode_tx_dir_value(block_hash, ordinal, tx.offset, tx.len)
-                .to_vec();
+            crate::segment::format::encode_tx_dir_value(tx.height, tx.offset, tx.len).to_vec();
         dir.push(dir_key, dir_value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;
         let ordinal_key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let ordinal_value =
-            crate::segment::format::encode_tx_ordinal_value(tx.txid, tx.height, tx.offset, tx.len)
-                .to_vec();
+        let ordinal_value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid: *tx.txid,
+                block_hash: *block_hash,
+                height: tx.height,
+                offset: tx.offset,
+                len: tx.len,
+            },
+        )
+        .to_vec();
         dir.push(ordinal_key, ordinal_value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;
@@ -1043,9 +1065,16 @@ impl ScriptEmission<'_> {
         };
         let path = self.path;
         let key = crate::segment::format::encode_tx_ordinal_key(0, ordinal).to_vec();
-        let value =
-            crate::segment::format::encode_tx_ordinal_value(&[0_u8; 32], height, offset, len)
-                .to_vec();
+        let value = crate::segment::format::encode_tx_ordinal_value(
+            &crate::segment::format::TxOrdinalRow {
+                txid: [0_u8; 32],
+                block_hash: [0_u8; 32],
+                height,
+                offset,
+                len,
+            },
+        )
+        .to_vec();
         dir.push(key, value)
             .map_err(|error| io_error(path, error))?;
         self.dir_rows += 1;
@@ -1141,16 +1170,16 @@ impl ScriptEmission<'_> {
     }
 }
 
-fn split_spend_key(key: &[u8]) -> Result<([u8; 32], u32, u32), std::io::Error> {
-    if key.len() != 40 {
+fn split_spend_key(key: &[u8]) -> Result<([u8; SPEND_PREFIX_LEN], u32, u32), std::io::Error> {
+    if key.len() != SPEND_JOIN_KEY_LEN {
         return Err(truncated_run());
     }
-    let mut txid = [0_u8; 32];
-    txid.copy_from_slice(&key[..32]);
+    let mut txid = [0_u8; SPEND_PREFIX_LEN];
+    txid.copy_from_slice(&key[..SPEND_PREFIX_LEN]);
     let mut ordinal = [0_u8; 4];
-    ordinal.copy_from_slice(&key[32..36]);
+    ordinal.copy_from_slice(&key[SPEND_PREFIX_LEN..SPEND_PREFIX_LEN + 4]);
     let mut height = [0_u8; 4];
-    height.copy_from_slice(&key[36..40]);
+    height.copy_from_slice(&key[SPEND_PREFIX_LEN + 4..]);
     Ok((
         txid,
         u32::from_be_bytes(ordinal),
@@ -1171,11 +1200,18 @@ impl ScriptEmission<'_> {
             let mut vout = [0_u8; 4];
             vout.copy_from_slice(&sval);
             let vout = u32::from_be_bytes(vout);
-            let key =
-                crate::segment::format::encode_spend_dir_key(0, &spent_txid, vout, height).to_vec();
-            let value = crate::segment::format::encode_spend_dir_value(spending).to_vec();
+            let key = crate::segment::format::encode_spend_dir_key(
+                &crate::segment::format::SpendDirKey {
+                    gen_id: 0,
+                    txid_prefix: spent_txid,
+                    vout,
+                    spending_height: height,
+                    spending_ordinal: spending,
+                },
+            )
+            .to_vec();
             spend_raw
-                .push(key, value)
+                .push(key, Vec::new())
                 .map_err(|error| io_error(self.path, error))?;
         }
         spend_raw
