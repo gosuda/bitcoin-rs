@@ -31,7 +31,6 @@ const TX_LAYOUT_BYTES_PER_WIRE_BYTE: usize = larger(
     core::mem::size_of::<InputLayout>().div_ceil(MIN_INPUT_LEN),
     core::mem::size_of::<OutputLayout>().div_ceil(MIN_OUTPUT_LEN),
 );
-const LOCK_TIME_BYTES: usize = core::mem::size_of::<u32>();
 
 const fn larger(left: usize, right: usize) -> usize {
     if left > right { left } else { right }
@@ -205,15 +204,8 @@ impl ImageCursor<'_> {
         Ok((value, span))
     }
 
-    fn require_count(
-        &self,
-        count: u64,
-        min_item_len: usize,
-        reserved_trailer: usize,
-    ) -> Result<(), DecodeError> {
-        let min_needed = widening(min_item_len)
-            .saturating_mul(count)
-            .saturating_add(widening(reserved_trailer));
+    fn require_count(&self, count: u64, min_item_len: usize) -> Result<(), DecodeError> {
+        let min_needed = widening(min_item_len).saturating_mul(count);
         let remaining = self.remaining();
         if min_needed > remaining {
             return Err(DecodeError::EndOfData {
@@ -449,11 +441,7 @@ impl TxLayout {
                 return Err(DecodeError::InvalidSegwitFlag { got: flag });
             }
         }
-        cur.require_count(
-            input_count_value,
-            MIN_INPUT_LEN,
-            LOCK_TIME_BYTES + usize::from(output_count_override.is_none()),
-        )?;
+        cur.require_count(input_count_value, MIN_INPUT_LEN)?;
 
         let in_count = count_capacity(input_count_value);
         let mut inputs = Vec::with_capacity(in_count);
@@ -476,7 +464,7 @@ impl TxLayout {
             Some(pair) => pair,
             None => cur.read_compact()?,
         };
-        cur.require_count(output_count_value, MIN_OUTPUT_LEN, LOCK_TIME_BYTES)?;
+        cur.require_count(output_count_value, MIN_OUTPUT_LEN)?;
         let out_count = count_capacity(output_count_value);
         let mut outputs = Vec::with_capacity(out_count);
         for _ in 0..output_count_value {
@@ -492,7 +480,7 @@ impl TxLayout {
         if segwit {
             for input in &mut inputs {
                 let (item_count, _count_span) = cur.read_compact()?;
-                cur.require_count(item_count, MIN_WITNESS_ITEM_LEN, LOCK_TIME_BYTES)?;
+                cur.require_count(item_count, MIN_WITNESS_ITEM_LEN)?;
                 let region_start = cur.pos;
                 let items_cap = if record_witness_spans {
                     count_capacity(item_count)
@@ -694,7 +682,7 @@ impl BlockLayout {
         let start_pos = cur.pos;
         let header = cur.take(widening(Header::LEN))?;
         let (tx_count_value, tx_count) = cur.read_compact()?;
-        cur.require_count(tx_count_value, MIN_TX_LEN, 0)?;
+        cur.require_count(tx_count_value, MIN_TX_LEN)?;
 
         let count = count_capacity(tx_count_value);
         let mut txs = Vec::with_capacity(count);
@@ -1029,7 +1017,7 @@ impl<'a> ParsedBlock<'a> {
         };
         cur.take(widening(Header::LEN))?;
         let (count, _) = cur.read_compact()?;
-        cur.require_count(count, MIN_TX_LEN, 0)?;
+        cur.require_count(count, MIN_TX_LEN)?;
         let tx_slots = count_capacity(count).saturating_mul(
             core::mem::size_of::<ParsedTransaction<'_>>() + core::mem::size_of::<ByteSpan>(),
         );
@@ -1062,7 +1050,7 @@ impl<'a> ParsedBlock<'a> {
         let start_pos = cur.pos;
         let header_span = cur.take(widening(Header::LEN))?;
         let (tx_count_value, tx_count_span) = cur.read_compact()?;
-        cur.require_count(tx_count_value, MIN_TX_LEN, 0)?;
+        cur.require_count(tx_count_value, MIN_TX_LEN)?;
 
         let count = count_capacity(tx_count_value);
         let mut tx_spans = Vec::with_capacity(count);
