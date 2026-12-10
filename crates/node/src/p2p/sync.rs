@@ -3751,7 +3751,10 @@ mod tests {
                 ));
             }
 
-            std::thread::sleep(Duration::from_millis(300));
+            sync.scheduler
+                .lock()
+                .window
+                .backdate_stall_for_test(Duration::from_millis(300));
             sync.tick();
             sync.tick();
             assert!(
@@ -4016,7 +4019,10 @@ mod tests {
                 Some(1),
             ));
             sync.tick();
-            std::thread::sleep(Duration::from_millis(150));
+            sync.scheduler
+                .lock()
+                .window
+                .backdate_stall_for_test(Duration::from_millis(150));
             sync.tick();
 
             assert!(
@@ -4041,7 +4047,6 @@ mod tests {
                 "the hedge must not reassign the front's owner"
             );
 
-            std::thread::sleep(Duration::from_millis(50));
             sync.tick();
             for rx in &rxs[1..] {
                 assert_no_getdata(rx)?;
@@ -4063,6 +4068,86 @@ mod tests {
                 ));
             }
             assert!(!sync.block_dropped_locally(alternate_source, &item));
+            Ok(())
+        }
+
+        // SYNC-02, SYNC-04
+        #[test]
+        fn cold_start_overshoot_past_hedge_inside_wedge_keeps_owner() -> TestResult {
+            let budget = super::super::SyncBudget {
+                stall_timeout_initial: Duration::from_millis(100),
+                ..wedge_budget(Duration::from_mins(1))
+            };
+            let ((sync, peers, _block_tree, _applied_tip, expected), _blocks_tx) =
+                sync_with_header_chain_and_blocks(64)?;
+            sync.install_budget(budget);
+            let mut rxs = Vec::new();
+            for idx in 0..budget.min_peers_for_fanout {
+                let addr = test_addr(9320, idx)?;
+                rxs.push(connect_peer(
+                    &peers,
+                    synthetic_peer(addr, 200 - i32::try_from(idx)?),
+                ));
+            }
+            let owner = test_addr(9320, 0)?;
+            let alternate = test_addr(9320, 1)?;
+
+            sync.tick();
+            assert_eq!(sync.scheduler.lock().window.pending_len(), 16);
+            for (idx, rx) in rxs.iter().enumerate() {
+                let Message::GetData(inventory) = rx.try_recv()? else {
+                    return Err(std::io::Error::other("expected a striped getdata per peer").into());
+                };
+                assert_eq!(
+                    witness_block_inventory(inventory)?,
+                    expected[idx * 2..(idx + 1) * 2]
+                );
+            }
+
+            let alternate_lease = peers
+                .lease(alternate)
+                .ok_or_else(|| std::io::Error::other("alternate peer lease missing"))?;
+            let mut alternate_info = peers
+                .infos()
+                .into_iter()
+                .find(|info| info.endpoint == alternate.endpoint())
+                .ok_or_else(|| std::io::Error::other("alternate peer info missing"))?;
+            alternate_info.start_height = 0;
+            alternate_info.best_known_height = 0;
+            assert!(peers.publish_info(alternate, &alternate_lease, alternate_info));
+            assert!(peers.note_announced_tip(
+                current_source(&peers, alternate),
+                Hash256::from_le_bytes(expected[0].as_bytes()),
+                Some(1),
+            ));
+            sync.tick();
+            sync.scheduler
+                .lock()
+                .window
+                .backdate_stall_for_test(Duration::from_millis(1000));
+            sync.tick();
+
+            assert!(
+                peers.is_connected(owner),
+                "an overshoot past the hedge but inside the wedge must not disconnect the owner"
+            );
+            let mut hedged = Vec::new();
+            for rx in &rxs[1..] {
+                while let Ok(message) = rx.try_recv() {
+                    if let Message::GetData(inventory) = message {
+                        hedged.extend(witness_block_inventory(inventory)?);
+                    }
+                }
+            }
+            assert_eq!(hedged, expected[..1]);
+            assert_eq!(
+                sync.scheduler
+                    .lock()
+                    .window
+                    .pending_owner(&Hash256::from_le_bytes(expected[0].as_bytes())),
+                Some(current_source(&peers, owner)),
+                "the hedge must not reassign the front's owner"
+            );
             Ok(())
         }
 
@@ -8657,7 +8742,10 @@ mod tests {
                         Some(trickler.endpoint()),
                         "the stall episode must be observable while the front trickles"
                     );
-                    std::thread::sleep(Duration::from_millis(100));
+                    sync.scheduler
+                        .lock()
+                        .window
+                        .backdate_stall_for_test(Duration::from_millis(100));
                     sync.tick();
                     assert!(peers.is_connected(trickler));
                     match recorder.snapshot().get("node.sync.stall_seconds") {
@@ -8742,18 +8830,13 @@ mod tests {
 
                 for round in 0..3_usize {
                     if round == 2 {
-                        std::thread::sleep(Duration::from_millis(5));
                         sync.tick();
-                        std::thread::sleep(Duration::from_millis(120));
                         sync.tick();
                         assert_eq!(
                             peers.len(),
                             8,
                             "a mid-gap wake must not disconnect a streaming peer"
                         );
-                        std::thread::sleep(Duration::from_millis(25));
-                    } else {
-                        std::thread::sleep(Duration::from_millis(150));
                     }
                     for (idx, stripe) in stripes.iter().enumerate() {
                         let block = by_hash
