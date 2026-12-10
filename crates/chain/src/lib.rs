@@ -7032,7 +7032,7 @@ mod tests {
             let payloads = dump_payloads(&[b1.clone(), b2.clone()]);
 
             let mut separate = bip30_tail_chain(&b1, &b2, &engine_coins)?;
-            let first_window = Arc::new(BoundedCharge::new(u64::MAX));
+            let first_window = Arc::new(RecordingCharge::default());
             separate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
                 first_window.clone(),
                 bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
@@ -7051,14 +7051,17 @@ mod tests {
                 *refused.source,
                 ApplyError::Consensus(ConsensusError::Bip { .. })
             ));
-            let (first_settled, first_peak) =
-                (*first_window.current.lock(), *first_window.peak.lock());
+            let first_settled = first_window.balance.lock().0;
+            let first_prevout_peak = peak_before_epoch_charge(&first_window.history.lock());
             let (tail_settled, tail_peak) = (*tail_window.current.lock(), *tail_window.peak.lock());
             assert_eq!((first_settled, tail_settled), (0, 0));
-            assert!(first_peak > 0, "the first window must charge its prevouts");
             assert!(
-                tail_peak > first_peak,
-                "the tail window must need more than the first window"
+                first_prevout_peak > 0,
+                "the first window must charge its prevouts"
+            );
+            assert!(
+                tail_peak > first_prevout_peak,
+                "the tail window must need more prevout bytes than the first window"
             );
 
             let mut chained = bip30_tail_chain(&b1, &b2, &engine_coins)?;
