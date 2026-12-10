@@ -142,3 +142,9 @@ path = "pool_ledger_tests.rs"
 [[test]]
 name = "global_pool"
 path = "global_pool_tests.rs"
+
+# The offline-import pool regression runs alone: the global rayon pool is
+# configured once per process, so no other test may configure it first.
+[[test]]
+name = "offline_pool"
+path = "offline_pool_tests.rs"
