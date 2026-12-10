@@ -19,7 +19,7 @@ const MAX_COINBASE_SCRIPT_SIG_SIZE: usize = 100;
 
 pub(crate) const COINBASE_MATURITY: u32 = 100;
 
-const MIN_PARALLEL_SCRIPT_CHECKS: usize = 32;
+const MIN_PARALLEL_SCRIPT_CHECKS: usize = 16;
 
 #[must_use]
 pub fn is_final_tx_view(tx: TxView<'_>, block_height: u32, locktime_cutoff: u32) -> bool {
@@ -439,18 +439,8 @@ fn first_unit_failure(
     units: &[BlockScriptChecks<'_>],
     results: &[Result<(), ConsensusError>],
 ) -> Result<(), BatchScriptFailure> {
-    let mut offsets = Vec::with_capacity(units.len());
-    let mut total = 0_usize;
-    for unit in units {
-        offsets.push(total);
-        let Some(next) = total.checked_add(unit.checks.len()) else {
-            return Err(layout_failure(0));
-        };
-        total = next;
-    }
-
+    let mut from = 0_usize;
     for (unit_index, unit) in units.iter().enumerate() {
-        let from = offsets[unit_index];
         let Some(to) = from.checked_add(unit.checks.len()) else {
             return Err(layout_failure(unit_index));
         };
@@ -467,6 +457,7 @@ fn first_unit_failure(
             Ok(None) => {}
             Err(()) => return Err(layout_failure(unit_index)),
         }
+        from = to;
     }
     Ok(())
 }
