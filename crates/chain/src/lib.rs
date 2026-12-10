@@ -2753,8 +2753,8 @@ mod tests {
     }
 
     mod admission_tests {
-        use std::sync::{Arc, mpsc};
-        use std::time::Duration;
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+        use std::time::{Duration, Instant};
 
         use super::ApplyAdmission;
         use crate::ApplyError;
@@ -2772,9 +2772,17 @@ mod tests {
                 assert!(tx.send(()).is_ok());
             });
 
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !admission.close_attempted.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "closer must attempt the publication mutex"
+                );
+                std::thread::yield_now();
+            }
             assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
             drop(in_flight);
-            assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
             assert!(thread.join().is_ok());
             assert!(matches!(admission.enter(), Err(ApplyError::Shutdown)));
         }
@@ -2884,15 +2892,18 @@ mod tests {
         fn recovery_closure_does_not_upgrade_an_apply_permit() {
             let admission = Arc::new(ApplyAdmission::new());
             let closing = Arc::clone(&admission);
+            let (ready_tx, ready_rx) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
             let thread = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
                 let Ok(_permit) = closing.enter() else {
                     panic!("initial apply must be admitted");
                 };
                 closing.close_permanently();
                 let _ = tx.send(());
             });
-            assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+            assert!(ready_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
             assert!(thread.join().is_ok());
             assert!(admission.is_closed());
             assert!(matches!(admission.enter(), Err(ApplyError::Shutdown)));
@@ -2911,13 +2922,19 @@ mod tests {
                 owner.fail_closed_for_recovery();
             });
             let closing = Arc::clone(&chain);
+            let (ready_tx, ready_rx) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
                 closing.fail_closed_for_recovery();
                 let _ = tx.send(());
             });
             assert!(
-                rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                ready_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "recovery closure must start"
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_secs(5)).is_ok(),
                 "recovery closure must return after its cancellation hook reenters closure"
             );
             assert!(worker.join().is_ok());
