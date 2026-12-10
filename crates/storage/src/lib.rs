@@ -20,7 +20,7 @@ pub use cache_budget::{
 pub use column_families::ColumnFamily;
 
 pub mod committed_facts;
-pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStatsFeed, CoinStore, WindowDelta};
+pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStore, PriorCoin, WindowDelta};
 #[cfg(any(test, feature = "test-seam"))]
 pub use commit::CommitFault;
 pub use commit::{AcceptedPrefix, CommitAuthority, CommitError, DurableReceipt};
@@ -143,6 +143,8 @@ mod rocksdb_impl;
 mod surrealkv_impl;
 
 pub mod checkpoint;
+#[cfg(any(test, kani))]
+pub(crate) mod coins_model;
 #[cfg(any(test, verification, kani))]
 pub mod schema_model;
 #[cfg(test)]
