@@ -213,6 +213,16 @@ Owners:
 - The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full-capability claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
+- Offline `rebuild-index` MUST start `TxLookup` and `ScriptHistory` coverage at the executed prune frontier of `chainstate`. The published floor is then the floor that the worker uses for the same pruned history.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The fixture spends coins from below the frontier in the frontier block and in the block above it, so the test reads the retained undo rows and checks the spend rows.
+- Offline `rebuild-index` MUST NOT index an archived block below that frontier. The node treats the block as pruned, and the pruner can delete its undo row.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier`. The archive in this test keeps the blocks below the frontier.
+- Offline `rebuild-index` MUST refuse an archive that does not hold every canonical block from the frontier to the durable head. Pruning does not explain that gap. The refusal MUST name the height and hash of the missing block and the frontier height.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_missing_block_at_the_frontier`. `tools/storage-convert/src/rebuild.rs::missing_canonical_block_names_its_height_and_the_frontier` checks the refusal fields with and without a pruned prefix.
+- Offline `rebuild-index` MUST refuse a `chainstate` whose executed prune frontier is above the durable head. The frontier-to-head range is then empty, and a walk from the head would pass below the frontier.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_refuses_a_frontier_above_the_durable_head`.
+- Offline `rebuild-index` MUST publish `CompactFilters` only when the frontier is height zero. A pruned suffix has no trusted preceding filter header. For that suffix, the rebuild MUST omit filter rows, filter generation metadata, and the filter watermark.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::pruned_rebuild_starts_at_the_executed_prune_frontier` omits all three for a pruned suffix. `tools/storage-convert/tests/rebuild_index.rs::rebuild_index_generation_opens_on_the_node_path_without_writes` publishes the filter watermark when the frontier is height zero.
 - Format 9 spend rows omitted events when funding creation was outside retained coverage. An owner-local rebuild from retained canonical blocks and undo is required to recover those events; row conversion cannot recover missing events.
 - This cutover changes only the index durability marker, not `CURRENT_SCHEMA`. There is one current reader and writer, with no dual reader or in-place conversion.
 - Selective reset under `IDX-04` covers corrupt watermarks, not versions.
@@ -649,7 +659,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - Each attached capability has its watermark at the anchor and its floor at 0. After startup, ordinary reconciliation continues from the anchor.
 - `CompactFilters` is not in a snapshot. The worker builds it from the restored bodies and undo records.
 - `ScriptHistory` content gets structural, digest and base checks only. Its correctness is part of the operator trust.
-- The import writes the snapshot provenance mark: the manifest SHA-256 in the `UtxoMeta` row `00 50` of the index namespace. Only `reset_offline` (`rebuild-index`) removes it. A snapshot export with indexes stops while the mark exists (`RCV-16`).
+- The import writes the snapshot provenance mark: the manifest SHA-256 in the `UtxoMeta` row `00 50` of the index namespace. Only `reset_offline` (`rebuild-index`) removes it. A snapshot export with indexes stops while the mark exists (`RCV-17`).
 - `TxLookup` and `ScriptHistory` attach as two sealed generations over the same heights. A rollback retires each generation that covers the disconnected block (`REO-04`). Thus a reorg that disconnects the anchor block removes the attached rows, and the worker builds the indexes again from genesis.
 - Proof: Tagged `IDX-13` tests cover import, attachment, provenance, and rollback; imported `ScriptHistory` correctness remains operator-owned.
 

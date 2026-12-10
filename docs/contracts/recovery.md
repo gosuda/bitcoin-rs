@@ -368,7 +368,25 @@ The crash and error points produce exactly these results:
 - `Chainstate::ReplayBlocks` reads the two persisted heads, rolls restored coins back to the fork point, replays the active chain forward, and flushes the result (`bitcoin-core/src/validation.cpp`).
 - An interrupted disconnect is replayed, never deleted.
 
-### `RCV-16`: Trusted state snapshot export
+### `RCV-16`: Consensus quarantine record
+
+- The storage-owned recovery evidence module (`crates/storage/src/recovery_evidence.rs`) owns the `consensus-quarantine.json` codec and its read, write, and clear protocol. Chainstate is its only caller (`ARCH-09`).
+- The record is owner-local (`RCV-11`). `CURRENT_SCHEMA` does not cover it, and `tools/storage-convert` has no step for it.
+- A set MUST put the state in quarantine first. It then writes the record with the atomic write, rename, and directory-sync protocol. A write MUST NOT replace a record that is present, readable or not. When the record on disk is the record being written, the write only syncs the directory again. Thus a retry after a failed directory sync completes the protocol.
+- A clear MUST rename the record to `consensus-quarantine.cleared.json` and sync the directory before the state changes. That one slot keeps the last cleared record as evidence. A later clear replaces it. A clear that finds no record still syncs the directory.
+- If the rename succeeds and the directory sync fails, the clear answers with the failure and the state stays quarantined in memory. The record is then already moved aside, so `unsaved_record` is empty and nothing retries the clear. A restart opens clear if the rename reached the disk. If a crash lost the rename, the restart reads the record again and opens quarantined. The operator MUST repeat the clear until it answers without an error.
+- When the write fails and no different readable record is on disk, the state stays quarantined and holds the record in memory only. The same holds when the record is on disk but its directory sync failed, because the node cannot know that the record is durable. The node logs the failure and the evidence at error level. The set answers with the failure, and `getconsensusquarantine` reports it as `unsaved_record` (`API-39`).
+- A restart loses a quarantine that is not written. Thus the node writes the held record again at each tick of the chainstate maintenance worker and once more at teardown. A killed process gets no teardown write. If the teardown write fails, the node logs the evidence at error level, and the operator MUST set the quarantine again after the restart. The operator MUST also repeat a set until it answers without an error.
+- A later set while the record is not written writes the held record again, and it keeps the first evidence. A clear removes the quarantine in the same way as for a written record.
+- When the write fails and a different readable record is on disk, chainstate keeps the state quarantined and shows that record. It logs the evidence of the set that it did not record. Thus a failed set never leaves a clear state in memory.
+- Startup MUST read the record before mining, RPC, or Esplora start. A missing file is clear. A record MUST open the node quarantined when it is corrupt, larger than `MAX_FILE_BYTES`, of an unknown format, or of another network. The reason MUST name the failure: the read error, or a record that is corrupt, of an unknown format, or of another network. The record MUST NOT fail startup, and startup MUST NOT clear it.
+- The reader reads only the current file. It never falls back to a `.prev` file. Thus a corrupt record never reads as clear, and a cleared record never comes back.
+- A restart does not clear a quarantine whose record is written. Only an operator clear removes it. A quarantine that is held in memory only does not survive a restart.
+- Field limits: `source` is 1 to 64 bytes, `reason` is 1 to 512 bytes, and `detail` is at most 1024 bytes. No field holds a control character. `block_hash` is 64 lowercase hex digits. The read and the write check these limits. A set cleans the text of its evidence before it writes. It cuts `source`, `reason`, and `detail` at the limit on a character boundary, and it replaces each control character with a space. It gives an empty `source` or `reason` the text `unspecified`. Thus a report with unclean text still quarantines the node. A set does not repair `block_hash`: the RPC refuses a malformed `blockhash` before any state changes (`API-39`).
+- Proof: `recovery_evidence::tests::consensus_quarantine_record_survives_reopen_until_cleared`, `unreadable_consensus_quarantine_record_never_reads_as_clear`, and `consensus_quarantine_evidence_is_bounded` check the codec. `quarantine::tests::a_set_refused_by_a_record_already_on_disk_publishes_that_record` checks the re-read after a failed set. `quarantine::tests::a_set_whose_record_cannot_be_written_still_quarantines_the_node` checks that a failed write leaves the node quarantined. `quarantine::tests::the_next_set_writes_the_held_record_and_keeps_its_evidence` checks the retry. `quarantine::tests::a_clear_ends_a_quarantine_whose_record_was_never_written` checks the clear. `quarantine::tests::retry_unsaved_keeps_the_quarantine_until_the_fault_clears_and_then_writes_the_record` checks the retry of the held record and its survival of a restart. `maintenance::tests::maintenance_writes_an_unsaved_quarantine_record_once_the_fault_clears` checks the retry at the maintenance tick. `lifecycle::tests::teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered` checks the last write at teardown through the node lifecycle owner. `lifecycle::tests::a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it` checks the `-32603` answer, the `unsaved_record` field, the refusal of a template, and the retry through the node lifecycle owner. `lifecycle::tests::consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable` checks teardown, reopen, a refused first template, a durable clear, and a corrupt record through the node lifecycle owner. `recovery_evidence::tests::cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged` and `quarantine::tests::a_set_with_unclean_text_still_quarantines_with_cleaned_evidence` check the cleaning. `recovery_evidence::tests::the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot` and `quarantine::tests::a_failed_write_adopts_a_different_record_on_disk_but_not_its_own_unsynced_record` check the repeated write and the classification of a failed write.
+- Proof gap: the module injects a directory-sync failure only for the marker. No test makes the directory sync fail for the quarantine record. Thus no test observes the repeated directory sync or a clear whose directory sync fails. No test takes a real write through the case of a record that is on disk but not synced.
+
+### `RCV-17`: Trusted state snapshot export
 
 - `bitcoin-rs-storage-convert snapshot-export` reads a stopped datadir. It MUST hold the datadir lock until it stops.
 - The anchor is the durable head. The current checkpoint MUST have the height, hash and chain transaction count of the head. If it does not, the export MUST stop.
@@ -383,9 +401,9 @@ The crash and error points produce exactly these results:
 - The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
 - The export writes the `ScriptHistory` artifact. It writes no `TxLookup` artifact, because the import builds that index from the block bodies.
 - The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
-- Proof: Tagged `RCV-16` tests cover export refusal, source immutability, Core byte identity of the UTXO artifact, and manifest-last publication.
+- Proof: Tagged `RCV-17` tests cover export refusal, source immutability, Core byte identity of the UTXO artifact, and manifest-last publication.
 
-### `RCV-17`: Trusted state snapshot verification
+### `RCV-18`: Trusted state snapshot verification
 
 - `bitcoin-rs-storage-convert snapshot-import` calculates the SHA-256 digest of the manifest bytes before it uses the manifest.
 - The import accepts the digest only when it is equal to the compiled pin for the network and anchor, or to the operator value `--trust-manifest-sha256`. When both values exist, they MUST be equal. Other digests MUST stop the import.
@@ -403,7 +421,7 @@ The crash and error points produce exactly these results:
 - These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.
 
-### `RCV-18`: Trusted state snapshot assembly
+### `RCV-19`: Trusted state snapshot assembly
 
 - The destination MUST NOT exist. The import assembles the datadir in a new hidden staging directory beside the destination.
 - The import writes `CURRENT_SCHEMA` last. Then it renames the staging directory to the destination with no replace. Thus startup cannot accept an incomplete assembly, and the import does not change an existing destination.
@@ -415,7 +433,6 @@ The crash and error points produce exactly these results:
 - A full revalidation of an imported datadir gives `Full` to the chainstate only. It does not validate index rows that came from the snapshot. The operator runs `bitcoin-rs-storage-convert rebuild-index` after it, and starts the node once, so that the worker builds `ScriptLive` again.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` compares the imported node with an ordinary node at the same anchor. Then it proves catch-up, restart, and a reorg that disconnects the anchor block: after the reorg the index answers of both nodes are equal. Then it proves recovery after `SIGKILL`. `independent_exports_agree_and_full_mode_revalidates_an_import` proves that a full revalidation gives `Full` and removes the revalidation marker.
 - Proof gap: the `SYNC-05` evidence map has no row for an imported head. The proof above is outside that map.
-
 
 ### `RCV-20`: SwiftSync artifact verification and range validation
 
@@ -436,11 +453,11 @@ The crash and error points produce exactly these results:
 
 ### `RCV-21`: SwiftSync assembly
 
-- The destination, the staging directory, the `CURRENT_SCHEMA` order, the no-replace rename and the crash behavior are the same as in `RCV-18`.
+- The destination, the staging directory, the `CURRENT_SCHEMA` order, the no-replace rename and the crash behavior are the same as in `RCV-19`.
 - The coin set at the tip is the set of spendable outputs that the hints mark unspent. The import writes it through `CoinStore::ingest_sorted`. Before the durable head commit, the coin count, the total amount and the MuHash of the engine coin rows MUST be equal to those of the validated set.
 - The import writes an `UndoData` row for each height from 0 to the tip with the storage undo codec. The row restores the coins that the inputs of the block spend from earlier blocks, in input order. These rows are equal to the rows of a node that connected the same blocks.
 - The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Full`. The validation of `RCV-20` made this head, so the commit obeys the `SYNC-05` rule. The validation runs outside the node apply path, before the node starts.
-- The import writes no index rows and no snapshot provenance mark. Thus `snapshot-export --utxo-only` (`RCV-16`) accepts the datadir as a validated source.
+- The import writes no index rows and no snapshot provenance mark. Thus `snapshot-export --utxo-only` (`RCV-17`) accepts the datadir as a validated source.
 - The import publishes a checkpoint at the durable head from the assembled engine.
 - Proof: `e2e/tests/swiftsync_import.rs::swiftsync_import_equals_an_ordinary_node_and_catches_up_from_core` compares the `UndoData` and `Coins` rows with a node that synced from Bitcoin Core, compares the UTXO set with Bitcoin Core, then proves catch-up from Bitcoin Core, a reorganization below the tip and a restart. `a_killed_swiftsync_import_leaves_no_datadir_that_startup_accepts` kills the import after it opened the staging chainstate.
 - Proof gap: a killed import starts again from the first chunk. The import holds all block files and chunks in memory.

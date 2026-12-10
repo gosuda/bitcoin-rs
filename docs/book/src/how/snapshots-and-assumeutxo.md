@@ -79,7 +79,7 @@ The imported index keeps a mark with the manifest SHA-256. While the mark is the
 - A snapshot is bound to one storage version and one index format. A newer tool refuses an older snapshot.
 - The import verifies integrity against the manifest you trust. It does not prove that the UTXO set or the indexes are correct.
 
-The clauses are `RCV-16`, `RCV-17`, `RCV-18` and `IDX-13`.
+The clauses are `RCV-17`, `RCV-18`, `RCV-19` and `IDX-13`.
 
 ## SwiftSync import
 

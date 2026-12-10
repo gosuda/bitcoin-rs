@@ -85,7 +85,7 @@ mod tests {
     const DIGEST: [u8; 32] = [1; 32];
     const OTHER: [u8; 32] = [2; 32];
 
-    // RCV-17
+    // RCV-18
     #[test]
     fn trust_root_covers_every_pin_and_operator_combination() {
         assert!(matches!(

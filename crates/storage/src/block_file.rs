@@ -1485,18 +1485,36 @@ mod tests {
 
     #[test]
     fn torn_tail_recovery_is_visible_to_operator_filter() -> Result<(), crate::StorageError> {
+        use parking_lot::Mutex;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct RecoveryFields {
+            file_no: Option<u64>,
+            recovered_offset: Option<u64>,
+            file_len: Option<u64>,
+        }
+
+        impl tracing::field::Visit for RecoveryFields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "file_no" => self.file_no = Some(value),
+                    "recovered_offset" => self.recovered_offset = Some(value),
+                    "file_len" => self.file_len = Some(value),
+                    _ => {}
+                }
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
 
         #[derive(Clone, Default)]
-        struct OperatorFilter(Arc<AtomicBool>);
+        struct OperatorFilter(Arc<Mutex<RecoveryFields>>);
 
         impl tracing::Subscriber for OperatorFilter {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 *metadata.level() <= tracing::Level::INFO
-                    && metadata
-                        .target()
-                        .starts_with("bitcoin_rs_storage::block_file")
+                    && metadata.target() == "bitcoin_rs_storage::block_file"
             }
 
             fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -1510,7 +1528,7 @@ mod tests {
 
             fn event(&self, event: &tracing::Event<'_>) {
                 if self.enabled(event.metadata()) {
-                    self.0.store(true, Ordering::SeqCst);
+                    event.record(&mut *self.0.lock());
                 }
             }
 
@@ -1519,23 +1537,43 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
-        let data_dir = tempdir()?;
-        {
-            let store = FlatFileBlockStore::open(data_dir.path())?;
-            store.append(7, hash(7), b"complete")?;
-        }
-        let path = data_dir.path().join("blocks/blk00000.dat");
-        {
-            let mut file = OpenOptions::new().append(true).open(&path)?;
+        fn torn_tail_dir() -> Result<(tempfile::TempDir, u64), crate::StorageError> {
+            let data_dir = tempdir()?;
+            FlatFileBlockStore::open(data_dir.path())?.append(7, hash(7), b"complete")?;
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(data_dir.path().join("blocks/blk00000.dat"))?;
+            let complete_len = file.metadata()?.len();
             file.write_all(&BLOCK_FILE_MAGIC[..2])?;
             file.flush()?;
+            Ok((data_dir, complete_len))
         }
+
+        let (other_dir, _) = torn_tail_dir()?;
+        let (data_dir, complete_len) = torn_tail_dir()?;
         let seen = OperatorFilter::default();
         let dispatch = tracing::Dispatch::new(seen.clone());
+        let quiet_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tracing::dispatcher::with_default(&quiet_dispatch, || {
+                        FlatFileBlockStore::open(other_dir.path())
+                    })
+                })
+                .join()
+        })
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        assert_eq!(*seen.0.lock(), RecoveryFields::default());
+
         tracing::dispatcher::with_default(&dispatch, || FlatFileBlockStore::open(data_dir.path()))?;
-        assert!(
-            seen.0.load(Ordering::SeqCst),
-            "torn tail recovery must be visible to bitcoin_rs_storage::block_file filter"
+        assert_eq!(
+            *seen.0.lock(),
+            RecoveryFields {
+                file_no: Some(0),
+                recovered_offset: Some(complete_len),
+                file_len: Some(complete_len + 2),
+            }
         );
         Ok(())
     }

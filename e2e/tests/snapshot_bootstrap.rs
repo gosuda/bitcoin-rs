@@ -405,7 +405,7 @@ fn rebuild_index(datadir: &Path) -> Result<()> {
     Ok(())
 }
 
-// RCV-16, RCV-17, RCV-18, IDX-13
+// RCV-17, RCV-18, RCV-19, IDX-13
 #[test]
 fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let work = TempDir::new()?;
@@ -782,7 +782,7 @@ fn replace_once(text: &str, from: &str, to: &str) -> Result<String> {
     Ok(text.replacen(from, to, 1))
 }
 
-// RCV-17, RCV-18, IDX-13
+// RCV-18, RCV-19, IDX-13
 #[test]
 fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<()> {
     let fx = fixture()?;
@@ -1004,7 +1004,7 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
     Ok(())
 }
 
-// RCV-16
+// RCV-17
 #[test]
 fn snapshot_export_refuses_an_unattested_head_and_an_existing_output() -> Result<()> {
     let fx = fixture()?;
@@ -1035,7 +1035,7 @@ const CORE_SNAPSHOT: &[u8] = include_bytes!("../../testdata/storage/fixtures/cor
 const CORE_BLOCKS: &str = include_str!("../../testdata/storage/fixtures/core-v2/blocks200.json");
 const CORE_COMMITMENT: &str = "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a";
 
-// RCV-16, RCV-17
+// RCV-17, RCV-18
 #[test]
 fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
     let hexes: Vec<String> = sonic_rs::from_str(CORE_BLOCKS)?;
@@ -1075,7 +1075,7 @@ fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
     imported.stop()
 }
 
-// RCV-16, RCV-18, IDX-13
+// RCV-17, RCV-19, IDX-13
 #[test]
 fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()> {
     let work = TempDir::new()?;
