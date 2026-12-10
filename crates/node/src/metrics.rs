@@ -134,7 +134,10 @@ fn describe_node_metrics() {
         "rpc.esplora.expensive.execution_seconds",
         "admitted Esplora projection duration including failed queries, excluding socket writes"
     );
-    metrics::describe_counter!("node.event_loop.sync_ticks", "block sync ticks");
+    metrics::describe_counter!(
+        "node.event_loop.sync_ticks",
+        "event loop requests for a chain-writer sync tick, coalesced in the bounded writer channel; not completed tick calls"
+    );
     metrics::describe_counter!(
         "node.event_loop.sync_wakes",
         "block sync wakeups from inbound p2p data"
@@ -226,7 +229,7 @@ fn describe_node_metrics() {
     );
     metrics::describe_gauge!(
         NODE_READINESS_GAUGE,
-        "durable chain and required indexes cover the selected tip"
+        "1 when the durable chain, its script attestation, and each required index cover the selected tip; 0 during initial block download or after shutdown begins"
     );
     metrics::describe_histogram!(
         "index.family_planned_write_bytes",
@@ -418,6 +421,9 @@ fn spawn_readiness_sampler_polling(
                     recv(crossbeam_channel::after(interval)) -> _ => {}
                 }
             }
+            if readiness.is_some() {
+                metrics::gauge!(NODE_READINESS_GAUGE).set(0.0);
+            }
         })
         .map_err(|error| RunError::SpawnReadinessSampler { error })
 }
@@ -430,6 +436,8 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time;
+    use bitcoin_rs_consensus::primitives::{BlockImage, Network, unix_time_secs};
     use bitcoin_rs_index::{
         CapabilityState, CapabilityStatus, DerivedIndexCapabilitySource, derived_index_status,
     };
@@ -440,6 +448,10 @@ mod tests {
         TXINDEX_READINESS_GAUGE, publish_txindex_readiness, spawn_readiness_sampler_polling,
         start_metrics,
     };
+
+    use crate::config::ScriptIndexMode;
+    use crate::state::NodeState;
+    use crate::test_support::TestResult;
 
     pub(super) static SERVER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -760,6 +772,13 @@ mod tests {
             .collect()
     }
 
+    fn node_ready_sample(body: &str) -> Option<f64> {
+        body.lines().find_map(|line| {
+            line.strip_prefix("node_ready ")
+                .and_then(|value| value.trim().parse().ok())
+        })
+    }
+
     fn assert_one_active(samples: &[RenderedSample], expected: &str) {
         let active: Vec<_> = samples.iter().filter(|(_, value)| is_one(*value)).collect();
         assert_eq!(
@@ -831,6 +850,62 @@ mod tests {
             "readiness sampler did not exit promptly: timed out waiting for trigger"
         );
         assert!(handle.join().is_ok(), "thread panicked");
+    }
+
+    // SYNC-01
+    #[test]
+    fn readiness_sampler_zeroes_node_ready_when_shutdown_begins() -> TestResult {
+        let _guard = SERVER_TEST_LOCK.lock();
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = directory.path().join("node");
+        config.indexes.txindex = false;
+        config.indexes.blockfilterindex = false;
+        config.indexes.script_index = ScriptIndexMode::Disabled;
+        let state = NodeState::open(config, None)?;
+        let genesis = Network::Regtest.genesis_block();
+        let now = u32::try_from(unix_time_secs())?;
+        let child = mined_regtest_child_at_time(genesis.block_hash(), now, 1)?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(child))?;
+        let readiness = state.readiness();
+        assert!(
+            readiness.is_ready(),
+            "the fixture must be ready before it is sampled"
+        );
+
+        let server_shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
+        let mut server = MetricsServer::bind(unused_ephemeral(), server_shutdown, &identity())?;
+        let sampler_shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
+        let sampler = spawn_readiness_sampler_polling(
+            source,
+            Some(readiness),
+            sampler_shutdown.reader(),
+            Duration::from_secs(3600),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let observed = node_ready_sample(&scrape_body(server.local_addr()));
+            if observed.is_some_and(is_one) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the readiness sampler never published node.ready 1 for the ready fixture"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        sampler_shutdown.trigger();
+        assert!(sampler.join().is_ok(), "readiness sampler panicked");
+        let after_shutdown = node_ready_sample(&scrape_body(server.local_addr()));
+        assert!(
+            after_shutdown.is_some_and(is_zero),
+            "node.ready must read 0 once shutdown has begun"
+        );
+        server.stop_and_join()?;
+        Ok(())
     }
 
     #[test]

@@ -7021,28 +7021,36 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn window_failure_applies_prefix_and_restores_suffix() -> TestResult {
-            let fixture = apply_cache_fixture(4, 0)?;
+            let (mut tree, mut blocks) = mined_chain(1, 0)?;
+            let prefix = blocks.pop().ok_or("missing mined height 1 block")?;
+            let invalid = regtest_fixture::mined_block_with_prev_hash(
+                prefix.block_hash(),
+                2,
+                vec![regtest_fixture::coinbase(2), regtest_fixture::coinbase(99)],
+            )?;
+            let child = regtest_fixture::mined_regtest_child_at(invalid.block_hash(), 3)?;
+            let grandchild = regtest_fixture::mined_regtest_child_at(child.block_hash(), 4)?;
+            let prefix_id = tree.tip_id().ok_or("missing mined height 1 header")?;
+            let invalid_id =
+                tree.insert_node(Some(prefix_id), invalid.header, NodeStatus::HeaderValid)?;
+            let child_id =
+                tree.insert_node(Some(invalid_id), child.header, NodeStatus::HeaderValid)?;
+            tree.insert_node(Some(child_id), grandchild.header, NodeStatus::HeaderValid)?;
+            let fixture = SyncHarness::new(tree);
+            fixture.sync.chain.bootstrap_genesis();
 
-            let mut corrupted = fixture.blocks[1].clone();
-            corrupted.txs.push(regtest_fixture::coinbase(99));
-            assert_eq!(
-                corrupted.block_hash(),
-                fixture.blocks[1].block_hash(),
-                "corruption must not move the header hash or the drain never sees it"
-            );
-
-            stage_body(&fixture.sync, &fixture.blocks[0]);
-            stage_body(&fixture.sync, &corrupted);
-            stage_body(&fixture.sync, &fixture.blocks[2]);
-            stage_body(&fixture.sync, &fixture.blocks[3]);
+            for block in [&prefix, &invalid, &child, &grandchild] {
+                stage_body(&fixture.sync, block);
+            }
 
             let (applied, failed) = fixture.sync.apply_buffered_blocks(None);
             assert_eq!(
                 (applied, failed),
                 (1, 1),
-                "only the block before the corrupt one commits"
+                "only the block before the invalid one commits"
             );
             assert_eq!(
                 fixture.applied_tip.load_full().map(|tip| tip.height),
@@ -7053,7 +7061,7 @@ mod tests {
             let restored = fixture.sync.scheduler.lock().stager.received_len();
             assert_eq!(
                 restored, 0,
-                "invalidated blocks and their descendants are purged, not restored"
+                "the invalid block and its descendants are purged, not restored"
             );
             Ok(())
         }

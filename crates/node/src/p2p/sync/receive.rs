@@ -676,15 +676,6 @@ impl BlockSync {
             }
             if rejected == RejectDelivery::ReleasedPending {
                 *retry_count = retry_count.saturating_add(1);
-                if let Some(source) = source {
-                    if self.peer_table.disconnect_source(source) {
-                        self.scheduler
-                            .lock()
-                            .window
-                            .mark_peer_unresponsive(source, now);
-                        tracing::warn!(peer_addr = ?source.endpoint, %hash, "block sync: peer served mutated block body; disconnecting");
-                    }
-                }
             }
         }
     }

@@ -482,7 +482,7 @@ impl NodeServices {
         if let Some(handle) = self.chain_writer.take()
             && handle.join().is_err()
         {
-            tracing::error!("chain writer panicked");
+            log::error!("chain writer panicked");
             set_first_error(first_error, RunError::ClosedForRecovery);
         }
         for handle in self.rpc_threads.drain(..) {

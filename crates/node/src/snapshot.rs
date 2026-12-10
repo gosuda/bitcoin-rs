@@ -412,6 +412,12 @@ mod tests {
             chain.prune_at_applied_tip(|_| ()),
             Err(ApplyError::Shutdown)
         ));
+        assert!(matches!(
+            state
+                .snapshots
+                .export_until(&dir.path().join("closed.dat"), &|| false),
+            Err(SnapshotExportError::Admission(ApplyError::Shutdown))
+        ));
 
         let report = state.snapshots.chainstates();
         assert_eq!(report.headers, 200);

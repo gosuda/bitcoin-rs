@@ -36,12 +36,12 @@ impl EventLoop {
         request_shutdown: impl Fn(),
     ) {
         let mut iterations: u64 = 0;
-        let mut sync_ticks: u64 = 0;
+        let mut sync_wake_requests: u64 = 0;
         let mut last_progress = Instant::now();
         while !shutdown.is_triggered() {
             iterations += 1;
             if iterations.is_multiple_of(STATS_INTERVAL) {
-                tracing::debug!(iterations, sync_ticks, "event loop heartbeat");
+                tracing::debug!(iterations, sync_wake_requests, "event loop heartbeat");
             }
             select! {
                 recv(shutdown.closed()) -> _ => {
@@ -51,15 +51,15 @@ impl EventLoop {
                 }
                 recv(self.sync_tick) -> ticked => {
                     if ticked.is_ok() {
-                        sync_ticks += 1;
-                        self.on_sync_tick();
+                        sync_wake_requests += 1;
+                        self.poke_chain_writer();
                     }
                 }
                 recv(self.sync_wake) -> woke => {
                     if woke.is_ok() {
-                        sync_ticks += 1;
+                        sync_wake_requests += 1;
                         metrics::counter!("node.event_loop.sync_wakes").increment(1);
-                        self.on_sync_tick();
+                        self.poke_chain_writer();
                     }
                 }
             }
@@ -77,7 +77,7 @@ impl EventLoop {
         }
     }
 
-    fn on_sync_tick(&self) {
+    fn poke_chain_writer(&self) {
         metrics::counter!("node.event_loop.sync_ticks").increment(1);
         let _ = self.writer_wake.try_send(());
     }
