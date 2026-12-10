@@ -50,6 +50,8 @@ const MANAGED_LAYOUT_BYTES_PER_ELEMENT: usize = 4
         + size_of::<bitcoin_rs_consensus::primitives::OutPoint>()
         + size_of::<(Vec<Option<[u8; 32]>>, Vec<Option<[u8; 32]>>)>()
         + size_of::<Option<[u8; 32]>>()
+        + size_of::<[u8; format::SPEND_DIR_KEY_LEN]>()
+        + size_of::<u8>()
         + size_of::<([u8; 32], u32)>()
         + size_of::<(u32, format::ScriptStats)>()
         + size_of::<(u32, u32)>()
@@ -78,7 +80,7 @@ const ROW_BUILD_BYTES_PER_ELEMENT: u64 = (crate::index::PROJECTION_LAYOUT_BYTES_
     + MANAGED_LAYOUT_BYTES_PER_ELEMENT
     + row_write_bytes(format::TX_DIR_KEY_LEN, format::TX_DIR_VALUE_LEN)
     + row_write_bytes(format::TX_ORDINAL_KEY_LEN, format::TX_ORDINAL_VALUE_LEN)
-    + row_write_bytes(format::SPEND_DIR_KEY_LEN, format::SPEND_DIR_VALUE_LEN)
+    + row_write_bytes(format::SPEND_DIR_KEY_LEN, 0)
     + row_write_bytes(format::SCRIPT_DICT_KEY_LEN, format::SCRIPT_DICT_VALUE_LEN)
     + row_write_bytes(format::SCRIPT_POST_KEY_LEN, 1 + size_of::<u32>() + 2)
     + row_write_bytes(format::SCRIPT_STATS_KEY_LEN, format::SCRIPT_STATS_VALUE_LEN)

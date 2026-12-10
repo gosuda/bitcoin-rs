@@ -37,6 +37,8 @@ fn bounded_history_error(error: bitcoin_rs_storage::BoundedReadError) -> IndexEr
 const RECORD_ROW_LIMIT: usize = 4_000_000;
 
 const TX_DIR_CHUNK_ROWS: usize = 1_024;
+const TX_DIR_ROW_BYTES: usize = format::TX_DIR_KEY_LEN + format::TX_DIR_VALUE_LEN;
+const TX_ORDINAL_ROW_BYTES: usize = format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN;
 
 struct TxidRowStream {
     scope: Scope,
@@ -57,13 +59,9 @@ impl TxidRowStream {
         }
     }
 
-    fn head_txid(&self) -> Option<[u8; 32]> {
-        let (key, _) = self.rows.front()?;
-        format::decode_tx_dir_key(key).map(|(_, txid, _)| txid)
-    }
-
     fn head_prefix(&self) -> Option<[u8; 8]> {
-        self.head_txid()?.get(..8)?.try_into().ok()
+        let (key, _) = self.rows.front()?;
+        format::decode_tx_dir_key(key).map(|(_, prefix, _)| prefix)
     }
 }
 
@@ -104,7 +102,7 @@ impl SpendRowStream {
         let mut from = scope.prefix().to_vec();
         if let Some(after) = after {
             from.extend_from_slice(after);
-            from.push(0);
+            from.extend_from_slice(&[u8::MAX; size_of::<u32>() + 1]);
         }
         Self {
             scope,
@@ -143,9 +141,11 @@ impl SpendRowStream {
     }
 }
 
+/// The record identity of one spend row: the outpoint prefix, the output index, and
+/// the spending height. Rows that differ only in the spending ordinal share it.
 fn spend_identity(key: &[u8]) -> Result<[u8; SPENDING_RECORD_KEY_LEN], IndexError> {
     format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
-    key.get(8..)
+    key.get(8..8 + SPENDING_RECORD_KEY_LEN)
         .and_then(|identity| identity.try_into().ok())
         .ok_or_else(|| malformed("spend_dir identity"))
 }
@@ -433,31 +433,79 @@ struct TxRef {
     position: TxPosition,
 }
 
+fn read_tx_ordinal(
+    kv: &dyn KvSnapshot,
+    scope: Scope,
+    ordinal: u32,
+) -> Result<Option<format::TxOrdinalRow>, IndexError> {
+    let key = format::encode_tx_ordinal_key(scope.segment_id(), ordinal);
+    let Some(value) = kv
+        .get_bounded(ColumnFamily::TxDir, &key, format::TX_ORDINAL_VALUE_LEN)
+        .map_err(bounded_history_error)?
+    else {
+        return Ok(None);
+    };
+    format::decode_tx_ordinal_value(&value)
+        .map(Some)
+        .ok_or_else(|| malformed("tx ordinal value"))
+}
+
+type TxCandidatePositions = Vec<(u32, Vec<TxPosition>)>;
+
+/// One txid row inside the coverage of its scope.
+///
+/// The row names a transaction by the first eight bytes of its id. Another transaction
+/// can share those bytes, so the row is a candidate and not an identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TxCandidate {
+    ordinal: u32,
+    height: u32,
+    position: TxPosition,
+}
+
 fn decode_tx_dir_row(
     scope: Scope,
     key: &[u8],
     value: &[u8],
-) -> Result<Option<(FundingTransaction, TxPosition)>, IndexError> {
-    let Some((generation, txid, height)) = format::decode_tx_dir_key(key) else {
+) -> Result<Option<TxCandidate>, IndexError> {
+    let Some((generation, _, ordinal)) = format::decode_tx_dir_key(key) else {
         return Err(malformed("tx_dir key"));
     };
     if generation != scope.segment_id() {
         return Err(malformed("tx_dir generation"));
     }
+    let Some((height, offset, len)) = format::decode_tx_dir_value(value) else {
+        return Err(malformed("tx_dir value"));
+    };
     if !scope.covers(height) {
         return Ok(None);
     }
-    let Some((hash, _, offset, len)) = format::decode_tx_dir_value(value) else {
-        return Err(malformed("tx_dir value"));
+    Ok(Some(TxCandidate {
+        ordinal,
+        height,
+        position: TxPosition::new(offset, len),
+    }))
+}
+
+/// Reads the ordinal row of a candidate, which holds the full transaction id and the
+/// block hash (`PRJ-06`).
+fn funding_identity(
+    kv: &dyn KvSnapshot,
+    scope: Scope,
+    candidate: TxCandidate,
+) -> Result<FundingTransaction, IndexError> {
+    let Some(row) = read_tx_ordinal(kv, scope, candidate.ordinal)? else {
+        return Err(malformed("tx_dir ordinal absent from tx directory"));
     };
-    Ok(Some((
-        FundingTransaction {
-            txid: Txid(Hash256::from_le_bytes(&txid)),
-            block_hash: Hash256::from_le_bytes(&hash),
-            height,
-        },
-        TxPosition::new(offset, len),
-    )))
+    if row.height != candidate.height || TxPosition::new(row.offset, row.len) != candidate.position
+    {
+        return Err(malformed("tx_dir row disagrees with its ordinal row"));
+    }
+    Ok(FundingTransaction {
+        txid: Txid(Hash256::from_le_bytes(&row.txid)),
+        block_hash: Hash256::from_le_bytes(&row.block_hash),
+        height: row.height,
+    })
 }
 
 fn collect_prefix_rows(
@@ -474,13 +522,13 @@ fn collect_prefix_rows(
         let Some((key, value)) = stream.rows.pop_front() else {
             return Ok(());
         };
-        let Some((transaction, position)) = decode_tx_dir_row(stream.scope, &key, &value)? else {
+        let Some(candidate) = decode_tx_dir_row(stream.scope, &key, &value)? else {
             continue;
         };
         by_height
-            .entry(transaction.height)
+            .entry(candidate.height)
             .or_default()
-            .push(position);
+            .push(candidate.position);
     }
 }
 
@@ -520,21 +568,13 @@ impl<'a> SegmentSnapshot<'a> {
     }
 
     fn resolve_ordinal(&self, scope: Scope, ordinal: u32) -> Result<Option<TxRef>, IndexError> {
-        let key = format::encode_tx_ordinal_key(scope.segment_id(), ordinal);
-        let Some(value) = self
-            .kv
-            .get_bounded(ColumnFamily::TxDir, &key, format::TX_ORDINAL_VALUE_LEN)
-            .map_err(bounded_history_error)?
-        else {
-            return Ok(None);
-        };
-        let (txid, height, offset, len) =
-            format::decode_tx_ordinal_value(&value).ok_or_else(|| malformed("tx ordinal value"))?;
-        Ok(Some(TxRef {
-            txid,
-            height,
-            position: TxPosition::new(offset, len),
-        }))
+        Ok(
+            read_tx_ordinal(self.kv.as_ref(), scope, ordinal)?.map(|row| TxRef {
+                txid: row.txid,
+                height: row.height,
+                position: TxPosition::new(row.offset, row.len),
+            }),
+        )
     }
 
     fn transaction_entries(
@@ -542,22 +582,21 @@ impl<'a> SegmentSnapshot<'a> {
         capability: IndexCapability,
         txid: &Txid,
         limit: PrefixScanLimit,
-    ) -> Result<(Vec<(u32, TxPosition)>, bool), IndexError> {
-        let mut rows = BTreeMap::new();
+    ) -> Result<(TxCandidatePositions, bool), IndexError> {
+        let mut rows: BTreeMap<u32, Vec<TxPosition>> = BTreeMap::new();
         let mut complete = true;
         for &scope in self.scopes(capability) {
-            let mut prefix = scope.txid_prefix().to_vec();
-            prefix.extend_from_slice(txid.as_bytes());
+            let prefix = format::tx_dir_scan_prefix(scope.segment_id(), txid.as_bytes());
             let scan = self.scan(ColumnFamily::TxDir, &prefix, limit)?;
             complete &= scan.complete;
             for (key, value) in scan.rows {
-                let Some((transaction, position)) = decode_tx_dir_row(scope, &key, &value)? else {
+                let Some(candidate) = decode_tx_dir_row(scope, &key, &value)? else {
                     continue;
                 };
-                if transaction.txid != *txid {
-                    return Err(malformed("tx_dir transaction prefix"));
+                let positions = rows.entry(candidate.height).or_default();
+                if !positions.contains(&candidate.position) {
+                    positions.push(candidate.position);
                 }
-                rows.entry(transaction.height).or_insert(position);
             }
         }
         Ok((rows.into_iter().collect(), complete))
@@ -572,12 +611,13 @@ impl<'a> SegmentSnapshot<'a> {
         let (entries, complete) = self.transaction_entries(capability, txid, limit)?;
         let mut rows = Vec::with_capacity(entries.len());
         let mut bytes = 0_usize;
-        for (height, position) in entries {
+        for (height, mut positions) in entries {
+            positions.sort_unstable();
             let row = HashPrefixRow {
                 prefix: TxidRow::scan_prefix(txid),
                 height: crate::types::encode_height(height),
             };
-            let value = TxPositionValue::encode(&[position]);
+            let value = TxPositionValue::encode(&positions);
             bytes = bytes
                 .saturating_add(row.as_bytes().len())
                 .saturating_add(value.len());
@@ -817,13 +857,13 @@ impl<'a> SegmentSnapshot<'a> {
             let scan = self.scan(ColumnFamily::SpendDir, &prefix, limit)?;
             complete &= scan.complete;
             for (key, value) in scan.rows {
-                let (_, txid, vout, height) =
+                let spend =
                     format::decode_spend_dir_key(&key).ok_or_else(|| malformed("spend_dir key"))?;
-                if txid != *outpoint.txid.as_bytes() || vout != outpoint.vout {
-                    return Err(malformed("spend_dir outpoint prefix"));
-                }
                 if let Some(position) = self.spend_position(scope, &key, &value)? {
-                    spends.entry(height).or_default().push(position);
+                    spends
+                        .entry(spend.spending_height)
+                        .or_default()
+                        .push(position);
                 }
             }
         }
@@ -1151,18 +1191,24 @@ impl TxIndexSnapshot for SegmentSnapshot<'_> {
             complete: true,
         };
         for &scope in self.scopes(IndexCapability::ScriptHistory) {
-            let remaining = PrefixScanLimit {
-                max_rows: limit.max_rows.saturating_sub(result.examined_rows),
-                max_bytes: limit.max_bytes.saturating_sub(result.encoded_bytes),
-            };
-            if remaining.max_rows == 0 || remaining.max_bytes == 0 {
+            let remaining_bytes = limit.max_bytes.saturating_sub(result.encoded_bytes);
+            let max_rows = limit
+                .max_rows
+                .saturating_sub(result.examined_rows)
+                .min(remaining_bytes / (TX_DIR_ROW_BYTES + TX_ORDINAL_ROW_BYTES));
+            if max_rows == 0 {
                 result.complete = false;
                 break;
             }
-            let mut prefix = [0; format::TX_DIR_KEY_LEN - size_of::<u32>()];
-            prefix[..9].copy_from_slice(&scope.txid_prefix());
-            prefix[9..].copy_from_slice(txid.as_bytes());
-            let scan = self.scan(ColumnFamily::TxDir, &prefix, remaining)?;
+            let prefix = format::tx_dir_scan_prefix(scope.segment_id(), txid.as_bytes());
+            let scan = self.scan(
+                ColumnFamily::TxDir,
+                &prefix,
+                PrefixScanLimit {
+                    max_rows,
+                    max_bytes: max_rows * TX_DIR_ROW_BYTES,
+                },
+            )?;
             result.complete &= scan.complete;
             for (key, value) in scan.rows {
                 result.examined_rows = result.examined_rows.saturating_add(1);
@@ -1170,10 +1216,12 @@ impl TxIndexSnapshot for SegmentSnapshot<'_> {
                     .encoded_bytes
                     .saturating_add(key.len())
                     .saturating_add(value.len());
-                if let Some((transaction, _)) = decode_tx_dir_row(scope, &key, &value)? {
-                    if transaction.txid != *txid {
-                        return Err(malformed("tx_dir transaction prefix"));
-                    }
+                let Some(candidate) = decode_tx_dir_row(scope, &key, &value)? else {
+                    continue;
+                };
+                result.encoded_bytes = result.encoded_bytes.saturating_add(TX_ORDINAL_ROW_BYTES);
+                let transaction = funding_identity(self.kv.as_ref(), scope, candidate)?;
+                if transaction.txid == *txid {
                     result.rows.push(transaction);
                 }
             }
@@ -1391,18 +1439,21 @@ impl SegmentSnapshot<'_> {
             };
             let mut positions = Vec::new();
             for stream in &mut streams {
-                if !stream
-                    .rows
-                    .front()
-                    .is_some_and(|(key, _)| key.get(8..) == Some(identity.as_slice()))
-                {
-                    continue;
-                }
-                let Some((key, value)) = stream.rows.pop_front() else {
-                    continue;
-                };
-                if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
-                    positions.push(position);
+                loop {
+                    stream.refill(self.kv.as_ref())?;
+                    let same = match stream.rows.front() {
+                        Some((key, _)) => spend_identity(key)? == identity,
+                        None => false,
+                    };
+                    if !same {
+                        break;
+                    }
+                    let Some((key, value)) = stream.rows.pop_front() else {
+                        break;
+                    };
+                    if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
+                        positions.push(position);
+                    }
                 }
             }
             if positions.is_empty() || after.is_some_and(|cursor| identity.as_slice() <= cursor) {
@@ -1478,15 +1529,16 @@ impl SegmentSnapshot<'_> {
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<TxPosition>, IndexError> {
-        let (segment, _, _, height) =
-            format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
-        if segment != scope.segment_id() {
+        let spend = format::decode_spend_dir_key(key).ok_or_else(|| malformed("spend_dir key"))?;
+        if spend.gen_id != scope.segment_id() {
             return Err(malformed("spend_dir segment"));
         }
-        let ordinal =
-            format::decode_spend_dir_value(value).ok_or_else(|| malformed("spend_dir value"))?;
+        if !value.is_empty() {
+            return Err(malformed("spend_dir value"));
+        }
+        let height = spend.spending_height;
         let tx = self
-            .resolve_ordinal(scope, ordinal)?
+            .resolve_ordinal(scope, spend.spending_ordinal)?
             .ok_or_else(|| malformed("spend names an ordinal absent from tx directory"))?;
         if tx.height != height {
             return Err(malformed(
@@ -1505,7 +1557,14 @@ impl SegmentSnapshot<'_> {
     ) -> Result<Vec<(u32, TxPosition)>, IndexError> {
         Ok(self
             .transaction_entries(IndexCapability::TxLookup, txid, unlimited_scan())?
-            .0)
+            .0
+            .into_iter()
+            .flat_map(|(height, positions)| {
+                positions
+                    .into_iter()
+                    .map(move |position| (height, position))
+            })
+            .collect())
     }
 
     pub(crate) fn history_answer_for_test(
@@ -1544,6 +1603,17 @@ mod tests {
     type Row = (Vec<u8>, Vec<u8>);
     type FixtureRows = (BTreeMap<usize, BTreeMap<Vec<u8>, Vec<u8>>>, Vec<Row>);
     type CapturedReads = Arc<std::sync::Mutex<Vec<(usize, Vec<u8>)>>>;
+
+    fn ordinal_value(txid: &[u8; 32], height: u32, offset: u32, len: u32) -> Vec<u8> {
+        format::encode_tx_ordinal_value(&format::TxOrdinalRow {
+            txid: *txid,
+            block_hash: [0x11; 32],
+            height,
+            offset,
+            len,
+        })
+        .to_vec()
+    }
 
     struct CountingSnapshot {
         rows: BTreeMap<usize, BTreeMap<Vec<u8>, Vec<u8>>>,
@@ -1721,12 +1791,12 @@ mod tests {
             let offset = index * 10;
             let len = 100;
             tx_dir.insert(
-                format::encode_tx_dir_key(u64::from(segment), &txid, height).to_vec(),
-                format::encode_tx_dir_value(&[0x11; 32], ordinal, offset, len).to_vec(),
+                format::encode_tx_dir_key(u64::from(segment), &txid, ordinal).to_vec(),
+                format::encode_tx_dir_value(height, offset, len).to_vec(),
             );
             tx_dir.insert(
                 format::encode_tx_ordinal_key(u64::from(segment), ordinal).to_vec(),
-                format::encode_tx_ordinal_value(&txid, height, offset, len).to_vec(),
+                ordinal_value(&txid, height, offset, len),
             );
             let mut key = txid[..8].to_vec();
             key.extend_from_slice(&crate::types::encode_height(height));
@@ -1776,6 +1846,129 @@ mod tests {
         }
     }
 
+    // IDX-02, PRJ-07
+    #[test]
+    fn transactions_with_one_txid_prefix_at_one_height_keep_both_positions() {
+        let requested = txid(7);
+        let mut collision = requested;
+        collision[31] ^= 1;
+        let mut directory = BTreeMap::new();
+        for (ordinal, txid, offset, len) in [(0, collision, 81, 100), (1, requested, 181, 250)] {
+            let key = format::encode_tx_dir_key(0, &txid, ordinal);
+            assert_eq!(key.len(), 8 + 1 + 8 + 4);
+            let value = format::encode_tx_dir_value(3, offset, len);
+            assert_eq!(value.len(), 4 + 4 + 4);
+            directory.insert(key.to_vec(), value.to_vec());
+            directory.insert(
+                format::encode_tx_ordinal_key(0, ordinal).to_vec(),
+                ordinal_value(&txid, 3, offset, len),
+            );
+        }
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::TxLookup.index()] = Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
+        let snapshot = SegmentSnapshot {
+            kv: Box::new(CountingSnapshot {
+                rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
+                scans: Arc::new(AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            published,
+        };
+        let both = [TxPosition::new(81, 100), TxPosition::new(181, 250)];
+        for txid in [requested, collision] {
+            let scan = snapshot
+                .transaction_rows(&Txid(Hash256::from_le_bytes(&txid)), unlimited_scan())
+                .expect("transaction rows");
+            assert!(scan.complete);
+            assert_eq!(scan.rows.len(), 1);
+            assert_eq!(scan.rows[0].row.height(), 3);
+            assert_eq!(scan.rows[0].value, TxPositionValue::encode(&both));
+        }
+        let page = snapshot
+            .tx_lookup_page(None, unlimited_scan())
+            .expect("tx lookup page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].value, TxPositionValue::encode(&both));
+    }
+
+    // IDX-02
+    #[test]
+    fn spends_with_one_outpoint_prefix_at_one_height_keep_a_row_for_each_spender() {
+        let funding = txid(7);
+        let mut collision = funding;
+        collision[31] ^= 1;
+        let spenders = [TxPosition::new(81, 100), TxPosition::new(181, 120)];
+        let mut tx_dir = BTreeMap::new();
+        let mut spend_dir = BTreeMap::new();
+        for (ordinal, spent, position) in [(0, funding, spenders[0]), (1, collision, spenders[1])] {
+            tx_dir.insert(
+                format::encode_tx_ordinal_key(0, ordinal).to_vec(),
+                ordinal_value(
+                    &txid(100 + ordinal),
+                    5,
+                    position.offset(),
+                    position.byte_len(),
+                ),
+            );
+            let key = format::encode_spend_dir_key(&format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: format::spend_txid_prefix(&spent),
+                vout: 2,
+                spending_height: 5,
+                spending_ordinal: ordinal,
+            });
+            assert_eq!(key.len(), 8 + 8 + 4 + 4 + 4);
+            spend_dir.insert(key.to_vec(), Vec::new());
+        }
+        assert_eq!(spend_dir.len(), 2);
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] =
+            Some(vec![Scope::Tail { lo: 5, hi: 5 }]);
+        let snapshot = SegmentSnapshot {
+            kv: Box::new(CountingSnapshot {
+                rows: BTreeMap::from([
+                    (ColumnFamily::TxDir.index(), tx_dir),
+                    (ColumnFamily::SpendDir.index(), spend_dir),
+                ]),
+                scans: Arc::new(AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            published,
+        };
+        let both = TxPositionValue::encode(&spenders);
+        for spent in [funding, collision] {
+            let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&spent)), 2);
+            let scan = snapshot
+                .spending_rows_for(&outpoint, unlimited_scan())
+                .expect("spending rows");
+            assert!(scan.complete);
+            assert_eq!(scan.rows.len(), 1);
+            assert_eq!(scan.rows[0].row.height(), 5);
+            assert_eq!(scan.rows[0].value, both);
+        }
+        let other_vout = OutPoint::new(Txid(Hash256::from_le_bytes(&funding)), 3);
+        assert!(
+            snapshot
+                .spending_rows_for(&other_vout, unlimited_scan())
+                .expect("spending rows of another output")
+                .rows
+                .is_empty()
+        );
+        let page = snapshot
+            .spending_record_page(None, unlimited_scan())
+            .expect("spending record page");
+        assert!(page.complete);
+        let mut identity = funding[..8].to_vec();
+        identity.extend_from_slice(&2_u32.to_be_bytes());
+        identity.extend_from_slice(&5_u32.to_be_bytes());
+        assert_eq!(page.rows, vec![(identity.clone(), both)]);
+        let rest = snapshot
+            .spending_record_page(Some(&identity), unlimited_scan())
+            .expect("spending record page after the cursor");
+        assert!(rest.complete);
+        assert!(rest.rows.is_empty());
+    }
+
     // IDX-02, IDX-12
     #[test]
     fn funding_transaction_rows_preserve_full_identity_and_bound_all_scopes() {
@@ -1783,15 +1976,26 @@ mod tests {
         let mut collision = requested;
         collision[31] ^= 1;
         let mut directory = BTreeMap::new();
-        for (generation, txid, height, hash) in [
-            (0, requested, 3, [3; 32]),
-            (0, requested, 4, [4; 32]),
-            (1, requested, 1, [1; 32]),
-            (0, collision, 3, [5; 32]),
+        for (generation, ordinal, txid, height, hash) in [
+            (0, 0, requested, 3, [3; 32]),
+            (0, 1, requested, 4, [4; 32]),
+            (1, 0, requested, 1, [1; 32]),
+            (0, 2, collision, 3, [5; 32]),
         ] {
             directory.insert(
-                format::encode_tx_dir_key(generation, &txid, height).to_vec(),
-                format::encode_tx_dir_value(&hash, 0, 81, 100).to_vec(),
+                format::encode_tx_dir_key(generation, &txid, ordinal).to_vec(),
+                format::encode_tx_dir_value(height, 81, 100).to_vec(),
+            );
+            directory.insert(
+                format::encode_tx_ordinal_key(generation, ordinal).to_vec(),
+                format::encode_tx_ordinal_value(&format::TxOrdinalRow {
+                    txid,
+                    block_hash: hash,
+                    height,
+                    offset: 81,
+                    len: 100,
+                })
+                .to_vec(),
             );
         }
         let mut published = std::array::from_fn(|_| None);
@@ -1819,10 +2023,15 @@ mod tests {
             .funding_transaction_rows(&txid, unlimited_scan())
             .expect("funding identities");
         assert!(scan.complete);
-        assert_eq!(scan.examined_rows, 3);
+        assert_eq!(
+            requested[..format::TX_DIR_TXID_PREFIX_LEN],
+            collision[..format::TX_DIR_TXID_PREFIX_LEN],
+        );
+        assert_eq!(scan.examined_rows, 4);
         assert_eq!(
             scan.encoded_bytes,
-            3 * (format::TX_DIR_KEY_LEN + format::TX_DIR_VALUE_LEN),
+            4 * (format::TX_DIR_KEY_LEN + format::TX_DIR_VALUE_LEN)
+                + 3 * (format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN),
         );
         assert_eq!(
             scan.rows,
@@ -1851,6 +2060,23 @@ mod tests {
         assert!(!limited.complete);
         assert_eq!(limited.examined_rows, 2);
         assert_eq!(limited.rows.len(), 1);
+        let max_bytes = format::TX_DIR_KEY_LEN
+            + format::TX_DIR_VALUE_LEN
+            + format::TX_ORDINAL_KEY_LEN
+            + format::TX_ORDINAL_VALUE_LEN;
+        let byte_limited = snapshot
+            .funding_transaction_rows(
+                &txid,
+                PrefixScanLimit {
+                    max_rows: usize::MAX,
+                    max_bytes,
+                },
+            )
+            .expect("bounded funding identities");
+        assert_eq!(byte_limited.rows, scan.rows[..1]);
+        assert_eq!(byte_limited.examined_rows, 1);
+        assert_eq!(byte_limited.encoded_bytes, max_bytes);
+        assert!(!byte_limited.complete);
     }
 
     // PRJ-08
@@ -1867,7 +2093,7 @@ mod tests {
         let mut tx_dir = BTreeMap::new();
         tx_dir.insert(
             format::encode_tx_ordinal_key(0, 7).to_vec(),
-            format::encode_tx_ordinal_value(&transaction, 42, 80, 120).to_vec(),
+            ordinal_value(&transaction, 42, 80, 120),
         );
         let items = [
             ScriptHistoryOccurrence::FUNDING,
@@ -1984,7 +2210,7 @@ mod tests {
             let tx_a = txid(ordinal);
             tx_dir.insert(
                 format::encode_tx_ordinal_key(0, ordinal).to_vec(),
-                format::encode_tx_ordinal_value(&tx_a, height, 10 * height, 90).to_vec(),
+                ordinal_value(&tx_a, height, 10 * height, 90),
             );
             postings_a.push(format::PostingItem {
                 delta_ordinal: ordinal,
@@ -2001,7 +2227,7 @@ mod tests {
                 let tx_b = txid(50 + ordinal);
                 tx_dir.insert(
                     format::encode_tx_ordinal_key(0, ordinal).to_vec(),
-                    format::encode_tx_ordinal_value(&tx_b, height, 500 + 10 * height, 90).to_vec(),
+                    ordinal_value(&tx_b, height, 500 + 10 * height, 90),
                 );
                 postings_b.push(format::PostingItem {
                     delta_ordinal: ordinal,
@@ -2131,7 +2357,7 @@ mod tests {
             let transaction = txid(ordinal);
             tx_dir.insert(
                 format::encode_tx_ordinal_key(1, ordinal).to_vec(),
-                format::encode_tx_ordinal_value(&transaction, height, ordinal, 90).to_vec(),
+                ordinal_value(&transaction, height, ordinal, 90),
             );
             items.push(format::PostingItem {
                 delta_ordinal: ordinal - previous,
@@ -2268,7 +2494,7 @@ mod tests {
                     txid(u32::try_from(segment).expect("segment id fits u32") * 100 + ordinal);
                 tx_dir.insert(
                     format::encode_tx_ordinal_key(segment, ordinal).to_vec(),
-                    format::encode_tx_ordinal_value(&transaction, height, ordinal, 90).to_vec(),
+                    ordinal_value(&transaction, height, ordinal, 90),
                 );
                 items.push(format::PostingItem {
                     delta_ordinal: ordinal - previous,

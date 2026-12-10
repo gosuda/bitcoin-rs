@@ -50,17 +50,17 @@ The peer thread never applies a block. It builds an `InboundBlock`, sends it on 
 
 ## Apply and durable commit
 
-`node::sync::connect_window` holds one epoch with its chain transition and mempool generation fence across apply passes, calls `connect_window` for each script window, and runs followers per committed outcome. `close_epoch` commits the epoch and releases both. There is no second path that mutates the applied tip.
+`SyncEndpoint::connect_window` holds one epoch with its chain transition and mempool generation fence across apply passes, calls `connect_window` for each script window, and runs followers per committed outcome. `SyncEndpoint::close_epoch` commits the epoch and releases both. There is no second path that mutates the applied tip.
 
-Offline import uses the same transition protocol with another epoch owner: it passes each buffer to one `SyncChain::connect_window` call and then `SyncChain::close_epoch`; internal limits can commit multiple epochs for one buffer.
+Offline import uses the same transition protocol. It calls `SyncEndpoint::connect_window` once per buffer. It then calls `SyncEndpoint::close_epoch` for any blocks that are not yet durable. Internal limits can commit more than one epoch per buffer.
 
 Inside chainstate, each block is applied with `PublishMode::Epoch`:
 
 1. Consensus gates run before any write.
 2. The block body is appended; the undo record is retained for the epoch commit.
 3. The staged header tip advances and the window workspace accumulates the block's coin effects. Neither the published applied tip nor the engine coins advance here.
-4. At the end of each window, `WindowWorkspace::stage_prefix` builds the final `WindowDelta` of the valid prefix, and `CoinStore::stage` is the owner that folds each record into the open epoch's dirty records.
-5. When the epoch closes, the appended bodies are synced. One durable-head batch then commits through `CommitAuthority::commit_prefix`: undo rows, body locator rows, the script attestation, the dirty coin records as puts and deletes in the engine `Coins` keyspace, the coin statistics row for a tracked store writing a new head, and the new head, with a compare-and-set on the previous head. For a tracked store writing a new head, the worker pool computes the coin statistics change of the row from the committed rows to the dirty records before the batch is written. After the batch succeeds, the dirty records become clean coin-cache records and, for batches that wrote a coin-statistics row, the coin statistics listener adds the statistics change of the epoch before the receipt returns.
+4. At the end of each window, the workspace builds a `WindowDelta` for the valid prefix. `CoinStore::stage` folds those coin effects into the epoch's dirty records.
+5. When the epoch closes, the appended bodies are synced. The commit builds the final coin delta from the epoch's dirty records. One durable-head batch then commits through `CommitAuthority::commit_prefix`: undo rows, body locator rows, the script attestation, the dirty coin records as puts and deletes in the engine `Coins` keyspace, the coin statistics row for a tracked store writing a new head, and the new head, with a compare-and-set on the previous head. For a tracked store writing a new head, the worker pool computes the coin statistics change of the row from the committed rows to the dirty records before the batch is written. After the batch succeeds, the dirty records become clean coin-cache records and, for batches that wrote a coin-statistics row, the coin statistics listener adds the statistics change of the epoch before the receipt returns.
 6. `publish_applied` stores the applied tip and advances the event sequence.
 
 The durable receipt exists before the tip is published. The one-shot `ChainTransition::connect_window` wrapper returns only after its epoch-close batch receipt; a live-sync apply pass can return while its epoch remains open and unpublished. A reader that sees the new tip is seeing a head that survives a crash. A head that does not match the restored tip at startup is a replay gap; `matching_durable_head_requires_no_replay` in [`crates/chain/src/durable.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/chain/src/durable.rs) pins that rule.

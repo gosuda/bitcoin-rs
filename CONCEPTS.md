@@ -268,7 +268,7 @@ A stage that is parallel in shape but serial in effect because each dispatch is 
 Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 16, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
 
 ### CPU permits and the Rayon pool
-The node uses the existing global Rayon pool. It does not set a process-wide cap. Offline import also uses the existing pool. The node sizes CPU permits from that pool. Chain validation and live index preparation use these permits. Live index preparation starts work only with a background permit. The permits bound that work, not all process CPU use. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
+The node and offline import use the existing global Rayon pool. The node does not set a process-wide cap. It sizes CPU permits from the pool. Chain validation uses these permits. Live index preparation starts only with a background permit. The permits apply only to this work. A batch of 16 or more script checks uses the pool. Smaller batches run on the calling thread. MuHash lanes for coin statistics use the pool for large batches and run serially for smaller batches. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
 
 ### Chain generation
 The even/odd atomic counter on `MempoolGateway` that fences admission

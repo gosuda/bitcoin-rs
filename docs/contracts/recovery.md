@@ -90,11 +90,11 @@ The apply owner collects fully verified windows into one epoch:
 1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation and the fence until it commits. A live epoch holds both across apply passes, so mempool admission does not read the dirty coin records of the open epoch.
 2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
-   - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
-   - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
+   - At the end of a window, the retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
+   - At the end of a window, the budget refuses the `StagedImages` charge for retained undo and dirty coin records (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A non-fatal block failure commits the valid prefix (`WIN-08`).
-   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
+   - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncEndpoint::connect_window`, and `SyncEndpoint::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncEndpoint::connect_window` and then `SyncEndpoint::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
    To close the epoch, synchronize the block files and required directory entries.
 4. Apply one atomic storage batch containing:
    - The durable head row (`UtxoMeta`).
@@ -154,7 +154,9 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a non-fatal failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- The epoch byte limit is a close threshold at the end of a window. The `StagedImages` charge remains a separate refusal boundary (`BUD-06`).
+- If the budget refuses a window reservation while an epoch is open, the transition commits the verified prefix and retries the unapplied blocks once.
+- A permanent validation failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
 - A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
@@ -434,9 +436,9 @@ The crash and error points produce exactly these results:
 - An `UndoData` row MUST exist for each height from the undo floor to the anchor.
 - The export MUST NOT change the block files or the checkpoint generations of the source datadir.
 - The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
-- The export writes the `ScriptHistory` artifact. It writes no `TxLookup` artifact, because the import builds that index from the block bodies.
+- If the operator does not set `--utxo-only`, the export writes the `ScriptHistory` artifact. The export does not write a `TxLookup` artifact. When the manifest includes index coverage, the import builds that index from the block bodies.
 - The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
-- Proof: Tagged `RCV-17` tests cover export refusal, source immutability, Core byte identity of the UTXO artifact, and manifest-last publication.
+- Proof: Tagged `RCV-17` tests cover export refusal, source immutability, index provenance, Core byte identity of the UTXO artifact, and manifest-last publication.
 
 ### `RCV-18`: Trusted state snapshot verification
 
@@ -451,7 +453,7 @@ The crash and error points produce exactly these results:
 - Each chunk MUST exist with the length that its position gives. The import MUST verify the SHA-256 digest of each chunk and of each artifact when it reads them.
 - The headers MUST connect from genesis with valid proof of work and MUST end at the anchor hash with the anchor chainwork.
 - The UTXO artifact MUST give the `hash_serialized_3`, the coin count and the MuHash of the manifest.
-- Each restored block MUST have the header of its height and a correct Merkle root; a SegWit-active block with witness data MUST also have a correct witness commitment. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
+- Each restored block MUST have the header of its height and a correct Merkle root. The import MUST apply the witness commitment rules for the network and height. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
 - Each undo record MUST decode for its block hash. Its restored coin count MUST be equal to the number of inputs that spend coins from earlier blocks.
 - These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.

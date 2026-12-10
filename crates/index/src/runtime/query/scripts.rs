@@ -214,15 +214,29 @@ impl DerivedIndexQueryEngine {
                 continue;
             }
             if let Some(positions) = positions {
+                let funding_txid_prefix =
+                    crate::segment::format::spend_txid_prefix(outpoint.txid.as_bytes());
+                let mut needs_full_block = false;
                 for &position in positions {
                     let Some(charged) =
                         self.resolve_positioned_transaction(budget, height, hash, position)?
                     else {
+                        needs_full_block = true;
                         break;
                     };
-                    if let Some(record) = Self::spending_input(&charged.0, height, outpoint)? {
+                    let transaction = &charged.0;
+                    if let Some(record) = Self::spending_input(transaction, height, outpoint)? {
                         return Ok(Some(record));
                     }
+                    needs_full_block = needs_full_block
+                        || !transaction.inputs.iter().any(|input| {
+                            let spent = &input.previous_output;
+                            spent.vout == outpoint.vout
+                                && spent.txid.as_bytes().starts_with(&funding_txid_prefix)
+                        });
+                }
+                if !needs_full_block {
+                    continue;
                 }
             }
             let block = self.resolve_block(budget, height, hash)?;
@@ -642,7 +656,7 @@ mod tests {
             BlockTree, BlockTreeReader, NodeStatus, TipReader, TipSnapshot, regtest_fixture,
         };
         use bitcoin_rs_consensus::primitives::{
-            Amount, Block, BlockHash, LockTime, Network, Script, Sequence, TxIn, TxOut, Witness,
+            Amount, BlockHash, Hash256, LockTime, Network, Script, Sequence, TxIn, TxOut, Witness,
             consensus_bytes,
         };
         use bitcoin_rs_storage::block_body::{BlockBodyReadError, BlockBodySource};
@@ -667,8 +681,11 @@ mod tests {
         }
 
         struct RetainedSpendingBody {
-            block: Block,
+            hash: BlockHash,
+            bytes: Vec<u8>,
             funding_reads: AtomicUsize,
+            full_reads: AtomicUsize,
+            range_reads: AtomicUsize,
         }
 
         impl BlockBodySource for RetainedSpendingBody {
@@ -677,11 +694,30 @@ mod tests {
                 height: u32,
                 hash: BlockHash,
             ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+                self.full_reads.fetch_add(1, Ordering::Relaxed);
                 if height == 1 {
                     self.funding_reads.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok((height == 2 && hash == self.block.block_hash())
-                    .then(|| consensus_bytes(&self.block)))
+                Ok((height == 2 && hash == self.hash).then(|| self.bytes.clone()))
+            }
+
+            fn block_body_range(
+                &self,
+                height: u32,
+                hash: BlockHash,
+                offset: u32,
+                len: u32,
+            ) -> Option<Vec<u8>> {
+                if height == 1 {
+                    self.funding_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                if height != 2 || hash != self.hash {
+                    return None;
+                }
+                self.range_reads.fetch_add(1, Ordering::Relaxed);
+                let start = usize::try_from(offset).ok()?;
+                let end = start.checked_add(usize::try_from(len).ok()?)?;
+                self.bytes.get(start..end).map(<[u8]>::to_vec)
             }
         }
 
@@ -762,8 +798,11 @@ mod tests {
             chain_tx_count: node.chain_tx_count,
         };
         let body = Arc::new(RetainedSpendingBody {
-            block: spent,
+            hash: spent.block_hash(),
+            bytes: consensus_bytes(&spent),
             funding_reads: AtomicUsize::new(0),
+            full_reads: AtomicUsize::new(0),
+            range_reads: AtomicUsize::new(0),
         });
         let (wake_tx, _wake_rx) = crossbeam_channel::bounded(1);
         let engine = DerivedIndexQueryEngine::new(
@@ -790,29 +829,65 @@ mod tests {
         assert_eq!(answer.value, expected);
         let mut collision = *outpoint.txid.as_bytes();
         collision[31] ^= 1;
-        let position = store
-            .get(
+        assert_eq!(body.full_reads.load(Ordering::Relaxed), 0);
+        let missing = OutPoint::new(Txid(Hash256::from_le_bytes(&collision)), outpoint.vout);
+        let range_reads = body.range_reads.load(Ordering::Relaxed);
+        assert_eq!(engine.spender_at_answer(missing)?.value, None);
+        assert_eq!(body.range_reads.load(Ordering::Relaxed), range_reads + 1);
+        assert_eq!(body.full_reads.load(Ordering::Relaxed), 0);
+        let prefix = crate::segment::format::tx_dir_scan_prefix(0, spending.txid().as_bytes());
+        let (spending_key, position) = store
+            .snapshot()?
+            .first_prefix_from_bounded(
                 ColumnFamily::TxDir,
-                &crate::segment::format::encode_tx_dir_key(0, spending.txid().as_bytes(), 2),
-            )?
+                &prefix,
+                &prefix,
+                crate::segment::format::TX_DIR_KEY_LEN + crate::segment::format::TX_DIR_VALUE_LEN,
+            )
+            .map_err(bitcoin_rs_storage::StorageError::backend)?
             .ok_or("the spending transaction has a directory row")?;
-        let (_, ordinal, offset, len) = crate::segment::format::decode_tx_dir_value(&position)
+        let (_, _, ordinal) = crate::segment::format::decode_tx_dir_key(&spending_key)
+            .ok_or("the spending directory key is valid")?;
+        let (_, offset, len) = crate::segment::format::decode_tx_dir_value(&position)
             .ok_or("the spending directory row is valid")?;
         let mut batch = store.new_batch();
-        for (txid, hash) in [
-            (collision, *body.block.block_hash().as_bytes()),
-            (*outpoint.txid.as_bytes(), *genesis.block_hash().as_bytes()),
+        for (forged_ordinal, txid, hash) in [
+            (1_000, collision, *body.hash.as_bytes()),
+            (
+                1_001,
+                *outpoint.txid.as_bytes(),
+                *genesis.block_hash().as_bytes(),
+            ),
         ] {
             batch.put(
                 ColumnFamily::TxDir,
-                &crate::segment::format::encode_tx_dir_key(0, &txid, 2),
-                &crate::segment::format::encode_tx_dir_value(&hash, ordinal, offset, len),
+                &crate::segment::format::encode_tx_dir_key(0, &txid, forged_ordinal),
+                &crate::segment::format::encode_tx_dir_value(2, offset, len),
+            );
+            batch.put(
+                ColumnFamily::TxDir,
+                &crate::segment::format::encode_tx_ordinal_key(0, forged_ordinal),
+                &crate::segment::format::encode_tx_ordinal_value(
+                    &crate::segment::format::TxOrdinalRow {
+                        txid,
+                        block_hash: hash,
+                        height: 2,
+                        offset,
+                        len,
+                    },
+                ),
             );
         }
         batch.put(
             ColumnFamily::SpendDir,
-            &crate::segment::format::encode_spend_dir_key(0, outpoint.txid.as_bytes(), 1, 2),
-            &crate::segment::format::encode_spend_dir_value(ordinal),
+            &crate::segment::format::encode_spend_dir_key(&crate::segment::format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: crate::segment::format::spend_txid_prefix(outpoint.txid.as_bytes()),
+                vout: 1,
+                spending_height: 2,
+                spending_ordinal: ordinal,
+            }),
+            &[],
         );
         store.write(batch)?;
         assert_eq!(engine.spender(outpoint)?, expected);
@@ -823,6 +898,7 @@ mod tests {
                 .value,
             None,
         );
+        assert_eq!(body.full_reads.load(Ordering::Relaxed), 1);
         assert_eq!(body.funding_reads.load(Ordering::Relaxed), 0);
         Ok(())
     }

@@ -8,7 +8,7 @@ use super::format::{self, PostingItem, REORG_WINDOW_BLOCKS, ScriptStats, TAIL_RE
 use super::{Coverage, SealedGen, sealed_generations};
 use crate::{IndexCapabilities, IndexCapability, IndexError};
 use bitcoin_rs_storage::committed_facts::{CommittedBlock, CreatedOutput, SpentPrevout};
-use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily, KvSnapshot};
+use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily, KvSnapshot, StorageError};
 use sha2::Digest as _;
 use std::collections::VecDeque;
 
@@ -248,17 +248,9 @@ pub fn block_tail_bytes_bound(block: &CommittedBlock) -> u64 {
         format::encode_script_dict_key(0, &[0; 32]).len(),
         format::encode_script_dict_value(0).len(),
     );
-    let spend = row(
-        format::SPEND_DIR_KEY_LEN,
-        format::encode_spend_dir_value(0).len(),
-    );
-    let tx_rows = row(
-        format::encode_tx_dir_key(0, &[0; 32], 0).len(),
-        format::encode_tx_dir_value(&[0; 32], 0, 0, 0).len(),
-    ) + row(
-        format::encode_tx_ordinal_key(0, 0).len(),
-        format::encode_tx_ordinal_value(&[0; 32], 0, 0, 0).len(),
-    );
+    let spend = row(format::SPEND_DIR_KEY_LEN, 0);
+    let tx_rows = row(format::TX_DIR_KEY_LEN, format::TX_DIR_VALUE_LEN)
+        + row(format::TX_ORDINAL_KEY_LEN, format::TX_ORDINAL_VALUE_LEN);
     let mut total = u64::try_from(LOG_HEADER_LEN)
         .unwrap_or(0)
         .saturating_add(HASH_OP_LEN);
@@ -440,12 +432,17 @@ pub(crate) fn append_prepared_tail_block(
             && (existing_log.is_none() || !state.txid_to_ordinal.contains_key(&tx.txid))
         {
             state.txid_to_ordinal.insert(tx.txid, ordinal);
-            let tx_key = format::encode_tx_dir_key(0, &tx.txid, block.height);
-            let tx_val = format::encode_tx_dir_value(&block.hash, ordinal, tx.offset, tx.len);
+            let tx_key = format::encode_tx_dir_key(0, &tx.txid, ordinal);
+            let tx_val = format::encode_tx_dir_value(block.height, tx.offset, tx.len);
             rec.put(Family::TxDir, &tx_key, &tx_val);
             let rev_key = format::encode_tx_ordinal_key(0, ordinal);
-            let rev_val =
-                format::encode_tx_ordinal_value(&tx.txid, block.height, tx.offset, tx.len);
+            let rev_val = format::encode_tx_ordinal_value(&format::TxOrdinalRow {
+                txid: tx.txid,
+                block_hash: block.hash,
+                height: block.height,
+                offset: tx.offset,
+                len: tx.len,
+            });
             rec.put(Family::TxDir, &rev_key, &rev_val);
         }
         if prepared
@@ -534,13 +531,21 @@ struct FundingOutputs<'a> {
 }
 
 fn append_inputs(rec: &mut Recorder<'_>, spends: SpendingInputs<'_>, state: &mut TailWriterState) {
+    let mut written = format::SpendKeysOfTransaction::new(spends.prevouts.len());
     for (input, hash) in spends.prevouts.iter().zip(spends.hashes) {
         if is_coinbase_marker(&input.txid, input.vout) {
             continue;
         }
-        let key = format::encode_spend_dir_key(0, &input.txid, input.vout, spends.height);
-        let val = format::encode_spend_dir_value(spends.ordinal);
-        rec.put(Family::SpendDir, &key, &val);
+        let key = format::encode_spend_dir_key(&format::SpendDirKey {
+            gen_id: 0,
+            txid_prefix: format::spend_txid_prefix(&input.txid),
+            vout: input.vout,
+            spending_height: spends.height,
+            spending_ordinal: spends.ordinal,
+        });
+        if written.insert(&key) {
+            rec.put(Family::SpendDir, &key, &[]);
+        }
         if let Some(hash) = hash {
             let script_id = script_id_for(rec, hash, state);
             record_occurrence(
@@ -1043,19 +1048,29 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         last_log = Some((height, value));
     }
 
-    let gen0 = 0u64.to_be_bytes();
-    let txid_gen0 = format::tx_dir_kind_prefix(0, format::TX_KIND_TXID);
-    for item in snapshot.iter_prefix(ColumnFamily::TxDir, &txid_gen0)? {
-        let (key, value) = item?;
-        let (Some((_, txid, _)), Some((_, ordinal, _, _))) = (
-            format::decode_tx_dir_key(&key),
-            format::decode_tx_dir_value(&value),
+    let ordinal_gen0 = format::tx_dir_kind_prefix(0, format::TX_KIND_ORDINAL);
+    let row_bytes = format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN;
+    let mut seek = Vec::with_capacity(row_bytes + 1);
+    seek.extend_from_slice(&ordinal_gen0);
+    while let Some((key, value)) = snapshot
+        .first_prefix_from_bounded(ColumnFamily::TxDir, &ordinal_gen0, &seek, row_bytes)
+        .map_err(StorageError::backend)?
+    {
+        seek.clear();
+        seek.extend_from_slice(&key);
+        seek.push(0);
+        let (Some(ordinal), Some(row)) = (
+            format::decode_tx_ordinal_key(&key),
+            format::decode_tx_ordinal_value(&value),
         ) else {
             continue;
         };
-        state.txid_to_ordinal.insert(txid, ordinal);
+        if row.txid != [0u8; 32] {
+            state.txid_to_ordinal.insert(row.txid, ordinal);
+        }
         state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
     }
+    let gen0 = 0u64.to_be_bytes();
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
         let (key, value) = item?;
         if let (Some((_, hash)), Some(id)) = (
