@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::open::NodeOpenError;
 
+mod snapshot_admission;
+
 pub(super) struct NodeStorage {
     backend: StorageBackend,
+    pub(super) admitted_checkpoint: Option<Box<bitcoin_rs_chain::recovery::RestoredState>>,
     undo_store: Arc<dyn bitcoin_rs_chain::UndoStore>,
     durable_head: Arc<dyn bitcoin_rs_storage::DurableHeadStore>,
     block_body_store: Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
@@ -31,7 +34,7 @@ pub(super) struct NodeStorage {
 
 struct ChainstateComposer<'a> {
     backend: StorageBackend,
-    data_dir: &'a std::path::Path,
+    config: &'a NodeConfig,
     guard: &'a StoreGuard,
     cache_allocation: bitcoin_rs_storage::ChainstateCacheBudget,
     budget: Arc<crate::budget::NodeBudget>,
@@ -51,6 +54,7 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         let durable_head = Arc::new(bitcoin_rs_storage::KvDurableHeadStore::new(Arc::clone(
             &store,
         )));
+        let pending_retirement = snapshot_admission::admit(&*store, &*durable_head, self.config)?;
         let dyn_store: Arc<dyn bitcoin_rs_storage::KvStore> = store.clone();
         let coin_charge = bitcoin_rs_storage::budget::ChargeHandle::new(
             self.budget.clone(),
@@ -66,7 +70,10 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
             dyn_store,
             Arc::clone(&coins),
         ));
-        let committed = durable_head.load()?.and_then(|head| head.body_extent);
+        let committed = match &pending_retirement {
+            Some(pending) => pending.head.body_extent,
+            None => durable_head.load()?.and_then(|head| head.body_extent),
+        };
         let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::seeded(
             bitcoin_rs_storage::pruning::ExecutedFrontier::reconstruct(&*store)?,
         ));
@@ -74,12 +81,15 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         let block_files = Arc::new(
             match committed {
                 Some(extent) => {
-                    FlatFileBlockStore::open_with_committed_extent(self.data_dir, extent)?
+                    FlatFileBlockStore::open_with_committed_extent(&self.config.data_dir, extent)?
                 }
-                None => FlatFileBlockStore::open(self.data_dir)?,
+                None => FlatFileBlockStore::open(&self.config.data_dir)?,
             }
             .guarded_by(Arc::clone(self.guard)),
         );
+        let admitted_checkpoint = pending_retirement
+            .map(|pending| pending.retire(&*store))
+            .transpose()?;
         let engine_cache_probe: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || {
             engine_weak
                 .upgrade()
@@ -90,6 +100,7 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         });
         let storage = NodeStorage {
             backend: self.backend,
+            admitted_checkpoint,
             undo_store: Arc::new(bitcoin_rs_chain::KvUndoStore::new(Arc::clone(&store))),
             durable_head,
             block_body_store: Arc::new(bitcoin_rs_storage::block_body::IndexedBlockBodyStore::new(
@@ -131,7 +142,7 @@ impl NodeStorage {
             guard,
             ChainstateComposer {
                 backend,
-                data_dir: &config.data_dir,
+                config,
                 guard,
                 cache_allocation,
                 budget,

@@ -12,7 +12,8 @@ use bitcoin_rs_storage::checkpoint::{
     MANIFEST_FILE,
 };
 const UTXO_FILE: &str = "utxo-v4.dat";
-use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
+use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::pruning::{block_body_key, block_undo_key};
 use bitcoin_rs_storage::utxo::contract::{
     BlockChangeInputs, SpentOutputLookup, build_block_changes,

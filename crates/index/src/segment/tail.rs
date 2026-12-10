@@ -4,7 +4,7 @@
 //! shallow reorg replays the log backwards in the batch that rewinds the
 //! watermark. A seal cuts the stable prefix off the tail using the same logs.
 
-use super::format::{self, PostingItem, REORG_WINDOW_BLOCKS, ScriptStats, TAIL_RETAIN_MAX_BYTES};
+use super::format::{self, PostingItem, ScriptStats, TAIL_RETAIN_MAX_BYTES};
 use super::{Coverage, SealedGen, sealed_generations};
 use crate::{IndexCapabilities, IndexCapability, IndexError};
 use bitcoin_rs_storage::committed_facts::{CommittedBlock, CreatedOutput, SpentPrevout};
@@ -17,8 +17,58 @@ pub(crate) const LOG_END: &[u8] = b"tail/log0";
 const LOG_HEADER_LEN: usize = 44;
 const LOG_CODE_STATS: u8 = 6;
 const LOG_CODE_HASH: u8 = 7;
-const HASH_OP_LEN: u64 = 33;
+const HASH_OP_LEN: usize = 1 + size_of::<[u8; 32]>();
 const STATS_OP_LEN: u64 = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockBounds {
+    max_blocks: u32,
+    reorg_window: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCALED_BLOCK_BOUNDS: core::cell::Cell<Option<BlockBounds>> =
+        const { core::cell::Cell::new(None) };
+}
+
+fn block_bounds() -> BlockBounds {
+    #[cfg(test)]
+    if let Some(scaled) = SCALED_BLOCK_BOUNDS.with(core::cell::Cell::get) {
+        return scaled;
+    }
+    BlockBounds {
+        max_blocks: format::TAIL_MAX_BLOCKS,
+        reorg_window: format::REORG_WINDOW_BLOCKS,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ScaledBlockBounds(());
+
+#[cfg(test)]
+impl ScaledBlockBounds {
+    pub(crate) fn install(max_blocks: u32, reorg_window: u32) -> Self {
+        assert!(
+            0 < reorg_window && reorg_window < max_blocks,
+            "a scaled tail keeps a nonempty reorg window below its block bound"
+        );
+        SCALED_BLOCK_BOUNDS.with(|cell| {
+            cell.set(Some(BlockBounds {
+                max_blocks,
+                reorg_window,
+            }));
+        });
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScaledBlockBounds {
+    fn drop(&mut self) {
+        SCALED_BLOCK_BOUNDS.with(|cell| cell.set(None));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -116,7 +166,7 @@ impl TailWriterState {
     #[must_use]
     pub fn retention_cut(&self) -> Option<u32> {
         let mut bytes = 0_u64;
-        let max_blocks = usize::try_from(REORG_WINDOW_BLOCKS).unwrap_or(usize::MAX);
+        let max_blocks = usize::try_from(block_bounds().reorg_window).unwrap_or(usize::MAX);
         for (kept, block) in self.window.iter().rev().enumerate() {
             let next_bytes = bytes.saturating_add(block.bytes);
             if kept >= max_blocks || next_bytes > TAIL_RETAIN_MAX_BYTES {
@@ -131,7 +181,7 @@ impl TailWriterState {
     /// both bounds (PRJ-05).
     #[must_use]
     pub fn admits(&self, blocks: usize, bytes: u64) -> bool {
-        let max_blocks = usize::try_from(format::TAIL_MAX_BLOCKS).unwrap_or(usize::MAX);
+        let max_blocks = usize::try_from(block_bounds().max_blocks).unwrap_or(usize::MAX);
         let max_bytes = u64::try_from(format::TAIL_MAX_BYTES).unwrap_or(u64::MAX);
         self.tail_blocks().saturating_add(blocks) <= max_blocks
             && self.tail_bytes().saturating_add(bytes) <= max_bytes
@@ -142,7 +192,7 @@ impl TailWriterState {
     /// for the block within both bounds. `None` only for an empty window.
     #[must_use]
     pub fn cut_before_append(&self, incoming: u64) -> Option<u32> {
-        let max_kept = usize::try_from(format::TAIL_MAX_BLOCKS).unwrap_or(usize::MAX) - 1;
+        let max_kept = usize::try_from(block_bounds().max_blocks).unwrap_or(usize::MAX) - 1;
         let max_bytes = u64::try_from(format::TAIL_MAX_BYTES).unwrap_or(u64::MAX);
         let mut kept_bytes = 0_u64;
         let mut fitted = None;
@@ -209,7 +259,9 @@ impl Recorder<'_> {
     fn hash_anchor(&mut self, hash: &[u8; 32]) {
         self.log.push(LOG_CODE_HASH);
         self.log.extend_from_slice(hash);
-        self.bytes = self.bytes.saturating_add(HASH_OP_LEN);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(HASH_OP_LEN).unwrap_or(u64::MAX));
     }
 }
 
@@ -230,48 +282,18 @@ pub(crate) fn log_height(key: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(rest.try_into().ok()?))
 }
 
-/// Keys of orphan `Hash`-only undo logs left by `ScriptLive`-only forward
-/// commits outside the mutable tail. When a tail capability watermark exists,
-/// every `Hash`-only log strictly above `max_tail_height` is orphaned; when
-/// no tail watermark exists yet, only `Hash`-only logs past a height gap are
-/// treated as orphaned so standalone contiguous `ScriptLive` tails stay intact.
-pub(crate) fn orphan_script_live_log_keys(
-    snapshot: &dyn KvSnapshot,
-    max_tail_height: Option<u32>,
-) -> Result<Vec<Vec<u8>>, IndexError> {
-    let mut keys = Vec::new();
-    let mut prev_height: Option<u32> = None;
-    let mut past_gap = false;
-    for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
-        let (key, value) = item?;
-        let Some(height) = log_height(&key) else {
-            continue;
-        };
-        if let Some(max_h) = max_tail_height {
-            if height <= max_h {
-                continue;
-            }
-        } else {
-            if !past_gap {
-                if let Some(prev) = prev_height
-                    && height != prev.saturating_add(1)
-                {
-                    past_gap = true;
-                }
-                prev_height = Some(height);
-            }
-            if !past_gap {
-                continue;
-            }
-        }
-        let Some(ops) = value.get(LOG_HEADER_LEN..).and_then(parse_log) else {
-            continue;
-        };
-        if !ops.is_empty() && ops.iter().all(|op| matches!(op, LogOp::Hash { .. })) {
-            keys.push(key);
-        }
-    }
-    Ok(keys)
+pub(crate) fn is_hash_only_log(value: &[u8]) -> bool {
+    let Some(body) = value.get(LOG_HEADER_LEN..) else {
+        return false;
+    };
+    let (anchors, remainder) = body.as_chunks::<HASH_OP_LEN>();
+    let Some(first) = anchors.first() else {
+        return false;
+    };
+    first[0] == LOG_CODE_HASH
+        && remainder.is_empty()
+        && u64::try_from(body.len()).ok() == Some(read_u64_le(value, 36))
+        && anchors.iter().all(|anchor| anchor == first)
 }
 
 /// Upper bound on the tail bytes one block adds: row bytes plus its undo log
@@ -303,9 +325,7 @@ pub fn block_tail_bytes_bound(block: &CommittedBlock) -> u64 {
         format::encode_tx_ordinal_key(0, 0).len(),
         format::encode_tx_ordinal_value(&[0; 32], 0, 0, 0).len(),
     );
-    let mut total = u64::try_from(LOG_HEADER_LEN)
-        .unwrap_or(0)
-        .saturating_add(HASH_OP_LEN);
+    let mut total = u64::try_from(LOG_HEADER_LEN + HASH_OP_LEN).unwrap_or(u64::MAX);
     let mut elements = 0_usize;
     for tx in &block.txs {
         total = total.saturating_add(tx_rows);
@@ -1061,8 +1081,30 @@ pub fn next_gen_id(snapshot: &dyn KvSnapshot) -> Result<u64, IndexError> {
     Ok(stored_next.max(after_sealed))
 }
 
+pub(crate) fn validate_latest_log(snapshot: &dyn KvSnapshot) -> Result<(), IndexError> {
+    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? else {
+        return Ok(());
+    };
+    if let Some(height) = log_height(&key) {
+        latest_log_hash(height, &value)?;
+        return Ok(());
+    }
+
+    let mut latest = None;
+    for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
+        let (key, value) = item?;
+        if let Some(height) = log_height(&key) {
+            latest = Some((height, value));
+        }
+    }
+    if let Some((height, value)) = latest {
+        latest_log_hash(height, &value)?;
+    }
+    Ok(())
+}
+
 /// Rebuilds the tail state from generation-0 rows, the undo logs, and the
-/// sealed descriptors (`IndexWriter::open`).
+/// sealed descriptors.
 pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
     let sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
     let mut state = TailWriterState {
@@ -1129,16 +1171,7 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
 
     match last_log {
         Some((height, value)) => {
-            let mut log_hash = None;
-            if let Some(ops) = parse_log(value.get(LOG_HEADER_LEN..).unwrap_or(&[])) {
-                for op in ops {
-                    if let LogOp::Hash { hash } = op {
-                        log_hash = Some(hash);
-                    }
-                }
-            }
-            let hash = log_hash.ok_or(IndexError::CorruptTailLog { height })?;
-            state.at = Some((height, hash));
+            state.at = Some((height, latest_log_hash(height, &value)?));
         }
         None => {
             if let Some(newest) = newest_tail_sealed(snapshot)? {
@@ -1155,6 +1188,18 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
     }
     state.prev_filter_header = filter_chain_head(snapshot)?;
     Ok(state)
+}
+
+fn latest_log_hash(height: u32, value: &[u8]) -> Result<[u8; 32], IndexError> {
+    let ops = value.get(LOG_HEADER_LEN..).and_then(parse_log);
+    ops.into_iter()
+        .flatten()
+        .rev()
+        .find_map(|op| match op {
+            LogOp::Hash { hash } => Some(hash),
+            _ => None,
+        })
+        .ok_or(IndexError::CorruptTailLog { height })
 }
 
 fn read_u32_le(bytes: &[u8], at: usize) -> u32 {

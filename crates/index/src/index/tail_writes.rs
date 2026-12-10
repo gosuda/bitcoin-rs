@@ -1,4 +1,4 @@
-use super::capability::{IndexCapabilities, IndexCapability, IndexWatermark};
+use super::capability::{IndexCapabilities, IndexCapability, IndexWatermark, IndexWatermarks};
 use super::error::IndexError;
 use super::rows::IndexRowBytes;
 use super::write::IndexWriter;
@@ -6,13 +6,18 @@ use crate::segment::format::SCRIPT_STATS_VALUE_LEN;
 use crate::segment::tail::{self, PreparedTail, TailWriterState};
 use crate::segment::{self, SealedGen, sealed_generations};
 use bitcoin_rs_storage::{
-    BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore,
+    BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore, PrefixScanLimit,
 };
 use std::collections::BTreeMap;
 
 /// A stats row's undo-log entry carries its prior value: a length prefix and
 /// the fixed stats value.
 const STATS_PRIOR_LOG_BYTES: usize = 4 + SCRIPT_STATS_VALUE_LEN;
+
+const TAIL_RECOVERY_SCAN_LIMIT: PrefixScanLimit = PrefixScanLimit {
+    max_rows: 1_000,
+    max_bytes: 256 * 1024,
+};
 
 /// One rollback step's tail plan (`REO-04`, `REO-05`). The plan carries the
 /// group's sealed generations, so neither the rewind nor the descriptor write
@@ -219,38 +224,7 @@ impl<S: KvStore> IndexWriter<S> {
     }
 
     pub fn restore_tail_bounds(&mut self) -> Result<(), IndexError> {
-        let (fence, watermarks) = self.fenced_watermarks()?;
-        let max_tail_height = [
-            watermarks.tx_lookup,
-            watermarks.script_history,
-            watermarks.compact_filters,
-        ]
-        .into_iter()
-        .flatten()
-        .map(|watermark| watermark.height)
-        .max();
-        let orphan_keys = {
-            let snapshot = self.indexer.store.snapshot()?;
-            tail::orphan_script_live_log_keys(snapshot.as_ref(), max_tail_height)?
-        };
-        if !orphan_keys.is_empty() {
-            let mut batch = self.indexer.store.new_batch();
-            for key in &orphan_keys {
-                batch.delete(ColumnFamily::IdxMeta, key);
-            }
-            super::state::commit_ordinary(
-                self.indexer.store.as_ref(),
-                self.generation,
-                &fence,
-                batch,
-            )?;
-            self.tail = None;
-            tracing::warn!(
-                removed = orphan_keys.len(),
-                max_tail_height = ?max_tail_height,
-                "pruned orphan ScriptLive hash-only tail logs above tail watermark"
-            );
-        }
+        let watermarks = self.prune_orphan_script_live_logs()?;
         let state = self.tail_for(watermarks.tx_lookup)?;
         if !state.admits(0, 0) {
             let cut = state
@@ -260,6 +234,67 @@ impl<S: KvStore> IndexWriter<S> {
         }
         self.tail = None;
         Ok(())
+    }
+
+    fn prune_orphan_script_live_logs(&mut self) -> Result<IndexWatermarks, IndexError> {
+        let mut from = tail::LOG_PREFIX.to_vec();
+        let mut removed = 0_u64;
+        let watermarks = loop {
+            let (fence, watermarks) = self.fenced_watermarks()?;
+            let snapshot = self.indexer.store.snapshot()?;
+            let scan = snapshot.scan_prefix_from_bounded(
+                ColumnFamily::IdxMeta,
+                tail::LOG_PREFIX,
+                &from,
+                TAIL_RECOVERY_SCAN_LIMIT,
+            )?;
+            if !scan.complete {
+                let Some((last, _)) = scan.rows.last() else {
+                    return Err(bitcoin_rs_storage::StorageError::Backend(
+                        "tail recovery scan returned an empty incomplete result".to_owned(),
+                    )
+                    .into());
+                };
+                from.clone_from(last);
+                from.push(0);
+            }
+            if scan.rows.is_empty() {
+                break watermarks;
+            }
+            let owned = owned_tail_log_ranges(snapshot.as_ref(), watermarks)?;
+            drop(snapshot);
+
+            let mut batch = None;
+            for (key, value) in scan.rows {
+                let Some(height) = tail::log_height(&key) else {
+                    continue;
+                };
+                if !owned.iter().flatten().any(|range| range.contains(&height))
+                    && tail::is_hash_only_log(&value)
+                {
+                    batch
+                        .get_or_insert_with(|| self.indexer.store.new_batch())
+                        .delete(ColumnFamily::IdxMeta, &key);
+                    removed += 1;
+                }
+            }
+            if let Some(batch) = batch {
+                super::state::commit_ordinary(
+                    self.indexer.store.as_ref(),
+                    self.generation,
+                    &fence,
+                    batch,
+                )?;
+                self.tail = None;
+            }
+            if scan.complete {
+                break watermarks;
+            }
+        };
+        if removed > 0 {
+            log::warn!("pruned {removed} orphan ScriptLive hash-only tail logs");
+        }
+        Ok(watermarks)
     }
 
     pub(super) fn seal_through(
@@ -280,6 +315,35 @@ impl<S: KvStore> IndexWriter<S> {
     }
 }
 
+fn owned_tail_log_ranges(
+    snapshot: &dyn KvSnapshot,
+    watermarks: IndexWatermarks,
+) -> Result<[Option<std::ops::RangeInclusive<u32>>; 3], IndexError> {
+    let mut ranges = [None, None, None];
+    for (range, (capability, watermark)) in ranges.iter_mut().zip([
+        (IndexCapability::TxLookup, watermarks.tx_lookup),
+        (IndexCapability::ScriptHistory, watermarks.script_history),
+        (IndexCapability::CompactFilters, watermarks.compact_filters),
+    ]) {
+        let Some(watermark) = watermark else {
+            continue;
+        };
+        let descriptor = snapshot.get(ColumnFamily::IdxMeta, &segment::meta_gen_key(capability))?;
+        let first = descriptor
+            .as_deref()
+            .and_then(segment::IndexGeneration::decode_meta_value)
+            .filter(|descriptor| {
+                let tail = &descriptor.tail;
+                tail.tail_lo <= tail.tail_hi.saturating_add(1)
+                    && (tail.tail_hi > watermark.height
+                        || (tail.tail_hi == watermark.height && tail.tail_hash == watermark.hash))
+            })
+            .map_or(0, |descriptor| descriptor.tail.tail_lo);
+        *range = Some(first..=watermark.height);
+    }
+    Ok(ranges)
+}
+
 fn segment_capabilities(capabilities: IndexCapabilities) -> impl Iterator<Item = IndexCapability> {
     capabilities
         .iter()
@@ -294,6 +358,13 @@ pub(super) fn planned_tail_bytes(
     block: &CommittedBlock,
     prepared: &PreparedTail,
 ) -> Result<IndexRowBytes, IndexError> {
+    if prepared
+        .capabilities
+        .without(IndexCapability::ScriptLive)
+        .is_empty()
+    {
+        return Ok(IndexRowBytes::ZERO);
+    }
     let mut batch = BufferedWriteBatch::default();
     let mut state = TailWriterState::new();
     state.next_ordinal = u32::MAX;
@@ -346,7 +417,10 @@ mod rollback_retire_tests {
         Amount, Block, BlockHash, CompactTarget, Hash256, Header, LockTime, OutPoint, Script,
         Sequence, Tx, TxIn, TxOut, Txid, Witness, consensus_bytes, encode,
     };
-    use bitcoin_rs_storage::{ColumnFamily, KvStore, MemoryKvStore, PrefixScanLimit};
+    use bitcoin_rs_storage::{
+        ColumnFamily, KvStore, MemoryKvStore, PersistFault, PrefixScanLimit, RocksDbStore,
+        StorageError,
+    };
     use std::sync::Arc;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -872,12 +946,12 @@ mod rollback_retire_tests {
         }
     }
 
-    fn frontier_chain(count: u32) -> (Vec<Block>, FrontierCoins) {
+    fn frontier_chain(len: u32) -> (Vec<Block>, FrontierCoins) {
         let mut blocks = Vec::new();
         let mut ids = Vec::new();
         let mut previous = OutPoint::null();
         let mut parent = BlockHash::default();
-        for nonce in 0..count {
+        for nonce in 0..len {
             let mut transaction = tx(previous, FIXTURE_SPENT_SCRIPT.to_vec());
             if nonce == 1 {
                 transaction.inputs[0].previous_output = OutPoint::null();
@@ -995,61 +1069,10 @@ mod rollback_retire_tests {
         blocks: &[Block],
         count: usize,
     ) -> Result<Option<IndexWatermark>, std::num::TryFromIntError> {
-        let height = u32::try_from(count)?.checked_sub(1);
-        Ok(height.map(|height| IndexWatermark {
-            height,
-            hash: *blocks[count - 1].block_hash().as_bytes(),
-        }))
-    }
-
-    fn check_split_horizon(
-        writer: &IndexWriter<bitcoin_rs_storage::RocksDbStore>,
-        blocks: &[Block],
-        history: usize,
-        live: usize,
-    ) -> Result<(), crate::portable::TestError> {
-        let historical_mark = fixture_mark(blocks, history)?;
-        let marks = writer.watermarks()?;
-        assert_eq!(marks.tx_lookup, historical_mark);
-        assert_eq!(marks.script_history, historical_mark);
-        assert_eq!(marks.compact_filters, historical_mark);
-        assert_eq!(marks.script_live, fixture_mark(blocks, live)?);
-        assert_frontier_queries(writer, blocks, history)?;
-        let snapshot = writer.snapshot()?;
-        let script = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
-        let utxos = snapshot.live_rows(script, FRONTIER_LIMIT)?;
-        assert!(utxos.complete);
-        assert_eq!(utxos.rows.len(), usize::from(live > 1));
-        if live > 1 {
-            let outpoint = OutPoint::new(blocks[live - 1].txs[0].txid(), 0);
-            assert_eq!(
-                utxos.rows[0].as_bytes(),
-                crate::ScriptLiveRow::new(script, &outpoint).as_bytes()
-            );
-        }
-        for (i, block) in blocks.iter().enumerate() {
-            let height = u32::try_from(i)?;
-            assert_eq!(
-                snapshot
-                    .compact_filter(height, block.block_hash().as_bytes())?
-                    .is_some(),
-                i < history,
-            );
-            if i >= history {
-                assert!(
-                    writer
-                        .indexer
-                        .store
-                        .get(
-                            ColumnFamily::IdxMeta,
-                            &crate::segment::tail::log_key(height)
-                        )?
-                        .is_none(),
-                    "detached live block at height {height} must not extend historical undo"
-                );
-            }
-        }
-        Ok(())
+        count
+            .checked_sub(1)
+            .map(|height| frontier_mark(blocks, height))
+            .transpose()
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1062,13 +1085,24 @@ mod rollback_retire_tests {
         Reopen,
     }
 
+    fn open_split_horizon_writer(
+        dir: &std::path::Path,
+        scratch: &std::path::Path,
+        generation: u64,
+    ) -> Result<IndexWriter<RocksDbStore>, crate::portable::TestError> {
+        let store = Arc::new(RocksDbStore::open_with_cache(dir, 8 << 20)?);
+        let mut writer =
+            IndexWriter::open(store, generation)?.with_seal_scratch(scratch.to_path_buf());
+        writer.restore_tail_bounds()?;
+        Ok(writer)
+    }
+
     fn run_split_horizon(
         seal_blocks: usize,
         tail_blocks: usize,
         extra: &[IndexStep],
     ) -> Result<(), crate::portable::TestError> {
         use IndexStep::{FailHistory, History, Live, Reopen, Rollback, Seal};
-        use bitcoin_rs_storage::{PersistFault, RocksDbStore, StorageError};
         use std::iter::repeat_n;
 
         let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
@@ -1076,15 +1110,10 @@ mod rollback_retire_tests {
         let (blocks, coins) = frontier_chain(u32::try_from(count)?);
         let dir = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
-        let open = |generation| -> Result<_, crate::portable::TestError> {
-            let store = Arc::new(RocksDbStore::open_with_cache(dir.path(), 8 << 20)?);
-            let mut writer = IndexWriter::open(store, generation)?
-                .with_seal_scratch(scratch.path().to_path_buf());
-            writer.restore_tail_bounds()?;
-            Ok(writer)
-        };
+        let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
         let mut generation = 1;
         let mut writer = open(generation)?;
+        assert_durable_split_horizon(&writer, &blocks, None, None)?;
         let mut live = seal_blocks + 1;
         let seed = fixture_mark(&blocks, live)?.ok_or("missing snapshot anchor")?;
         let coin = crate::ScriptLiveCoin::new(
@@ -1094,7 +1123,7 @@ mod rollback_retire_tests {
             false,
         );
         writer.seed_script_live([(OutPoint::new(coins.0[live - 1], 0), coin)], seed)?;
-        check_split_horizon(&writer, &blocks, 0, live)?;
+        assert_durable_split_horizon(&writer, &blocks, None, live.checked_sub(1))?;
         let mut steps = vec![Live, History];
         steps.extend(repeat_n(Live, tail_blocks));
         steps.extend(repeat_n(History, seal_blocks - 1));
@@ -1175,7 +1204,12 @@ mod rollback_retire_tests {
                     writer = open(generation)?;
                 }
             }
-            check_split_horizon(&writer, &blocks, history, live)?;
+            assert_durable_split_horizon(
+                &writer,
+                &blocks,
+                history.checked_sub(1),
+                live.checked_sub(1),
+            )?;
         }
         for (caps, cursor) in [
             (historical, history),
@@ -1186,11 +1220,32 @@ mod rollback_retire_tests {
             }
         }
         drop(writer);
-        check_split_horizon(&open(generation + 1)?, &blocks, count, count)
+        assert_durable_split_horizon(
+            &open(generation + 1)?,
+            &blocks,
+            count.checked_sub(1),
+            count.checked_sub(1),
+        )
+    }
+
+    fn split_horizon_proptest_config(default_cases: u32) -> proptest::test_runner::Config {
+        proptest::test_runner::Config {
+            cases: std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|cases| cases.parse().ok())
+                .unwrap_or(default_cases),
+            failure_persistence: Some(Box::new(
+                proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../testdata/projection/regressions/split_horizon_writer.txt"
+                )),
+            )),
+            ..proptest::test_runner::Config::default()
+        }
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+        #![proptest_config(split_horizon_proptest_config(8))]
         // IDX-05, IDX-06, PRJ-05
         #[test]
         fn split_horizon_history_recovers_across_seal_fault_and_reopen(
@@ -1204,6 +1259,169 @@ mod rollback_retire_tests {
             run_split_horizon(seal_blocks, tail_blocks, &extra)
                 .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))?;
         }
+    }
+
+    fn frontier_mark(
+        blocks: &[Block],
+        height: usize,
+    ) -> Result<IndexWatermark, std::num::TryFromIntError> {
+        Ok(IndexWatermark {
+            height: u32::try_from(height)?,
+            hash: *blocks[height].block_hash().as_bytes(),
+        })
+    }
+
+    fn assert_durable_split_horizon(
+        writer: &IndexWriter<RocksDbStore>,
+        blocks: &[Block],
+        historical_tip: Option<usize>,
+        live_tip: Option<usize>,
+    ) -> Result<(), crate::portable::TestError> {
+        let marks = writer.watermarks()?;
+        let history = historical_tip
+            .map(|height| frontier_mark(blocks, height))
+            .transpose()?;
+        assert_eq!(marks.tx_lookup, history);
+        assert_eq!(marks.script_history, history);
+        assert_eq!(marks.compact_filters, history);
+        assert_eq!(
+            marks.script_live,
+            live_tip
+                .map(|height| frontier_mark(blocks, height))
+                .transpose()?
+        );
+
+        let present = historical_tip.map_or(0, |height| height + 1);
+        assert_frontier_queries(writer, blocks, present)?;
+        let snapshot = writer.snapshot()?;
+        let script = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
+        let live = snapshot.live_rows(script, FRONTIER_LIMIT)?;
+        assert!(live.complete);
+        match marks.script_live {
+            None | Some(IndexWatermark { height: 0, .. }) => assert!(live.rows.is_empty()),
+            Some(mark) => {
+                let block = &blocks[usize::try_from(mark.height)?];
+                let outpoint = OutPoint::new(block.txs[0].txid(), 0);
+                assert_eq!(live.rows, [crate::ScriptLiveRow::new(script, &outpoint)]);
+            }
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            let height = u32::try_from(index)?;
+            assert_eq!(
+                snapshot
+                    .compact_filter(height, block.block_hash().as_bytes())?
+                    .is_some(),
+                index < present,
+                "filter coverage at height {height}"
+            );
+            if index >= present {
+                assert!(
+                    writer
+                        .indexer
+                        .store
+                        .get(
+                            ColumnFamily::IdxMeta,
+                            &crate::segment::tail::log_key(height),
+                        )?
+                        .is_none(),
+                    "height {height} outside history must not own a historical undo log"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // IDX-05, IDX-06, PRJ-05, REO-04, REO-05
+    #[test]
+    fn rocksdb_split_horizon_keeps_seeded_live_rows_through_historical_retry_and_retirement()
+    -> Result<(), crate::portable::TestError> {
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let (blocks, coins) = frontier_chain(7);
+        let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+        let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
+        let commit = |writer: &mut IndexWriter<RocksDbStore>, caps, height: usize| {
+            commit_frontier_block(
+                writer,
+                caps,
+                u32::try_from(height)?,
+                &blocks[height],
+                &coins,
+            )
+        };
+
+        let mut writer = open(1)?;
+        assert_durable_split_horizon(&writer, &blocks, None, None)?;
+
+        let seed = frontier_mark(&blocks, 5)?;
+        let outpoint = OutPoint::new(coins.0[5], 0);
+        let coin = crate::ScriptLiveCoin::new(
+            ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT),
+            5_000,
+            seed.height,
+            false,
+        );
+        writer.seed_script_live([(outpoint, coin)], seed)?;
+        assert_durable_split_horizon(&writer, &blocks, None, Some(5))?;
+        commit(&mut writer, IndexCapabilities::SCRIPT_LIVE, 6)?;
+        assert_durable_split_horizon(&writer, &blocks, None, Some(6))?;
+
+        for base in [0, 2] {
+            commit(&mut writer, historical, base)?;
+            let tip = commit(&mut writer, historical, base + 1)?;
+            let tail = writer.tail_for(Some(tip))?;
+            writer.seal_through(&tail, tip.height, historical)?;
+            assert_durable_split_horizon(&writer, &blocks, Some(base + 1), Some(6))?;
+        }
+
+        writer
+            .indexer
+            .store
+            .arm_persist_fault(PersistFault::FailApply);
+        let failed = commit(&mut writer, historical, 4);
+        assert!(
+            matches!(
+                failed,
+                Err(crate::portable::TestError::Index(IndexError::Storage(
+                    StorageError::Io(_)
+                )))
+            ),
+            "{failed:?}"
+        );
+        assert_durable_split_horizon(&writer, &blocks, Some(3), Some(6))?;
+        drop(writer);
+        let mut writer = open(2)?;
+        assert_durable_split_horizon(&writer, &blocks, Some(3), Some(6))?;
+        commit(&mut writer, historical, 4)?;
+        assert_durable_split_horizon(&writer, &blocks, Some(4), Some(6))?;
+
+        for (height, remaining) in [(4_usize, Some(3)), (3, Some(1)), (1, None)] {
+            let (fence, _) = writer.fenced_watermarks()?;
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                fence,
+                historical,
+                Some(frontier_mark(&blocks, height - 1)?),
+                &consensus_bytes(&blocks[height]),
+                ConsumerCursorUpdate::Keep,
+                &PriorFrontierCoins {
+                    coins: &coins,
+                    height,
+                },
+            )?;
+            assert_durable_split_horizon(&writer, &blocks, remaining, Some(6))?;
+        }
+
+        drop(writer);
+        let mut writer = open(3)?;
+        assert_durable_split_horizon(&writer, &blocks, None, Some(6))?;
+        for height in 0..blocks.len() {
+            commit(&mut writer, historical, height)?;
+        }
+        drop(writer);
+        let writer = open(4)?;
+        assert_durable_split_horizon(&writer, &blocks, Some(6), Some(6))?;
+        writer.reset_capabilities(IndexCapabilities::SCRIPT_LIVE)?;
+        assert_durable_split_horizon(&writer, &blocks, Some(6), None)
     }
 
     // REO-02, REO-04, REO-05
@@ -1557,6 +1775,7 @@ mod rollback_retire_tests {
                     height,
                 },
             )?;
+            assert_eq!(prepared.family_bytes.tail_log, 0);
             live_batch
                 .try_push(prepared)
                 .map_err(|_| "ScriptLive batch must admit block")?;
@@ -1585,6 +1804,7 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    // PRJ-05
     #[test]
     fn restore_tail_bounds_prunes_orphan_hash_only_logs_above_tail_watermark()
     -> Result<(), crate::portable::TestError> {
@@ -1605,10 +1825,10 @@ mod rollback_retire_tests {
 
         let mut orphan_state = crate::segment::tail::TailWriterState::new();
         let mut orphan_batch = store.new_batch();
-        for height in [100_u32, 101_u32] {
+        for height in 100_u32..=1_100 {
             let orphan_block = super::CommittedBlock {
                 height,
-                hash: [u8::try_from(height).unwrap_or(0); 32],
+                hash: [0x5a; 32],
                 parent_hash: [0; 32],
                 header: [0; 80],
                 txs: Vec::new(),
@@ -1627,9 +1847,23 @@ mod rollback_retire_tests {
         }
         store.write_durable(orphan_batch)?;
 
+        let revision_key = super::super::state::ORDINARY_STATE_REVISION_KEY;
+        let before_revision = u64::from_le_bytes(
+            store
+                .get(ColumnFamily::UtxoMeta, revision_key)?
+                .ok_or("historical commits must publish a revision")?
+                .try_into()
+                .map_err(|_| "revision must have eight bytes")?,
+        );
         let mut reopened = IndexWriter::open(Arc::clone(&store), 2)?
             .with_seal_scratch(scratch.path().to_path_buf());
         reopened.restore_tail_bounds()?;
+        let expected_revision = (before_revision + 2).to_le_bytes();
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, revision_key)?.as_deref(),
+            Some(expected_revision.as_slice()),
+            "over 1,000 orphan logs require two fenced commits"
+        );
 
         assert!(
             store
@@ -1641,15 +1875,21 @@ mod rollback_retire_tests {
                 .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(1))?
                 .is_some()
         );
-        assert!(
-            store
-                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(100))?
-                .is_none()
-        );
-        assert!(
-            store
-                .get(ColumnFamily::IdxMeta, &crate::segment::tail::log_key(101))?
-                .is_none()
+        for height in 100..=1_100 {
+            assert!(
+                store
+                    .get(
+                        ColumnFamily::IdxMeta,
+                        &crate::segment::tail::log_key(height)
+                    )?
+                    .is_none()
+            );
+        }
+        reopened.restore_tail_bounds()?;
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, revision_key)?.as_deref(),
+            Some(expected_revision.as_slice()),
+            "a second restore must not write another batch"
         );
 
         commit_frontier_block(
@@ -1660,5 +1900,514 @@ mod rollback_retire_tests {
             &coins,
         )?;
         Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn restore_tail_bounds_prunes_below_sealed_tail_without_removing_owned_hash_only_log()
+    -> Result<(), crate::portable::TestError> {
+        use super::{CommittedBlock, tail};
+
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(4);
+        for (height, block) in blocks.iter().take(3).enumerate() {
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::HISTORICAL,
+                u32::try_from(height)?,
+                block,
+                &coins,
+            )?;
+        }
+
+        let empty = CommittedBlock {
+            height: 3,
+            hash: *blocks[3].block_hash().as_bytes(),
+            parent_hash: *blocks[2].block_hash().as_bytes(),
+            header: [0; 80],
+            txs: Vec::new(),
+        };
+        let prepared = writer.prepare_block_from_facts(IndexCapabilities::HISTORICAL, empty)?;
+        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        batch
+            .try_push(prepared)
+            .map_err(|_| "empty block must fit")?;
+        let tip = writer.commit_forward(batch)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(&state, 1, IndexCapabilities::HISTORICAL)?;
+
+        let replay = CommittedBlock {
+            height: 0,
+            hash: *blocks[0].block_hash().as_bytes(),
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs: Vec::new(),
+        };
+        let prepared =
+            tail::PreparedTail::for_capabilities(&replay, IndexCapabilities::SCRIPT_LIVE);
+        let mut legacy = store.new_batch();
+        tail::append_prepared_tail_block(
+            &mut legacy,
+            &replay,
+            &prepared,
+            &mut tail::TailWriterState::new(),
+            None,
+        )?;
+        store.write_durable(legacy)?;
+        drop(writer);
+
+        let mut reopened = IndexWriter::open(Arc::clone(&store), 2)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        reopened.restore_tail_bounds()?;
+        let snapshot = store.snapshot()?;
+        assert!(
+            snapshot
+                .get(ColumnFamily::IdxMeta, &tail::log_key(0))?
+                .is_none()
+        );
+        let state = tail::load(snapshot.as_ref())?;
+        assert_eq!((state.tail_blocks(), state.at), (2, Some((3, tip.hash))));
+        assert_eq!(reopened.watermark()?, Some(tip));
+
+        let plan = tail::plan_prefix_cut(snapshot.as_ref(), 2)?;
+        assert_eq!(
+            (plan.first, plan.cut, plan.cut_hash),
+            (2, 2, *blocks[2].block_hash().as_bytes()),
+        );
+        Ok(())
+    }
+
+    mod split_horizon {
+        use super::{
+            ConsumerCursorUpdate, FIXTURE_SPENT_SCRIPT, FRONTIER_LIMIT, FrontierCoins,
+            IndexCapabilities, IndexWatermark, IndexWriter, PreparedBatch, PreparedBatchLimits,
+            PriorFrontierCoins, assert_frontier_queries, frontier_chain,
+            split_horizon_proptest_config,
+        };
+        use crate::segment::tail::ScaledBlockBounds;
+        use crate::{IndexReader, ScriptHash};
+        use bitcoin_rs_consensus::primitives::{Block, OutPoint, consensus_bytes};
+        use bitcoin_rs_storage::{KvStore, MemoryKvStore, PersistFault};
+        use proptest::prelude::*;
+        use std::ops::RangeInclusive;
+        use std::sync::Arc;
+
+        type TestError = crate::portable::TestError;
+
+        const CHAIN_BLOCKS: u32 = 24;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Group {
+            Live,
+            Historical,
+            Joint,
+        }
+
+        impl Group {
+            const fn capabilities(self) -> IndexCapabilities {
+                match self {
+                    Self::Live => IndexCapabilities::SCRIPT_LIVE,
+                    Self::Historical => IndexCapabilities::HISTORICAL,
+                    Self::Joint => IndexCapabilities::TX_AND_SCRIPTS,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Forward {
+                group: Group,
+                blocks: u32,
+                fault: bool,
+            },
+            Rollback {
+                joint: bool,
+                fault: bool,
+            },
+            Restart,
+        }
+
+        impl Step {
+            const fn faulted(self) -> bool {
+                matches!(
+                    self,
+                    Self::Forward { fault: true, .. } | Self::Rollback { fault: true, .. }
+                )
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Heights {
+            historical: Option<u32>,
+            live: Option<u32>,
+        }
+
+        enum Planned {
+            Forward {
+                group: Group,
+                heights: RangeInclusive<u32>,
+            },
+            Rollback {
+                joint: bool,
+                height: u32,
+            },
+        }
+
+        struct Run {
+            blocks: Vec<Block>,
+            coins: FrontierCoins,
+            snapshot_base: Option<u32>,
+            max_blocks: usize,
+            scratch: tempfile::TempDir,
+            store: Arc<MemoryKvStore>,
+            writer: IndexWriter<MemoryKvStore>,
+            generation: u64,
+        }
+
+        impl Run {
+            fn new(snapshot_base: Option<u32>, max_blocks: u32) -> Result<Self, TestError> {
+                let (blocks, coins) = frontier_chain(CHAIN_BLOCKS);
+                let scratch = tempfile::tempdir()?;
+                let store = Arc::new(MemoryKvStore::new());
+                let writer = IndexWriter::open(Arc::clone(&store), 1)?
+                    .with_seal_scratch(scratch.path().to_path_buf());
+                let mut run = Self {
+                    blocks,
+                    coins,
+                    snapshot_base,
+                    max_blocks: usize::try_from(max_blocks)?,
+                    scratch,
+                    store,
+                    writer,
+                    generation: 1,
+                };
+                if let Some(base) = snapshot_base {
+                    let outpoint = OutPoint::new(run.coins.0[usize::try_from(base)?], 0);
+                    let coin = crate::ScriptLiveCoin {
+                        scripthash: ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT),
+                        value: 5_000,
+                        height: base,
+                        coinbase: base < 2,
+                    };
+                    let seed_tip = run.mark(base)?;
+                    run.writer.seed_script_live([(outpoint, coin)], seed_tip)?;
+                }
+                Ok(run)
+            }
+
+            fn mark(&self, height: u32) -> Result<IndexWatermark, TestError> {
+                Ok(IndexWatermark {
+                    height,
+                    hash: *self.blocks[usize::try_from(height)?]
+                        .block_hash()
+                        .as_bytes(),
+                })
+            }
+
+            fn heights(&self) -> Result<Heights, TestError> {
+                let marks = self.writer.watermarks()?;
+                assert_eq!(
+                    marks.tx_lookup, marks.script_history,
+                    "the historical group moves as one"
+                );
+                assert_eq!(marks.compact_filters, None, "filters stay disabled");
+                for mark in [marks.tx_lookup, marks.script_live].into_iter().flatten() {
+                    assert_eq!(mark, self.mark(mark.height)?, "a watermark names its block");
+                }
+                Ok(Heights {
+                    historical: marks.tx_lookup.map(|mark| mark.height),
+                    live: marks.script_live.map(|mark| mark.height),
+                })
+            }
+
+            fn check(&self) -> Result<Heights, TestError> {
+                let at = self.heights()?;
+                assert!(
+                    at.historical <= at.live,
+                    "history never passes the live frontier: {at:?}"
+                );
+                if let Some(base) = self.snapshot_base {
+                    assert!(
+                        at.live >= Some(base),
+                        "the live frontier stays at or above the snapshot base: {at:?}"
+                    );
+                }
+                let present = match at.historical {
+                    Some(height) => usize::try_from(height)? + 1,
+                    None => 0,
+                };
+                assert_frontier_queries(&self.writer, &self.blocks, present)?;
+                let scripthash = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
+                let scan = self
+                    .writer
+                    .snapshot()?
+                    .live_rows(scripthash, FRONTIER_LIMIT)?;
+                assert!(scan.complete);
+                let actual: Vec<Vec<u8>> = scan
+                    .rows
+                    .iter()
+                    .map(|row| row.as_bytes().to_vec())
+                    .collect();
+                let expected: Vec<Vec<u8>> = match at.live {
+                    None | Some(0) => Vec::new(),
+                    Some(live) => {
+                        let txid = self.coins.0[usize::try_from(live)?];
+                        vec![
+                            crate::ScriptLiveRow::new(scripthash, &OutPoint::new(txid, 0))
+                                .as_bytes()
+                                .to_vec(),
+                        ]
+                    }
+                };
+                assert_eq!(
+                    actual, expected,
+                    "exactly the live frontier's output is live"
+                );
+                let tail = {
+                    let snapshot = self.store.snapshot()?;
+                    crate::segment::tail::load(snapshot.as_ref())?
+                };
+                assert!(
+                    tail.tail_blocks() <= self.max_blocks,
+                    "the mutable tail stays within its block bound: {} blocks",
+                    tail.tail_blocks()
+                );
+                Ok(at)
+            }
+
+            fn plan(&self, step: Step, at: Heights) -> Option<Planned> {
+                let last = CHAIN_BLOCKS - 1;
+                let next = |height: Option<u32>| height.map_or(0, |height| height + 1);
+                match step {
+                    Step::Forward { group, blocks, .. } => {
+                        let (start, ceiling) = match group {
+                            Group::Live if at.historical <= at.live => (next(at.live), last),
+                            Group::Historical if at.historical < at.live => {
+                                (next(at.historical), at.live?)
+                            }
+                            Group::Joint if at.historical == at.live => (next(at.live), last),
+                            Group::Live | Group::Historical | Group::Joint => return None,
+                        };
+                        let end = start.saturating_add(blocks.saturating_sub(1)).min(ceiling);
+                        (start <= end).then_some(Planned::Forward {
+                            group,
+                            heights: start..=end,
+                        })
+                    }
+                    Step::Rollback { joint, .. } => {
+                        let height = at.live?;
+                        let above_base = self.snapshot_base.is_none_or(|base| height > base);
+                        (above_base && joint == (at.historical == at.live))
+                            .then_some(Planned::Rollback { joint, height })
+                    }
+                    Step::Restart => None,
+                }
+            }
+
+            fn execute(&mut self, planned: &Planned) -> Result<(), TestError> {
+                match planned {
+                    Planned::Forward { group, heights } => {
+                        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+                            max_rows: usize::MAX,
+                            max_bytes: usize::MAX,
+                        });
+                        for height in heights.clone() {
+                            let index = usize::try_from(height)?;
+                            let block = &self.blocks[index];
+                            let prepared = self.writer.prepare_block_with_spent_scripts(
+                                group.capabilities(),
+                                height,
+                                *block.block_hash().as_bytes(),
+                                &consensus_bytes(block),
+                                &PriorFrontierCoins {
+                                    coins: &self.coins,
+                                    height: index,
+                                },
+                            )?;
+                            if batch.try_push(prepared).is_err() {
+                                return Err("a contiguous run fits one batch".into());
+                            }
+                        }
+                        self.writer.commit_forward(batch)?;
+                    }
+                    Planned::Rollback { joint, height } => {
+                        let index = usize::try_from(*height)?;
+                        let prev = match height.checked_sub(1) {
+                            Some(parent) => Some(self.mark(parent)?),
+                            None => None,
+                        };
+                        let (fence, _) = self.writer.fenced_watermarks()?;
+                        self.writer
+                            .commit_rollback_one_for_with_cursor_with_spent_scripts(
+                                fence,
+                                if *joint {
+                                    IndexCapabilities::TX_AND_SCRIPTS
+                                } else {
+                                    IndexCapabilities::SCRIPT_LIVE
+                                },
+                                prev,
+                                &consensus_bytes(&self.blocks[index]),
+                                ConsumerCursorUpdate::Keep,
+                                &PriorFrontierCoins {
+                                    coins: &self.coins,
+                                    height: index,
+                                },
+                            )?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn restart(&mut self) -> Result<(), TestError> {
+                let image = tempfile::tempdir()?;
+                self.store.checkpoint(image.path())?;
+                self.store = Arc::new(MemoryKvStore::open_checkpoint(image.path())?);
+                self.generation += 1;
+                self.writer = IndexWriter::open(Arc::clone(&self.store), self.generation)?
+                    .with_seal_scratch(self.scratch.path().to_path_buf());
+                self.writer.restore_tail_bounds()?;
+                Ok(())
+            }
+
+            fn step(&mut self, step: Step) -> Result<(), TestError> {
+                let before = self.check()?;
+                if matches!(step, Step::Restart) {
+                    self.restart()?;
+                    assert_eq!(self.check()?, before, "a restart keeps every watermark");
+                    return Ok(());
+                }
+                let Some(planned) = self.plan(step, before) else {
+                    return Ok(());
+                };
+                if step.faulted() {
+                    self.store.arm_persist_fault(PersistFault::FailApply);
+                    assert!(
+                        self.execute(&planned).is_err(),
+                        "the injected write failure fails the commit"
+                    );
+                    self.restart()?;
+                    assert_eq!(
+                        self.check()?,
+                        before,
+                        "a failed commit and restart keep every watermark"
+                    );
+                    return Ok(());
+                }
+                self.execute(&planned)?;
+                let after = self.check()?;
+                match planned {
+                    Planned::Forward { group, heights } => {
+                        let end = Some(*heights.end());
+                        let expected = match group {
+                            Group::Live => Heights {
+                                live: end,
+                                ..before
+                            },
+                            Group::Historical => Heights {
+                                historical: end,
+                                ..before
+                            },
+                            Group::Joint => Heights {
+                                historical: end,
+                                live: end,
+                            },
+                        };
+                        assert_eq!(after, expected, "a forward commit moves only its group");
+                    }
+                    Planned::Rollback { joint, height } => {
+                        let parent = height.checked_sub(1);
+                        assert_eq!(
+                            after.live, parent,
+                            "a rollback moves the live frontier one block"
+                        );
+                        if !joint {
+                            assert_eq!(
+                                after.historical, before.historical,
+                                "a live-only rollback keeps history"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn converge(&mut self) -> Result<(), TestError> {
+                let tip = Some(CHAIN_BLOCKS - 1);
+                for _ in 0..2 * CHAIN_BLOCKS {
+                    let at = self.check()?;
+                    if at.historical == tip && at.live == tip {
+                        self.restart()?;
+                        assert_eq!(self.check()?, at, "a restart at the tip keeps it");
+                        return Ok(());
+                    }
+                    let group = if at.historical < at.live {
+                        Group::Historical
+                    } else {
+                        Group::Joint
+                    };
+                    let step = Step::Forward {
+                        group,
+                        blocks: CHAIN_BLOCKS,
+                        fault: false,
+                    };
+                    let planned = self
+                        .plan(step, at)
+                        .ok_or("a lagging group can always advance")?;
+                    self.execute(&planned)?;
+                }
+                Err("every group reaches the tip".into())
+            }
+        }
+
+        fn step_strategy() -> impl Strategy<Value = Step> {
+            let group = prop_oneof![
+                Just(Group::Live),
+                Just(Group::Historical),
+                Just(Group::Joint),
+            ];
+            let fault = proptest::bool::weighted(0.1);
+            prop_oneof![
+                4 => (group, 1_u32..=4, fault)
+                    .prop_map(|(group, blocks, fault)| Step::Forward { group, blocks, fault }),
+                2 => (any::<bool>(), fault)
+                    .prop_map(|(joint, fault)| Step::Rollback { joint, fault }),
+                1 => Just(Step::Restart),
+            ]
+        }
+
+        fn run(
+            (max_blocks, reorg_window): (u32, u32),
+            snapshot_base: Option<u32>,
+            steps: &[Step],
+        ) -> Result<(), TestCaseError> {
+            let _scaled = ScaledBlockBounds::install(max_blocks, reorg_window);
+            let fail = |at: &str, error: TestError| TestCaseError::fail(format!("{at}: {error}"));
+            let mut run =
+                Run::new(snapshot_base, max_blocks).map_err(|error| fail("open", error))?;
+            for (index, step) in steps.iter().enumerate() {
+                run.step(*step)
+                    .map_err(|error| fail(&format!("step {index} {step:?}"), error))?;
+            }
+            run.converge().map_err(|error| fail("converge", error))
+        }
+
+        // PRJ-05, REO-04, REO-05, IDX-06, IDX-10
+        proptest! {
+            #![proptest_config(split_horizon_proptest_config(64))]
+            #[test]
+            fn split_horizon_writer_survives_restarts_rollbacks_and_failed_commits(
+                bounds in (3_u32..=7).prop_flat_map(|max_blocks| (Just(max_blocks), 1..max_blocks)),
+                snapshot_base in proptest::option::of(2_u32..16),
+                steps in proptest::collection::vec(step_strategy(), 1..48),
+            ) {
+                run(bounds, snapshot_base, &steps)?;
+            }
+        }
     }
 }

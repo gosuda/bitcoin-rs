@@ -51,14 +51,11 @@ impl<S: KvStore> IndexWriter<S> {
         crate::segment::recover_segments(indexer.store.as_ref())?;
         crate::segment::import::clear_unpublished_segment_rows(indexer.store.as_ref())?;
         resume_capability_reset(indexer.store.as_ref(), generation, 0)?;
-        let tail = {
-            let snapshot = indexer.store.snapshot()?;
-            crate::segment::tail::load(snapshot.as_ref())?
-        };
+        crate::segment::tail::validate_latest_log(indexer.store.snapshot()?.as_ref())?;
         Ok(Self {
             indexer,
             generation,
-            tail: Some(tail),
+            tail: None,
             seal_scratch: None,
         })
     }
@@ -156,7 +153,7 @@ impl<S: KvStore> IndexWriter<S> {
         commit_ordinary(self.indexer.store.as_ref(), self.generation, &fence, batch)
     }
 
-    pub(crate) fn reset_interrupted_script_live_seed(&self) -> Result<bool, IndexError> {
+    pub(crate) fn reset_unpublished_script_live(&self) -> Result<bool, IndexError> {
         if self.watermarks()?.script_live.is_some() {
             return Ok(false);
         }
@@ -657,18 +654,17 @@ impl<S: KvStore> IndexWriter<S> {
         pending: &mut VecDeque<PreparedBlock>,
         cursor: ConsumerCursorUpdate<'_>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
-        let current = fence.watermarks.selected(capabilities)?;
-        let state = self.tail_for(current)?;
-        if Self::detaches_from_mutable_tail(fence.watermarks, capabilities, &state, current) {
+        if capabilities.without(IndexCapability::ScriptLive).is_empty() {
             let run: Vec<PreparedBlock> = pending.drain(..).collect();
             if run.is_empty() {
                 return Ok(None);
             }
-            self.tail = Some(state);
             let watermark = self.forward_run(*fence, capabilities, run, cursor)?;
             *fence = self.fenced_watermarks()?.0;
             return Ok(Some(watermark));
         }
+        let current = fence.watermarks.selected(capabilities)?;
+        let state = self.tail_for(current)?;
         let take = Self::admitted_prefix(&state, pending);
         if take > 0 {
             let run: Vec<PreparedBlock> = pending.drain(..take).collect();
@@ -723,22 +719,6 @@ impl<S: KvStore> IndexWriter<S> {
             self.seal_through(&alone, watermark.height, capabilities)?;
         }
         Ok(watermark)
-    }
-
-    fn detaches_from_mutable_tail(
-        watermarks: super::capability::IndexWatermarks,
-        capabilities: IndexCapabilities,
-        state: &TailWriterState,
-        current: Option<IndexWatermark>,
-    ) -> bool {
-        if !capabilities.without(IndexCapability::ScriptLive).is_empty() {
-            return false;
-        }
-        let has_tail_watermark = watermarks.tx_lookup.is_some()
-            || watermarks.script_history.is_some()
-            || watermarks.compact_filters.is_some();
-        let expected_tail_at = current.map(|watermark| (watermark.height, watermark.hash));
-        has_tail_watermark || state.at != expected_tail_at
     }
 
     fn admitted_prefix(state: &TailWriterState, pending: &VecDeque<PreparedBlock>) -> usize {
@@ -798,25 +778,14 @@ impl<S: KvStore> IndexWriter<S> {
             &FORMAT_VERSION_VALUE,
         );
         put_selected_watermarks(&mut store_batch, capabilities, Some(final_watermark));
-        let preloaded_tail = self.tail_for(current)?;
-        let next_tail = if Self::detaches_from_mutable_tail(
-            fence.watermarks,
-            capabilities,
-            &preloaded_tail,
-            current,
-        ) {
+        let next_tail = if tail_capabilities.is_empty() {
             None
         } else {
-            let mut tail = preloaded_tail;
+            let mut tail = self.tail_for(current)?;
             self.append_forward_tail(&mut tail, &blocks, &mut store_batch)?;
-            let descriptor_caps = if tail_capabilities.is_empty() {
-                capabilities
-            } else {
-                tail_capabilities
-            };
             crate::segment::tail::put_generation_descriptors(
                 &mut store_batch,
-                descriptor_caps.iter(),
+                tail_capabilities.iter(),
                 tail.bounds(),
             );
             Some(tail)

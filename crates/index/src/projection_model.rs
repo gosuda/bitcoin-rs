@@ -17,7 +17,6 @@ mod proofs;
 pub(crate) mod handoff {
     pub(crate) const MAX_HEIGHT: u32 = 3;
     pub(crate) const QUEUE_BUDGET: usize = 2;
-    pub(crate) const MAX_VERIFIED: u32 = 2;
 
     #[cfg_attr(not(kani), allow(dead_code))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,7 +36,6 @@ pub(crate) mod handoff {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub(crate) enum HandoffAction {
         CommitBlock,
-        VerifyHistorical,
         WorkerLiveStep,
         WorkerRecoveryStep,
         Reorganize { fork: u32 },
@@ -47,7 +45,6 @@ pub(crate) mod handoff {
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub(crate) struct HandoffState {
         pub(crate) applied_height: u32,
-        pub(crate) verified_height: u32,
         pub(crate) coverage_height: u32,
         pub(crate) queue_len: usize,
         pub(crate) queue_bytes: usize,
@@ -64,7 +61,6 @@ pub(crate) mod handoff {
         pub(crate) const fn init() -> Self {
             Self {
                 applied_height: 0,
-                verified_height: 0,
                 coverage_height: 0,
                 queue_len: 0,
                 queue_bytes: 0,
@@ -88,13 +84,11 @@ pub(crate) mod handoff {
                 .is_ok_and(|len| s.coverage_height + len <= s.applied_height)
             && (!s.gap || s.queue_bytes == 0 || s.queue_bytes <= QUEUE_BUDGET)
             && (s.gap || s.queue_bytes == s.queue_len)
-            && s.verified_height <= MAX_VERIFIED
     }
 
     #[must_use]
     pub(crate) fn type_ok(s: &HandoffState) -> bool {
         s.applied_height <= MAX_HEIGHT
-            && s.verified_height <= MAX_VERIFIED
             && s.coverage_height <= MAX_HEIGHT
             && s.queue_bytes <= QUEUE_BUDGET
             && s.queue_len <= QUEUE_BUDGET
@@ -118,11 +112,6 @@ pub(crate) mod handoff {
                     }
                     next.wake_pending = true;
                     next.last_wake_message = Some(WakeMessage::Signal);
-                }
-            }
-            HandoffAction::VerifyHistorical => {
-                if s.verified_height < MAX_VERIFIED {
-                    next.verified_height += 1;
                 }
             }
             HandoffAction::WorkerLiveStep => {
@@ -667,7 +656,6 @@ mod tests {
         while let Some(state) = queue.pop_front() {
             let mut actions = vec![
                 HandoffAction::CommitBlock,
-                HandoffAction::VerifyHistorical,
                 HandoffAction::WorkerLiveStep,
                 HandoffAction::WorkerRecoveryStep,
                 HandoffAction::Stutter,
@@ -680,6 +668,10 @@ mod tests {
 
             for action in actions {
                 let next = handoff_step(&state, action);
+                if !matches!(action, HandoffAction::Reorganize { .. }) {
+                    assert!(next.applied_height >= state.applied_height);
+                    assert!(next.coverage_height >= state.coverage_height);
+                }
                 assert!(
                     handoff_safety(&next),
                     "safety violated at state {next:?} via {action:?}"
@@ -696,8 +688,8 @@ mod tests {
 
         assert_eq!(
             visited.len(),
-            195,
-            "handoff model state count must match TLC (195 distinct states)"
+            195 / 3,
+            "TLC's prior 195 states included all three values of the retired independent position"
         );
     }
 
@@ -840,23 +832,13 @@ mod tests {
 
     // PRJ-13
     #[test]
-    fn three_positions_independent_and_monotonic_on_non_reorg() {
-        let mut s = HandoffState::init();
-        s = handoff_step(&s, HandoffAction::CommitBlock);
-        s = handoff_step(&s, HandoffAction::VerifyHistorical);
-        s = handoff_step(&s, HandoffAction::WorkerLiveStep);
+    fn two_positions_advance_independently_without_reorg() {
+        let initial = HandoffState::init();
+        let applied = handoff_step(&initial, HandoffAction::CommitBlock);
+        assert_eq!((applied.applied_height, applied.coverage_height), (1, 0));
 
-        assert_eq!(s.applied_height, 1);
-        assert_eq!(s.verified_height, 1);
-        assert_eq!(s.coverage_height, 1);
-
-        let next = handoff_step(&s, HandoffAction::VerifyHistorical);
-        assert_eq!(next.applied_height, 1);
-        assert_eq!(next.verified_height, 2);
-        assert_eq!(next.coverage_height, 1);
-        assert!(next.applied_height >= s.applied_height);
-        assert!(next.verified_height >= s.verified_height);
-        assert!(next.coverage_height >= s.coverage_height);
+        let covered = handoff_step(&applied, HandoffAction::WorkerLiveStep);
+        assert_eq!((covered.applied_height, covered.coverage_height), (1, 1));
     }
 
     // PRJ-05, REO-05
