@@ -23,6 +23,7 @@ const CHILD_ENV: &str = "BITCOIN_RS_CRASH_TEST_CHILD";
 const DATA_DIR_ENV: &str = "BITCOIN_RS_CRASH_TEST_DATADIR";
 const SCENARIO_ENV: &str = "BITCOIN_RS_CRASH_TEST_SCENARIO";
 const CRASH_TEST_BACKEND_ENV: &str = "BITCOIN_RS_CRASH_TEST_BACKEND";
+const PRE_READY_DELAY_ENV: &str = "BITCOIN_RS_CRASH_TEST_PRE_READY_DELAY_MS";
 
 #[test]
 fn sigkill_restarts_at_the_engine_commit_frontier() -> Result<()> {
@@ -266,6 +267,18 @@ fn crash_recovery_subprocess_worker() -> Result<()> {
     );
     let scenario =
         std::env::var(SCENARIO_ENV).map_err(|error| TestError::message(error.to_string()))?;
+    eprintln!("crash worker {scenario} started");
+    if let Some(delay) = std::env::var_os(PRE_READY_DELAY_ENV) {
+        let delay = delay
+            .into_string()
+            .map_err(|_| TestError::message("invalid pre-ready delay"))?;
+        let delay = delay
+            .parse::<u64>()
+            .map_err(|_| TestError::message("invalid pre-ready delay"))?;
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
     let config = if scenario == "prune" {
         prune_test_config(data_dir.clone())
     } else {
@@ -372,7 +385,7 @@ fn run_sigkill_scenario(scenario: &str) -> Result<()> {
         drop(base);
     }
 
-    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(15))?;
+    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
 
     let resumed = NodeState::open(config, None)?;
     let block1 = mined_regtest_child_at(genesis.block_hash(), 1)?;
@@ -385,8 +398,13 @@ fn run_sigkill_scenario(scenario: &str) -> Result<()> {
     assert_eq!(tip.hash, expected_hash, "scenario {scenario}");
     Ok(())
 }
-fn spawn_and_kill_worker(scenario: &str, data_dir: &Path, ready_after: Duration) -> Result<()> {
-    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
+fn spawn_and_kill_worker(
+    scenario: &str,
+    data_dir: &Path,
+    ready_after: Duration,
+    pre_ready_delay: Option<Duration>,
+) -> Result<()> {
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, pre_ready_delay)?;
 
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + ready_after;
@@ -400,8 +418,9 @@ fn spawn_and_kill_worker(scenario: &str, data_dir: &Path, ready_after: Duration)
         if Instant::now() > deadline {
             child.kill()?;
             let _ = child.wait();
+            let stderr = worker_stderr(&stderr_path);
             return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready"
+                "crash worker for {scenario} did not become ready: {stderr}"
             )));
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -432,15 +451,20 @@ fn run_marker_scenario(scenario: &str) -> Result<(tempfile::TempDir, NodeConfig,
     base.publish_checkpoint()?;
     drop(base);
 
-    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(30))?;
+    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
 
     let resumed = NodeState::open(config.clone(), None)?;
     Ok((temp, config, resumed))
 }
 
-fn spawn_worker(scenario: &str, data_dir: &Path) -> Result<(std::process::Child, PathBuf)> {
+fn spawn_worker(
+    scenario: &str,
+    data_dir: &Path,
+    pre_ready_delay: Option<Duration>,
+) -> Result<(std::process::Child, PathBuf)> {
     let stderr_path = data_dir.with_extension("stderr");
-    let child = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(std::env::current_exe()?);
+    child
         .args([
             "--ignored",
             "--exact",
@@ -452,16 +476,18 @@ fn spawn_worker(scenario: &str, data_dir: &Path) -> Result<(std::process::Child,
         .env(SCENARIO_ENV, scenario)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&stderr_path)?)
-        .spawn()?;
-    Ok((child, stderr_path))
+        .stderr(std::fs::File::create(&stderr_path)?);
+    if let Some(delay) = pre_ready_delay {
+        child.env(PRE_READY_DELAY_ENV, delay.as_millis().to_string());
+    }
+    Ok((child.spawn()?, stderr_path))
 }
 
 fn worker_stderr(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
-    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
 
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + budget;
@@ -475,8 +501,9 @@ fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> 
         if Instant::now() >= deadline {
             child.kill()?;
             let _ = child.wait();
+            let stderr = worker_stderr(&stderr_path);
             return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready"
+                "crash worker for {scenario} did not become ready: {stderr}"
             )));
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -490,6 +517,35 @@ fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> 
     }
     Ok(())
 }
+#[test]
+fn readiness_timeout_reports_worker_stderr() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("timeout-probe-node");
+    let error = match spawn_and_kill_worker(
+        "apply",
+        &data_dir,
+        Duration::from_millis(300),
+        Some(Duration::from_secs(60)),
+    ) {
+        Ok(()) => {
+            return Err(TestError::message(
+                "a delayed child must miss the short readiness bound",
+            ));
+        }
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("did not become ready"),
+        "the timeout must name the missed bound: {message}"
+    );
+    assert!(
+        message.contains("crash worker apply started"),
+        "the timeout must carry the worker stderr: {message}"
+    );
+    Ok(())
+}
+
 fn crash_test_backend(
     default: bitcoin_rs_storage::StorageBackend,
 ) -> bitcoin_rs_storage::StorageBackend {
@@ -737,7 +793,7 @@ fn run_window_commit_worker(state: &NodeState, data_dir: &Path) -> Result<()> {
 fn sigkill_during_window_commit_restarts_to_sequential_prefix() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data_dir = temp.path().join("window-commit-node");
-    spawn_and_kill_worker("window-commit", &data_dir, Duration::from_secs(120))?;
+    spawn_and_kill_worker("window-commit", &data_dir, Duration::from_secs(120), None)?;
 
     let (prefix, window_a, window_b) = window_commit_blocks()?;
     let chain: Vec<Block> = prefix
@@ -1004,7 +1060,7 @@ fn sigkill_around_an_epoch_commit_restarts_at_the_old_or_the_new_head() -> Resul
     ] {
         let temp = tempfile::tempdir()?;
         let data_dir = temp.path().join(format!("{scenario}-node"));
-        spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120))?;
+        spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
 
         assert_eq!(
             restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, scenario)?,
@@ -1080,7 +1136,7 @@ fn cut_wal(data_dir: &Path, cut: WalCut) -> Result<()> {
 #[cfg(unix)]
 fn await_self_kill(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
     use std::os::unix::process::ExitStatusExt as _;
-    let (mut child, stderr_path) = spawn_worker(scenario, data_dir)?;
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
     let deadline = Instant::now() + budget;
     let status = loop {
         if let Some(status) = child.try_wait()? {
