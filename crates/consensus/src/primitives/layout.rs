@@ -164,6 +164,20 @@ fn image_before_reserved_transactions(image: &[u8], transactions: u64) -> &[u8] 
     &image[..image.len() - count_capacity(transactions) * MIN_TX_LEN]
 }
 
+fn first_unreserved_error(
+    image: &[u8],
+    mut position: u64,
+    transactions: u64,
+    reserved: DecodeError,
+) -> DecodeError {
+    for _ in 0..transactions {
+        if let Err(error) = TxLayout::parse_at_internal(image, &mut position, false) {
+            return error;
+        }
+    }
+    reserved
+}
+
 fn widening(len: usize) -> u64 {
     u64::try_from(len).unwrap_or_else(|_| unreachable!("usize length fits u64"))
 }
@@ -690,7 +704,9 @@ impl BlockLayout {
 
         for remaining in (0..tx_count_value).rev() {
             let tx_image = image_before_reserved_transactions(image, remaining);
-            let (tx, identity) = TxLayout::parse_at(tx_image, &mut cur.pos)?;
+            let tx_start = cur.pos;
+            let (tx, identity) = TxLayout::parse_at(tx_image, &mut cur.pos)
+                .map_err(|error| first_unreserved_error(image, tx_start, remaining + 1, error))?;
             txs.push(tx);
             identities.push(identity);
         }
@@ -1058,7 +1074,9 @@ impl<'a> ParsedBlock<'a> {
 
         for remaining in (0..tx_count_value).rev() {
             let tx_image = image_before_reserved_transactions(image, remaining);
-            let (tx, _) = TxLayout::parse_at_internal(tx_image, &mut cur.pos, false)?;
+            let tx_start = cur.pos;
+            let (tx, _) = TxLayout::parse_at_internal(tx_image, &mut cur.pos, false)
+                .map_err(|error| first_unreserved_error(image, tx_start, remaining + 1, error))?;
             tx_spans.push(tx.span);
             txs.push(ParsedTransaction {
                 bytes: image,
