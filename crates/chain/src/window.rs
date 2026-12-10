@@ -866,7 +866,7 @@ fn prepare_window<'a>(
         .zip(&scan_required)
         .filter(|(_, required)| **required)
         .filter_map(|(parsed, _)| parsed.as_ref().ok())
-        .flat_map(|(_, facts)| facts.txids().iter().copied())
+        .flat_map(|(_, facts, _)| facts.txids().iter().copied())
         .collect();
     window_txids.sort_unstable();
     window_txids.dedup();
@@ -887,7 +887,7 @@ fn prepare_window<'a>(
         .zip(scan_required)
         .enumerate()
     {
-        let Ok((script_source, facts)) = parsed else {
+        let Ok((script_source, facts, legacy_sigop_cost)) = parsed else {
             return Ok(None);
         };
         let tx_plan = plan_block_transactions(payload, facts.txids());
@@ -971,6 +971,7 @@ fn prepare_window<'a>(
         }
         prepared.push(PreparedApply {
             script_source,
+            legacy_sigop_cost,
             view,
             tx_plan,
             resolved,

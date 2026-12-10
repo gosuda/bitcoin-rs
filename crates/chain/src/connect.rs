@@ -2577,6 +2577,8 @@ struct BlockRules<'a, 'b> {
     prior_tip_id: Option<NodeId>,
     intent: ApplyIntent,
     scope: ApplyScope<'b>,
+    transactions_proven: bool,
+    legacy_sigop_cost: u32,
 }
 
 impl BlockRules<'_, '_> {
@@ -2591,13 +2593,24 @@ impl BlockRules<'_, '_> {
             view.witness_ids();
         }
         let block_rules_started = quanta::Instant::now();
-        let block_rules_result = bitcoin_rs_consensus::verify_block_image_rules(
-            self.image,
-            bitcoin_rs_consensus::BlockRuleContext {
-                segwit_active: self.softfork.segwit_active,
-            },
-            view.facts(),
-        );
+        let block_rules_result = if self.transactions_proven {
+            bitcoin_rs_consensus::verify_block::verify_block_image_rules_proven(
+                self.image,
+                bitcoin_rs_consensus::BlockRuleContext {
+                    segwit_active: self.softfork.segwit_active,
+                },
+                view.facts(),
+                self.legacy_sigop_cost,
+            )
+        } else {
+            bitcoin_rs_consensus::verify_block_image_rules(
+                self.image,
+                bitcoin_rs_consensus::BlockRuleContext {
+                    segwit_active: self.softfork.segwit_active,
+                },
+                view.facts(),
+            )
+        };
         let block_rules_dur = block_rules_started.elapsed();
         metrics::histogram!("node.apply_block.block_rules_seconds")
             .record(block_rules_dur.as_secs_f64());
@@ -3411,6 +3424,7 @@ impl BlockValidation<'_, '_, '_> {
             mut view,
             tx_plan,
             resolved,
+            legacy_sigop_cost,
         } = self.prepared;
         BlockRules {
             handles: self.handles,
@@ -3422,6 +3436,8 @@ impl BlockValidation<'_, '_, '_> {
             prior_tip_id: self.prior_tip_id,
             intent: self.intent,
             scope: self.scope,
+            transactions_proven: self.transactions_proven,
+            legacy_sigop_cost,
         }
         .check(&mut view, tx_plan.has_witness, timings)?;
 
