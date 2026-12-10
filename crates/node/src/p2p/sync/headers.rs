@@ -34,6 +34,8 @@ const MAX_UNRESOLVED_DEMONSTRATED_TIPS: usize = 8;
 
 const NEAR_TIP_WORK_BLOCKS: u64 = 144;
 
+const MAX_OFF_BEST_HEADERS: usize = bitcoin_rs_p2p::wire::MAX_HEADERS_MESSAGE_COUNT;
+
 pub(super) const MAX_HEADER_BATCHES_PER_TICK: usize = 32;
 /// Stop between whole batches, never in a download-twice response page.
 /// A final protocol-bounded batch can exceed this by at most 1,999 headers.
@@ -929,7 +931,7 @@ impl BlockSync {
             return Some(self.chain.admit_headers(headers));
         };
         if !wire_response {
-            return match self.presync_anchor(headers) {
+            return match self.presync_fork(headers) {
                 Err(error) => Some(HeaderAdmission::Rejected(error)),
                 Ok(Some(_)) => self
                     .first_header_in_context(headers)
@@ -949,14 +951,17 @@ impl BlockSync {
             let mut state = if let Some(state) = parked {
                 state
             } else {
-                match self.presync_anchor(headers) {
+                let (fork_id, minimum_work) = match self.presync_fork(headers) {
                     Err(error) => return Some(HeaderAdmission::Rejected(error)),
                     Ok(None) => return Some(self.chain.admit_headers(headers)),
-                    Ok(Some((anchor, minimum_work))) => {
-                        let params = anchor.network.headers_sync_params();
-                        HeadersSyncState::new(anchor, minimum_work, params, presync_salt())
-                    }
-                }
+                    Ok(Some(fork)) => fork,
+                };
+                let anchor = match self.header_anchor(fork_id) {
+                    Ok(anchor) => anchor,
+                    Err(error) => return Some(HeaderAdmission::Rejected(error)),
+                };
+                let params = anchor.network.headers_sync_params();
+                HeadersSyncState::new(anchor, minimum_work, params, presync_salt())
             };
             let outcome = Self::advance_presync_state(&mut state, headers, batch_len);
             if self.peer_table.is_current(source) {
@@ -1047,8 +1052,25 @@ impl BlockSync {
     }
 
     fn anti_dos_work_threshold(&self, tree: &BlockTree) -> ChainWork {
+        static CAP_REACHED: std::sync::Once = std::sync::Once::new();
+        let near_tip = self.near_tip_work_threshold(tree);
+        let off_best = tree.off_best_node_count();
+        if off_best < MAX_OFF_BEST_HEADERS {
+            return near_tip;
+        }
+        let best = tree.tip().map_or(ChainWork::ZERO, |tip| tip.chainwork);
+        let threshold = near_tip.max(best.saturating_add(ChainWork::from(1_u64)));
+        CAP_REACHED.call_once(|| {
+            log::warn!(
+                "block sync: {off_best} retained side-branch headers reached the cap of {MAX_OFF_BEST_HEADERS}; new side-branch headers now need work above the best header tip (threshold {threshold:?})"
+            );
+        });
+        threshold
+    }
+
+    fn near_tip_work_threshold(&self, tree: &BlockTree) -> ChainWork {
         let minimum_work = self.chain.minimum_chain_work();
-        let Some(tip) = self.chain.applied_tip() else {
+        let Some(tip) = self.chain.connected_tip() else {
             return minimum_work;
         };
         let Ok(node) = tree.node(tip.tip_id) else {
@@ -1063,10 +1085,7 @@ impl BlockSync {
         minimum_work.max(tip.chainwork.saturating_sub(buffer))
     }
 
-    fn presync_anchor(
-        &self,
-        headers: &[Header],
-    ) -> Result<Option<(HeaderAnchor, ChainWork)>, ChainError> {
+    fn presync_fork(&self, headers: &[Header]) -> Result<Option<(NodeId, ChainWork)>, ChainError> {
         let Some(first) = headers.first() else {
             return Ok(None);
         };
@@ -1100,19 +1119,24 @@ impl BlockSync {
         if claimed >= minimum_work {
             return Ok(None);
         }
+        Ok(Some((fork_id, minimum_work)))
+    }
+
+    fn header_anchor(&self, fork_id: NodeId) -> Result<HeaderAnchor, ChainError> {
+        let tree = self.chain.block_tree();
+        let fork = tree.node(fork_id)?;
         let median_time_past = tree
             .median_time_past_at(fork_id)
             .ok_or(ChainError::UnknownNode { id: fork_id })?;
-        let anchor = HeaderAnchor {
-            network,
+        Ok(HeaderAnchor {
+            network: self.chain.network(),
             height: fork.height,
             hash: fork.hash,
             header: fork.header,
             chain_work: fork.chainwork,
             median_time_past,
             locator: tree.block_locator(fork_id, LOCATOR_MAX_ENTRIES),
-        };
-        Ok(Some((anchor, minimum_work)))
+        })
     }
 
     fn send_presync_getheaders(
@@ -1237,7 +1261,7 @@ mod stale_tip_routing_tests {
             self.tree.read().tip()
         }
 
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
+        fn connected_tip(&self) -> Option<Arc<TipSnapshot>> {
             self.applied.read().clone()
         }
 
@@ -1284,11 +1308,7 @@ mod stale_tip_routing_tests {
             Ok(())
         }
 
-        fn window_len(&self, _serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            0
-        }
-
-        fn commit_window(
+        fn connect_window(
             &self,
             _payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
         ) -> Result<usize, WindowCommitError> {
@@ -1406,7 +1426,7 @@ mod stale_tip_routing_tests {
         .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         let valid_page = [first, second];
         assert!(
-            matches!(sync.presync_anchor(&valid_page), Ok(Some(_))),
+            matches!(sync.presync_fork(&valid_page), Ok(Some(_))),
             "the fixture page must sit below the raised floor"
         );
         assert!(
@@ -1426,7 +1446,7 @@ mod stale_tip_routing_tests {
                 bitcoin_rs_consensus::primitives::CompactTarget::from_consensus(0x1d00_ffff);
         }
         assert!(
-            sync.presync_anchor(&broken)
+            sync.presync_fork(&broken)
                 .is_err_and(|error| super::super::peers::is_peer_fault(&error)),
             "a broken stale-tip page is refused whole with a peer fault"
         );
