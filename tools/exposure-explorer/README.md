@@ -30,6 +30,8 @@ nginx serves robots.txt and sitemap.xml for the request host, sets the canonical
 
 ## Development
 
+Use Node.js 26 LTS. The supported versions are Node.js 22.12 or later in the 22.x line, 24.x, and 26 or newer. Node.js 20 is not supported.
+
 Run npm ci, npm run typecheck, npm test and npm run build from this directory. Run npm run preview to serve the production bundle.
 
 Build the container with docker build -t bitcoin-rs-exposure-explorer tools/exposure-explorer from the repository root. Mount reports read-only and publish container port 80 on a local port, for example `127.0.0.1:8080:80`.

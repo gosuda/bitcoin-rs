@@ -4,6 +4,9 @@
   "private": true,
   "description": "Standalone BIP 362 Bitcoin Exposure Map visualization for bitcoin-rs exposure-census reports",
   "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
