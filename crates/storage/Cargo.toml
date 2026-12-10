@@ -27,6 +27,7 @@ ruint.workspace = true
 smallvec.workspace = true
 secp256k1.workspace = true
 zerocopy.workspace = true
+zstd.workspace = true
 arc-swap.workspace = true
 bitcoin-rs-consensus.workspace = true
 cap-std.workspace = true
