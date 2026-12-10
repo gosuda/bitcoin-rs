@@ -46,31 +46,17 @@ impl BlockSync {
         let mut received = 0_usize;
         let mut receiver_empty = false;
         let mut saw_block = false;
-        let mut historical_reply = None;
         while !receiver_empty {
             receiver_empty = self.fill_inbound_block_chunk(
                 &mut blocks,
                 &mut saw_block,
                 &mut next_expected_hash,
                 &mut apply_head_check,
-                &mut historical_reply,
             );
             if !blocks.is_empty() {
                 received = received.saturating_add(
                     self.buffer_received_block_chunk(&mut blocks, next_expected_hash),
                 );
-            }
-            if let Some(inbound) = historical_reply
-                .take()
-                .and_then(|inbound| self.receive_historical(inbound))
-            {
-                if !saw_block {
-                    next_expected_hash = self.next_expected_block_hash();
-                    apply_head_check = next_expected_hash
-                        .filter(|hash| *hash != Hash256::from(inbound.payload().block_hash()));
-                    saw_block = true;
-                }
-                blocks.push(inbound);
             }
         }
         if received == 0 && self.scheduler.lock().stager.received_len() == 0 {
@@ -126,7 +112,6 @@ impl BlockSync {
         saw_block: &mut bool,
         next_expected_hash: &mut Option<Hash256>,
         apply_head_check: &mut Option<Hash256>,
-        historical_reply: &mut Option<InboundBlock>,
     ) -> bool {
         while blocks.len() < INBOUND_BLOCK_STAGE_CHUNK {
             let Ok(inbound) = self.inbound_blocks_rx.try_recv() else {
@@ -137,10 +122,6 @@ impl BlockSync {
                 .is_some_and(|source| !self.peer_table.is_current(source))
             {
                 continue;
-            }
-            if self.is_historical_reply(&inbound) {
-                *historical_reply = Some(inbound);
-                return false;
             }
             if !*saw_block {
                 *next_expected_hash = self.next_expected_block_hash();
@@ -153,16 +134,6 @@ impl BlockSync {
             *saw_block = true;
         }
         false
-    }
-
-    fn is_historical_reply(&self, inbound: &InboundBlock) -> bool {
-        inbound.source.is_some_and(|source| {
-            self.historical
-                .lock()
-                .window
-                .pending_owner(&inbound.payload().block_hash().0)
-                == Some(source)
-        })
     }
 
     pub(super) fn indexed_applied_ancestry_tip(
@@ -341,6 +312,7 @@ impl BlockSync {
         {
             let tree = self.chain.block_tree();
             let scheduler = self.scheduler.lock();
+            let admission_at = Instant::now();
             blocks.retain(|inbound| {
                 let hash = Hash256::from(inbound.payload().block_hash());
                 if scheduler.window.contains_pending(&hash)
@@ -356,7 +328,13 @@ impl BlockSync {
                 }
                 if is_behind_applied(&tree, hash, applied_tip.as_deref()) {
                     return scheduler.stager.contains(&hash)
-                        || scheduler.window.has_live_front_hedge(&hash);
+                        || scheduler.window.has_live_front_hedge(&hash)
+                        || inbound.source.is_some_and(|source| {
+                            scheduler.window.has_completed_request(source, hash)
+                                || scheduler
+                                    .body_unavailable
+                                    .refuses(source, hash, admission_at)
+                        });
                 }
                 scheduler.stager.contains(&hash)
                     || unrequested_body_admissible(
@@ -471,9 +449,15 @@ impl BlockSync {
         let needed = pending_owner.is_some() || deferred.is_some() || (warm_request && live_hedge);
         let already_staged = stager.contains(&hash);
         let applied = is_behind_applied(context.tree, hash, context.applied_tip);
+        let tracks_applied_reply = applied
+            && source.is_some_and(|source| {
+                window.has_completed_request(source, hash)
+                    || body_unavailable.refuses(source, hash, context.now)
+            });
         if !needed
             && !warm_request
             && !already_staged
+            && !tracks_applied_reply
             && (applied
                 || !unrequested_body_admissible(
                     context.tree,
@@ -557,12 +541,11 @@ impl BlockSync {
         match staged {
             StagedBlock::AlreadyStaged => {
                 metrics::counter!("node.sync.duplicate_deliveries").increment(1);
-                if pending_owner.is_some() {
-                    window.release_pending(&hash, context.now);
-                }
                 if let Some(source) = source {
                     body_unavailable.clear(source, hash);
-                    window.credit_duplicate_delivery(hash, source);
+                    window.credit_duplicate_delivery(hash, source, context.now);
+                } else if pending_owner.is_some() {
+                    window.release_pending(&hash, context.now);
                 }
             }
             StagedBlock::Memory { bytes, dropped } => {
@@ -630,15 +613,7 @@ impl BlockSync {
                 scheduler.window.requeue_for_retry(hash, height, now);
             }
         }
-        let mut freed = progress.released_bytes;
-        let consumed = freed.max(progress.evicted_bytes);
-        if consumed < bytes {
-            let remaining = usize::try_from(bytes - consumed).unwrap_or(usize::MAX);
-            let mut historical = self.historical.lock();
-            freed =
-                freed.saturating_add(historical.evict_for_reclaim(remaining, now, &tree, charged));
-        }
-        freed
+        progress.released_bytes
     }
 }
 

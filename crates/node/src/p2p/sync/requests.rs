@@ -59,14 +59,6 @@ impl UnavailableBodies {
             .is_some_and(|answered_at| Self::live(*answered_at, now))
     }
 
-    pub(super) fn refused_hashes(&self, source: PeerSource, now: Instant) -> Vec<Hash256> {
-        self.answered
-            .iter()
-            .filter_map(|((owner, hash), answered_at)| {
-                (*owner == source && Self::live(*answered_at, now)).then_some(*hash)
-            })
-            .collect()
-    }
     pub(super) fn clear(&mut self, source: PeerSource, hash: Hash256) {
         self.answered.remove(&(source, hash));
     }
@@ -130,12 +122,7 @@ impl BlockSync {
         let now = Instant::now();
         let mut released = 0_usize;
         self.peer_table.with_current(source, || {
-            let historical_released = self.release_historical_bodies(source, items, now);
             let mut scheduler = self.scheduler.lock();
-            for hash in historical_released {
-                scheduler.body_unavailable.note(source, hash, now);
-                released += 1;
-            }
             for hash in items.iter().filter_map(not_found_block_hash) {
                 let asked = scheduler.window.pending_owner(&hash) == Some(source)
                     || scheduler
@@ -162,23 +149,6 @@ impl BlockSync {
             );
         }
         released > 0
-    }
-
-    fn release_historical_bodies(
-        &self,
-        source: PeerSource,
-        items: &[Inventory],
-        now: Instant,
-    ) -> SmallVec<[Hash256; 8]> {
-        let mut released = SmallVec::new();
-        let mut historical = self.historical.lock();
-        for hash in items.iter().filter_map(not_found_block_hash) {
-            if historical.window.pending_owner(&hash) == Some(source) {
-                historical.window.reject_delivery(hash, Some(source), now);
-                released.push(hash);
-            }
-        }
-        released
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {

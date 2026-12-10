@@ -67,17 +67,23 @@ fn rpc_network_handles(state: &NodeState) -> NetworkHandles {
     }
 }
 
-impl ChainControl for RpcChainControl {
-    fn load_txoutset(
-        &self,
-        path: &std::path::Path,
-    ) -> core::result::Result<
-        bitcoin_rs_wire::context::SnapshotImport,
-        bitcoin_rs_wire::context::SnapshotControlError,
-    > {
-        self.snapshots.import(path).map_err(Into::into)
+fn quarantine_control_error(
+    error: bitcoin_rs_chain::quarantine::QuarantineError,
+) -> ChainControlError {
+    use bitcoin_rs_chain::quarantine::QuarantineError;
+    use bitcoin_rs_storage::recovery_evidence::EvidenceError;
+    match error {
+        QuarantineError::InvalidClearReason
+        | QuarantineError::Evidence(
+            EvidenceError::InvalidQuarantineField(_) | EvidenceError::TooLarge { .. },
+        ) => ChainControlError::InvalidRequest(error.to_string()),
+        QuarantineError::Evidence(_) | QuarantineError::Unsaved(_) => {
+            ChainControlError::Failed(error.to_string())
+        }
     }
+}
 
+impl ChainControl for RpcChainControl {
     fn dump_txoutset(
         &self,
         path: &std::path::Path,
@@ -97,7 +103,7 @@ impl ChainControl for RpcChainControl {
         bitcoin_rs_wire::context::ChainstatesInfo,
         bitcoin_rs_wire::context::SnapshotControlError,
     > {
-        self.snapshots.chainstates()
+        Ok(self.snapshots.chainstates())
     }
 
     fn invalidate_block(
@@ -115,6 +121,24 @@ impl ChainControl for RpcChainControl {
             self.sync.record_demoted_tip(demoted);
         }
         Ok(())
+    }
+
+    fn set_consensus_quarantine(
+        &self,
+        evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        self.handles
+            .set_consensus_quarantine(evidence)
+            .map_err(quarantine_control_error)
+    }
+
+    fn clear_consensus_quarantine(
+        &self,
+        reason: &str,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        self.handles
+            .clear_consensus_quarantine(reason)
+            .map_err(quarantine_control_error)
     }
 
     fn verify_chain(
@@ -207,6 +231,7 @@ fn rpc_context_handles(
             block_undo_source: Some(chainstate.clone()),
             prune_service: state.prune_service(),
             closed_for_recovery: chainstate.closed_for_recovery_reader(),
+            consensus_quarantine: chainstate.consensus_quarantine_reader(),
             chain_control: Some(Arc::new(RpcChainControl {
                 handles: chainstate,
                 followers: state.chain_followers(),
@@ -423,6 +448,9 @@ impl NodeServices {
 
         self.join_core_services(state, &mut first_error);
         self.join_bootstrap_and_signal_workers(state, &mut first_error);
+        if let Some(state) = state {
+            state.chainstate().settle_consensus_quarantine_at_shutdown();
+        }
         run_before_recovery_recheck_hook();
         let closed_for_recovery =
             state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
@@ -916,6 +944,12 @@ fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Resu
     } else {
         None
     };
+    if services.metrics.is_some() {
+        state
+            .chainstate()
+            .consensus_quarantine_reader()
+            .publish_gauge();
+    }
     services.readiness_sampler = if services.metrics.is_some() {
         Some(crate::metrics::spawn_readiness_sampler(
             state.derived_index_status(),
@@ -998,7 +1032,7 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, BlockImage, Hash256};
     use bitcoin_rs_storage::block_body::{BlockBodyReader, BlockBodyStore};
     use bitcoin_rs_storage::{BlockFilePosition, BodyExtent, BoundedReadError, StorageError};
-    use std::io::{Read, Write};
+    use std::io::{self, Cursor, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1065,6 +1099,300 @@ mod tests {
         Ok(())
     }
 
+    enum Arrival {
+        Node,
+        Stranger,
+        Pending,
+    }
+
+    struct PendingStartupPeer {
+        socket: TcpStream,
+        prefix: [u8; 4],
+        received: usize,
+    }
+
+    impl PendingStartupPeer {
+        fn read_magic(&mut self, expected: [u8; 4]) -> Arrival {
+            while self.received < self.prefix.len() {
+                match self.socket.read(&mut self.prefix[self.received..]) {
+                    Ok(0) => return Arrival::Stranger,
+                    Ok(count) => {
+                        self.received += count;
+                        if self.prefix[..self.received] != expected[..self.received] {
+                            return Arrival::Stranger;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return Arrival::Pending;
+                    }
+                    Err(_) => return Arrival::Stranger,
+                }
+            }
+            Arrival::Node
+        }
+    }
+
+    struct StartupPeerStream {
+        socket: TcpStream,
+        prefix: Cursor<[u8; 4]>,
+    }
+
+    impl Read for StartupPeerStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.prefix.read(buffer)?;
+            if count == 0 && !buffer.is_empty() {
+                self.socket.read(buffer)
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    impl Write for StartupPeerStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.socket.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.socket.flush()
+        }
+    }
+
+    fn accept_node_peer(
+        listener: &std::net::TcpListener,
+        magic: bitcoin::p2p::Magic,
+        lease: &bitcoin_rs_p2p::PeerLease,
+        deadline: std::time::Instant,
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
+        let mut pending = Vec::new();
+        let expected = magic.to_bytes();
+        'accepting: while std::time::Instant::now() < deadline {
+            let accepted = match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true)?;
+                    pending.push(PendingStartupPeer {
+                        socket,
+                        prefix: [0; 4],
+                        received: 0,
+                    });
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                Err(error) => return Err(error.into()),
+            };
+            let mut index = 0;
+            while let Some(candidate) = pending.get_mut(index) {
+                if std::time::Instant::now() >= deadline {
+                    break 'accepting;
+                }
+                match candidate.read_magic(expected) {
+                    Arrival::Stranger => drop(pending.remove(index)),
+                    Arrival::Pending => index += 1,
+                    Arrival::Node => {
+                        if std::time::Instant::now() >= deadline {
+                            break 'accepting;
+                        }
+                        let PendingStartupPeer { socket, prefix, .. } = pending.remove(index);
+                        socket.set_nonblocking(false)?;
+                        socket.set_read_timeout(Some(WITNESS_BOUND))?;
+                        socket.set_write_timeout(Some(WITNESS_BOUND))?;
+                        let stream = StartupPeerStream {
+                            socket,
+                            prefix: Cursor::new(prefix),
+                        };
+                        let mut peer = bitcoin_rs_p2p::Peer::new(stream, magic);
+                        bitcoin_rs_p2p::handshake::run_inbound_handshake(
+                            &mut peer,
+                            1,
+                            0,
+                            bitcoin::p2p::ServiceFlags::NETWORK
+                                | bitcoin::p2p::ServiceFlags::WITNESS,
+                            bitcoin_rs_consensus::primitives::USER_AGENT,
+                            lease,
+                            std::time::Instant::now() + WITNESS_BOUND,
+                        )?;
+                        return Ok(peer);
+                    }
+                }
+            }
+            if !accepted {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        Err(TestError::Timeout("startup outbound peer"))
+    }
+
+    const STRANGER_REQUEST: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    fn dial(address: SocketAddr, bytes: &[u8]) -> Result<TcpStream, TestError> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.write_all(bytes)?;
+        Ok(stream)
+    }
+
+    fn handshake_frames(
+        magic: bitcoin::p2p::Magic,
+        user_agent: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<Vec<u8>, TestError> {
+        use bitcoin_rs_p2p::wire::write_message;
+        use bitcoin_rs_p2p::{Message, PeerRole};
+
+        let mut version = bitcoin_rs_p2p::handshake::version_message(
+            7,
+            0,
+            PeerRole::FullRelay,
+            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+            user_agent,
+        );
+        if let Some(protocol_version) = protocol_version {
+            version.version = protocol_version;
+        }
+        let mut frames = Vec::new();
+        write_message(&mut frames, magic, &Message::Version(version))?;
+        write_message(&mut frames, magic, &Message::Verack)?;
+        Ok(frames)
+    }
+
+    fn loopback_listener() -> Result<std::net::TcpListener, TestError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    fn accept_regtest_peer(
+        listener: &std::net::TcpListener,
+        window: Duration,
+    ) -> Result<bitcoin_rs_p2p::Peer<StartupPeerStream>, TestError> {
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        accept_node_peer(
+            listener,
+            bitcoin::p2p::Magic::REGTEST,
+            &lease,
+            std::time::Instant::now() + window,
+        )
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_peer_that_speaks_the_network_magic() -> Result<(), TestError>
+    {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let _strangers = [
+            dial(address, b"GET / HTTP/1.0\r\n\r\n")?,
+            dial(address, b"")?,
+            dial(address, STRANGER_REQUEST)?,
+        ];
+        drop(dial(address, b"")?);
+        let frames = handshake_frames(bitcoin::p2p::Magic::REGTEST, "/network-peer:1/", None)?;
+        let _node = dial(address, &frames)?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND)?;
+
+        assert_eq!(
+            peer.remote_version
+                .as_ref()
+                .map(|version| version.user_agent.as_str()),
+            Some("/network-peer:1/")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_returns_the_handshake_failure_of_the_network_peer()
+    -> Result<(), TestError> {
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let mut obsolete = dial(
+            address,
+            &handshake_frames(magic, "/obsolete-peer:1/", Some(31_799))?,
+        )?;
+        obsolete.set_read_timeout(Some(WITNESS_BOUND))?;
+        let redial_frames = handshake_frames(magic, "/network-peer:1/", None)?;
+        let redial = BoundedThread::spawn("redial after the failed handshake", move || {
+            let _ = obsolete.read_to_end(&mut Vec::new());
+            dial(address, &redial_frames)
+        })?;
+
+        let error = accept_regtest_peer(&listener, WITNESS_BOUND).err().ok_or(
+            TestError::UnexpectedSuccess(
+                "a peer below the minimum protocol version completed the handshake",
+            ),
+        )?;
+
+        assert!(
+            matches!(
+                error,
+                TestError::Peer(bitcoin_rs_p2p::PeerError::ObsoleteVersion(31_799))
+            ),
+            "{error}"
+        );
+        drop(redial.finish()??);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_times_out_when_only_strangers_connect() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let _stranger = dial(listener.local_addr()?, STRANGER_REQUEST)?;
+
+        let error = accept_regtest_peer(&listener, Duration::from_millis(200))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "a stranger completed the handshake",
+            ))?;
+
+        assert!(matches!(error, TestError::Timeout(_)), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_does_not_select_a_peer_after_the_deadline() -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let (outbound, _outbound_rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new_inbound(outbound);
+        let deadline = std::time::Instant::now();
+        let frames = handshake_frames(magic, "/late-peer:1/", None)?;
+        let _late = dial(listener.local_addr()?, &frames)?;
+
+        assert!(matches!(
+            accept_node_peer(&listener, magic, &lease, deadline),
+            Err(TestError::Timeout(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_peer_accept_drops_a_closed_partial_magic_before_selecting_a_peer()
+    -> Result<(), TestError> {
+        let listener = loopback_listener()?;
+        let address = listener.local_addr()?;
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        let mut partial = dial(address, &magic.to_bytes()[..1])?;
+        partial.shutdown(Shutdown::Write)?;
+        partial.set_read_timeout(Some(WITNESS_BOUND))?;
+        let node = BoundedThread::spawn("dial after the partial connection closes", move || {
+            assert_eq!(partial.read(&mut [0])?, 0);
+            let frames = handshake_frames(magic, "/network-peer:1/", None)?;
+            dial(address, &frames)
+        })?;
+
+        let peer = accept_regtest_peer(&listener, WITNESS_BOUND);
+        drop(node.finish()??);
+        peer?;
+        Ok(())
+    }
+
     // BUD-02, P2P-01
     #[test]
     fn startup_shares_recent_block_serving_and_ingress_memory() -> Result<(), TestError> {
@@ -1072,14 +1400,13 @@ mod tests {
         use bitcoin::p2p::message_blockdata::Inventory;
         use bitcoin_rs_chain::chain::regtest_fixture;
         use bitcoin_rs_consensus::primitives::{Amount, Network, Script, TxOut, unix_time_secs};
-        use bitcoin_rs_p2p::handshake::run_inbound_handshake;
         use bitcoin_rs_p2p::test_support::message_channel;
         use bitcoin_rs_p2p::wire::{read_message, write_message};
         use bitcoin_rs_p2p::{Message, Peer, PeerLease};
         use bitcoin_rs_storage::budget::BudgetOwner;
 
         fn read_reply(
-            peer: &mut Peer<TcpStream>,
+            peer: &mut Peer<StartupPeerStream>,
             accept: impl Fn(&Message) -> bool,
         ) -> Result<Message, TestError> {
             let deadline = std::time::Instant::now() + WITNESS_BOUND;
@@ -1088,7 +1415,7 @@ mod tests {
                 if remaining.is_zero() {
                     return Err(TestError::Timeout("startup peer reply"));
                 }
-                peer.stream.set_read_timeout(Some(remaining))?;
+                peer.stream.socket.set_read_timeout(Some(remaining))?;
                 let (message, _) = read_message(&mut peer.stream, peer.magic)?;
                 if accept(&message) {
                     return Ok(message);
@@ -1118,32 +1445,9 @@ mod tests {
         let magic = bitcoin::p2p::Magic::from_bytes(config.p2p.magic);
         let node = start_node(config, RuntimeInputs::default(), false)?;
         let deadline = std::time::Instant::now() + WITNESS_BOUND;
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(TestError::Timeout("startup outbound peer"));
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        stream.set_read_timeout(Some(WITNESS_BOUND))?;
-        stream.set_write_timeout(Some(WITNESS_BOUND))?;
-        let mut peer = Peer::new(stream, magic);
         let (outbound, _outbound_rx) = message_channel();
         let lease = PeerLease::new_inbound(outbound);
-        run_inbound_handshake(
-            &mut peer,
-            1,
-            0,
-            bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
-            bitcoin_rs_consensus::primitives::USER_AGENT,
-            &lease,
-            std::time::Instant::now() + WITNESS_BOUND,
-        )?;
+        let mut peer = accept_node_peer(&listener, magic, &lease, deadline)?;
 
         let now = u32::try_from(unix_time_secs())?;
         let first = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
@@ -1260,7 +1564,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        peer.stream.shutdown(Shutdown::Both)?;
+        peer.stream.socket.shutdown(Shutdown::Both)?;
         drop(peer);
         drop(lease);
         node.shutdown_blocking()?;
@@ -1510,99 +1814,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rpc_load_txoutset_follows_core_import_behavior_independent_of_filename()
-    -> Result<(), TestError> {
-        use bitcoin_rs_chain::manifest::{ARTIFACT_SLOTS, SnapshotManifest, UTXO_SLOT};
-        use sha2::Digest;
-
-        let pinned = bitcoin_rs_consensus::primitives::Network::Regtest
-            .assume_utxo_for_height(200)
-            .ok_or(TestError::Missing("regtest height-200 anchor"))?;
-        let dir = tempfile::tempdir()?;
-        let mut config = isolated_config(dir.path());
-        config.data_dir = dir.path().join("node");
-        let state = NodeState::open(config, None)?;
-        state.apply_block(&BlockImage::from_local(
-            bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
-        ))?;
-        let headers: Vec<bitcoin_rs_consensus::primitives::Header> =
-            sonic_rs::from_str::<Vec<String>>(include_str!(
-                "../../../testdata/storage/fixtures/core-v2/blocks200.json"
-            ))?
-            .iter()
-            .map(|hex| {
-                let block: bitcoin::Block = bitcoin::consensus::encode::deserialize_hex(hex)?;
-                bitcoin_rs_consensus::primitives::deserialize(&bitcoin::consensus::serialize(
-                    &block.header,
-                ))
-                .map_err(TestError::from)
-            })
-            .collect::<Result<_, _>>()?;
-        state.chainstate().admit_headers(&headers)?;
-        let core_bytes =
-            include_bytes!("../../../testdata/storage/fixtures/core-v2/core200.dat").as_slice();
-
-        let applied_tip = || {
-            state
-                .chainstate()
-                .applied_tip_snapshot()
-                .map(|tip| tip.height)
-        };
-        assert_eq!(applied_tip(), Some(0));
-
-        let control = RpcChainControl {
-            handles: state.chainstate(),
-            followers: state.chain_followers(),
-            sync: state.sync(),
-            snapshots: Arc::clone(&state.snapshots),
-        };
-
-        let mut sizes = [0_u64; ARTIFACT_SLOTS];
-        let mut hashes = [[0_u8; 32]; ARTIFACT_SLOTS];
-        sizes[UTXO_SLOT] = u64::try_from(core_bytes.len()).map_err(std::io::Error::other)?;
-        hashes[UTXO_SLOT] = sha2::Sha256::digest(core_bytes).into();
-        let manifest = SnapshotManifest {
-            manifest_version: 1,
-            network: "regtest".to_string(),
-            genesis: bitcoin_rs_consensus::primitives::Network::Regtest
-                .genesis_block_hash()
-                .to_le_bytes(),
-            base_hash: pinned.block_hash.to_le_bytes(),
-            base_height: pinned.height,
-            schema: bitcoin_rs_index::index_format_version(),
-            utxo_commitment: pinned.hash_serialized.to_le_bytes(),
-            index_commitments: [None; 4],
-            coverage: [None; 4],
-            sizes,
-            hashes,
-            historical_verified_height: 0,
-        };
-        let manifest_path = dir.path().join("snapshot_manifest.json");
-        std::fs::write(&manifest_path, sonic_rs::to_vec_pretty(&manifest)?)?;
-
-        assert!(
-            control.load_txoutset(&manifest_path).is_err(),
-            "a valid manifest JSON must not activate through the RPC surface"
-        );
-        assert_eq!(
-            applied_tip(),
-            Some(0),
-            "the refused manifest attempt must install nothing"
-        );
-
-        let renamed = dir.path().join("core200.json");
-        std::fs::write(&renamed, core_bytes)?;
-        let imported = control.load_txoutset(&renamed)?;
-        assert_eq!(imported.base_height, 200);
-        assert_eq!(
-            applied_tip(),
-            Some(200),
-            "a Core binary named .json must follow the same Core import behavior as extensionless"
-        );
-        Ok(())
-    }
-
     fn seed_checkpoint(state: &NodeState) -> Result<(PathBuf, Vec<u8>), TestError> {
         state.apply_block(&BlockImage::from_local(
             bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
@@ -1749,6 +1960,261 @@ mod tests {
         assert_eq!(
             resumed.resume_source(),
             crate::state::ResumeSource::Checkpoint
+        );
+        Ok(())
+    }
+
+    fn open_at_genesis(config: &NodeConfig) -> Result<NodeState, TestError> {
+        let state = NodeState::open(config.clone(), None)?;
+        state.apply_block(&BlockImage::from_local(
+            bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
+        ))?;
+        Ok(state)
+    }
+
+    fn reopen(mut state: NodeState, config: &NodeConfig) -> Result<NodeState, TestError> {
+        NodeServices::default().teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
+        drop(state);
+        Ok(NodeState::open(config.clone(), None)?)
+    }
+
+    fn state_of(state: &NodeState) -> bitcoin_rs_chain::quarantine::QuarantineState {
+        (*state.chainstate().consensus_quarantine_reader().state()).clone()
+    }
+
+    fn production_rpc(state: &NodeState) -> Result<bitcoin_rs_wire::Handler, TestError> {
+        let mining_control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(crate::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![0x51],
+                bitcoin_rs_wire::mining::CoinbaseReserve::default(),
+            ));
+        let handles = super::rpc_context_handles(
+            state,
+            &mining_control,
+            state.block_body_source()?,
+            bitcoin_rs_wire::context::PoolHandles::default(),
+        );
+        Ok(bitcoin_rs_wire::Handler::new(Arc::new(
+            bitcoin_rs_wire::context::Context::from_handles(handles),
+        )))
+    }
+
+    fn call(
+        rpc: &bitcoin_rs_wire::Handler,
+        method: &str,
+        params: &sonic_rs::Value,
+    ) -> Result<sonic_rs::Value, bitcoin_rs_wire::RpcError> {
+        rpc.dispatch(method, params)
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use bitcoin_rs_wire::RpcError;
+        use sonic_rs::{JsonValueTrait as _, json};
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine-unsaved"));
+        let state = open_at_genesis(&config)?;
+        let rpc = production_rpc(&state)?;
+        call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))?;
+        let staging = config.data_dir.join("consensus-quarantine.json.tmp");
+        std::fs::create_dir(&staging)?;
+
+        let rejected = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["monitor", "reason", "not-a-hash"]),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a malformed block hash is refused",
+        ))?;
+        assert!(matches!(rejected, RpcError::InvalidParameter(_)));
+        assert!(
+            !state
+                .chainstate()
+                .consensus_quarantine_reader()
+                .is_quarantined()
+        );
+
+        let unsaved = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["monitor", "reference rejects a local block"]),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a set that cannot be written reports it",
+        ))?;
+        assert_eq!(
+            unsaved.code(),
+            RpcError::INTERNAL_ERROR,
+            "set but not durable is not the invalid-parameter answer of a refused set"
+        );
+        let status = call(&rpc, "getconsensusquarantine", &json!([]))?;
+        assert_eq!(status["quarantined"], json!(true));
+        assert_eq!(status["record"]["source"], json!("monitor"));
+        assert!(status["unsaved_record"].is_str());
+        let refusal = call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))
+            .err()
+            .ok_or(TestError::ExpectationFailed(
+                "the gates close before the record is written",
+            ))?;
+        assert_eq!(refusal.code(), RpcError::INTERNAL_ERROR);
+
+        std::fs::remove_dir(&staging)?;
+        let written = call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!(["operator", "second report"]),
+        )?;
+        assert_eq!(written["changed"], json!(false));
+        assert!(written["unsaved_record"].is_null());
+        assert_eq!(written["record"]["source"], json!("monitor"));
+        drop(rpc);
+
+        let reopened = reopen(state, &config)?;
+        assert!(
+            matches!(state_of(&reopened), QuarantineState::Set(_)),
+            "the retried write survives a restart"
+        );
+        Ok(())
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use sonic_rs::json;
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine-teardown"));
+        let state = open_at_genesis(&config)?;
+        let rpc = production_rpc(&state)?;
+        let staging = config.data_dir.join("consensus-quarantine.json.tmp");
+        std::fs::create_dir(&staging)?;
+        let hash = "cd".repeat(32);
+        call(
+            &rpc,
+            "setconsensusquarantine",
+            &json!({
+                "source": "monitor",
+                "reason": "reference rejects a local block",
+                "blockhash": hash,
+                "height": 7,
+                "detail": "pair run 2",
+            }),
+        )
+        .err()
+        .ok_or(TestError::ExpectationFailed(
+            "a set that cannot be written reports it",
+        ))?;
+        std::fs::remove_dir(&staging)?;
+        drop(rpc);
+
+        let reopened = reopen(state, &config)?;
+        let QuarantineState::Set(record) = state_of(&reopened) else {
+            return Err(TestError::ExpectationFailed(
+                "teardown writes the held record",
+            ));
+        };
+        assert_eq!(record.source, "monitor");
+        assert_eq!(record.reason, "reference rejects a local block");
+        assert_eq!(record.block_hash, Some(hash));
+        assert_eq!(record.block_height, Some(7));
+        assert_eq!(record.detail, "pair run 2");
+        Ok(())
+    }
+
+    // RCV-16, API-39
+    #[test]
+    fn consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable()
+    -> Result<(), TestError> {
+        use bitcoin_rs_chain::quarantine::QuarantineState;
+        use bitcoin_rs_wire::RpcError;
+        use sonic_rs::{JsonValueTrait as _, json};
+
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quarantine"));
+        let state = open_at_genesis(&config)?;
+        let set = call(
+            &production_rpc(&state)?,
+            "setconsensusquarantine",
+            &json!({
+                "source": "monitor",
+                "reason": "reference rejects a local block",
+                "blockhash": "cd".repeat(32),
+                "height": 7,
+                "detail": "pair run 1",
+            }),
+        )
+        .map_err(|_| TestError::ExpectationFailed("setconsensusquarantine"))?;
+        assert_eq!(set["changed"], json!(true));
+        let recorded = state_of(&state);
+        assert!(matches!(recorded, QuarantineState::Set(_)));
+
+        let reopened = reopen(state, &config)?;
+        assert_eq!(
+            state_of(&reopened),
+            recorded,
+            "restart keeps the same record"
+        );
+        let rpc = production_rpc(&reopened)?;
+        let refusal = call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}]))
+            .err()
+            .ok_or(TestError::ExpectationFailed(
+                "the first template after reopen is refused",
+            ))?;
+        assert_eq!(refusal.code(), RpcError::INTERNAL_ERROR);
+        let status = call(&rpc, "getconsensusquarantine", &json!([]))
+            .map_err(|_| TestError::ExpectationFailed("getconsensusquarantine"))?;
+        assert_eq!(status["record"]["detail"], json!("pair run 1"));
+        assert_eq!(
+            call(
+                &rpc,
+                "clearconsensusquarantine",
+                &json!(["reproduced and fixed"])
+            )
+            .map_err(|_| TestError::ExpectationFailed("clearconsensusquarantine"))?["changed"],
+            json!(true)
+        );
+        call(&rpc, "getblocktemplate", &json!([{"rules": ["segwit"]}])).map_err(|_| {
+            TestError::ExpectationFailed(
+                "the same request is answered once the quarantine is clear",
+            )
+        })?;
+        drop(rpc);
+
+        let cleared = reopen(reopened, &config)?;
+        assert_eq!(
+            state_of(&cleared),
+            QuarantineState::Clear,
+            "a clear is durable"
+        );
+
+        std::fs::write(
+            config.data_dir.join("consensus-quarantine.json"),
+            b"{\"format\":",
+        )?;
+        let corrupt = reopen(cleared, &config)?;
+        assert!(
+            matches!(state_of(&corrupt), QuarantineState::UnreadableRecord(_)),
+            "an unreadable record opens the node quarantined"
+        );
+        assert!(
+            call(&production_rpc(&corrupt)?, "getconsensusquarantine", &json!([]))
+                .map_err(|_| TestError::ExpectationFailed("status after a corrupt record"))?
+                ["unreadable_record"]
+                .is_str()
         );
         Ok(())
     }

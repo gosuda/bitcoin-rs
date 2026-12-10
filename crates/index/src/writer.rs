@@ -100,7 +100,7 @@ pub trait TxIndexWriter: Send + Sync {
     ) -> Result<(), IndexError>;
 
     fn reset_capabilities(&self, capabilities: IndexCapabilities) -> Result<(), IndexError>;
-    fn reset_interrupted_script_live_seed(&self) -> Result<bool, IndexError>;
+    fn reset_unpublished_script_live(&self) -> Result<bool, IndexError>;
     fn anchor_watermark(
         &self,
         capabilities: IndexCapabilities,
@@ -247,8 +247,8 @@ where
         self.write().reset_capabilities(capabilities)
     }
 
-    fn reset_interrupted_script_live_seed(&self) -> Result<bool, IndexError> {
-        self.write().reset_interrupted_script_live_seed()
+    fn reset_unpublished_script_live(&self) -> Result<bool, IndexError> {
+        self.write().reset_unpublished_script_live()
     }
 
     fn anchor_watermark(
