@@ -7,8 +7,7 @@ use bitcoin_rs_storage::coins::CoinCommitment;
 use bitcoin_rs_storage::durable_head::DurableHead;
 use bitcoin_rs_storage::{
     AcceptedPrefix, BlockFilePosition, BufferedWriteBatch, CoinStore, ColumnFamily,
-    CommitAuthority, FlatFileBlockStore, KvStore, RocksDbStore, ScriptAttestation, WindowDelta,
-    block_undo_key,
+    CommitAuthority, FlatFileBlockStore, KvStore, RocksDbStore, ScriptAttestation, block_undo_key,
 };
 
 use super::error::BootstrapError;
@@ -111,7 +110,6 @@ impl Assembly {
             undo_rows: Vec::new(),
             body_rows,
             attestation: Some(attestation),
-            coin_delta: WindowDelta::default(),
         })?;
         let staging_dir = cap_std::fs::Dir::open_ambient_dir(staging, cap_std::ambient_authority())
             .map_err(BootstrapError::io(staging))?;
