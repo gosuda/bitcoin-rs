@@ -20,7 +20,7 @@ use bitcoin_rs_storage::utxo::contract::decode_undo_record;
 use bitcoin_rs_storage::utxo::core_snapshot::{CoreSnapshotStream, SnapshotError};
 use bitcoin_rs_storage::{
     AcceptedPrefix, CoinKey, CoinStore, ColumnFamily, CommitAuthority, FlatFileBlockStore, KvStore,
-    RocksDbStore, ScriptAttestation, WindowDelta, block_undo_key,
+    RocksDbStore, ScriptAttestation, block_undo_key,
 };
 use sha2::Digest as _;
 
@@ -355,7 +355,6 @@ fn assemble(
         undo_rows: Vec::new(),
         body_rows,
         attestation: Some(ScriptAttestation::Unattested),
-        coin_delta: WindowDelta::default(),
     })?;
     let staging_dir = cap_std::fs::Dir::open_ambient_dir(staging, cap_std::ambient_authority())
         .map_err(BootstrapError::io(staging))?;
