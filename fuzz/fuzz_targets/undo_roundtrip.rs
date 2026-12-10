@@ -1,9 +1,11 @@
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint};
+use bitcoin_rs_consensus::{MAX_BLOCK_WEIGHT, WITNESS_SCALE_FACTOR};
 use bitcoin_rs_storage::utxo::contract::{decode_undo_record, encode_undo_record};
 use bitcoin_rs_storage::utxo::{UNDO_FORMAT_VERSION, read_varint};
 
 const UNDO_HEADER_LEN: usize = 1 + 32;
-const MAX_FUZZ_INPUTS: u32 = 4096;
+const MIN_INPUT_BYTES: u64 = 32 + 4 + 1 + 4;
+const MAX_BLOCK_INPUTS: u64 = MAX_BLOCK_WEIGHT / (WITNESS_SCALE_FACTOR * MIN_INPUT_BYTES);
 
 pub fn check_undo_roundtrip(payload: &[u8]) {
     let hash = payload
@@ -19,8 +21,8 @@ pub fn check_undo_roundtrip(payload: &[u8]) {
             usize::try_from(count.div_ceil(8))
                 .is_ok_and(|bitmap_len| bitmap_len <= payload.len() - bitmap_at)
         })
+        .filter(|&(count, _)| count <= MAX_BLOCK_INPUTS)
         .and_then(|(count, _)| u32::try_from(count).ok())
-        .filter(|&count| count <= MAX_FUZZ_INPUTS)
         .unwrap_or_default();
     let inputs: Vec<_> = (0..input_count)
         .map(|vout| OutPoint::new(hash.into(), vout))
