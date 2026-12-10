@@ -2,9 +2,9 @@ use crate::batch::{BatchOp, BufferedWriteBatch};
 use bytes::Bytes;
 use rust_rocksdb::checkpoint::Checkpoint;
 use rust_rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, Direction, FlushOptions,
-    IngestExternalFileOptions, IteratorMode, Options, PrefixRange, ReadOptions, SstFileWriter,
-    WriteBatch as RocksWriteBatch, WriteOptions,
+    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Direction, FlushOptions, IngestExternalFileOptions, IteratorMode, Options, PrefixRange,
+    ReadOptions, SstFileWriter, WriteBatch as RocksWriteBatch, WriteOptions,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{ColumnFamily, KvSnapshot, KvStore, StorageError, WriteCondition};
 
 const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
-const COINS_BLOCK_SIZE: usize = 64 * 1024;
+const POINT_READ_BLOCK_SIZE: usize = 64 * 1024;
 pub const ROCKSDB_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const LEGACY_COLUMN_FAMILIES: [&str; 1] = ["coin_records"];
 const BLOOM_BITS_PER_KEY: f64 = 10.0;
@@ -85,9 +85,13 @@ impl RocksDbStore {
         db_options.set_atomic_flush(false);
 
         let cache = Cache::new_lru_cache(cache_bytes);
-        let cf_options_for = |block_size: usize| {
+        let cf_options_for = |block_size: usize, partitioned: bool| {
             let mut table_options = BlockBasedOptions::default();
             table_options.set_block_size(block_size);
+            if partitioned {
+                table_options.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+                table_options.set_partition_filters(true);
+            }
             table_options.set_block_cache(&cache);
             table_options.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
             table_options.set_cache_index_and_filter_blocks(true);
@@ -97,8 +101,9 @@ impl RocksDbStore {
             cf_options.set_block_based_table_factory(&table_options);
             cf_options
         };
-        let default_cf_options = cf_options_for(DEFAULT_BLOCK_SIZE);
-        let coins_cf_options = cf_options_for(COINS_BLOCK_SIZE);
+        let default_cf_options = cf_options_for(DEFAULT_BLOCK_SIZE, false);
+        let coins_cf_options = cf_options_for(POINT_READ_BLOCK_SIZE, false);
+        let index_cf_options = cf_options_for(POINT_READ_BLOCK_SIZE, true);
 
         let on_disk = rust_rocksdb::DB::list_cf(&db_options, path.as_ref()).unwrap_or_default();
         let legacy = LEGACY_COLUMN_FAMILIES
@@ -111,6 +116,14 @@ impl RocksDbStore {
             .map(|cf| {
                 let options = match cf {
                     ColumnFamily::Coins => coins_cf_options.clone(),
+                    ColumnFamily::ScriptLive
+                    | ColumnFamily::IdxMeta
+                    | ColumnFamily::TxDir
+                    | ColumnFamily::ScriptDict
+                    | ColumnFamily::ScriptPost
+                    | ColumnFamily::SpendDir
+                    | ColumnFamily::ScriptStats
+                    | ColumnFamily::Filters => index_cf_options.clone(),
                     _ => default_cf_options.clone(),
                 };
                 ColumnFamilyDescriptor::new(cf.name(), options)
