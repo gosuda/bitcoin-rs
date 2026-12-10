@@ -434,9 +434,9 @@ The crash and error points produce exactly these results:
 - An `UndoData` row MUST exist for each height from the undo floor to the anchor.
 - The export MUST NOT change the block files or the checkpoint generations of the source datadir.
 - The export writes the UTXO artifact from the engine `Coins` rows in Core order. It does not load the UTXO set into memory.
-- The export writes the `ScriptHistory` artifact. It writes no `TxLookup` artifact, because the import builds that index from the block bodies.
+- If the operator does not set `--utxo-only`, the export writes the `ScriptHistory` artifact. The export does not write a `TxLookup` artifact. When the manifest includes index coverage, the import builds that index from the block bodies.
 - The export writes the manifest last. Then it publishes the output directory with a no-replace rename.
-- Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_export_refuses_an_unattested_head_and_an_existing_output`, `snapshot_round_trip_matches_an_ordinary_node_and_catches_up` (block files and checkpoint generations of the source stay the same), `independent_exports_agree_and_full_mode_revalidates_an_import` (the provenance mark stops an export with indexes until `rebuild-index`), `utxo_only_snapshot_equals_the_core_reference_dump` and `crates/storage/src/utxo/core_snapshot.rs::engine_snapshot_writer_emits_byte_identical_core200_snapshot`.
+- Proof: Tagged `RCV-17` tests cover export refusal, source immutability, index provenance, Core byte identity of the UTXO artifact, and manifest-last publication.
 
 ### `RCV-18`: Trusted state snapshot verification
 
@@ -451,7 +451,7 @@ The crash and error points produce exactly these results:
 - Each chunk MUST exist with the length that its position gives. The import MUST verify the SHA-256 digest of each chunk and of each artifact when it reads them.
 - The headers MUST connect from genesis with valid proof of work and MUST end at the anchor hash with the anchor chainwork.
 - The UTXO artifact MUST give the `hash_serialized_3`, the coin count and the MuHash of the manifest.
-- Each restored block MUST have the header of its height, a correct Merkle root and a correct witness commitment. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
+- Each restored block MUST have the header of its height and a correct Merkle root. The import MUST apply the witness commitment rules for the network and height. The transaction count of the restored blocks MUST be equal to the anchor chain transaction count.
 - Each undo record MUST decode for its block hash. Its restored coin count MUST be equal to the number of inputs that spend coins from earlier blocks.
 - These checks prove integrity against a trusted manifest. They do not prove that the UTXO set, the undo data or the indexes are valid.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs` and the unit tests in `tools/storage-convert/src/snapshot/`.
@@ -461,13 +461,41 @@ The crash and error points produce exactly these results:
 - The destination MUST NOT exist. The import assembles the datadir in a new hidden staging directory beside the destination.
 - The import writes `CURRENT_SCHEMA` last. Then it renames the staging directory to the destination with no replace. Thus startup cannot accept an incomplete assembly, and the import does not change an existing destination.
 - An error removes the staging directory. A crash before `CURRENT_SCHEMA` leaves a staging directory that startup refuses. A crash after `CURRENT_SCHEMA` and before the rename leaves a complete hidden staging directory. The operator deletes it and runs the import again.
-- The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Unattested`. The import MUST NOT write `AssumeValid` or `Full`.
+- The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Unattested`. The snapshot import MUST NOT write `AssumeValid` or `Full`.
 - This offline commit is the one exception to the `SYNC-05` rule that only validation plus a durable commit publishes applied state. No validation made this head. The `Unattested` level and the snapshot provenance mark of the index namespace (`IDX-13`) record that it came from a trusted snapshot. Ordinary startup serves the head as the applied tip.
 - The import publishes a checkpoint at the durable head from the assembled engine. Startup restores it with no replay.
 - The import writes block locators only for block frames that it appended.
 - A full revalidation of an imported datadir gives `Full` to the chainstate only. It does not validate index rows that came from the snapshot. The operator runs `bitcoin-rs-storage-convert rebuild-index` after it, and starts the node once, so that the worker builds `ScriptLive` again.
 - Proof: `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up` compares the imported node with an ordinary node at the same anchor. Then it proves catch-up, restart, and a reorg that disconnects the anchor block: after the reorg the index answers of both nodes are equal. Then it proves recovery after `SIGKILL`. `independent_exports_agree_and_full_mode_revalidates_an_import` proves that a full revalidation gives `Full` and removes the revalidation marker.
 - Proof gap: the `SYNC-05` evidence map has no row for an imported head. The proof above is outside that map.
+
+### `RCV-20`: SwiftSync artifact verification and range validation
+
+- `bitcoin-rs-storage-convert swiftsync-import` calculates the SHA-256 digest of the `manifest.bin` bytes before it uses the manifest.
+- The import accepts the digest only when it is equal to the compiled SwiftSync pin for the network, the tip height and the tip hash, or to the operator value `--trust-manifest-sha256`. When both values exist, they MUST be equal. Other digests MUST stop the import.
+- The compiled SwiftSync pins are: mainnet, height 150000, tip `0000000000000a3290f20e75860d505ce0e948a1d1d846bec7e39015d242884b`, manifest SHA-256 `2f035d89c2d48beee0c456e289676eb84762081088550f95d656dd0737e057ff`.
+- The import MUST stop an operator value when the chainwork of the header chain to the manifest tip is less than the minimum chain work of the network. Thus an operator value cannot select a low-work chain.
+- The import accepts mainnet and regtest only. It accepts full-mode artifacts only: each chunk carries every spent coin with its script.
+- The import reads each chunk and compares its SHA-256 digest with the manifest entry. It MUST report every missing or different chunk by index in one error before it validates a block. The error writes nothing to the destination.
+- The import reads the block bodies from Core-framed block files. It links them from the manifest tip to genesis through the previous-block hashes.
+- The headers MUST pass `accept_headers` in historical replay mode from genesis: link, proof of work, difficulty, median time past, BIP94 and the version floors.
+- For each height from 0 to the tip, the import applies these `bitcoin-rs-consensus` functions of the node apply path: `verify_block_rules_precomputed`, `check_bip34`, `locktime_cutoff`, `verify_transaction` with the native script engine, `check_sequence_lock`, `check_coinbase_maturity`, `transaction_sigop_cost` against `MAX_BLOCK_SIGOPS_COST` and `verify_coinbase_amount`.
+- The script flags of a block are `P2SH`, `WITNESS` and `TAPROOT`, except for the two mainnet blocks of the Core 31.1 `script_flag_exceptions`, plus the height flags of `verify_flags`. The import owns this rule until `verify_flags` gives the same flags.
+- A time-based BIP68 input uses the median time past of the parent of the block that created the coin.
+- The import adds a salted element for each spent output that a block creates and removes one for each coin that a block spends or a BIP30 exception overwrites. The salt is 32 bytes from the operating system and stays in memory. The residuals of all chunks MUST sum to zero.
+- BIP30 MUST hold for every repeated txid, coinbase and non-coinbase, as in Bitcoin Core 31.1 `ConnectBlock`. When a block repeats a txid, each spendable output of the earlier copy MUST be spent at a lower height, or a BIP30 exception at that block MUST overwrite it. Else the import MUST stop.
+- Proof: the `swiftsync::tests` module in `tools/storage-convert/src/swiftsync.rs` (16 block variants, the short chain that Bitcoin Core 31.1 accepted with a repeated non-coinbase transaction, and four short-chain variants with Bitcoin Core 31.1 verdicts in `testdata/swiftsync/regtest/`, chunk naming, residuals and trust), and `e2e/tests/swiftsync_import.rs::swiftsync_import_names_every_edited_chunk_and_writes_nothing`.
+
+### `RCV-21`: SwiftSync assembly
+
+- The destination, the staging directory, the `CURRENT_SCHEMA` order, the no-replace rename and the crash behavior are the same as in `RCV-19`.
+- The coin set at the tip is the set of spendable outputs that the hints mark unspent. The import writes it through `CoinStore::ingest_sorted`. Before the durable head commit, the coin count, the total amount and the MuHash of the engine coin rows MUST be equal to those of the validated set.
+- The import writes an `UndoData` row for each height from 0 to the tip with the storage undo codec. The row restores the coins that the inputs of the block spend from earlier blocks, in input order. These rows are equal to the rows of a node that connected the same blocks.
+- The import writes the durable head and its attestation row through `CommitAuthority::commit_prefix` in one batch. The attestation level MUST be `Full`. The validation of `RCV-20` made this head, so the commit obeys the `SYNC-05` rule. The validation runs outside the node apply path, before the node starts.
+- The import writes no index rows and no snapshot provenance mark. Thus `snapshot-export --utxo-only` (`RCV-17`) accepts the datadir as a validated source.
+- The import publishes a checkpoint at the durable head from the assembled engine.
+- Proof: `e2e/tests/swiftsync_import.rs::swiftsync_import_equals_an_ordinary_node_and_catches_up_from_core` compares the `UndoData` and `Coins` rows with a node that synced from Bitcoin Core, compares the UTXO set with Bitcoin Core, then proves catch-up from Bitcoin Core, a reorganization below the tip and a restart. `a_killed_swiftsync_import_leaves_no_datadir_that_startup_accepts` kills the import after it opened the staging chainstate.
+- Proof gap: a killed import starts again from the first chunk. The import holds all block files and chunks in memory.
 
 ### Checkpoint header artifact and side branches
 

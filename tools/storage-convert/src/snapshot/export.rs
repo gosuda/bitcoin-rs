@@ -79,6 +79,9 @@ pub(crate) fn run_snapshot_export(
     let store = Arc::new(RocksDbStore::open(&chainstate_dir).map_err(BootstrapError::Storage)?);
     let source = load_source_head(&store)?;
     let head = source.head;
+    if head.height == 0 {
+        return Err(BootstrapError::GenesisAnchor);
+    }
     let anchor_hash = head.tip.to_le_bytes();
 
     let clock = Instant::now();

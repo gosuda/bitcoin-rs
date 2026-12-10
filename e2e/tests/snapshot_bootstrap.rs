@@ -23,15 +23,15 @@ const INDEXED: &[&str] = &[
 ];
 const INDEXED_ASSUME_VALID: &[&str] = &["--txindex=true", "--scriptindex=full"];
 
-fn p2wsh_true_script() -> ScriptBuf {
+pub(super) fn p2wsh_true_script() -> ScriptBuf {
     ScriptBuf::new_p2wsh(&op_true_script().wscript_hash())
 }
 
-fn sink_script() -> ScriptBuf {
+pub(super) fn sink_script() -> ScriptBuf {
     ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([2; 20]))
 }
 
-fn spend(inputs: &[(OutPoint, TxOut)], outputs: &[(ScriptBuf, u64)]) -> Transaction {
+pub(super) fn spend(inputs: &[(OutPoint, TxOut)], outputs: &[(ScriptBuf, u64)]) -> Transaction {
     let first = &inputs[0];
     let mut tx = raw_spend_to(first.0, &first.1, 0, Sequence::MAX, &sink_script());
     tx.input.clear();
@@ -55,7 +55,7 @@ fn spend(inputs: &[(OutPoint, TxOut)], outputs: &[(ScriptBuf, u64)]) -> Transact
     tx
 }
 
-fn outpoint(tx: &Transaction, vout: u32) -> (OutPoint, TxOut) {
+pub(super) fn outpoint(tx: &Transaction, vout: u32) -> (OutPoint, TxOut) {
     (
         OutPoint::new(tx.compute_txid(), vout),
         tx.output[usize::try_from(vout).unwrap_or(0)].clone(),
@@ -69,7 +69,7 @@ fn mine_with(node: &mut ProcessNode, txs: &[Transaction]) -> Result<String> {
     Ok(mined.str_field("hash")?.to_owned())
 }
 
-fn mine_spending_blocks(
+pub(super) fn mine_spending_blocks(
     node: &mut ProcessNode,
     first_coinbase: u64,
     blocks: u64,
@@ -109,18 +109,18 @@ fn mine_spending_blocks(
     Ok(txids)
 }
 
-fn run_convert(args: &[&str]) -> Result<Output> {
+pub(super) fn run_convert(args: &[&str]) -> Result<Output> {
     Ok(Command::new(bitcoin_rs_storage_convert_binary()?)
         .args(args)
         .output()?)
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::Assertion(format!("non-utf8 path {}", path.display())))
 }
 
-fn report(output: &Output) -> Result<Value> {
+pub(super) fn report(output: &Output) -> Result<Value> {
     sonic_rs::from_slice(&output.stdout).map_err(|error| {
         Error::Assertion(format!(
             "tool output is not JSON ({error}): {} / {}",
@@ -130,7 +130,7 @@ fn report(output: &Output) -> Result<Value> {
     })
 }
 
-fn succeeded(output: &Output) -> Result<Value> {
+pub(super) fn succeeded(output: &Output) -> Result<Value> {
     if !output.status.success() {
         return Err(Error::Assertion(format!(
             "storage-convert failed: {} / {}",
@@ -141,7 +141,7 @@ fn succeeded(output: &Output) -> Result<Value> {
     report(output)
 }
 
-fn refused(output: &Output) -> Result<String> {
+pub(super) fn refused(output: &Output) -> Result<String> {
     if output.status.success() {
         return Err(Error::Assertion(
             "storage-convert accepted a refused input".into(),
@@ -202,7 +202,7 @@ fn import(request: &Import<'_>) -> Result<Output> {
     run_convert(&refs)
 }
 
-fn spawn_at(datadir: TempDir, args: &[&str]) -> Result<ProcessNode> {
+pub(super) fn spawn_at(datadir: TempDir, args: &[&str]) -> Result<ProcessNode> {
     ProcessNode::spawn_in_datadir(
         Kind::BitcoinRs,
         &SpawnOptions {
@@ -263,7 +263,7 @@ fn wait_indexes(node: &mut ProcessNode, height: u64) -> Result<()> {
     }
 }
 
-fn utxo_info(node: &mut ProcessNode) -> Result<Value> {
+pub(super) fn utxo_info(node: &mut ProcessNode) -> Result<Value> {
     let info = node.rpc("gettxoutsetinfo", &json!(["muhash"]))?;
     let hashed = node.rpc("gettxoutsetinfo", &json!(["hash_serialized_3"]))?;
     Ok(json!({
@@ -362,7 +362,7 @@ fn tree_digest(root: &Path) -> Result<String> {
     Ok(sha256_hex(entries.join("\n").as_bytes()))
 }
 
-fn leftover_staging(parent: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn leftover_staging(parent: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -460,6 +460,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     let caught_up_args = [INDEXED_ASSUME_VALID, &[connect.as_str()]].concat();
     let mut b = spawn_at(b_dir, &caught_up_args)?;
     b.wait_block_count(ANCHOR + 10, Duration::from_secs(120))?;
+    wait_indexes(&mut a, ANCHOR + 10)?;
     wait_indexes(&mut b, ANCHOR + 10)?;
     assert_eq!(utxo_info(&mut b)?, utxo_info(&mut a)?);
     for txid in &new_txids {
@@ -513,7 +514,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
     a.stop()
 }
 
-fn attestation_level(datadir: &Path) -> Result<u8> {
+pub(super) fn attestation_level(datadir: &Path) -> Result<u8> {
     let store = bitcoin_rs_storage::RocksDbStore::open(datadir.join("chainstate"))
         .map_err(|error| Error::Assertion(error.to_string()))?;
     let row = bitcoin_rs_storage::KvStore::get(

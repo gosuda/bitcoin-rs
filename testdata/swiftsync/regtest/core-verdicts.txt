@@ -1,0 +1,33 @@
+# Bitcoin Core RPC client version v31.1.0
+# bitcoind sha256 986e63b3c8770f08d0059820ad3dd085d1ab9e1bea23946c243f858a06888a08
+# flags -testactivationheight=bip34@500 -testactivationheight=dersig@1251 -testactivationheight=cltv@1351 -testactivationheight=csv@432 -testactivationheight=segwit@0
+tip 1380 21a7f4cfbeb3ab3a2cbfe2111015d12dc73ab88419de02f0507bd348f4383dee
+utxo 1397 1492373046875 9c833656cfd65a290355539adcb1cfad10765e8527f7de2371e61598edab675a
+mediantime 1 1700000600
+mediantime 10 1700003000
+mediantime 11 1700003600
+mediantime 419 1700248400
+mediantime 434 1700257400
+mediantime 438 1700259800
+mediantime 439 1700260400
+mediantime 440 1700261000
+mediantime 443 1700262800
+mediantime 444 1700263400
+mediantime 449 1700266400
+mediantime 1380 1700825000
+variant p2sh-redeem-false 350 b81983a66b8ce873324d2079dab323be73bd06fda5583061e048e57390785095 block-script-verify-flag-failed (Script evaluated without error but finished with a false/empty top stack element)
+variant bip68-time-early 439 95c7aee2ff81322affeb97c497b259780c5461543d901135317863c7e0f0d815 bad-txns-nonfinal
+variant bip68-height-early 444 b47453b55ce39833350f14a05c9e235c79005754335d1e1b886d96f16614dbd0 bad-txns-nonfinal
+variant bip113-locktime-at-mtp 450 c6c37536f8e6f08e3d959ec711dea6460e9e57fb75a7e837af16cc02da5738a3 bad-txns-nonfinal
+variant csv-opcode-version-one 460 3ee1cf82f491f124943e48b8f8694d1e76d7ba7d1dde68f63ba821ab405c9ffb block-script-verify-flag-failed (Locktime requirement not satisfied)
+variant witness-script-mismatch 470 2b3f1230a927d551b5dddb04773f63d78cc4419eb1a87e2c59e91080482bffbe block-script-verify-flag-failed (Witness program hash mismatch)
+variant witness-without-commitment 470 5e6b5ab71aff5de43788ead8217c9a238bb6db5db51f3c41987fd8cb7fe840c0 unexpected-witness
+variant witness-edited-after-commitment 470 ab275de78e9c3a171d572e34450985c24864efb80efa4557add801d818563122 bad-witness-merkle-match
+variant weight-over-limit 480 ac4352e644f543ce664aa1e38b730d35a719c0b9f58b722ae7a25c8601189eab bad-blk-weight
+variant bip34-height-missing 500 87e25c625f9f83b4fae8f7fd7222322b265b23347651d00095d71c36f7afeecc bad-cb-height
+variant version-1-after-bip34 500 22479a7e3daf809deb1a69b6ca818d0596e01fbf3d160672b1db8bc350b855d1 bad-version(0x00000001)
+variant bip34-height-wrong 600 cbe3b98499fab4f292e954b1d5036cfda4aceb07ed35711b72211cb5c5361756 bad-cb-height
+variant version-2-after-bip66 1251 2185e1a8e48c56c2b8787853d362ca76372bd11615a06730e31059ae81ca1eaf bad-version(0x00000002)
+variant dersig-non-der-signature 1260 7b11907dfba890a3bd3c08559612d9a0fead19d79ead51e42428e6b67cb0ad0e block-script-verify-flag-failed (Non-canonical DER signature)
+variant version-3-after-bip65 1351 d50695b471fe0ee22cdd0ab5e0638dc9927733e14ae6f8abacbe2e5d2dbfa2ee bad-version(0x00000003)
+variant cltv-unsatisfied 1360 47d5ff5c215356518af733cb30a372c5bb34a115b4f2aad95436c28faff89423 block-script-verify-flag-failed (Locktime requirement not satisfied)

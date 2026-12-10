@@ -156,6 +156,14 @@ impl<'a, R: Read> UndoArchiveReader<'a, R> {
         }
         self.next_height = height.saturating_add(1);
         if height == u32::MAX {
+            let mut probe = [0_u8; 1];
+            let trailing = self
+                .inner
+                .read(&mut probe)
+                .map_err(|error| chunk_error(self.path, error))?;
+            if trailing != 0 {
+                return Err(BootstrapError::UndoArchive("bytes follow the last record"));
+            }
             self.finished = true;
         }
         Ok(Some(UndoRecord {
@@ -263,5 +271,34 @@ mod tests {
             read_all(&oversized),
             Err(BootstrapError::UndoArchive(_))
         ));
+    }
+    // RCV-18
+    #[test]
+    fn an_archive_at_the_height_ceiling_refuses_trailing_bytes() -> Result<(), BootstrapError> {
+        let header = UndoArchiveHeader {
+            network_magic: [0xfa, 0xbf, 0xb5, 0xda],
+            schema: 6,
+            undo_codec: 2,
+            floor: u32::MAX,
+            anchor_height: u32::MAX,
+            anchor_hash_le: [7; 32],
+        };
+        let path = Path::new("undo.dat");
+        let mut clean = header
+            .encode()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
+        let _ = write_record(&mut clean, u32::MAX, &[7; 32], b"last");
+        let mut reader = UndoArchiveReader::open(&clean[..], path, header)?;
+        assert!(reader.next_record()?.is_some());
+        assert!(reader.next_record()?.is_none());
+        let mut dirty = clean.clone();
+        dirty.push(0xaa);
+        let mut reader = UndoArchiveReader::open(&dirty[..], path, header)?;
+        assert!(matches!(
+            reader.next_record(),
+            Err(BootstrapError::UndoArchive(_))
+        ));
+        Ok(())
     }
 }

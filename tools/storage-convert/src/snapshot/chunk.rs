@@ -200,6 +200,10 @@ pub(crate) fn chunk_error(path: &Path, error: io::Error) -> BootstrapError {
 }
 
 /// Reads an artifact through its chunks and checks each chunk digest as the chunk ends.
+///
+/// Bytes stream out before the whole-artifact digest check at the end, so a
+/// caller MUST discard every effect of a read that returns an error: bytes
+/// already delivered are untrusted.
 pub(crate) struct ChunkReader {
     dir: PathBuf,
     artifact: Artifact,
