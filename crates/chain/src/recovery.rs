@@ -186,42 +186,79 @@ pub fn install_engine_checkpoint(
     let snap = snapshot.snapshot()?;
     for cf in COMMIT_BATCH_FAMILIES {
         let mut batch = target.new_batch();
-        for pair in snap.iter_prefix(cf, &[])? {
-            let (key, value) = pair?;
-            if target.get(cf, &key)?.is_none() && !below_prune_line(&key) {
-                batch.put(cf, &key, &value);
+        {
+            let held = target.snapshot()?;
+            for row in absent_rows(snap.iter_prefix(cf, &[])?, held.iter_prefix(cf, &[])?) {
+                let (key, value) = row?;
+                if !below_prune_line(&key) {
+                    batch.put(cf, &key, &value);
+                }
             }
         }
         target.write_durable(batch)?;
     }
-    let mut rows = snap.iter_prefix(Coins, &[])?;
+    let held = target.snapshot()?;
     let mut source_error = None;
-    let absent_rows = std::iter::from_fn(|| {
-        if source_error.is_some() {
-            return None;
+    let image_coins = snap.iter_prefix(Coins, &[])?.map(|row| {
+        let (key, value) = row?;
+        bitcoin_rs_storage::CoinKey::from_slice(&key)?;
+        Ok((key, value))
+    });
+    let absent_coins =
+        absent_rows(Box::new(image_coins), held.iter_prefix(Coins, &[])?).map_while(|row| {
+            let coin = row.and_then(|(key, value)| {
+                Ok((
+                    bitcoin_rs_storage::CoinKey::from_slice(&key)?,
+                    bytes::Bytes::from(value),
+                ))
+            });
+            coin.map_err(|error| source_error = Some(error)).ok()
+        });
+    chain.coins.ingest_sorted(absent_coins)?;
+    source_error.map_or(Ok(()), Err)
+}
+
+fn absent_rows<'a>(
+    image: bitcoin_rs_storage::KvIter<'a>,
+    mut target: bitcoin_rs_storage::KvIter<'a>,
+) -> impl Iterator<Item = Result<bitcoin_rs_storage::KvPair, bitcoin_rs_storage::StorageError>> + 'a
+{
+    const UNORDERED: bitcoin_rs_storage::StorageError =
+        bitcoin_rs_storage::StorageError::InvalidOperation(
+            "engine image install keys are not strictly ascending",
+        );
+    let mut held: Option<Vec<u8>> = None;
+    let mut exhausted = false;
+    let mut last_image: Option<Vec<u8>> = None;
+    image.filter_map(move |row| {
+        let (key, value) = match row {
+            Ok(row) => row,
+            Err(error) => return Some(Err(error)),
+        };
+        match &mut last_image {
+            Some(last) if *last >= key => return Some(Err(UNORDERED)),
+            Some(last) => last.clone_from(&key),
+            None => last_image = Some(key.clone()),
         }
-        loop {
-            let row = rows.next()?;
-            let absent_row = (|| {
-                let (key, value) = row?;
-                let key = bitcoin_rs_storage::CoinKey::from_slice(&key)?;
-                if target.get(Coins, key.as_bytes())?.is_some() {
-                    return Ok(None);
+        while !exhausted && held.as_ref().is_none_or(|held| *held < key) {
+            match target.next().transpose() {
+                Ok(next) => {
+                    let next = next.map(|(next, _)| next);
+                    if held
+                        .as_ref()
+                        .zip(next.as_ref())
+                        .is_some_and(|(held, next)| held >= next)
+                    {
+                        return Some(Err(UNORDERED));
+                    }
+                    exhausted = next.is_none();
+                    held = next;
                 }
-                Ok(Some((key, bytes::Bytes::from(value))))
-            })();
-            match absent_row {
-                Ok(Some(row)) => return Some(row),
-                Ok(None) => continue,
-                Err(error) => {
-                    source_error = Some(error);
-                    return None;
-                }
+                Err(error) => return Some(Err(error)),
             }
         }
-    });
-    chain.coins.ingest_sorted(absent_rows)?;
-    source_error.map_or(Ok(()), Err)
+        (held.as_ref() != Some(&key)).then_some(Ok((key, value)))
+    })
 }
 
 fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
@@ -684,5 +721,345 @@ pub fn publish_snapshot_base_checkpoint(
         crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip => {
             Err(ConvertedCheckpointError::Skipped)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_storage::ColumnFamily::{self, BlockBodies, Coins, UndoData, UtxoMeta};
+    use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::{
+        BufferedWriteBatch, KvIter, KvSnapshot, KvStore, MemoryKvStore, PersistFault, PrefixScan,
+        PrefixScanLimit, RocksDbStore, StorageError, WriteCondition,
+    };
+
+    use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+
+    #[derive(Default)]
+    struct PointReadCount {
+        inner: MemoryKvStore,
+        reads: Arc<AtomicUsize>,
+    }
+
+    struct CountedSnapshot<'a> {
+        inner: Box<dyn KvSnapshot + 'a>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl KvSnapshot for CountedSnapshot<'_> {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn get_many_sorted(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
+            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
+            self.inner.get_many_sorted(cf, keys)
+        }
+
+        fn iter_prefix<'b>(
+            &'b self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'b>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+    }
+
+    impl KvStore for PointReadCount {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write_durable(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            Ok(Box::new(CountedSnapshot {
+                inner: self.inner.snapshot()?,
+                reads: Arc::clone(&self.reads),
+            }))
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bytes::Bytes>>, StorageError> {
+            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn height_key(prefix: u8, height: u32) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(&height.to_be_bytes());
+        key.extend_from_slice(&[0xab; 32]);
+        key
+    }
+
+    fn coin_key(index: u32) -> Vec<u8> {
+        let mut key = vec![0x11; 28];
+        key.extend_from_slice(&index.to_be_bytes());
+        key
+    }
+
+    fn put_rows(store: &dyn KvStore, cf: ColumnFamily, rows: &Rows) -> TestResult {
+        let mut batch = store.new_batch();
+        for (key, value) in rows {
+            batch.put(cf, key, value);
+        }
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    fn rows_of(store: &dyn KvStore, cf: ColumnFamily) -> TestResult<Rows> {
+        Ok(store.iter_prefix(cf, &[])?.collect::<Result<Rows, _>>()?)
+    }
+
+    fn install<S: KvStore>(target: &Arc<S>, image: MemoryKvStore) -> TestResult {
+        let chain = handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(target),
+        );
+        let image: Arc<dyn KvStore> = Arc::new(image);
+        super::install_engine_checkpoint(&chain, Some(&image))?;
+        Ok(())
+    }
+
+    fn held_image_reads(rows: u32) -> TestResult<usize> {
+        let target = Arc::new(PointReadCount::default());
+        let image = MemoryKvStore::new();
+        let live: &dyn KvStore = &*target;
+        for store in [live, &image] {
+            put_rows(
+                store,
+                UndoData,
+                &(0..rows).map(|h| (height_key(b'u', h), vec![1])).collect(),
+            )?;
+            put_rows(
+                store,
+                BlockBodies,
+                &(0..rows).map(|h| (height_key(b'b', h), vec![2])).collect(),
+            )?;
+            put_rows(
+                store,
+                Coins,
+                &(0..rows).map(|i| (coin_key(i), vec![3])).collect(),
+            )?;
+        }
+        target.reads.store(0, Ordering::SeqCst);
+        install(&target, image)?;
+        Ok(target.reads.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn installing_an_image_the_engine_already_holds_reads_no_row_by_point_lookup() -> TestResult {
+        let one = held_image_reads(1)?;
+        let many = held_image_reads(512)?;
+        assert_eq!(
+            many, one,
+            "point reads must not grow with the image rows the engine already holds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_image_coin_key_fails_the_install_even_when_the_engine_holds_it() -> TestResult {
+        let target = Arc::new(MemoryKvStore::new());
+        let image = MemoryKvStore::new();
+        let short_key = Rows::from([(vec![0x11; 31], vec![3])]);
+        put_rows(&*target, Coins, &short_key)?;
+        put_rows(&image, Coins, &short_key)?;
+        assert!(matches!(
+            install(&target, image),
+            Err(TestError::Storage(StorageError::InvalidOperation(_)))
+        ));
+        Ok(())
+    }
+
+    fn keys(keys: &[&[u8]]) -> KvIter<'static> {
+        Box::new(
+            keys.iter()
+                .map(|key| Ok((key.to_vec(), Vec::new())))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }
+
+    #[test]
+    fn the_install_join_refuses_keys_that_do_not_ascend() {
+        let unordered = |image: &[&[u8]], target: &[&[u8]]| {
+            super::absent_rows(keys(image), keys(target))
+                .any(|row| matches!(row, Err(StorageError::InvalidOperation(_))))
+        };
+        assert!(unordered(&[b"a", b"b", b"c"], &[b"b", b"a"]));
+        assert!(unordered(&[b"a", b"c", b"b"], &[]));
+        assert!(unordered(&[b"a", b"a"], &[]));
+        assert!(!unordered(&[b"a", b"b", b"c"], &[b"a", b"c"]));
+    }
+
+    #[test]
+    fn a_warm_install_copies_only_absent_rows_above_the_prune_line() -> TestResult {
+        let rocks = tempfile::tempdir()?;
+        warm_install_copies_only_absent_rows(&Arc::new(MemoryKvStore::new()))?;
+        warm_install_copies_only_absent_rows(&Arc::new(RocksDbStore::open(rocks.path())?))
+    }
+
+    fn warm_install_copies_only_absent_rows<S: KvStore>(target: &Arc<S>) -> TestResult {
+        target.put(UtxoMeta, b"node:pruneheight", &10_u32.to_be_bytes())?;
+        let image = MemoryKvStore::new();
+        for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
+            put_rows(
+                &**target,
+                cf,
+                &Rows::from([
+                    (height_key(prefix, 20), b"live".to_vec()),
+                    (height_key(prefix, 40), b"live-only".to_vec()),
+                ]),
+            )?;
+            put_rows(
+                &image,
+                cf,
+                &Rows::from([
+                    (height_key(prefix, 5), b"pruned".to_vec()),
+                    (height_key(prefix, 20), b"image".to_vec()),
+                    (height_key(prefix, 30), b"absent".to_vec()),
+                    (height_key(prefix, 50), b"tail".to_vec()),
+                ]),
+            )?;
+        }
+        put_rows(
+            &**target,
+            Coins,
+            &Rows::from([(coin_key(2), b"live".to_vec())]),
+        )?;
+        put_rows(
+            &image,
+            Coins,
+            &Rows::from([
+                (coin_key(1), b"head".to_vec()),
+                (coin_key(2), b"image".to_vec()),
+                (coin_key(3), b"tail".to_vec()),
+            ]),
+        )?;
+
+        install(target, image)?;
+
+        for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
+            assert_eq!(
+                rows_of(&**target, cf)?,
+                Rows::from([
+                    (height_key(prefix, 20), b"live".to_vec()),
+                    (height_key(prefix, 30), b"absent".to_vec()),
+                    (height_key(prefix, 40), b"live-only".to_vec()),
+                    (height_key(prefix, 50), b"tail".to_vec()),
+                ])
+            );
+        }
+        assert_eq!(
+            rows_of(&**target, Coins)?,
+            Rows::from([
+                (coin_key(1), b"head".to_vec()),
+                (coin_key(2), b"live".to_vec()),
+                (coin_key(3), b"tail".to_vec()),
+            ])
+        );
+        Ok(())
     }
 }

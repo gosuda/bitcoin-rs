@@ -175,6 +175,7 @@ fn reconciles_every_coin_in_the_core_regtest_snapshot() -> Result<(), TestError>
     assert_eq!(first.stdout, run()?.stdout);
     let full = report(first)?;
     let expected = json!({"outputs":200, "sats":872500000000_u64});
+    assert_eq!(full["schema_version"], "bip362-census.v1");
     assert_eq!(full["total"], expected);
     assert_eq!(full["snapshot"]["hash_serialized_3"], COMMITMENT);
     assert_eq!(full["hash_serialized_3"], COMMITMENT);
