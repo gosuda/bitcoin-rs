@@ -242,11 +242,14 @@ fn epoch6_undo_row_with_a_damaged_block_record_refuses_without_a_marker() -> Tes
 // CMT-06
 #[test]
 fn epoch6_undo_compaction_refuses_a_body_not_bound_to_its_row() -> TestResult<()> {
-    let alterations: [fn(&mut Block); 2] = [
-        |block| block.header.nonce ^= 1,
-        |block| block.txs[1].outputs[0].value = Amount::from_sat(2),
+    let alterations: [(fn(&mut Block), &str); 2] = [
+        (|block| block.header.nonce ^= 1, "header hashes to"),
+        (
+            |block| block.txs[1].outputs[0].value = Amount::from_sat(2),
+            "invalid transaction commitment",
+        ),
     ];
-    for alter_body in alterations {
+    for (alter_body, expected_error) in alterations {
         let source = tempdir()?;
         let target = tempdir()?;
         let from = source.path();
@@ -254,6 +257,11 @@ fn epoch6_undo_compaction_refuses_a_body_not_bound_to_its_row() -> TestResult<()
         write_epoch6_source(from, alter_body)?;
         let output = run_converter(&["--from", path_str(from)?, "--to", path_str(&to)?])?;
         assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_error),
+            "refusal must identify {expected_error}: {stderr}"
+        );
         assert!(!to.join("CURRENT_SCHEMA").exists());
     }
     Ok(())
