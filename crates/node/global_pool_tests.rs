@@ -20,7 +20,7 @@ fn run<F: Future>(future: F) -> F::Output {
 // BUD-04
 #[test]
 #[expect(clippy::expect_used)]
-fn node_start_caps_the_global_rayon_pool_at_four_threads() {
+fn node_start_sizes_the_global_rayon_pool_to_the_host_up_to_8_threads() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = NodeConfig::default_for_network(Network::Regtest);
     config.data_dir = dir.path().join("node");
@@ -30,15 +30,9 @@ fn node_start_caps_the_global_rayon_pool_at_four_threads() {
     config.observability.metrics_bind = None;
     let _node = run(Node::start(config, RuntimeInputs::default())).expect("node starts");
     let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    assert!(
-        rayon::current_num_threads() <= 4,
-        "the global pool never exceeds four threads"
+    assert_eq!(
+        rayon::current_num_threads(),
+        available.min(8),
+        "the global pool follows the host parallelism up to 8 threads"
     );
-    if available > 4 {
-        assert_eq!(
-            rayon::current_num_threads(),
-            4,
-            "hosts with more than four cores still pin the pool at four"
-        );
-    }
 }

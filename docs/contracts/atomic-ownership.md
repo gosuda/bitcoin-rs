@@ -400,7 +400,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 
 ### `BUD-04`: Bounded scheduling domains
 
-- CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 4 threads. If the process configured the global pool before startup, the node keeps that pool.
+- CPU work must use one bounded scheduling domain. The node sets one global rayon pool at startup to the lower of the available parallelism and 8 threads. If the process configured the global pool before startup, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
@@ -411,7 +411,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
 
-Proof: `crates/node/global_pool_tests.rs::node_start_caps_the_global_rayon_pool_at_four_threads` checks the pool bound. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit. No test checks the thread placement or timing of the map.
+Proof: `crates/node/global_pool_tests.rs::node_start_sizes_the_global_rayon_pool_to_the_host_up_to_8_threads` checks the pool bound. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit. No test checks the thread placement or timing of the map.
 
 ### `BUD-05`: Reserved foreground progress
 
