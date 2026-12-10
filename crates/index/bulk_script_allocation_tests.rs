@@ -267,8 +267,9 @@ impl KvStore for ValidatingSink {
                                 .try_into()
                                 .map_err(ProofError::from)?,
                         );
-                        let (txid, height, _, _) = decode_tx_ordinal_value(&value)
+                        let row = decode_tx_ordinal_value(&value)
                             .ok_or(ProofError::Malformed("transaction ordinal value"))?;
+                        let (txid, height) = (row.txid, row.height);
                         assert_eq!(
                             ordinal,
                             u32::try_from(state.tx_rows).map_err(ProofError::from)?
