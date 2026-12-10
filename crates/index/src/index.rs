@@ -581,7 +581,8 @@ mod tail_gate_tests {
     }
     // PRJ-03
     #[test]
-    fn script_live_only_seals_cuts_and_reopens() -> Result<(), crate::portable::TestError> {
+    fn script_live_only_commits_write_no_disabled_rows_or_tail()
+    -> Result<(), crate::portable::TestError> {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(RocksDbStore::open(dir.path())?);
         let caps = IndexCapabilities::SCRIPT_LIVE;
@@ -599,7 +600,7 @@ mod tail_gate_tests {
             let prepared = writer.prepare_block_from_facts(caps, block.clone())?;
             batch
                 .try_push(prepared)
-                .map_err(|_| "seal batch must admit the block")?;
+                .map_err(|_| "the batch must admit the block")?;
         }
         writer.commit_forward(batch)?;
         let snapshot = store.snapshot()?;
@@ -615,48 +616,35 @@ mod tail_gate_tests {
             filter_rows += 1;
         }
         assert_eq!(filter_rows, 0);
+        assert!(
+            snapshot
+                .iter_prefix(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    crate::segment::tail::LOG_PREFIX,
+                )?
+                .next()
+                .transpose()?
+                .is_none(),
+            "ScriptLive-only commits must not create undo logs before restart"
+        );
         drop(snapshot);
         drop(writer);
-        let scratch = tempfile::tempdir()?;
-        crate::segment::seal_tail_generation(store.as_ref(), 1, 0, caps, scratch.path())?;
-        let snapshot = store.snapshot()?;
-        let mut tx_rows = 0;
-        for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::TxDir, &[])? {
-            let _ = item?;
-            tx_rows += 1;
-        }
-        assert_eq!(tx_rows, 0);
-        let mut filter_rows = 0;
-        for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::Filters, &[])? {
-            let _ = item?;
-            filter_rows += 1;
-        }
-        assert_eq!(filter_rows, 0);
-        drop(snapshot);
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let mut writer = IndexWriter::open(Arc::clone(&store), 2)?;
+        writer.restore_tail_bounds()?;
+        assert_eq!(
+            writer.watermarks()?.script_live,
+            Some(crate::IndexWatermark {
+                height: 2,
+                hash: blocks[2].hash,
+            })
+        );
         let snapshot = store.snapshot()?;
         let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((2, blocks[2].hash)));
-        drop(snapshot);
-        drop(writer);
-        let snapshot = store.snapshot()?;
-        let mut batch = store.new_batch();
-        let removed = crate::segment::tail::unwind_tail_block(&mut batch, snapshot.as_ref(), 2)?;
-        assert!(removed);
-        drop(snapshot);
-        store.write_durable(batch)?;
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
-        let snapshot = store.snapshot()?;
-        let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((1, blocks[1].hash)));
-        drop(snapshot);
-        drop(writer);
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
-        let snapshot = store.snapshot()?;
-        let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((1, blocks[1].hash)));
-        drop(snapshot);
-        drop(writer);
+        assert_eq!(
+            (state.tail_blocks(), state.at),
+            (0, None),
+            "ScriptLive-only commits leave no mutable tail for a later history backfill"
+        );
         Ok(())
     }
     #[test]
@@ -695,6 +683,10 @@ mod tail_gate_tests {
         let mut batch = store.new_batch();
         batch.put(bitcoin_rs_storage::ColumnFamily::IdxMeta, &key, &stripped);
         store.write_durable(batch)?;
+        assert!(matches!(
+            IndexWriter::open(Arc::clone(&store), 2),
+            Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
         let snapshot = store.snapshot()?;
         let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0);
         let Err(crate::IndexError::CorruptTailLog { height }) = result else {

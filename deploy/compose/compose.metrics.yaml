@@ -1,0 +1,26 @@
+services:
+  data-owner:
+    command: ["sh", "-c", "chown 10001:10001 /data && chown 65534:65534 /prometheus"]
+    volumes:
+      - prometheus:/prometheus
+
+  bitcoin-rs:
+    environment:
+      BITCOIN_RS_METRICS_BIND: 0.0.0.0:9332
+
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      data-owner:
+        condition: service_completed_successfully
+      bitcoin-rs:
+        condition: service_started
+
+volumes:
+  prometheus:

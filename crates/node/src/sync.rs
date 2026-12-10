@@ -11,7 +11,7 @@ pub use crate::p2p::sync::{BlockSync, default_sync_budget};
 
 #[derive(Debug, thiserror::Error)]
 #[error("window stopped after {applied} committed blocks: {source}")]
-pub(crate) struct WindowStop {
+pub struct WindowStop {
     pub(crate) applied: usize,
     pub(crate) disposition: WindowApplyDisposition,
     pub(crate) invalidated: Box<[Hash256]>,
@@ -224,6 +224,19 @@ impl SyncEndpoint {
             block,
             bitcoin_rs_consensus::BlockRuleContext { segwit_active },
         )
+    }
+
+    pub(crate) fn connect_and_close_epoch(
+        &self,
+        payloads: &[&BlockImage],
+    ) -> Result<usize, WindowStop> {
+        let durable = self.connect_window(payloads)?;
+        self.close_epoch(&payloads[durable..])
+            .map_err(|mut error| {
+                error.applied += durable;
+                error
+            })?;
+        Ok(payloads.len())
     }
 
     pub(crate) fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowStop> {
@@ -543,7 +556,7 @@ mod tests {
         use bitcoin_rs_consensus::primitives::CompactTarget;
         let mut block = Block {
             header: Header {
-                version: 1,
+                version: 4,
                 prev_blockhash,
                 merkle_root: Hash256::default(),
                 time: GENESIS_TIME.saturating_add(height),

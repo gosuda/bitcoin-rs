@@ -132,6 +132,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
+Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. `crates/storage/src/utxo/stats/coin_stats.rs::partial_stats_changes_combine_in_any_order` checks that the order of delta aggregation does not change the statistics. `crates/chain/src/lib.rs::every_committed_prefix_equals_sequential_execution` compares the head and coin rows of each committed prefix with sequential execution.
+
 ### `WIN-04`: Ephemeral output suppression
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
@@ -158,7 +160,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `WIN-08`: Partial window prefix commitment
 
 - If block j of a window has a non-fatal failure, the engine can commit the valid prefix that ends at block j-1.
-- For a non-fatal failure of block j, the engine must commit the open epoch through block j-1 before it marks block j.
+- For a permanent validation failure at block j, the engine MUST commit the open epoch through block j-1 before it marks block j invalid.
 - A fatal storage or state failure must abandon the epoch, discard speculative and dirty state, close mutation admission, and commit no prefix.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
@@ -405,12 +407,14 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - The live index worker prepares one body or committed-facts projection per background permit. If permits are in use, it stops at a batch boundary and retries. Offline index builders can use their own allowance.
 - The node does not give permits to queued replay jobs. A replay job takes a permit when it starts one projection and releases it when the projection ends.
-- If a tracked coin store batch writes a new head, one parallel map over its coin rows calculates the coin statistics change before the batch write. See `RCV-19`.
+- A tracked coin store whose batch writes a new head computes the coin statistics change before the write (`RCV-19`). For each chunk of up to 4,096 keys, the calling thread reads the committed coin rows. The global pool decodes and hashes the committed and final rows in that chunk. Pool workers do not read storage.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Foreground validation acquires a foreground permit. While it waits for a permit, foreground validation does not run Rayon jobs. The permit table limits background work to the non-reserved share. On a one-worker host, a waiting foreground job prevents new background work from starting until the foreground job releases its permit.
 - Bulk scoring holds a background permit when it runs.
 - Blocking body and undo reads run outside the Rayon preparation work.
 - The node does not nest worker pools or build per-input task graphs. These permits bound the named preparation work, not all process CPU activity.
+
+Proof: `crates/node/global_pool_tests.rs::node_start_preserves_global_rayon_worker_count` checks that node startup preserves the existing worker count. `crates/storage/src/coins.rs::committed_reads_of_the_stats_change_run_on_the_calling_thread` checks where the committed reads run. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit.
 
 ### `BUD-05`: Reserved foreground progress
 

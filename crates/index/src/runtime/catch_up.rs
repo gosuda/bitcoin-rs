@@ -703,16 +703,19 @@ impl Worker {
             {
                 break;
             }
-            let Some(facts) = self.buffered_facts.lock().matching(identities) else {
+            let mut buffer = self.buffered_facts.lock();
+            let Some(facts) = buffer.matching(identities) else {
                 break;
             };
             let Some(permit) = self.cpu_slot() else {
+                drop(buffer);
                 return self.stop_for_build_credit(state, history).map(Some);
             };
             let owner_bytes = state.batch.uncharged_owner_bytes(&facts);
             let bytes = facts_build_bytes(&facts).saturating_add(owner_bytes);
             let Some(credit) = self.admit_build_credit(state, bytes) else {
                 drop(permit);
+                drop(buffer);
                 return self.stop_for_build_credit(state, history).map(Some);
             };
             #[cfg(any(test, feature = "test-seam"))]
@@ -723,9 +726,11 @@ impl Worker {
             drop(permit);
             prepared.build_credit = Some(credit);
             if state.batch.try_push(prepared).is_err() {
+                drop(buffer);
                 return self.admit_filled_batch(state, history).map(Some);
             }
-            self.buffered_facts.lock().advance();
+            buffer.advance();
+            drop(buffer);
             *identities = &identities[1..];
             if state.batch.is_full() {
                 return self.admit_filled_batch(state, history).map(Some);

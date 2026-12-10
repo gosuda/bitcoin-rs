@@ -373,12 +373,7 @@ impl MempoolSnapshotSource for MempoolAdapter {
     ) -> Result<Arc<MempoolMiningSnapshot>, MiningControlError> {
         if !matches!(selection, GenerateSelection::Ordered(items) if items.iter().any(|item| matches!(item, GenerateTx::Raw(_))))
         {
-            return snapshot_for_selection(
-                self.mempool.read().mining_snapshot(),
-                selection,
-                &[],
-                context.segwit_active,
-            );
+            return snapshot_for_selection(self.mempool.read().mining_snapshot(), selection, &[]);
         }
         let (snapshot, prevouts) = {
             let _guard = self.stable.lock();
@@ -417,7 +412,7 @@ impl MempoolSnapshotSource for MempoolAdapter {
             }
             (snapshot, prevouts.into_iter().collect::<Vec<_>>())
         };
-        snapshot_for_selection(snapshot, selection, &prevouts, context.segwit_active)
+        snapshot_for_selection(snapshot, selection, &prevouts)
     }
 
     fn min_relay_fee_sat_per_kvb(&self) -> u64 {

@@ -171,9 +171,12 @@ mod tests {
         assert_eq!(context.bits, CompactTarget::from_consensus(chain_bits));
         assert_eq!(context.prev_median_time_past, 1_000_000 + 6 * 600);
         assert_eq!(context.min_time, 1_000_000 + 6 * 600 + 1);
-        assert!(!context.csv_active);
+        assert!(context.csv_active);
         assert!(context.segwit_active);
-        assert_eq!(context.locktime_cutoff(tip_time + 600), tip_time + 600);
+        assert_eq!(
+            context.locktime_cutoff(tip_time + 600),
+            context.prev_median_time_past
+        );
 
         let recovered = MiningChainContext::resolve(&tree, Network::Regtest, tip, tip_time + 1201)?;
         assert_eq!(recovered.bits, CompactTarget::from_consensus(0x207f_ffff));

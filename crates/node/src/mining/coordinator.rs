@@ -1398,13 +1398,10 @@ pub fn snapshot_for_selection(
     full: Arc<MempoolMiningSnapshot>,
     selection: &GenerateSelection,
     prevouts: &[(OutPoint, TxOut)],
-    segwit_active: bool,
 ) -> Result<Arc<MempoolMiningSnapshot>, MiningControlError> {
     match selection {
         GenerateSelection::Mempool => Ok(full),
-        GenerateSelection::Ordered(items) => {
-            ordered_snapshot(&full, items, prevouts, segwit_active).map(Arc::new)
-        }
+        GenerateSelection::Ordered(items) => ordered_snapshot(&full, items, prevouts).map(Arc::new),
     }
 }
 
@@ -1412,13 +1409,7 @@ fn ordered_snapshot(
     full: &MempoolMiningSnapshot,
     items: &[GenerateTx],
     prevouts: &[(OutPoint, TxOut)],
-    segwit_active: bool,
 ) -> Result<MempoolMiningSnapshot, MiningControlError> {
-    let flags = if segwit_active {
-        VerifyFlags::P2SH.union(VerifyFlags::WITNESS)
-    } else {
-        VerifyFlags::P2SH
-    };
     let prevouts: HashMap<_, _> = prevouts.iter().map(|(key, value)| (*key, value)).collect();
     let mut selected_positions = HashMap::with_capacity(items.len());
     let mut by_txid = HashMap::with_capacity(full.entries.len());
@@ -1465,7 +1456,7 @@ fn ordered_snapshot(
                             .map(|output| (outpoint, output.clone()))
                     })
                     .collect::<Vec<_>>();
-                selected.push(snapshot_entry_from_raw(tx, &resolved, flags));
+                selected.push(snapshot_entry_from_raw(tx, &resolved));
             }
         }
         if let Some(entry) = selected.last() {
@@ -1489,11 +1480,7 @@ fn ordered_snapshot(
     })
 }
 
-fn snapshot_entry_from_raw(
-    tx: &Tx,
-    prevouts: &[(OutPoint, TxOut)],
-    flags: VerifyFlags,
-) -> SnapshotEntry {
+fn snapshot_entry_from_raw(tx: &Tx, prevouts: &[(OutPoint, TxOut)]) -> SnapshotEntry {
     let tx = Arc::new(tx.clone());
     let vsize = u32::try_from(tx.vsize()).unwrap_or(u32::MAX);
     let size = u32::try_from(tx.total_size()).unwrap_or(u32::MAX);
@@ -1504,7 +1491,7 @@ fn snapshot_entry_from_raw(
         bip141_vsize: vsize,
         size,
         weight: tx.weight(),
-        sigop_cost: transaction_sigop_cost(&tx, prevouts, flags),
+        sigop_cost: transaction_sigop_cost(&tx, prevouts, VerifyFlags::STANDARD),
         fee: 0,
         fee_delta: 0,
         time: 0,
@@ -2468,14 +2455,9 @@ mod tests {
             fn selection_snapshot(
                 &self,
                 selection: &GenerateSelection,
-                context: &CandidateContext,
+                _context: &CandidateContext,
             ) -> Result<Arc<MempoolMiningSnapshot>, MiningControlError> {
-                snapshot_for_selection(
-                    self.pool.lock().mining_snapshot(),
-                    selection,
-                    &[],
-                    context.segwit_active,
-                )
+                snapshot_for_selection(self.pool.lock().mining_snapshot(), selection, &[])
             }
             fn pooled_transaction_count(&self) -> u64 {
                 u64::try_from(self.pool.lock().len()).unwrap_or(u64::MAX)
@@ -2604,12 +2586,8 @@ mod tests {
                     .is_none()
             );
             let full = source.pool.lock().mining_snapshot();
-            let ordered = snapshot_for_selection(
-                full.clone(),
-                &GenerateSelection::Ordered(Vec::new()),
-                &[],
-                true,
-            )?;
+            let ordered =
+                snapshot_for_selection(full.clone(), &GenerateSelection::Ordered(Vec::new()), &[])?;
             assert_eq!(
                 (ordered.sequence, ordered.fee_delta_sequence),
                 (full.sequence, full.fee_delta_sequence)
