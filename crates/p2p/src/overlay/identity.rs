@@ -199,9 +199,7 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     }
-    bitcoin_rs_storage::checkpoint::fs::sync_dir(
-        &bitcoin_rs_storage::checkpoint::fs::open_data_dir(parent)?,
-    )
+    crate::fs::sync_directory(parent)
 }
 pub(super) fn create(path: &Path, text: &str, kind: Kind) -> io::Result<()> {
     use bitcoin::secp256k1::rand::RngCore as _;
@@ -227,9 +225,7 @@ pub(super) fn create(path: &Path, text: &str, kind: Kind) -> io::Result<()> {
                 "overlay identity already exists with a different key",
             ));
         }
-        return bitcoin_rs_storage::checkpoint::fs::sync_dir(
-            &bitcoin_rs_storage::checkpoint::fs::open_data_dir(parent)?,
-        );
+        return crate::fs::sync_directory(parent);
     }
     let temporary = path.with_extension(format!(
         "tmp-{}-{:016x}",
@@ -249,9 +245,7 @@ pub(super) fn create(path: &Path, text: &str, kind: Kind) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         fs::hard_link(&temporary, path)?;
-        bitcoin_rs_storage::checkpoint::fs::sync_dir(
-            &bitcoin_rs_storage::checkpoint::fs::open_data_dir(parent)?,
-        )
+        crate::fs::sync_directory(parent)
     })();
     let cleanup = fs::remove_file(&temporary);
     match result {

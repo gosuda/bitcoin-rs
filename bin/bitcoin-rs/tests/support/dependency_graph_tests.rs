@@ -201,3 +201,48 @@ fn feature_cycles_terminate_and_still_detect_a_test_seam_escape() {
         json!(["first", "bitcoin-rs-chain/test-seam"]);
     assert_test_seam_rejected(&metadata, "bitcoin-rs-node/first", "bitcoin-rs-chain");
 }
+
+// ARCH-01
+#[test]
+fn consensus_tests_cannot_depend_on_e2e() {
+    let mut metadata = fixture();
+    package(&mut metadata, "bitcoin-rs-consensus")["dependencies"]
+        .as_array_mut()
+        .expect("fixture dependencies")
+        .push(dependency("bitcoin-rs-e2e", Some("dev"), &[]));
+    assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+}
+
+// ARCH-01
+#[test]
+fn e2e_cannot_depend_on_wire() {
+    for kind in [None, Some("build"), Some("dev")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-e2e",
+                "dependencies": [dependency("bitcoin-rs-wire", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
+}
+
+// ARCH-01
+#[test]
+fn p2p_cannot_depend_on_storage() {
+    for kind in [None, Some("build")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-p2p",
+                "dependencies": [dependency("bitcoin-rs-storage", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
+}
