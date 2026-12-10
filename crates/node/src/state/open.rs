@@ -397,6 +397,10 @@ impl NodeState {
             capture_block_bytes: false,
             retention: storage.mandatory_retention(),
             history: storage.bounded_history(),
+            consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::open(
+                &config.data_dir,
+                config.network,
+            ),
         });
         chainstate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
             budget.clone(),
