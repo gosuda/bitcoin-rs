@@ -26,6 +26,7 @@ bitcoin-rs-storage.workspace = true
 bitcoin-rs-consensus.workspace = true
 bitcoin-rs-chain.workspace = true
 bitcoin-rs-p2p.workspace = true
+sonic-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 parking_lot.workspace = true
@@ -40,6 +41,7 @@ bitcoin-rs-e2e.workspace = true
 windows-sys.workspace = true
 
 [features]
+ibd-bench = ["bitcoin-rs-node/ibd-identity", "dep:sonic-rs"]
 usdt = ["bitcoin-rs-consensus/usdt"]
 
 default = ["zmq"]

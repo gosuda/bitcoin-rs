@@ -327,6 +327,22 @@ impl NodeState {
         Ok(outcome.tip)
     }
 
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
+        bitcoin_rs_chain::window_len_within(serialized_sizes, self.budget.script_batch_limits())
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    pub fn apply_window(
+        &self,
+        payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+    ) -> core::result::Result<usize, Box<crate::p2p::sync::chain::WindowCommitError>> {
+        crate::sync::connect_and_close_epoch(self.sync.chain.as_ref(), payloads).map_err(Box::new)
+    }
+
     pub fn publish_checkpoint(
         &self,
     ) -> core::result::Result<Option<u64>, bitcoin_rs_chain::CheckpointError> {
