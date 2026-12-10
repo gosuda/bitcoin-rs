@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   ibd:
-    runs-on: ubuntu-24.04
+    runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
