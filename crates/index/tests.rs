@@ -1779,16 +1779,22 @@ mod generation_parity {
             "one funding and one spending posting share the script"
         );
         {
-            use bitcoin_rs_index::segment::format::{decode_spend_dir_key, decode_spend_dir_value};
+            use bitcoin_rs_index::segment::format::{SpendDirKey, decode_spend_dir_key};
             let spends = snapshot
                 .iter_prefix(ColumnFamily::SpendDir, &1u64.to_be_bytes())?
                 .collect::<Result<Vec<_>, _>>()?;
             assert_eq!(spends.len(), 1);
             assert_eq!(
                 decode_spend_dir_key(&spends[0].0),
-                Some((1, [0xCC; 32], 0, 1))
+                Some(SpendDirKey {
+                    gen_id: 1,
+                    txid_prefix: [0xCC; 8],
+                    vout: 0,
+                    spending_height: 1,
+                    spending_ordinal: 0,
+                })
             );
-            assert_eq!(decode_spend_dir_value(&spends[0].1), Some(0));
+            assert!(spends[0].1.is_empty());
         }
         Ok(())
     }
@@ -2203,6 +2209,21 @@ mod generation_parity {
                 "{cf:?} still has rows after reset_offline"
             );
         }
+        Ok(())
+    }
+
+    // IDX-13
+    #[test]
+    fn reset_offline_clears_the_snapshot_provenance() -> Result<(), TestError> {
+        use bitcoin_rs_index::{record_snapshot_provenance, reset_offline, snapshot_provenance};
+
+        let dir = tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        assert_eq!(snapshot_provenance(&store)?, None);
+        record_snapshot_provenance(&store, &[0x5a; 32])?;
+        assert_eq!(snapshot_provenance(&store)?, Some([0x5a; 32]));
+        reset_offline(&store)?;
+        assert_eq!(snapshot_provenance(&store)?, None);
         Ok(())
     }
 
@@ -7590,7 +7611,9 @@ mod portable_bundle {
     }
 
     fn tx_lookup_rows(store: &RocksDbStore) -> Vec<LogicalTxRow> {
-        use bitcoin_rs_index::segment::format::{decode_tx_dir_key, decode_tx_dir_value};
+        use bitcoin_rs_index::segment::format::{
+            decode_tx_dir_key, decode_tx_dir_value, decode_tx_ordinal_value, encode_tx_ordinal_key,
+        };
         let mut rows: Vec<LogicalTxRow> = store
             .iter_prefix(ColumnFamily::TxDir, &[])
             .expect("iterate tx directory")
@@ -7598,10 +7621,20 @@ mod portable_bundle {
             .expect("read tx directory")
             .into_iter()
             .filter_map(|(key, value)| {
-                let (_gen, txid, height) = decode_tx_dir_key(&key)?;
-                let (block_hash, _ordinal, offset, len) =
+                let (generation, txid_prefix, ordinal) = decode_tx_dir_key(&key)?;
+                let (height, offset, len) =
                     decode_tx_dir_value(&value).expect("tx directory value");
-                Some((txid, height, block_hash, offset, len))
+                let row = store
+                    .get(
+                        ColumnFamily::TxDir,
+                        &encode_tx_ordinal_key(generation, ordinal),
+                    )
+                    .expect("read tx ordinal row")
+                    .and_then(|value| decode_tx_ordinal_value(&value))
+                    .expect("tx ordinal row");
+                assert_eq!(row.txid[..8], txid_prefix);
+                assert_eq!((row.height, row.offset, row.len), (height, offset, len));
+                Some((row.txid, height, row.block_hash, offset, len))
             })
             .collect();
         rows.sort_unstable();
