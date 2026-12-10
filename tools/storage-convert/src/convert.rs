@@ -486,6 +486,12 @@ fn recode_legacy_undo_row(
 /// A row without a body position, or whose block file is absent, keeps the explicit
 /// form. A body must match the undo key and authenticate its non-witness transactions
 /// before it can supply input positions.
+///
+/// A present block record that cannot be read returns `ConvertError::MissingBlockData`.
+/// If the body does not parse, the function returns `ConvertError::UnparseableBlock`.
+/// If its header hash differs from the undo key, the function returns
+/// `ConvertError::BlockHashMismatch`. If its transaction commitment is invalid, the
+/// function returns `ConvertError::BlockTransactionCommitment`.
 fn compact_undo_rows(store: &dyn KvStore, blocks_dir: &Path) -> Result<(), ConvertError> {
     let mut keys = Vec::new();
     for row in store.iter_prefix(ColumnFamily::UndoData, &[])? {
