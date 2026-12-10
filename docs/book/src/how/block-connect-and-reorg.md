@@ -6,16 +6,19 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 ## The apply window
 
-The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in an `EpochState` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. At the end of each window, `WindowWorkspace::build_flush_delta` creates the valid prefix's `WindowDelta`. `stage_prefix` folds it into the dirty records of `CoinStore`. The epoch commit writes the final coin rows accumulated across its windows.
+The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip. Live sync can keep the same epoch open across apply passes.
+
+At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records.
 
 An epoch commits when its retained block+undo+dirty-coin bytes reach the epoch byte limit, when a staged-image charge for undo+dirty records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
+dirty coin records  --CoinStore::dirty_delta-->  final coin delta
 dirty coin records vs committed rows  --global pool (tracked store writing a new head)-->  coin statistics change
-undo rows + body locator rows + attestation + dirty coin records + coin statistics row (tracked store writing a new head) + head
-  --commit_prefix--> durable batch, then clean coin-cache records and, for a batch that wrote that row, the statistics change into the listener, then receipt
+undo rows + body locator rows + attestation + final coin delta + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then cache and listener updates, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
@@ -26,6 +29,8 @@ In `crates/chain/src/window.rs`, a successful epoch commit emits the debug log `
 ## Per-block checks and their order
 
 `apply_block_admitted` in `crates/chain/src/connect.rs` runs the same sequence for every block regardless of intent. The order matters because the first failing check decides the error, and because later checks are more expensive.
+
+Window preparation resolves external prevouts in block order. Chain tests with the `prevout-prefetch` feature can warm the coin cache with bounded lookahead before those reads. Production does not use that test path.
 
 1. Locate the predecessor: `application_predecessor` in `crates/chain/src/connect.rs` resolves the parent tip and height, from the open epoch when one holds staged blocks.
 3. Contextual header check in `crates/chain/src/connect.rs`: median-time-past, nbits, version gates, reusing `validate_contextual_header` from the chain header-sync module (`crates/chain/src/chain/header_sync.rs`) (see the next chapter).

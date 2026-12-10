@@ -78,7 +78,7 @@ Owners:
   - `crates/index/src/runtime.rs` (`filter_failure_refuses_filters_but_preserves_durable_progress_and_tx_queries`)
   - `crates/wire/tests.rs` (`compact_filter_rpc_exposes_only_enabled_ready_data`)
 - `crates/p2p/src/listener.rs` (`unbacked_filter_service_bit_is_removed_from_handshake`)
-- `ScriptLive` is self-contained under format 10 (PRJ-11).
+- `ScriptLive` is self-contained under format 11 (PRJ-11).
 - Its 43-byte key is `script-hash-prefix || full-outpoint`.
 - Its value stores `script_hash` followed by the compact varint coin payload `varint(compress_amount(value)) || varint((height << 1) | coinbase)` with Core's `CompressAmount` and minimal varints; decoding refuses truncated input, malformed varints, amount overflow, height overflow, and trailing bytes.
 - Readers exact-check the full script hash directly from the stored coin without requiring a live UTXO read or chain-transition lock.
@@ -93,7 +93,11 @@ Owners:
 - Stored `ScriptPost` items keep each funding and spending event, including events with the same transaction ordinal. The history reader merges these items into one public occurrence per script and transaction with both flags.
 - The spent script comes from authoritative UTXO or undo state.
 - A missing spent script fails preparation with `MissingSpentCoin` instead of writing a partial history.
-- `ColumnFamily::SpendDir` keeps outpoint-keyed spend events for `spender` queries only. Each format 10 key is `generation_BE8 || funding_txid_32 || vout_BE4 || spending_height_BE4`; its value is `spending_ordinal_BE4`.
+- `ColumnFamily::SpendDir` keeps outpoint-keyed spend events for `spender` queries only. Each format 11 key is `generation_BE8 || funding_txid_prefix_8 || vout_BE4 || spending_height_BE4 || spending_ordinal_BE4`; its value is empty.
+- `funding_txid_prefix_8` is the first eight bytes of the transaction id of the spent outpoint. Two outpoints can have the same prefix and the same output index. A spend row is thus a candidate. The reader MUST compare the full outpoint with the inputs of the spending transaction before it reports a spend. The spending ordinal in the key keeps one row for each spending transaction.
+- Two inputs of one transaction can spend outpoints that have the same prefix and the same output index. Those inputs have the same key. The writer MUST write one row for that key.
+- `ColumnFamily::TxDir` keeps two rows for each transaction. The txid row key is `generation_BE8 || 0x01 || txid_prefix_8 || ordinal_BE4`; its value is `height_BE4 || offset_LE4 || len_LE4`. The ordinal row key is `generation_BE8 || 0x02 || ordinal_BE4`; its value is `txid_32 || height_BE4 || offset_LE4 || len_LE4 || block_hash_32`.
+- Two transaction ids can have the same `txid_prefix_8`. A txid row is thus a candidate. The reader MUST compare the full transaction id, from the ordinal row or from the transaction bytes at the position, before it reports a transaction.
 - Each spend event MUST be stored independently of the funding transaction's creation height or retained coverage. The spender transaction directory resolves only the spending occurrence; funding discovery is not required.
 - Each occurrence names the script and the block position.
 - A history page is one bounded seek over one script prefix.
@@ -112,7 +116,7 @@ Owners:
 - An enabled `TxLookup` whose watermark is not at the applied tip refuses a cursor page with `Retry`.
 - An enabled `TxLookup` whose floor does not cover the page refuses a cursor page with a typed unavailable cause.
 - Without `TxLookup`, the page starts from the first page, as `API-09` defines for an unknown cursor.
-- Proof: `crates/index/tests.rs` (`same_tx_fund_and_spend_keeps_both_posting_occurrences`) checks stored funding and spending events merge into one public occurrence with both flags; `crates/index/src/index.rs` (`spend_event_codec_preserves_full_identity_and_rejects_noncanonical_lengths`) checks the format 10 spend-row layout; `crates/index/tests.rs` (`spending_rows_carry_transaction_positions`) checks stored transaction positions.
+- Proof: `crates/index/tests.rs` (`same_tx_fund_and_spend_keeps_both_posting_occurrences`) checks stored funding and spending events merge into one public occurrence with both flags; `crates/index/src/index.rs` (`spend_event_codec_keeps_the_outpoint_prefix_and_rejects_noncanonical_lengths`) checks the format 11 spend-row layout; `crates/index/src/segment/read.rs` (`spends_with_one_outpoint_prefix_at_one_height_keep_a_row_for_each_spender`, `transactions_with_one_txid_prefix_at_one_height_keep_both_positions`) checks that rows with the same prefix stay separate candidates; `crates/index/src/segment/bulk_builder.rs` (`one_transaction_that_spends_two_outpoints_with_one_prefix_has_one_spend_row`) and `crates/index/src/segment.rs` (`one_transaction_that_spends_two_outpoints_with_one_prefix_seals_one_spend_row`) check that one transaction writes one row for one key; `crates/index/tests.rs` (`spending_rows_carry_transaction_positions`) checks stored transaction positions.
 
 ### `IDX-03`: Query gating and snapshot consistency
 
@@ -184,8 +188,8 @@ Owners:
 - The `data_dir/txindex` namespace maintains durable format versions and capability watermarks (`IndexWatermarks`, `ConsumerCursor`).
 - A stored schema or format version foreign to this build MUST reset and rebuild the store per `docs/policies/db-migration.md`.
 - The store MUST never perform an in-place migration.
-- `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 10 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
-- This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, and outpoint spend events keyed by generation, funding outpoint, and spending height with a spending ordinal value.
+- `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 11 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
+- This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, transaction directory rows keyed by generation, transaction id prefix, and ordinal, and spend events keyed by generation, funding outpoint prefix, spending height, and spending ordinal.
 - The row format is owned by this clause; any format change requires a new durability marker.
 - Every older marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
 - In that case, worker startup MUST close the rejected store and recreate only its dedicated namespace before it opens the replacement store.
@@ -632,7 +636,7 @@ That document gives consumer usage and defers to this clause for every consisten
   - Index reads stay synchronous and bounded.
   - Esplora consumes `confirmed_history_page` pages for `/txs/chain`.
   - The index owns no HTTP route.
-  - The prefix query interface adds no independent durable format; it uses the format 10 outpoint spend-event representation in `IDX-02` and the rebuild policy in `IDX-05`. It adds no runtime, framework, persistent query state, full-scan compatibility path, or arbitrary historical anchor.
+  - The prefix query interface adds no independent durable format; it uses the format 11 outpoint spend-event representation in `IDX-02` and the rebuild policy in `IDX-05`. It adds no runtime, framework, persistent query state, full-scan compatibility path, or arbitrary historical anchor.
 - Error shape:
   | Case | Result |
   |---|---|

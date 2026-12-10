@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Frame blocks into a core-framed corpus plus its manifest bytes.
 #[expect(clippy::expect_used)]
 pub(crate) fn frame_archive(
     blocks: &[bitcoin_rs_consensus::primitives::Block],
@@ -48,7 +47,6 @@ pub(crate) fn frame_archive(
     (corpus, manifest.into_bytes())
 }
 
-/// Write corpus and manifest bytes into a directory for an import run.
 #[expect(clippy::expect_used)]
 pub(crate) fn write_archive(dir: &Path, corpus: &[u8], manifest: &[u8]) -> (PathBuf, PathBuf) {
     let corpus_path = dir.join("corpus.bin");

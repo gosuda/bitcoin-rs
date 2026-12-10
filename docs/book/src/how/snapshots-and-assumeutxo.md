@@ -20,7 +20,7 @@ The pinned corpus this flow expects is a release-custody artifact owned by the r
 
 ## Trusted state snapshot (export and import)
 
-A trusted state snapshot lets you start a node with a full UTXO set and full indexes without replaying history. You trust whoever made the snapshot. Initial block download stays the way to check everything yourself.
+A trusted state snapshot lets you start a node with a full UTXO set and, if the snapshot includes them, full indexes without replaying history. You trust whoever made the snapshot. Initial block download stays the way to check everything yourself.
 
 The tool is `bitcoin-rs-storage-convert`. The node itself has no trusted-state snapshot import code and no snapshot download code. You assemble a new data directory offline, then start the node on it as usual.
 
@@ -32,9 +32,9 @@ The tool is `bitcoin-rs-storage-convert`. The node itself has no trusted-state s
 | `chunks/headers.dat.NNNN` | Block headers from genesis to the anchor. |
 | `chunks/utxo.dat.NNNN` | The UTXO set at the anchor in the Core `dumptxoutset` format. |
 | `chunks/undo.dat.NNNN` | The undo data for every block, so the node can reorganize below the anchor. |
-| `chunks/scripthistory-v1.dat.NNNN` | The script history index. |
+| `chunks/scripthistory-v1.dat.NNNN` | The script history index, if the snapshot includes indexes. |
 
-Each chunk is at most 1 GiB. The transaction index is not in the snapshot: the import builds it from the block bodies. Block bodies are not in the snapshot. You get them separately: copy the `blocks/` directory of another bitcoin-rs node of the same storage version, or download the block files that a checkpoint publisher shares.
+Each chunk is at most 1 GiB. When the snapshot includes indexes, the import builds the transaction index from the block bodies. Block bodies are not in the snapshot. You get them separately: copy the `blocks/` directory of another bitcoin-rs node of the same storage version, or download the block files that a checkpoint publisher shares.
 
 ### Export
 
@@ -45,7 +45,7 @@ bitcoin-rs-storage-convert snapshot-export \
   --datadir /srv/node --network regtest --out /srv/snapshot
 ```
 
-`--network` takes `mainnet`, `testnet` (or `testnet3`), `testnet4`, `signet` or `regtest`. Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, an index that is behind the tip, a pruned node, a data directory that does not use RocksDB, and a node whose state came from a snapshot itself (see First start). It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
+`--network` takes `mainnet`, `testnet` (or `testnet3`), `testnet4`, `signet` or `regtest`. Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, a pruned node, a data directory that does not use RocksDB, or an imported chain state that has not passed full revalidation. If you export indexes, the tool also refuses an index that is behind the tip or came from a trusted snapshot. See First start. It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
 
 ### Import
 
