@@ -2074,6 +2074,7 @@ mod tests {
         }
     }
 
+    // BUD-06
     #[test]
     fn offline_import_buffer_stays_within_live_free_budget() {
         let blocks = regtest_chain(7, None);
