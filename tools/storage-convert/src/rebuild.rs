@@ -804,6 +804,7 @@ mod tests {
                     (
                         hash,
                         RecordRef {
+                            hash,
                             parent,
                             height,
                             file: 0,
