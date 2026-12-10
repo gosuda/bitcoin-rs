@@ -21,7 +21,7 @@ bitcoin-rs-mempool = { path = "../crates/mempool", default-features = false }
 bitcoin-rs-node = { path = "../crates/node", default-features = false }
 tempfile = "3"
 bitcoin-rs-index = { path = "../crates/index" }
-bitcoin-rs-wire = { path = "../crates/wire", default-features = false, features = ["test-seam"] }
+bitcoin-rs-wire = { path = "../crates/wire", default-features = false, features = ["test-seam", "pool", "pool-sv2"] }
 bitcoin-rs-storage = { path = "../crates/storage", default-features = false }
 sonic-rs = "0.5"
 miniscript = { version = ">=13, <14", default-features = false, features = ["std"] }
@@ -120,3 +120,11 @@ path = "fuzz_targets/block_decode_roundtrip.rs"
 [[bin]]
 name = "pkgtxns_plan"
 path = "fuzz_targets/pkgtxns_plan.rs"
+
+[[bin]]
+name = "stratum_sv1"
+path = "fuzz_targets/stratum_sv1.rs"
+
+[[bin]]
+name = "stratum_sv2"
+path = "fuzz_targets/stratum_sv2.rs"

@@ -44,6 +44,8 @@ In-repo seeds under fuzz/seeds/ are read-only starter sets. Copy the target dire
 | `header_sync_sequence`      | Header batches, alternative-branch reorgs, and tip selection by work    |
 | `chainstate_reorg_model`    | Connect, disconnect, flush, and reopen against an in-memory model       |
 | `pkgtxns_plan`              | Package (pkgtxns) charge scanner vs typed decoding                       |
+| `stratum_sv1`               | Stratum SV1 JSON-RPC line decoding and request parsing                   |
+| `stratum_sv2`               | Stratum SV2 session frame handling and channel open decoding             |
 
 The snapshot target also embeds the [independent Core regtest-200 fixture](../testdata/storage/fixtures/core-v2/README.md). The fixture keeps its 51-byte pinned header. It yields at most 256 input triples as little-endian body-offset/XOR-byte mutations. Empty and no-op inputs exercise the complete positive fixture and reach coin decoding with no foreign-format seed. The fixture is compiled in. That arm needs no companion-corpus import.
 
