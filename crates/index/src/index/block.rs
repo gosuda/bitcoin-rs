@@ -276,7 +276,7 @@ pub(super) fn is_op_return_script(script: &[u8]) -> bool {
     matches!(script.first(), Some(0x6a))
 }
 
-fn live_admission(script: &[u8]) -> Option<ScriptHash> {
+pub fn live_admission(script: &[u8]) -> Option<ScriptHash> {
     let admitted = !is_op_return_script(script) && script.len() <= MAX_LIVE_SCRIPT_SIZE;
     admitted.then(|| ScriptHash::from_script_bytes(script))
 }
