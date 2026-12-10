@@ -430,7 +430,7 @@ impl FoundBlock {
     pub fn submit(&self, control: &dyn MiningControl) -> Result<BlockReceipt, MiningControlError> {
         let payload = BlockImage::from_raw(self.raw.clone().into())
             .map_err(|err| MiningControlError::Failed(CompactString::from(err.to_string())))?;
-        let result = control.submit_block(payload)?;
+        let result = control.submit_pool_block(payload)?;
         Ok(BlockReceipt {
             hash: self.share.hash,
             height: self.share.height,
