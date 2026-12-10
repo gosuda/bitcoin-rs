@@ -4643,6 +4643,46 @@ mod tests {
 
         // P2P-05, SYNC-04, SYNC-06
         #[test]
+        fn mutated_owner_copy_of_a_staged_hedge_body_cannot_answer_the_warm_debt() -> TestResult {
+            use bitcoin_rs_consensus::primitives::Amount;
+            let hedge =
+                WarmHedge::race(Duration::from_millis(80), StalledOwnerSuccessor::Delivered)?;
+            let hedged_body = Hash256::from(hedge.blocks[0].block_hash());
+            let owner_source = current_source(&hedge.peers, hedge.owner);
+            let mut alternate_copy =
+                bitcoin_rs_p2p::InboundBlock::from_local(hedge.blocks[0].clone());
+            alternate_copy.source = Some(current_source(&hedge.peers, hedge.winner));
+            hedge
+                .sync
+                .buffer_received_block_chunk(&mut vec![alternate_copy], Some(hedged_body));
+            assert!(hedge.sync.scheduler.lock().stager.contains(&hedged_body));
+            assert!(hedge.sync.owns_body_fetch(owner_source, hedged_body));
+
+            let mut mutated = hedge.blocks[0].clone();
+            mutated.txs[0].outputs[0].value = Amount::from_sat(2);
+            let mut late = bitcoin_rs_p2p::InboundBlock::from_local(mutated);
+            late.source = Some(owner_source);
+            hedge
+                .sync
+                .buffer_received_block_chunk(&mut vec![late], Some(hedged_body));
+            hedge.sync.tick();
+            assert!(hedge.peers.is_connected(hedge.owner));
+            assert!(
+                hedge.sync.owns_body_fetch(owner_source, hedged_body),
+                "a mutated copy of an already staged hedge body must not answer the owner's warm debt"
+            );
+
+            hedge.elapse(WarmHedge::STALL_TIMEOUT);
+            hedge.elapse(Duration::ZERO);
+            assert!(
+                !hedge.peers.is_connected(hedge.owner),
+                "an owner whose only copy of the staged hedge body was mutated must stay convicted"
+            );
+            Ok(())
+        }
+
+        // P2P-05, SYNC-04, SYNC-06
+        #[test]
         fn deferred_compact_reply_resets_warm_silence_only_on_first_valid_copy() -> TestResult {
             use bitcoin_rs_consensus::primitives::Amount;
             let hedge = WarmHedge::win()?;
