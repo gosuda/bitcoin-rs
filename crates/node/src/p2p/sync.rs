@@ -3911,6 +3911,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn cold_start_stall_hedges_front_without_reassigning_owner() -> TestResult {
             let budget = super::super::SyncBudget {
@@ -4218,6 +4219,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn staged_frontier_stuck_past_bound_escalates_without_blame() -> TestResult {
             let (sync, peers, _block_tree, _applied_tip, expected) = sync_with_header_chain(4)?;
@@ -4332,6 +4334,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn transient_demotion_does_not_flap_fanout_mode() -> TestResult {
             const PEER_COUNT: usize = 8;
@@ -7562,6 +7565,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn peer_disconnect_mid_window_requeues_blocks_to_remaining_peers() -> TestResult {
             const PEER_COUNT: usize = 9;
@@ -10265,6 +10269,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn unsolicited_presync_continuation_keeps_another_peers_pending_request() -> TestResult {
             let floor =
@@ -10775,6 +10780,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn frontier_probe_preserves_another_live_header_request() -> TestResult {
             let (sync, peers, _, _, _) = sync_with_header_chain(1)?;

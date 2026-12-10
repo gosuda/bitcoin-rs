@@ -577,8 +577,8 @@ fn equal_head_epoch3_conversion_preserves_canonical_headers_over_64_mib() -> Tes
         panic!("valid canonical artifact exceeds only the whole-file publication limit: {stderr}");
     }
     let report = parse_report(&output)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (3, 6));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"6\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (3, 7));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
     let target_generation = to.join(CHECKPOINT_ROOT).join(GENERATION);
     for artifact in [HEADERS_FILE, COINSTATS_FILE] {
         let mut source_file = fs::File::open(generation.join(artifact))?;
@@ -621,9 +621,24 @@ fn equal_head_epoch3_conversion_preserves_canonical_headers_over_64_mib() -> Tes
         )?))
     );
     let target_store = RocksDbStore::open(to.join("chainstate"))?;
+    let target_head = target_store
+        .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
+        .and_then(|bytes| DurableHead::decode(&bytes))
+        .ok_or_else(|| TestError::Assertion("target head missing or malformed".into()))?;
+    let target_extent = target_head
+        .body_extent
+        .ok_or_else(|| TestError::Assertion("target head has no body extent".into()))?;
     assert_eq!(
-        target_store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?,
-        Some(source_head)
+        target_extent.offset,
+        fs::metadata(to.join(format!("blocks/blk{:05}.dat", target_extent.file_no)))?.len(),
+        "the head extent must end at the recoded block file"
+    );
+    assert_eq!(
+        DurableHead {
+            body_extent: head.body_extent,
+            ..target_head
+        },
+        head
     );
     Ok(())
 }
