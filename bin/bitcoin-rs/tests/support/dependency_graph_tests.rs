@@ -21,6 +21,16 @@ fn fixture() -> Value {
             "features": {"default": [], "test-seam": []},
         },
         {
+            "name": "bitcoin-rs-storage",
+            "dependencies": [],
+            "features": {},
+        },
+        {
+            "name": "bitcoin-rs-mempool",
+            "dependencies": [dependency("bitcoin-rs-consensus", None, &[])],
+            "features": {},
+        },
+        {
             "name": "bitcoin-rs-chain",
             "dependencies": [dependency("bitcoin-rs-consensus", None, &[])],
             "features": {"default": [], "test-seam": []},
@@ -48,6 +58,19 @@ fn package<'a>(metadata: &'a mut Value, name: &str) -> &'a mut Value {
         .iter_mut()
         .find(|package| package["name"] == name)
         .expect("fixture package")
+}
+
+// ARCH-01
+#[test]
+fn mempool_cannot_depend_on_storage() {
+    for kind in [None, Some("build")] {
+        let mut metadata = fixture();
+        package(&mut metadata, "bitcoin-rs-mempool")["dependencies"]
+            .as_array_mut()
+            .expect("fixture dependencies")
+            .push(dependency("bitcoin-rs-storage", kind, &[]));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
 }
 
 fn assert_test_seam_rejected(metadata: &Value, origin: &str, target: &str) {
@@ -177,4 +200,49 @@ fn feature_cycles_terminate_and_still_detect_a_test_seam_escape() {
     package(&mut metadata, "bitcoin-rs-node")["features"]["second"] =
         json!(["first", "bitcoin-rs-chain/test-seam"]);
     assert_test_seam_rejected(&metadata, "bitcoin-rs-node/first", "bitcoin-rs-chain");
+}
+
+// ARCH-01
+#[test]
+fn consensus_tests_cannot_depend_on_e2e() {
+    let mut metadata = fixture();
+    package(&mut metadata, "bitcoin-rs-consensus")["dependencies"]
+        .as_array_mut()
+        .expect("fixture dependencies")
+        .push(dependency("bitcoin-rs-e2e", Some("dev"), &[]));
+    assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+}
+
+// ARCH-01
+#[test]
+fn e2e_cannot_depend_on_wire() {
+    for kind in [None, Some("build"), Some("dev")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-e2e",
+                "dependencies": [dependency("bitcoin-rs-wire", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
+}
+
+// ARCH-01
+#[test]
+fn p2p_cannot_depend_on_storage() {
+    for kind in [None, Some("build")] {
+        let mut metadata = fixture();
+        metadata["packages"]
+            .as_array_mut()
+            .expect("fixture packages")
+            .push(json!({
+                "name": "bitcoin-rs-p2p",
+                "dependencies": [dependency("bitcoin-rs-storage", kind, &[])],
+                "features": {},
+            }));
+        assert!(WorkspaceGraph::from_json(&metadata).validate().is_err());
+    }
 }
