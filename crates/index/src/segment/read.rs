@@ -844,7 +844,7 @@ impl<'a> SegmentSnapshot<'a> {
             return Ok(TxIndexScan {
                 rows: Vec::new(),
                 encoded_bytes: 0,
-                complete: true,
+                complete: false,
             });
         }
         let mut window = HistoryWindow::new(limit, scripthash);
