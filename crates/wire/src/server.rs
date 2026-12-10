@@ -21,6 +21,8 @@ const MAX_HEADER_COUNT: usize = 100;
 const RESERVED_POOL_DIVISOR: usize = 4;
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONNECTION_REQUESTS: usize = 1_000;
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
 
@@ -946,6 +948,13 @@ fn serve_connection_with_policy(
                 }
             }
         };
+        served += 1;
+        let expired =
+            served >= MAX_CONNECTION_REQUESTS || born.elapsed() >= MAX_CONNECTION_LIFETIME;
+        let request = HttpRequest {
+            keep_alive: request.keep_alive && !expired,
+            ..request
+        };
         if handler.is_stopping() {
             return Ok(());
         }
@@ -956,6 +965,7 @@ fn serve_connection_with_policy(
             handler,
             rest_enabled,
             &policy,
+            &cancel,
         )? {
             return Ok(());
         }
@@ -2552,6 +2562,34 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        #[test]
+        fn keep_alive_cap_closes_after_request_budget() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let mut stream = public.connect()?;
+            for index in 0..MAX_CONNECTION_REQUESTS {
+                stream.write_all(
+                    b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )?;
+                let response = read_response(&mut stream)?;
+                assert!(response.starts_with("HTTP/1.1 200"), "{index}: {response}");
+                let last = index + 1 == MAX_CONNECTION_REQUESTS;
+                assert_eq!(
+                    response.contains("Connection: keep-alive"),
+                    !last,
+                    "{index}: {response}"
+                );
+                assert_eq!(
+                    response.contains("Connection: close"),
+                    last,
+                    "{index}: {response}"
+                );
+            }
+            let mut drained = [0_u8; 1];
+            assert_eq!(stream.read(&mut drained)?, 0);
+            Ok(())
         }
 
         // WF-02
