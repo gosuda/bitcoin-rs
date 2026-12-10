@@ -39,6 +39,15 @@ pub(crate) fn respond<R>(
     request: Request<'_>,
     send: impl FnOnce(Response) -> R,
 ) -> R {
+    if handler
+        .context()
+        .chain
+        .consensus_quarantine
+        .is_quarantined()
+        && !(matches!(request, Request::Post(_)) && path == "/tx")
+    {
+        return send(crate::rest::consensus_quarantine_refusal());
+    }
     let backend_expensive = surface == Surface::Backend
         && match request {
             Request::Get(_) => admission::is_backend_expensive_get(path),
@@ -536,6 +545,64 @@ mod tests {
     }
 
     use crate::context::BlockBodies;
+
+    // API-09, API-39
+    #[test]
+    fn consensus_quarantine_withholds_chain_reads_on_both_dialects_and_keeps_broadcast() {
+        fn is_refusal(response: &Response) -> bool {
+            response.status == 503
+                && sonic_rs::from_slice::<Value>(&response.body)
+                    .ok()
+                    .and_then(|body| {
+                        body.get("error")
+                            .and_then(|error| error.as_str().map(str::to_owned))
+                    })
+                    .as_deref()
+                    == Some("consensus-quarantine")
+        }
+        let owner = bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+        );
+        let mut ctx = Context::new();
+        ctx.chain.consensus_quarantine = owner.reader();
+        let handler = Handler::new(Arc::new(ctx));
+        let reads = [
+            route(&handler, "/blocks/tip/height", ""),
+            route(&handler, "/fee-estimates", ""),
+            route(&handler, "/mempool", ""),
+            backend_route(&handler, "/block-template", ""),
+            backend_route(&handler, "/internal/mempool/txs", ""),
+            backend_route_post(&handler, "/internal/txs/outspends/by-txid", b"[]"),
+        ];
+        assert!(reads.iter().all(|response| !is_refusal(response)));
+
+        owner
+            .set(
+                bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                },
+                1,
+            )
+            .expect("set");
+        for response in [
+            route(&handler, "/blocks/tip/height", ""),
+            route(&handler, "/fee-estimates", ""),
+            route(&handler, "/mempool", ""),
+            backend_route(&handler, "/block-template", ""),
+            backend_route(&handler, "/internal/mempool/txs", ""),
+            backend_route_post(&handler, "/internal/txs/outspends/by-txid", b"[]"),
+        ] {
+            assert!(is_refusal(&response), "status {}", response.status);
+        }
+        assert!(!is_refusal(&route_post(&handler, "/tx", b"00")));
+
+        owner.clear("verified").expect("clear");
+        assert!(!is_refusal(&route(&handler, "/blocks/tip/height", "")));
+    }
 
     fn transaction(input: Option<OutPoint>, output: TxOut) -> Tx {
         Tx {
