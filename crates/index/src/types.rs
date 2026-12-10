@@ -7,7 +7,7 @@ pub(crate) const HASH_PREFIX_LEN: usize = 8;
 pub(crate) const HEIGHT_SIZE: usize = 4;
 pub const HASH_PREFIX_ROW_SIZE: usize = HASH_PREFIX_LEN + HEIGHT_SIZE;
 // PRJ-07
-pub(crate) const SPENDING_RECORD_KEY_LEN: usize = 32 + 4 + 4;
+pub(crate) const SPENDING_RECORD_KEY_LEN: usize = HASH_PREFIX_LEN + 4 + 4;
 pub const HEADER_ROW_SIZE: usize = bitcoin_rs_consensus::primitives::Header::LEN;
 pub const U24_MAX: u32 = 0x00FF_FFFF;
 
@@ -175,7 +175,7 @@ pub(crate) const SCRIPT_LIVE_ROW_SIZE: usize = HASH_PREFIX_LEN + 32 + 3;
 /// letters and never collide.
 pub const INDEX_FORMAT_VERSION_KEY: &[u8] = &[0x00, b'V'];
 
-pub const INDEX_FORMAT_VERSION_VALUE: [u8; 4] = [0x0a, 0x00, 0x00, 0x00];
+pub const INDEX_FORMAT_VERSION_VALUE: [u8; 4] = [0x0b, 0x00, 0x00, 0x00];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(C)]
