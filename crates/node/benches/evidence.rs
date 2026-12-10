@@ -479,6 +479,27 @@ samples = []
                 Err(EvidenceError::MissingIdentityField(field))
             );
         }
+        type IdentityField = fn(&mut EvidenceIdentity) -> &mut String;
+        let text_fields: [(&str, IdentityField); 5] = [
+            ("version", |identity| &mut identity.version),
+            ("corpus.id", |identity| {
+                &mut identity.corpus.as_mut().expect("sample corpus").id
+            }),
+            ("backend", |identity| &mut identity.backend),
+            ("durability", |identity| &mut identity.durability),
+            ("hardware", |identity| &mut identity.hardware),
+        ];
+        for (field, field_mut) in text_fields {
+            for value in [" \t", "unknown"] {
+                let mut incomplete = sample(0, 10);
+                *field_mut(&mut incomplete.identity) = value.into();
+                assert_eq!(
+                    ledger.record(CELL, incomplete),
+                    Err(EvidenceError::MissingIdentityField(field)),
+                    "{field} = {value:?}"
+                );
+            }
+        }
         let mut bad_range = sample(0, 10);
         bad_range.start_height = 200;
         bad_range.stop_height = 100;
