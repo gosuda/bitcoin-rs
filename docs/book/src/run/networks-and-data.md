@@ -48,13 +48,13 @@ A clean shutdown adds the checkpoint and the owner-local files:
 └── mempool-snapshot.dat
 ```
 
-`CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `6`, written as `6` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
+`CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `7`, written as `7` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
 
 A regtest data directory created with `--bip360-p2mr-experiment` also holds `RULE_PROFILE`. It records that the stored chain was checked under that experiment. The node then starts on this data directory only with the experiment on.
 
 `.lock` is the data-directory lock. `process-epoch` is a monotonically increasing number written at startup, and `.process-epoch.lock` guards it. A corrupt `process-epoch` refuses startup instead of reusing an epoch.
 
-`chainstate/` is the authoritative chainstate store. With the default `rocksdb` backend it holds native RocksDB files. The exact file set varies with the RocksDB version; `CURRENT` marks the set. Coins live in the `coins` keyspace (`ColumnFamily::Coins`). `blocks/` holds block body files with `BRSB` framing.
+`chainstate/` is the authoritative chainstate store. With the default `rocksdb` backend it holds native RocksDB files. The exact file set varies with the RocksDB version; `CURRENT` marks the set. Coins live in the `coins` keyspace (`ColumnFamily::Coins`). `blocks/` holds block body files. Each record has a `BRSZ` header and stores the block in 64 KiB chunks. A chunk is zstd-compressed, unless it is shorter than 1 KiB or compression does not make it smaller; then it is stored as raw bytes.
 
 `.cookie` is generated with mode `0600` and rotated before each listener starts. `applied-tip-witness.json` records the published applied tip. `chainstate-checkpoints/` holds published checkpoints, and `CURRENT` names the active generation.
 
