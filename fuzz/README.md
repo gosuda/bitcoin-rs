@@ -16,6 +16,8 @@ Run this from the repository root. The example shows `p2p_message`, and any targ
 cargo +nightly fuzz run p2p_message
 ```
 
+In-repo seeds under fuzz/seeds/ are read-only starter sets. Copy the target directory to scratch space before replaying it, because libFuzzer writes newly found inputs back into the corpus directory it is given.
+
 | Target                      | Surface                                                                 |
 |-----------------------------|-------------------------------------------------------------------------|
 | `p2p_message`               | P2P wire message decoder (`read_message`)                               |
@@ -41,6 +43,7 @@ cargo +nightly fuzz run p2p_message
 | `block_decode_roundtrip`    | Structured block generation, byte mutation, canonical re-encoding       |
 | `header_sync_sequence`      | Header batches, alternative-branch reorgs, and tip selection by work    |
 | `chainstate_reorg_model`    | Connect, disconnect, flush, and reopen against an in-memory model       |
+| `pkgtxns_plan`              | Package (pkgtxns) charge scanner vs typed decoding                       |
 
 The snapshot target also embeds the [independent Core regtest-200 fixture](../testdata/storage/fixtures/core-v2/README.md). The fixture keeps its 51-byte pinned header. It yields at most 256 input triples as little-endian body-offset/XOR-byte mutations. Empty and no-op inputs exercise the complete positive fixture and reach coin decoding with no foreign-format seed. The fixture is compiled in. That arm needs no companion-corpus import.
 

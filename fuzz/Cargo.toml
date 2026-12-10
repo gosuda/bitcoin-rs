@@ -18,6 +18,7 @@ bitcoin-rs-p2p = { path = "../crates/p2p", default-features = false, features = 
 bitcoin-rs-consensus = { path = "../crates/consensus", default-features = false }
 bitcoin-rs-chain = { path = "../crates/chain", default-features = false, features = ["test-seam"] }
 bitcoin-rs-mempool = { path = "../crates/mempool", default-features = false }
+bitcoin-rs-node = { path = "../crates/node", default-features = false }
 tempfile = "3"
 bitcoin-rs-index = { path = "../crates/index" }
 bitcoin-rs-wire = { path = "../crates/wire", default-features = false, features = ["test-seam"] }
@@ -115,3 +116,7 @@ path = "fuzz_targets/chainstate_reorg_model.rs"
 [[bin]]
 name = "block_decode_roundtrip"
 path = "fuzz_targets/block_decode_roundtrip.rs"
+
+[[bin]]
+name = "pkgtxns_plan"
+path = "fuzz_targets/pkgtxns_plan.rs"
