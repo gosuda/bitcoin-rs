@@ -55,7 +55,7 @@ Enabling metrics also starts a readiness sampler that publishes the txindex capa
 
 `metrics::` carries a small, stable set of operator signals: rates, totals, backlog gauges, and latency distributions. Names and semantics are an API. No per-event payload, block hash, txid, peer identity, or other high-cardinality value becomes a label ([`OBS-01`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
 
-`tracing::` carries diagnostics. Field names and levels may change without notice ([`OBS-02`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
+Use the `log` crate for new development and debugging diagnostics. Existing `tracing::` events and spans also carry diagnostics. Field names, event names, and levels may change without notice ([`OBS-02`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
 
 USDT probes carry detailed per-event payloads such as block hashes, txids, and message bytes ([`OBS-03`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)). The probe ABI is owned by [tracing](https://github.com/gosuda/bitcoin-rs/blob/main/docs/tracing.md).
 
