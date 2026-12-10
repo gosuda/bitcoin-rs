@@ -88,6 +88,7 @@ pub struct ProcessNode {
     datadir: Option<TempDir>,
     pub rpc_addr: SocketAddr,
     pub p2p_addr: SocketAddr,
+    p2p_expected: bool,
     pub clock: ClockControl,
     pub evidence: PathBuf,
     journal: File,
@@ -249,7 +250,7 @@ fn launch_command(
     rpc_addr: SocketAddr,
     p2p_addr: SocketAddr,
     options: &SpawnOptions<'_>,
-) -> Result<(Command, ClockControl)> {
+) -> Result<(Command, ClockControl, bool)> {
     let mut command = match (kind, options.binary) {
         (Kind::BitcoinRs, Some(binary)) => Command::new(binary),
         (Kind::BitcoinRs, None) => Command::new(bitcoin_rs_binary()?),
@@ -260,7 +261,7 @@ fn launch_command(
             command.env_remove(key);
         }
     }
-    let clock = match kind {
+    let (clock, p2p_expected) = match kind {
         Kind::Core => {
             let mock = mock_time();
             command
@@ -281,7 +282,7 @@ fn launch_command(
                 .arg(format!("-rpcbind={rpc_addr}"))
                 .arg(format!("-rpcallowip={}", rpc_addr.ip()))
                 .arg(format!("-mocktime={mock}"));
-            ClockControl::Mock(mock)
+            (ClockControl::Mock(mock), true)
         }
         Kind::BitcoinRs => {
             let config_path = datadir.join("node.toml");
@@ -293,7 +294,8 @@ fn launch_command(
                 },
                 |text| format!("{text}\n"),
             );
-            fs::write(&config_path, format!("{base}{}", options.toml_extra))?;
+            let config = format!("{base}{}", options.toml_extra);
+            fs::write(&config_path, &config)?;
             command
                 .arg("--config")
                 .arg(config_path)
@@ -309,7 +311,7 @@ fn launch_command(
                 .arg(datadir.join("node"))
                 .arg("--rpc-bind")
                 .arg(rpc_addr.to_string());
-            ClockControl::None
+            (ClockControl::None, config_requests_p2p_listener(&config))
         }
     };
     command
@@ -321,7 +323,7 @@ fn launch_command(
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     }
-    Ok((command, clock))
+    Ok((command, clock, p2p_expected))
 }
 
 fn exited_on_busy_port(evidence: &Path) -> bool {
@@ -372,6 +374,65 @@ fn rpc_bind_evidence_ready(kind: Kind, rpc_addr: SocketAddr, evidence: &Path) ->
             })
         }
     }
+}
+
+fn p2p_bind_evidence_ready(kind: Kind, p2p_addr: SocketAddr, evidence: &Path) -> bool {
+    match kind {
+        Kind::Core => {
+            let Ok(stdout) = fs::read_to_string(evidence.join("stdout.log")) else {
+                return false;
+            };
+            stdout
+                .lines()
+                .any(|line| line.contains(&format!("Bound to {p2p_addr}")))
+        }
+        Kind::BitcoinRs => {
+            let Ok(stderr) = fs::read_to_string(evidence.join("stderr.log")) else {
+                return false;
+            };
+            stderr
+                .lines()
+                .any(|line| line.contains("p2p listener bound"))
+        }
+    }
+}
+
+fn config_requests_p2p_listener(config: &str) -> bool {
+    let Ok(table) = config.parse::<toml::Table>() else {
+        return false;
+    };
+    let Some(listen) = table.get("p2p_listen").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    if listen.is_empty() {
+        return false;
+    }
+    let onlynet: Vec<&str> = table
+        .get("onlynet")
+        .and_then(toml::Value::as_array)
+        .map(|arr| arr.iter().filter_map(toml::Value::as_str).collect())
+        .unwrap_or_default();
+    listen.iter().filter_map(toml::Value::as_str).any(|entry| {
+        let Ok(addr) = entry.parse::<SocketAddr>() else {
+            return true;
+        };
+        if addr.is_ipv4() {
+            onlynet.is_empty() || onlynet.contains(&"ipv4")
+        } else {
+            onlynet.is_empty() || onlynet.contains(&"ipv6")
+        }
+    })
+}
+
+fn spawn_ready(
+    kind: Kind,
+    rpc_addr: SocketAddr,
+    p2p_addr: SocketAddr,
+    evidence: &Path,
+    p2p_expected: bool,
+) -> bool {
+    rpc_bind_evidence_ready(kind, rpc_addr, evidence)
+        && (!p2p_expected || p2p_bind_evidence_ready(kind, p2p_addr, evidence))
 }
 
 impl ProcessNode {
@@ -426,7 +487,7 @@ impl ProcessNode {
         let (rpc_addr, p2p_addr, rpc_listener, p2p_listener) = loopback_addresses()?;
         let rpc_addr = options.rpc_bind.unwrap_or(rpc_addr);
         let journal = File::create(evidence.join("transcript.jsonl"))?;
-        let (mut command, clock) =
+        let (mut command, clock, p2p_expected) =
             launch_command(kind, datadir.path(), rpc_addr, p2p_addr, options)?;
         command.args(options.extra_args);
         let executable = Path::new(command.get_program());
@@ -464,6 +525,7 @@ impl ProcessNode {
             datadir: None,
             rpc_addr,
             p2p_addr,
+            p2p_expected,
             clock,
             evidence,
             journal,
@@ -524,11 +586,38 @@ impl ProcessNode {
                             evidence: self.evidence.clone(),
                         });
                     }
-                    if !rpc_bind_evidence_ready(self.kind, self.rpc_addr, &self.evidence) {
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
+                    if spawn_ready(
+                        self.kind,
+                        self.rpc_addr,
+                        self.p2p_addr,
+                        &self.evidence,
+                        self.p2p_expected,
+                    ) {
+                        return Ok(());
                     }
-                    return Ok(());
+                    if Instant::now() >= deadline {
+                        let mut missing = Vec::new();
+                        if !rpc_bind_evidence_ready(self.kind, self.rpc_addr, &self.evidence) {
+                            missing.push(format!("rpc bind evidence for {}", self.rpc_addr));
+                        }
+                        if self.p2p_expected
+                            && !p2p_bind_evidence_ready(self.kind, self.p2p_addr, &self.evidence)
+                        {
+                            missing.push(format!("p2p bind evidence for {}", self.p2p_addr));
+                        }
+                        return Err(Error::Timeout {
+                            pid: self.pid(),
+                            operation: "readiness",
+                            evidence: self.evidence.clone(),
+                            detail: if missing.is_empty() {
+                                "missing rpc or p2p bind evidence".to_string()
+                            } else {
+                                format!("missing {}", missing.join(" and "))
+                            },
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
                 Err(error) if Instant::now() >= deadline => {
                     return Err(Error::Timeout {
@@ -1016,5 +1105,109 @@ mod tests {
             "a pre-bind probe must keep polling, never adopt"
         );
         Ok(())
+    }
+
+    #[test]
+    fn readiness_requires_p2p_bind_evidence() -> Result<()> {
+        fn evidence_with(stdout: &str, stderr: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join("stdout.log"), stdout)?;
+            fs::write(dir.path().join("stderr.log"), stderr)?;
+            let path = dir.path().to_path_buf();
+            Ok((dir, path))
+        }
+
+        let rpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 36079));
+        let p2p_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 37681));
+
+        let (_keep_core_rpc_only, core_rpc_only) = evidence_with(
+            "2026-10-26T01:19:20Z Binding RPC on address 127.0.0.1 port 36079\n2026-10-26T01:19:20Z Starting HTTP server with 16 worker threads\n",
+            "",
+        )?;
+        assert!(rpc_bind_evidence_ready(
+            Kind::Core,
+            rpc_addr,
+            &core_rpc_only
+        ));
+        assert!(
+            !spawn_ready(Kind::Core, rpc_addr, p2p_addr, &core_rpc_only, true),
+            "an rpc-only core probe must keep polling until its p2p bind is evident"
+        );
+
+        let (_keep_core_bound, core_bound) = evidence_with(
+            "2026-10-26T01:19:20Z Binding RPC on address 127.0.0.1 port 36079\n2026-10-26T01:19:20Z Starting HTTP server with 16 worker threads\n2026-10-26T01:19:20Z Bound to 127.0.0.1:37681\n",
+            "",
+        )?;
+        assert!(spawn_ready(
+            Kind::Core,
+            rpc_addr,
+            p2p_addr,
+            &core_bound,
+            true
+        ));
+
+        let (_keep_node_rpc_only, node_rpc_only) = evidence_with(
+            "",
+            "2026-10-26T01:19:20Z INFO bitcoin_rs_node::lifecycle: rpc listener bound addr=127.0.0.1:36079\n",
+        )?;
+        assert!(rpc_bind_evidence_ready(
+            Kind::BitcoinRs,
+            rpc_addr,
+            &node_rpc_only
+        ));
+        assert!(
+            !spawn_ready(Kind::BitcoinRs, rpc_addr, p2p_addr, &node_rpc_only, true),
+            "an rpc-only node probe must keep polling until its p2p bind is evident"
+        );
+
+        let (_keep_node_bound, node_bound) = evidence_with(
+            "",
+            "2026-10-26T01:19:20Z INFO bitcoin_rs_node::lifecycle: rpc listener bound addr=127.0.0.1:36079\n2026-10-26T01:19:20Z INFO bitcoin_rs_node::lifecycle: p2p listener bound addr=127.0.0.1:37681\n",
+        )?;
+        assert!(spawn_ready(
+            Kind::BitcoinRs,
+            rpc_addr,
+            p2p_addr,
+            &node_bound,
+            true
+        ));
+
+        // Isolated listeners stay spawnable when no p2p listener is expected.
+        assert!(spawn_ready(
+            Kind::Core,
+            rpc_addr,
+            p2p_addr,
+            &core_rpc_only,
+            false
+        ));
+        assert!(spawn_ready(
+            Kind::BitcoinRs,
+            rpc_addr,
+            p2p_addr,
+            &node_rpc_only,
+            false
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn p2p_listener_expectation_follows_listen_and_onlynet() {
+        assert!(config_requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\n"
+        ));
+        assert!(!config_requests_p2p_listener("p2p_listen = []\n"));
+        assert!(!config_requests_p2p_listener("p2p_listen = [\n"));
+        assert!(!config_requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"onion\"]\n"
+        ));
+        assert!(config_requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv4\", \"onion\"]\n"
+        ));
+        assert!(!config_requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv6\"]\n"
+        ));
+        assert!(config_requests_p2p_listener(
+            "p2p_listen = [\"[::1]:37681\"]\nonlynet = [\"ipv6\"]\n"
+        ));
     }
 }
