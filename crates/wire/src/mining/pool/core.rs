@@ -63,12 +63,14 @@ struct Published {
     seq: u64,
     clean_seq: u64,
     job: Option<Arc<Job>>,
+    quarantined: bool,
 }
 
 pub(super) struct Latest {
     pub(super) seq: u64,
     pub(super) clean_seq: u64,
     pub(super) job: Option<Arc<Job>>,
+    pub(super) quarantined: bool,
 }
 
 pub(super) struct Lease {
@@ -380,6 +382,11 @@ impl PoolCore {
         self.install_with(false, candidate, extra_outputs)
     }
 
+    #[must_use]
+    pub fn is_quarantined(&self) -> bool {
+        locked(&self.published).quarantined
+    }
+
     pub fn invalidate_active(&self) -> Vec<JobId> {
         let mut book = locked(&self.book);
         let stale = book.invalidate_active();
@@ -393,13 +400,21 @@ impl PoolCore {
         long_poll_id: Option<&str>,
         extra_outputs: Vec<TxOut>,
     ) -> Result<Refreshed, RefreshError> {
-        let template = fetch_template(&*self.control, self.budget, long_poll_id)
-            .map_err(RefreshError::Template)?;
+        let template = match fetch_template(&*self.control, self.budget, long_poll_id) {
+            Ok(template) => template,
+            Err(MiningControlError::Quarantined) => {
+                self.invalidate_active();
+                locked(&self.published).quarantined = true;
+                return Err(RefreshError::Template(MiningControlError::Quarantined));
+            }
+            Err(error) => return Err(RefreshError::Template(error)),
+        };
         let next = template.candidate.template_id.as_str().to_owned();
         let invalidate = template.submit_old == Some(false);
         let installed = self
             .install_with(invalidate, Arc::clone(&template.candidate), extra_outputs)
             .map_err(RefreshError::Install)?;
+        locked(&self.published).quarantined = false;
         Ok(Refreshed {
             installed,
             long_poll_id: next,
@@ -443,6 +458,7 @@ impl PoolCore {
             seq: published.seq,
             clean_seq: published.clean_seq,
             job: published.job.clone(),
+            quarantined: published.quarantined,
         }
     }
 
