@@ -15,6 +15,13 @@ pub const QUARANTINE_GAUGE: &str = "chain.consensus_quarantine";
 pub const VERDICT_REJECTIONS_LIMIT: usize = 64;
 pub const OPERATIONAL_REJECTIONS_LIMIT: usize = 32;
 pub const REJECTION_REASON_MAX_BYTES: usize = 256;
+#[cfg(any(test, feature = "test-seam"))]
+static GATE_BLOCKED_HOOK: Mutex<Option<crossbeam_channel::Sender<()>>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seam"))]
+pub fn set_gate_blocked_hook_for_test(hook: Option<crossbeam_channel::Sender<()>>) {
+    *GATE_BLOCKED_HOOK.lock() = hook;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuarantineState {
@@ -197,6 +204,10 @@ impl ConsensusQuarantine {
         let record =
             ConsensusQuarantineRecord::new(&self.shared.genesis_hash, set_at, evidence.cleaned())?;
         let outcome = self.set_record(record);
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(hook) = GATE_BLOCKED_HOOK.lock().as_ref() {
+            let _ = hook.send(());
+        }
         drop(self.shared.gate.write());
         outcome
     }
