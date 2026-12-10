@@ -621,10 +621,10 @@ def _rpc_call(host: str, port: int, user: str, password: str, method: str) -> An
                 "Authorization": f"Basic {auth}",
             },
         )
-        resp = conn.getresponse()
-        if resp.status == http.client.UNAUTHORIZED:
-            raise PermissionError(f"RPC {method} authentication rejected")
-        raw = resp.read()
+        with conn.getresponse() as resp:
+            if resp.status == http.client.UNAUTHORIZED:
+                raise PermissionError(f"RPC {method} authentication rejected")
+            raw = resp.read()
         parsed = json.loads(raw.decode("utf-8"))
         if parsed.get("error"):
             raise RuntimeError(f"RPC {method} error: {parsed['error']}")
