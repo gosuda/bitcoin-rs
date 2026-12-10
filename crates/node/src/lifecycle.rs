@@ -718,6 +718,7 @@ pub(crate) fn start_node(
 ) -> Result<Node, RunError> {
     config.validate()?;
     bitcoin_rs_consensus::trace::register_probes();
+    cap_global_thread_pool();
     let injected_shutdown = runtime.shutdown;
     let state = NodeState::open(config, runtime.mempool_observer.as_ref())?;
     let mut guard = StartupGuard {
@@ -1008,6 +1009,23 @@ fn final_payout_script(config: &NodeConfig) -> Vec<u8> {
     }
     config.mining.payout_script.clone()
 }
+
+const GLOBAL_RAYON_THREADS: usize = 8;
+
+fn worker_shares_for(available: usize) -> usize {
+    available.min(GLOBAL_RAYON_THREADS)
+}
+
+fn cap_global_thread_pool() {
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if let Err(error) = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_shares_for(available))
+        .build_global()
+    {
+        tracing::debug!(%error, "global rayon pool already configured, keeping it");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin_rs_consensus::ValidationEngine;
@@ -1038,6 +1056,18 @@ mod tests {
         config.p2p.listen.clear();
         config.observability.metrics_bind = None;
         config
+    }
+
+    // BUD-04
+    #[test]
+    fn worker_shares_are_the_lower_of_the_host_parallelism_and_8() {
+        for (available, expected) in [(1, 1), (4, 4), (5, 5), (8, 8), (9, 8), (80, 8)] {
+            assert_eq!(
+                worker_shares_for(available),
+                expected,
+                "available parallelism {available}"
+            );
+        }
     }
 
     #[test]

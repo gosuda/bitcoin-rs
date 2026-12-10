@@ -23,7 +23,9 @@ The operator view of startup, recovery, and shutdown is in [Shutdown and upgrade
 | chainstate maintenance | `lifecycle.rs` | worker thread | joined after the P2P bootstrap drain (`lifecycle.rs`) |
 | event loop | `lifecycle.rs` | `bitcoin-rs-event-loop` | joined first among core services (`lifecycle.rs`) |
 
-The listener spawns the per-connection RPC threads itself, `rpc-connection` with a 2 MiB stack (`crates/wire/src/server.rs`). The node sizes its CPU permit table from the existing Rayon pool and does not change a process-wide pool limit ([BUD-04](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains); `crates/node/src/state/open.rs:227-228`).
+The listener spawns the per-connection RPC threads itself, `rpc-connection` with a 2 MiB stack (`crates/wire/src/server.rs`).
+
+At boot, `cap_global_thread_pool` (`lifecycle.rs`) initializes the global Rayon pool to the lower of the available parallelism and 8 threads. If the process already configured the pool, the node keeps it. The node sizes its CPU permit table from the actual pool width ([BUD-04](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains), `crates/node/src/state/open.rs:227-228`).
 
 ## Event loop ticks
 

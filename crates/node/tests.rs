@@ -6545,6 +6545,7 @@ mod overhaul_durable_head {
                     assert_eq!(receipt.tip(), parent.tip);
                     assert_eq!(receipt.height(), parent.height);
                 }
+                PersistFault::KillBeforeSync => unreachable!("KillBeforeSync ends the process"),
             }
             assert_whole_state(
                 &data_dir,

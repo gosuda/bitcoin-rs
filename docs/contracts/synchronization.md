@@ -107,7 +107,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
 - Known bounded holds: apply holds both fences only around the mutation window (`EVT-02`).
-- The live sync epoch holds the chain transition reservation across apply passes (`RCV-02`). The epoch keeps the blocks that the passes took from the block stager. Each pass takes at most the received-block limits of the sync budget (256 blocks and 512 MiB by default). The epoch limits of `RCV-02` bound the epoch; its retained-byte limit counts block, undo, and dirty-coin bytes. A `StagedImages` charge refusal and a non-fatal block failure also close an epoch.
+- The live sync epoch holds the chain transition reservation across apply passes (`RCV-02`). The epoch keeps the blocks that the passes took from the block stager. Each pass takes at most 256 blocks and 384 MiB with the installed node budget. The default receive policy limit is 512 MiB, but the node caps it at the staged-image ingress limit. The epoch limits of `RCV-02` bound the epoch; its retained-byte limit counts block, undo, and dirty-coin bytes. A `StagedImages` charge refusal and a non-fatal block failure also close an epoch.
 - The sync owner ends the live epoch when one listed condition is observed, either after an apply pass or on a sync tick:
   - Another thread waits for the transition domain (a transition or a stable read) or for the admission barrier.
   - Staged-image reclaim asks for memory (`BUD-06`).
