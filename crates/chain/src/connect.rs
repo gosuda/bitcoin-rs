@@ -2305,8 +2305,13 @@ fn validation_contexts(
         bitcoin_rs_consensus::LocktimeRule::from_csv_active(softfork_state.csv_active);
     let locktime_cutoff =
         bitcoin_rs_consensus::locktime_cutoff(locktime_rule, prev_median_time_past, header.time);
-    let verify_flags =
-        bitcoin_rs_consensus::verify_flags(handles.network, height, block_hash, softfork_state);
+    let verify_flags = bitcoin_rs_consensus::verify_flags(
+        handles.network,
+        handles.rule_profile,
+        height,
+        block_hash,
+        softfork_state,
+    );
     ValidationContexts {
         validation: BlockValidationContext {
             hash: block_hash,

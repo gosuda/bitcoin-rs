@@ -263,7 +263,10 @@ mod tests {
     fn rocks_chain(applied_height: u32) -> TestResult<RocksChain> {
         let dir = tempfile::tempdir()?;
         let data_dir = dir.path().to_path_buf();
-        crate::events::initialize_data_dir(&data_dir)?;
+        crate::events::initialize_data_dir(
+            &data_dir,
+            bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+        )?;
         let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open(
             data_dir.join("live-engine"),
         )?);

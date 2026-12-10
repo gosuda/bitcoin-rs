@@ -478,6 +478,57 @@ fn validation_engine_defaults_to_native_and_layers_flag_over_environment() {
 }
 
 #[test]
+#[cfg(feature = "p2mr-pqsig")]
+fn bip360_p2mr_experiment_is_off_by_default_and_read_from_every_layer() {
+    assert!(
+        !resolved(&["bitcoin-rs", "--network", "regtest"], &[])
+            .validation
+            .bip360_p2mr_experiment
+    );
+    let flag = resolved(
+        &[
+            "bitcoin-rs",
+            "--network",
+            "regtest",
+            "--bip360-p2mr-experiment",
+        ],
+        &[],
+    );
+    assert!(flag.validation.bip360_p2mr_experiment);
+    let environment = resolved(
+        &["bitcoin-rs", "--network", "regtest"],
+        &[("BITCOIN_RS_BIP360_P2MR_EXPERIMENT", "true")],
+    );
+    assert!(environment.validation.bip360_p2mr_experiment);
+    let toml = load_file(
+        "--config",
+        "bip360_p2mr_experiment = true\n",
+        &["--network", "regtest"],
+        std::iter::empty(),
+    )
+    .unwrap_or_else(|error| panic!("valid --config configuration: {error}"));
+    assert!(toml.validation.bip360_p2mr_experiment);
+    let mainnet = super::load(
+        ["bitcoin-rs", "--bip360-p2mr-experiment"].map(OsString::from),
+        std::iter::empty(),
+    );
+    assert!(
+        matches!(
+            &mainnet,
+            Err(TestError::Bin(crate::config::BinError::Config(
+                ConfigError::ExperimentProfile(
+                    bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network {
+                        network: "mainnet"
+                    }
+                )
+            )))
+        ),
+        "the default mainnet selection refuses the experiment: {:?}",
+        mainnet.err()
+    );
+}
+
+#[test]
 fn validation_mode_defaults_to_assume_valid_and_layers_flag_over_environment() {
     let config = resolved(&["bitcoin-rs"], &[]);
     assert_eq!(config.validation.mode, ValidationMode::AssumeValid);

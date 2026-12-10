@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use crate::script::checker::{SigVersion, TxSignatureChecker};
 use crate::script::interpreter::{ScriptErrCode, ScriptError, VerifyFlags};
+use crate::script::pq::{PqCheck, PqLeaf, PqScheme, Verifiers};
 use crate::script::stack::{ScriptItem, Stack};
 use crate::script::{Instruction, instructions, minimal_push, opcode, push_data};
 
@@ -156,7 +157,18 @@ fn item_bytes<'a>(item: &'a ScriptItem<'_>) -> Cow<'a, [u8]> {
     }
 }
 
-pub(crate) fn tapscript_op_success(script: &[u8], flags: VerifyFlags) -> Result<bool, ScriptError> {
+pub(crate) enum TapscriptLeaf {
+    OpSuccess,
+    Execute(PqLeaf),
+}
+
+// SCR-07
+pub(crate) fn scan_tapscript(
+    script: &[u8],
+    flags: VerifyFlags,
+    pq_opcodes: bool,
+) -> Result<TapscriptLeaf, ScriptError> {
+    let mut pq_leaf = false;
     for parsed in instructions(script) {
         let op = match parsed {
             Ok(Instruction::Op(op)) => op,
@@ -167,16 +179,39 @@ pub(crate) fn tapscript_op_success(script: &[u8], flags: VerifyFlags) -> Result<
                 });
             }
         };
+        if pq_opcodes && PqScheme::decode(op).is_some() {
+            pq_leaf = true;
+            continue;
+        }
         if is_op_success(op) {
             if flags.contains(VerifyFlags::DISCOURAGE_OP_SUCCESS) {
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::DiscourageOpSuccess,
                 });
             }
-            return Ok(true);
+            return Ok(TapscriptLeaf::OpSuccess);
         }
     }
-    Ok(false)
+    if pq_leaf {
+        PqLeaf::enabled().map(TapscriptLeaf::Execute)
+    } else {
+        Ok(TapscriptLeaf::Execute(PqLeaf::Disabled))
+    }
+}
+
+#[must_use]
+pub fn p2mr_pq_signature_opcodes(script: &[u8], flags: VerifyFlags) -> usize {
+    if !matches!(
+        scan_tapscript(script, flags, flags.contains(VerifyFlags::P2MR_PQSIG)),
+        Ok(TapscriptLeaf::Execute(PqLeaf::Enabled(_)))
+    ) {
+        return 0;
+    }
+    instructions(script)
+        .filter(
+            |parsed| matches!(parsed, Ok(Instruction::Op(op)) if PqScheme::decode(*op).is_some()),
+        )
+        .count()
 }
 
 pub(crate) fn eval_script<'a>(
@@ -187,6 +222,7 @@ pub(crate) fn eval_script<'a>(
     sigversion: SigVersion,
     validation_weight_left: &mut Option<i64>,
     tapleaf_hash: Option<&Hash256>,
+    pq_leaf: PqLeaf,
 ) -> Result<(), ScriptError> {
     if (sigversion == SigVersion::Base || sigversion == SigVersion::WitnessV0)
         && script.len() > MAX_SCRIPT_SIZE
@@ -222,12 +258,27 @@ pub(crate) fn eval_script<'a>(
                 let opcode_byte = *script.get(instruction_start).ok_or(ScriptError::Invalid {
                     code: ScriptErrCode::BadOpcode,
                 })?;
-                handle_push_bytes(data, opcode_byte, conditions.all_true(), flags, stack)?;
+                handle_push_bytes(
+                    data,
+                    opcode_byte,
+                    conditions.all_true(),
+                    flags,
+                    stack,
+                    pq_leaf.max_element_size(),
+                )?;
             }
             Instruction::Op(opcode_byte) => {
                 check_opcode_rules(opcode_byte, sigversion, flags, &mut op_count)?;
 
                 let f_exec = conditions.all_true();
+                if f_exec
+                    && matches!(pq_leaf, PqLeaf::Enabled(_))
+                    && copies_or_hashes_large_element(opcode_byte, stack, require_minimal)
+                {
+                    return Err(ScriptError::Invalid {
+                        code: ScriptErrCode::PqLargeElement,
+                    });
+                }
                 if f_exec || (OP_IF..=OP_ENDIF).contains(&opcode_byte) {
                     dispatch(
                         opcode_byte,
@@ -246,6 +297,7 @@ pub(crate) fn eval_script<'a>(
                         instruction_start,
                         tapleaf_hash,
                         script,
+                        pq_leaf,
                     )?;
                 }
             }
@@ -270,8 +322,9 @@ fn handle_push_bytes(
     conditions_true: bool,
     flags: VerifyFlags,
     stack: &mut Stack<'_>,
+    max_element_size: usize,
 ) -> Result<(), ScriptError> {
-    if data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+    if data.len() > max_element_size {
         return Err(ScriptError::Invalid {
             code: ScriptErrCode::PushSize,
         });
@@ -381,10 +434,26 @@ fn dispatch<'a>(
     instruction_start: usize,
     tapleaf_hash: Option<&Hash256>,
     script: &[u8],
+    pq_leaf: PqLeaf,
 ) -> Result<(), ScriptError> {
     if op == OP_1NEGATE {
         push_bytes(stack, &script_num_serialize(-1));
         return Ok(());
+    }
+    if let PqLeaf::Enabled(verifiers) = pq_leaf
+        && let Some((scheme, check)) = PqScheme::decode(op)
+    {
+        return eval_pq_check(
+            verifiers,
+            scheme,
+            check,
+            stack,
+            require_minimal,
+            checker,
+            validation_weight_left,
+            code_separator.opcode_pos,
+            tapleaf_hash,
+        );
     }
     if let Some(value) = crate::script::opcode::decode_pushnum(op) {
         push_bytes(stack, &script_num_serialize(i64::from(value)));
@@ -787,6 +856,91 @@ fn dispatch<'a>(
         }
     }
     Ok(())
+}
+
+fn copies_or_hashes_large_element(op: u8, stack: &Stack<'_>, require_minimal: bool) -> bool {
+    let large = |depth: usize| {
+        stack
+            .peek_at(depth)
+            .is_ok_and(|item| item_bytes(item).len() > MAX_SCRIPT_ELEMENT_SIZE)
+    };
+    match op {
+        OP_DUP | OP_IFDUP | OP_TUCK | OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160
+        | OP_HASH256 => large(0),
+        OP_2DUP => large(0) || large(1),
+        OP_3DUP => large(0) || large(1) || large(2),
+        OP_OVER => large(1),
+        OP_2OVER => large(2) || large(3),
+        OP_PICK => stack
+            .peek()
+            .ok()
+            .and_then(|top| script_num(&item_bytes(top), require_minimal, 4).ok())
+            .and_then(|depth| usize::try_from(depth).ok())
+            .is_some_and(|depth| depth + 1 < stack.len() && large(depth + 1)),
+        _ => false,
+    }
+}
+
+// SCR-07
+fn eval_pq_check(
+    verifiers: Verifiers,
+    scheme: PqScheme,
+    check: PqCheck,
+    stack: &mut Stack<'_>,
+    require_minimal: bool,
+    checker: &TxSignatureChecker<'_>,
+    validation_weight_left: &mut Option<i64>,
+    codesep_pos: u32,
+    tapleaf_hash: Option<&Hash256>,
+) -> Result<(), ScriptError> {
+    let pubkey = stack.pop().map_err(|_| invalid_stack())?;
+    let num = if check == PqCheck::Add {
+        Some(stack.pop().map_err(|_| invalid_stack())?)
+    } else {
+        None
+    };
+    let sig = stack.pop().map_err(|_| invalid_stack())?;
+    let value = num
+        .map(|num| script_num(&item_bytes(&num), require_minimal, 4))
+        .transpose()?;
+    let sig = item_bytes(&sig);
+    let pubkey = item_bytes(&pubkey);
+    let success = !sig.is_empty();
+    if success && let Some(left) = validation_weight_left.as_mut() {
+        *left -= scheme.validation_weight();
+        if *left < 0 {
+            return Err(ScriptError::Invalid {
+                code: ScriptErrCode::TapscriptValidationWeight,
+            });
+        }
+    }
+    if pubkey.len() != scheme.pubkey_len() {
+        return Err(ScriptError::Invalid {
+            code: ScriptErrCode::PqPubkeySize,
+        });
+    }
+    if success {
+        checker.check_pq_signature(verifiers, scheme, &sig, &pubkey, tapleaf_hash, codesep_pos)?;
+    }
+    match (check, value) {
+        (PqCheck::Verify, _) if !success => Err(ScriptError::Invalid {
+            code: ScriptErrCode::CheckSigVerify,
+        }),
+        (PqCheck::Verify, _) => Ok(()),
+        (_, Some(value)) => {
+            let sum = value
+                .checked_add(i64::from(success))
+                .ok_or(ScriptError::Invalid {
+                    code: ScriptErrCode::ScriptNum,
+                })?;
+            push_bytes(stack, &script_num_serialize(sum));
+            Ok(())
+        }
+        (_, None) => {
+            push_bytes(stack, if success { &[1] } else { &[] });
+            Ok(())
+        }
+    }
 }
 
 fn invalid_stack() -> ScriptError {
@@ -1233,10 +1387,48 @@ mod consensus_tests {
                 SigVersion::Base,
                 &mut weight,
                 None,
+                crate::script::pq::PqLeaf::Disabled,
             );
             assert!(
                 result.is_err(),
                 "malformed script must fail with typed error, not panic"
+            );
+        }
+    }
+
+    // SCR-07, POL-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn p2mr_pq_signature_opcode_count_is_a_static_upper_bound() {
+        use crate::script::opcode::{OP_0, OP_ENDIF, OP_IF, OP_PUSHNUM_1};
+        use crate::script::p2mr_pq_signature_opcodes;
+        const P2MR: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+        const PROFILE: VerifyFlags = P2MR.union(VerifyFlags::P2MR_PQSIG);
+        let draft_opcodes = [0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8];
+        for op in draft_opcodes {
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], PROFILE), 1, "{op:#04x}");
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], P2MR), 0, "{op:#04x}");
+        }
+        assert_eq!(p2mr_pq_signature_opcodes(&draft_opcodes, PROFILE), 9);
+        for (label, script, expected) in [
+            ("signature opcode byte inside a push", &[0x01, 0xd0][..], 0),
+            (
+                "one opcode after a push of its byte",
+                &[0x01, 0xd0, 0xd1],
+                1,
+            ),
+            (
+                "signature opcode in a branch that does not run",
+                &[OP_0, OP_IF, 0xd0, OP_ENDIF, OP_PUSHNUM_1],
+                1,
+            ),
+            ("OP_SUCCESS in the leaf", &[0xd0, 0x50], 0),
+            ("truncated push", &[0xd0, 0x02, 0xd1], 0),
+        ] {
+            assert_eq!(
+                p2mr_pq_signature_opcodes(script, PROFILE),
+                expected,
+                "{label}"
             );
         }
     }

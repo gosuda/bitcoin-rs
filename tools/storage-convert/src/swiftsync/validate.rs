@@ -9,6 +9,7 @@ use bitcoin_rs_consensus::primitives::{
     TxOut, Txid,
 };
 use bitcoin_rs_consensus::script::{VerifyFlags, is_op_return};
+use bitcoin_rs_consensus::verify_block::RuleProfile;
 use bitcoin_rs_consensus::{
     BlockFacts, BlockRuleContext, ConsensusError, LocktimeRule, MAX_BLOCK_SIGOPS_COST,
     MAX_SCRIPT_SIZE, SoftforkState, UtxoView, ValidationEngine, check_coinbase_maturity,
@@ -225,16 +226,13 @@ pub(crate) const fn softfork_state(network: Network, height: u32) -> SoftforkSta
     }
 }
 
-/// Core 31.1 `GetBlockScriptFlags` (`validation.cpp:2254-2292`): P2SH,
-/// WITNESS and TAPROOT hold on every block except the two
-/// `script_flag_exceptions`; the other flags follow `verify_flags`.
 pub(crate) fn script_flags(
     network: Network,
     height: u32,
     hash: Hash256,
     softforks: SoftforkState,
 ) -> VerifyFlags {
-    verify_flags(network, height, hash, softforks)
+    verify_flags(network, RuleProfile::BITCOIN, height, hash, softforks)
 }
 
 pub(crate) fn check_block_rules(
