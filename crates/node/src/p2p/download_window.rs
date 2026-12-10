@@ -168,6 +168,7 @@ struct StallEpisode {
     owner: PeerSource,
     front_hash: Hash256,
     since: Instant,
+    silence_since: Instant,
     info_logged: bool,
 }
 
@@ -277,6 +278,7 @@ pub(crate) struct DownloadWindow {
     pending_timeout_observation: Option<PendingTimeoutObservation>,
     recent_stallers: HashMap<StallerKey, Instant>,
     staller_strikes: HashMap<StallerKey, StallerStrikes>,
+    unanswered_stalls: HashMap<(PeerSource, Hash256), UnansweredStall>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -286,11 +288,34 @@ struct StallerStrikes {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct UnansweredStall {
+    since: Instant,
+    observed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct StalledFrontHedge {
     owner: PeerSource,
+    front_hash: Hash256,
     episode_since: Instant,
+    confirmed_since: Option<Instant>,
+    front_answered: bool,
     attempts: u8,
     last_attempt_at: Instant,
+    owner_answered_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HedgeBodyRequest {
+    ColdRace,
+    WarmRace,
+    WarmDebt,
+}
+
+impl HedgeBodyRequest {
+    pub(super) const fn is_warm(self) -> bool {
+        matches!(self, Self::WarmRace | Self::WarmDebt)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -339,6 +364,7 @@ impl DownloadWindow {
             pending_timeout_observation: None,
             recent_stallers: HashMap::new(),
             staller_strikes: HashMap::new(),
+            unanswered_stalls: HashMap::new(),
         }
     }
 
@@ -514,6 +540,12 @@ impl DownloadWindow {
                 _ => BlockedDecision::None,
             };
         }
+        if let Some(owner) = self.advance_unanswered_stall(now) {
+            return BlockedDecision::Blame {
+                owner,
+                reason: BlameReason::Staller,
+            };
+        }
         let mut hedge = None;
         if let Some(next_apply_height) = ctx.next_apply_height {
             hedge = self.advance_cold_front(next_apply_height, now);
@@ -659,6 +691,7 @@ impl DownloadWindow {
                     owner,
                     front_hash,
                     since: now,
+                    silence_since: now,
                     info_logged: false,
                 };
                 self.stall = Some(episode);
@@ -682,7 +715,7 @@ impl DownloadWindow {
                 "block sync: stall episode running"
             );
         }
-        if now.duration_since(episode.since) < effective_timeout {
+        if now.duration_since(episode.silence_since) < effective_timeout {
             return None;
         }
         count_stall_episode_cleared("fired");
@@ -691,6 +724,27 @@ impl DownloadWindow {
             .saturating_mul(2)
             .min(self.budget.stall_timeout_max);
         self.mark_peer_unresponsive(owner, now);
+        Some(owner)
+    }
+
+    fn advance_unanswered_stall(&mut self, now: Instant) -> Option<PeerSource> {
+        let effective_timeout = self.stall_timeout.max(self.stall_decay_floor());
+        let mut conviction = None;
+        for (&(owner, _), stall) in &mut self.unanswered_stalls {
+            if stall.observed {
+                if conviction.is_none_or(|(_, since)| stall.since < since) {
+                    conviction = Some((owner, stall.since));
+                }
+            } else if now.duration_since(stall.since) >= effective_timeout {
+                stall.observed = true;
+            }
+        }
+        let (owner, _) = conviction?;
+        self.unanswered_stalls
+            .retain(|(debtor, _), _| *debtor != owner);
+        self.stall_timeout = effective_timeout
+            .saturating_mul(2)
+            .min(self.budget.stall_timeout_max);
         Some(owner)
     }
 
@@ -823,6 +877,13 @@ impl DownloadWindow {
                 self.cold_hedged_fronts.push(hash);
             }
         }
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| hedge.owner == owner && hedge.front_hash == hash)
+        {
+            hedge.confirmed_since.get_or_insert(hedge.episode_since);
+        }
         self.cold_front = Some(ColdFrontState::Racing {
             owner,
             alternate,
@@ -836,12 +897,27 @@ impl DownloadWindow {
         {
             return None;
         }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|hedge| hedge.front_answered)
+        {
+            self.stalled_front_hedge = None;
+        }
         let episode = self.stall?;
+        let same_front = |state: &StalledFrontHedge| {
+            state.owner == episode.owner && state.front_hash == episode.front_hash
+        };
+        if self
+            .stalled_front_hedge
+            .is_some_and(|state| state.confirmed_since.is_some() && !same_front(&state))
+        {
+            return None;
+        }
         if now.duration_since(episode.since) < self.budget.stall_timeout_initial {
             return None;
         }
         let can_attempt = match self.stalled_front_hedge {
-            Some(state) if state.episode_since == episode.since => {
+            Some(state) if state.episode_since == episode.since && same_front(&state) => {
                 state.attempts < MAX_STALLED_FRONT_HEDGES_PER_EPISODE
                     && now.duration_since(state.last_attempt_at)
                         >= self.budget.stall_timeout_initial
@@ -857,16 +933,23 @@ impl DownloadWindow {
             since: episode.since,
         });
         match &mut self.stalled_front_hedge {
-            Some(state) if state.episode_since == episode.since => {
+            Some(state) if state.episode_since == episode.since && same_front(state) => {
                 state.attempts = state.attempts.saturating_add(1);
                 state.last_attempt_at = now;
             }
             slot => {
+                let prior = (*slot).filter(same_front);
                 *slot = Some(StalledFrontHedge {
                     owner: episode.owner,
+                    front_hash: episode.front_hash,
                     episode_since: episode.since,
+                    confirmed_since: prior.and_then(|prior| prior.confirmed_since),
+                    front_answered: false,
                     attempts: 1,
                     last_attempt_at: now,
+                    owner_answered_at: prior
+                        .and_then(|prior| prior.owner_answered_at)
+                        .max(Some(episode.silence_since)),
                 });
             }
         }
@@ -1153,6 +1236,7 @@ impl DownloadWindow {
         if cancel_probe {
             self.prefix_probe = None;
         }
+        self.unanswered_stalls.retain(|(owner, _), _| owns(owner));
         self.retain_peer_assignments(owns);
     }
 
@@ -1369,6 +1453,7 @@ impl DownloadWindow {
         tree: &BlockTree,
         now: Instant,
     ) {
+        self.reconcile_warm_hedge_branch(Some(chain_tip), None, tree, None, now);
         let Some((previous_hash, previous_height)) =
             self.request_tip.replace((chain_tip.hash, chain_tip.height))
         else {
@@ -1411,11 +1496,56 @@ impl DownloadWindow {
 
         self.next_request_height = request_start_height;
         self.stall = None;
-        self.cold_front = None;
+        if !self.has_confirmed_warm_race() {
+            self.cold_front = None;
+        }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|hedge| hedge.confirmed_since.is_none())
+        {
+            self.stalled_front_hedge = None;
+        }
         self.cold_hedged_fronts.clear();
         self.prefix_probe = None;
         self.prefix_probe_attempted_owner = None;
         self.pending_timeout_observation = None;
+    }
+
+    pub(super) fn reconcile_warm_hedge_branch(
+        &mut self,
+        chain_tip: Option<&TipSnapshot>,
+        applied_tip: Option<&TipSnapshot>,
+        tree: &BlockTree,
+        valid_reply: Option<(PeerSource, Hash256)>,
+        now: Instant,
+    ) {
+        let Some((chain_tip, front_hash)) = chain_tip.zip(
+            self.stalled_front_hedge
+                .as_ref()
+                .filter(|hedge| hedge.confirmed_since.is_some())
+                .map(|hedge| hedge.front_hash),
+        ) else {
+            return;
+        };
+        let front = tree.lookup(front_hash).and_then(|id| {
+            let height = tree.node(id).ok()?.height;
+            (tree.node_at_height_from(chain_tip.tip_id, height) == Some(id)).then_some((id, height))
+        });
+        let Some((id, height)) = front else {
+            if self.has_confirmed_warm_race() {
+                self.cold_front = None;
+            }
+            self.stalled_front_hedge = None;
+            return;
+        };
+        if applied_tip.is_some_and(|tip| {
+            height <= tip.height && tree.node_at_height_from(tip.tip_id, height) == Some(id)
+        }) && !valid_reply.is_some_and(|(source, hash)| {
+            hash == front_hash
+                && self.hedge_body_request(source, hash) == Some(HedgeBodyRequest::WarmRace)
+        }) {
+            self.retire_applied_delivery(front_hash, None, now);
+        }
     }
 
     fn extend_request_by_reverse_scan(
@@ -1576,7 +1706,9 @@ impl DownloadWindow {
             return;
         };
         let owner = probe.owner;
-        self.cold_front = None;
+        if !self.has_confirmed_warm_race() {
+            self.cold_front = None;
+        }
         self.pending_timeout_observation = None;
         self.retain_peer_assignments(|peer| *peer == winner || !probe.racers.contains_key(peer));
         if winner != owner {
@@ -1593,20 +1725,32 @@ impl DownloadWindow {
         );
     }
 
-    fn resolve_cold_front_delivery(
+    fn finish_front_hedge(
         &mut self,
         hash: Hash256,
         delivery_peer: Option<PeerSource>,
-        now: Instant,
-    ) {
-        let Some(state) = self.cold_front else {
-            return;
-        };
-        match state {
+    ) -> Option<(PeerSource, PeerSource)> {
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .take_if(|hedge| hedge.front_hash == hash)
+            && let Some(since) = hedge.confirmed_since
+            && !hedge.front_answered
+            && delivery_peer != Some(hedge.owner)
+        {
+            let since = hedge.owner_answered_at.map_or(since, |at| at.max(since));
+            self.unanswered_stalls
+                .entry((hedge.owner, hash))
+                .or_insert(UnansweredStall {
+                    since,
+                    observed: false,
+                });
+        }
+        match self.cold_front? {
             ColdFrontState::Waiting {
                 hash: waiting_hash, ..
             } if waiting_hash == hash => {
                 self.cold_front = None;
+                None
             }
             ColdFrontState::Racing {
                 owner,
@@ -1614,25 +1758,36 @@ impl DownloadWindow {
                 hash: racing_hash,
             } if racing_hash == hash => {
                 self.cold_front = None;
-                self.stalled_front_hedge = None;
-                if delivery_peer != Some(alternate) {
-                    return;
-                }
-                self.prefix_probe = None;
-                self.retain_peer_assignments(|peer| *peer != owner);
-                self.mark_peer_unresponsive(owner, now);
-                if self.front_interval_ewma_ms.is_none() {
-                    self.preferred_peer = Some(alternate);
-                }
-                tracing::info!(
-                    owner = ?owner.endpoint,
-                    winner = ?alternate.endpoint,
-                    %hash,
-                    "block sync: cold-front hedge elected alternate"
-                );
+                Some((owner, alternate))
             }
-            _ => {}
+            _ => None,
         }
+    }
+
+    fn resolve_cold_front_delivery(
+        &mut self,
+        hash: Hash256,
+        delivery_peer: Option<PeerSource>,
+        now: Instant,
+    ) {
+        let Some((owner, alternate)) = self.finish_front_hedge(hash, delivery_peer) else {
+            return;
+        };
+        if delivery_peer != Some(alternate) {
+            return;
+        }
+        self.prefix_probe = None;
+        self.retain_peer_assignments(|peer| *peer != owner);
+        self.mark_peer_unresponsive(owner, now);
+        if self.front_interval_ewma_ms.is_none() {
+            self.preferred_peer = Some(alternate);
+        }
+        tracing::info!(
+            owner = ?owner.endpoint,
+            winner = ?alternate.endpoint,
+            %hash,
+            "block sync: cold-front hedge elected alternate"
+        );
     }
 
     pub(crate) fn mark_requested(
@@ -1681,6 +1836,8 @@ impl DownloadWindow {
         let pending_height = pending.map(|pending| pending.height);
         if let Some(source) = source_peer {
             self.credit_delivery_from(hash, source, pending_height, now);
+        } else if self.stalled_front_hedge.is_some() {
+            let _ = self.finish_front_hedge(hash, None);
         }
         self.ewma_block_bytes = self
             .ewma_block_bytes
@@ -1742,6 +1899,79 @@ impl DownloadWindow {
         }
     }
 
+    pub(super) fn has_live_front_hedge(&self, hash: &Hash256) -> bool {
+        matches!(self.cold_front, Some(ColdFrontState::Racing { hash: front, .. }) if front == *hash)
+            || self.confirmed_warm_hedge(*hash).is_some()
+    }
+
+    fn confirmed_warm_hedge(&self, hash: Hash256) -> Option<&StalledFrontHedge> {
+        self.stalled_front_hedge
+            .as_ref()
+            .filter(|hedge| hedge.front_hash == hash && hedge.confirmed_since.is_some())
+    }
+
+    fn has_confirmed_warm_race(&self) -> bool {
+        matches!(
+            self.cold_front,
+            Some(ColdFrontState::Racing { owner, hash, .. })
+                if self.confirmed_warm_hedge(hash).is_some_and(|hedge| hedge.owner == owner)
+        )
+    }
+
+    pub(super) fn hedge_body_request(
+        &self,
+        source: PeerSource,
+        hash: Hash256,
+    ) -> Option<HedgeBodyRequest> {
+        let warm = self.confirmed_warm_hedge(hash);
+        if warm.is_some_and(|hedge| hedge.owner == source && !hedge.front_answered) {
+            return Some(HedgeBodyRequest::WarmRace);
+        }
+        if let Some(ColdFrontState::Racing {
+            owner,
+            alternate,
+            hash: front,
+        }) = self.cold_front
+            && front == hash
+            && (source == owner || source == alternate)
+        {
+            if !warm.is_some_and(|hedge| hedge.owner == owner) {
+                return Some(HedgeBodyRequest::ColdRace);
+            }
+            if source == alternate {
+                return Some(HedgeBodyRequest::WarmRace);
+            }
+        }
+        self.unanswered_stalls
+            .contains_key(&(source, hash))
+            .then_some(HedgeBodyRequest::WarmDebt)
+    }
+
+    pub(crate) fn note_request_answered(
+        &mut self,
+        source: PeerSource,
+        hash: Hash256,
+        now: Instant,
+    ) {
+        self.unanswered_stalls
+            .retain(|(owner, _), _| *owner != source);
+        if self.front_interval_ewma_ms.is_some()
+            && let Some(stall) = self.stall.as_mut().filter(|stall| stall.owner == source)
+        {
+            stall.silence_since = stall.silence_since.max(now);
+        }
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| hedge.owner == source)
+        {
+            hedge.owner_answered_at = hedge.owner_answered_at.max(Some(now));
+            if hedge.front_hash == hash && hedge.confirmed_since.is_some() {
+                hedge.front_answered = true;
+            }
+        }
+    }
+
     fn record_delivery_progress(
         &mut self,
         source: PeerSource,
@@ -1792,9 +2022,16 @@ impl DownloadWindow {
     pub(crate) fn backdate_stall_for_test(&mut self, elapsed: Duration) {
         if let Some(episode) = self.stall.as_mut() {
             episode.since = episode.since.checked_sub(elapsed).unwrap_or(episode.since);
+            episode.silence_since = episode
+                .silence_since
+                .checked_sub(elapsed)
+                .unwrap_or(episode.silence_since);
         }
         for since in self.owner_downloading_since.values_mut() {
             *since = since.checked_sub(elapsed).unwrap_or(*since);
+        }
+        for stall in self.unanswered_stalls.values_mut() {
+            stall.since = stall.since.checked_sub(elapsed).unwrap_or(stall.since);
         }
     }
 
@@ -1930,6 +2167,22 @@ impl DownloadWindow {
 
     pub(crate) fn release_pending(&mut self, hash: &Hash256, now: Instant) {
         let _ = self.remove_pending(hash, now);
+    }
+
+    pub(super) fn retire_applied_delivery(
+        &mut self,
+        hash: Hash256,
+        source: Option<PeerSource>,
+        now: Instant,
+    ) {
+        self.release_pending(&hash, now);
+        if self
+            .pending_timeout_observation
+            .is_some_and(|observation| observation.hash == hash)
+        {
+            self.pending_timeout_observation = None;
+        }
+        let _ = self.finish_front_hedge(hash, source);
     }
 
     fn remove_pending(&mut self, hash: &Hash256, now: Instant) -> Option<PendingBlock> {
@@ -4271,6 +4524,34 @@ mod tests {
         (window, stager, front, at, silent)
     }
 
+    // P2P-05, SYNC-04
+    #[test]
+    fn cold_front_third_party_completion_neither_elects_nor_convicts() {
+        let t0 = Instant::now();
+        let delivered_at = t0 + Duration::from_secs(2);
+        let mut window = DownloadWindow::new(stall_budget());
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let third = test_source(peer_addr(3));
+        let front = hash(0x01);
+        insert_pending(&mut window, owner, front, 1, t0);
+        assert_eq!(cold_front_owner(&mut window, 1, false, t0), None);
+        assert_eq!(
+            cold_front_owner(&mut window, 1, false, delivered_at),
+            Some((staller_addr(), front))
+        );
+        window.confirm_cold_front_hedge(owner, alternate, front);
+        window.mark_received_from(front, SMALL_BODY, Some(third), delivered_at);
+        assert_eq!(window.pending_owner(&front), None);
+        assert_eq!(window.preferred_peer(), None);
+        assert!(!window.peer_in_staller_cooldown(owner, delivered_at));
+        assert!(window.hedge_body_request(owner, front).is_none());
+        assert_eq!(
+            window.advance_unanswered_stall(t0 + Duration::from_secs(64)),
+            None
+        );
+    }
+
     #[test]
     fn cold_start_hedges_front_without_convicting_owner() {
         let t0 = Instant::now();
@@ -5454,6 +5735,425 @@ mod tests {
             None,
             "a warm hedge win must not pin request selection to one peer"
         );
+    }
+
+    // SYNC-04
+    #[test]
+    fn warm_hedge_win_convicts_silent_owner_at_the_stall_timeout() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(5_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+
+        for secs in [5_u64, 9] {
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)),
+                super::BlockedDecision::None,
+                "the hedge win must not convict before the stall timeout elapses"
+            );
+        }
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(10)),
+            super::BlockedDecision::None,
+            "a due unanswered stall is observed once before it convicts"
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(11)),
+            super::BlockedDecision::Blame {
+                owner: slow,
+                reason: super::BlameReason::Staller,
+            }
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(12)),
+            super::BlockedDecision::None
+        );
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn warm_front_retarget_keeps_only_the_shared_request_and_its_current_offer()
+    -> crate::test_support::TestResult {
+        use super::TipSnapshot;
+        use bitcoin_rs_chain::chain::NodeStatus;
+        #[derive(Clone, Copy, Debug)]
+        enum Retarget {
+            Shared,
+            LeftBranch,
+            AlternateReplaced,
+            AlreadyApplied,
+        }
+
+        let t0 = Instant::now();
+        let front = hash(1);
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let third = test_source(peer_addr(3));
+        for case in [
+            Retarget::Shared,
+            Retarget::LeftBranch,
+            Retarget::AlternateReplaced,
+            Retarget::AlreadyApplied,
+        ] {
+            let mut window = DownloadWindow::new(stall_budget());
+            let mut stager = test_stager(&window);
+            let mut tree = test_tree();
+            let old_id = tree.lookup(hash(4)).ok_or("missing old target")?;
+            let snapshot = |tree: &super::BlockTree,
+                            tip_id|
+             -> Result<TipSnapshot, crate::test_support::TestError> {
+                let node = tree.node(tip_id)?;
+                Ok(TipSnapshot {
+                    tip_id,
+                    hash: node.hash,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    chain_tx_count: node.chain_tx_count,
+                })
+            };
+            let old = snapshot(&tree, old_id)?;
+            window.retarget_request_branch(&mut stager, &old, 1, &tree, t0);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, owner, front, 1, t0);
+            for height in 2..=4_u8 {
+                let body = hash(height);
+                insert_pending(&mut window, third, body, u32::from(height), t0);
+                receive_staged(&mut window, &mut stager, body, SMALL_BODY, t0);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            let offered_at = t0 + Duration::from_secs(2);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, offered_at),
+                BlockedDecision::HedgeColdFront {
+                    owner,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(owner, alternate, front);
+            assert!(window.hedge_offered(alternate, &front));
+
+            let shared_height = if matches!(case, Retarget::LeftBranch) {
+                0_u8
+            } else {
+                1_u8
+            };
+            let mut parent = tree
+                .lookup(hash(shared_height))
+                .ok_or("missing fork point")?;
+            let mut header = TEST_CHAIN[usize::from(shared_height)];
+            for _ in shared_height..5 {
+                header.prev_blockhash = header.compute_hash();
+                header.time += 1;
+                header.nonce = header.nonce.wrapping_add(1);
+                parent = tree.insert_node(Some(parent), header, NodeStatus::HeaderValid)?;
+            }
+            let target = snapshot(&tree, parent)?;
+            assert!(target.chainwork > old.chainwork);
+            let replacement = if matches!(case, Retarget::AlternateReplaced) {
+                let replacement = test_source(healthy_addr());
+                window.retain_owned_by(|source| [owner, replacement, third].contains(source));
+                Some(replacement)
+            } else {
+                None
+            };
+
+            let applied = matches!(case, Retarget::AlreadyApplied);
+            let still_needed = !matches!(case, Retarget::LeftBranch | Retarget::AlreadyApplied);
+            let at = t0 + Duration::from_secs(4);
+            if applied {
+                let applied_front =
+                    snapshot(&tree, tree.lookup(front).ok_or("missing applied front")?)?;
+                window.reconcile_warm_hedge_branch(
+                    Some(&target),
+                    Some(&applied_front),
+                    &tree,
+                    None,
+                    at,
+                );
+            }
+            window.retarget_request_branch(
+                &mut stager,
+                &target,
+                if applied { 2 } else { 1 },
+                &tree,
+                at,
+            );
+            assert_eq!(window.pending_owner(&front), still_needed.then_some(owner));
+            assert_eq!(
+                window.hedge_offered(alternate, &front),
+                matches!(case, Retarget::Shared),
+                "a queued alternate offer must survive a retarget at a shared pending front ({case:?})"
+            );
+            if let Some(replacement) = replacement {
+                assert!(!window.hedge_offered(replacement, &front));
+            }
+            if !applied {
+                let sender = if matches!(case, Retarget::Shared) {
+                    alternate
+                } else {
+                    third
+                };
+                window.mark_received_from(front, SMALL_BODY, Some(sender), at);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            let due = t0 + Duration::from_secs(12);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due),
+                BlockedDecision::None
+            );
+            let expected = if matches!(case, Retarget::LeftBranch) {
+                BlockedDecision::None
+            } else {
+                BlockedDecision::Blame {
+                    owner,
+                    reason: BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due),
+                expected,
+                "retarget must preserve silence only for a confirmed front completed on the selected ancestry ({case:?})"
+            );
+        }
+        Ok(())
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn every_due_warm_debt_survives_backoff_from_the_first_conviction() {
+        let t0 = Instant::now();
+        let at = t0 + Duration::from_secs(11);
+        let first = test_source(staller_addr());
+        let second = test_source(peer_addr(3));
+        for answered in [false, true] {
+            let mut budget = stall_budget();
+            budget.stall_timeout_max = Duration::from_secs(64);
+            let mut window = DownloadWindow::new(budget);
+            window.seed_front_cadence_for_test(5_000, t0);
+            window.unanswered_stalls.insert(
+                (first, hash(1)),
+                super::UnansweredStall {
+                    since: t0,
+                    observed: false,
+                },
+            );
+            window.unanswered_stalls.insert(
+                (second, hash(2)),
+                super::UnansweredStall {
+                    since: t0 + Duration::from_secs(1),
+                    observed: false,
+                },
+            );
+            let stager = test_stager(&window);
+            let tree = test_tree();
+            let ctx = super::BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                super::BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                super::BlockedDecision::Blame {
+                    owner: first,
+                    reason: super::BlameReason::Staller
+                }
+            );
+            assert!(window.stall_timeout() > at.duration_since(t0));
+            if answered {
+                window.note_request_answered(second, hash(2), at);
+            }
+            let expected = if answered {
+                super::BlockedDecision::None
+            } else {
+                super::BlockedDecision::Blame {
+                    owner: second,
+                    reason: super::BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                expected,
+                "a backoff raised by the first conviction cannot reopen another due debt"
+            );
+        }
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn warm_hedge_observed_debt_survives_unrelated_cadence_growth() {
+        let t0 = Instant::now();
+        let winner_at = t0 + Duration::from_secs(2);
+        let due_at = t0 + Duration::from_secs(10);
+        let next_at = due_at + Duration::from_millis(100);
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        let tree = test_tree();
+        let front = hash(0x01);
+        for answered in [false, true] {
+            let mut budget = stall_budget();
+            budget.stall_timeout_max = Duration::from_secs(64);
+            let mut window = DownloadWindow::new(budget);
+            let mut stager = test_stager(&window);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, slow, front, 1, t0);
+            for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+                insert_pending(&mut window, fast, hash(byte), height, t0);
+                receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+            }
+            let ctx = super::BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                super::BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, winner_at),
+                super::BlockedDecision::HedgeColdFront {
+                    owner: slow,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(slow, fast, front);
+            window.mark_received_from(front, 80, Some(fast), winner_at);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due_at),
+                super::BlockedDecision::None
+            );
+
+            let following = hash(0x05);
+            insert_pending(&mut window, fast, following, 5, winner_at);
+            window.mark_received_from(following, 80, Some(fast), next_at);
+            assert!(window.stall_decay_floor() > next_at.duration_since(t0));
+            assert!(window.hedge_body_request(slow, front).is_some());
+            if answered {
+                window.note_request_answered(slow, front, next_at);
+            }
+            let expected = if answered {
+                super::BlockedDecision::None
+            } else {
+                super::BlockedDecision::Blame {
+                    owner: slow,
+                    reason: super::BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, next_at),
+                expected,
+                "only a qualifying answer cancels an armed debt"
+            );
+            assert!(window.hedge_body_request(slow, front).is_none());
+        }
+    }
+
+    // SYNC-04
+    #[test]
+    fn owed_hedge_body_matches_every_unanswered_hedge_and_the_live_race() {
+        let t0 = Instant::now();
+        let mut window = DownloadWindow::new(stall_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let front = |height| super::BlockedContext {
+            next_apply_height: Some(height),
+            frontier_hash: None,
+            apply_side_busy: false,
+        };
+
+        let _ = window.observe_blocked(front(1), &stager, &tree, t0);
+        assert_eq!(
+            window.observe_blocked(front(1), &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_some());
+        assert!(window.hedge_body_request(fast, hash(0x01)).is_none());
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_none());
+
+        let second = t0 + Duration::from_secs(6);
+        insert_pending(&mut window, slow, hash(0x05), 5, second);
+        insert_pending(&mut window, fast, hash(0x06), 6, second);
+        receive_staged(&mut window, &mut stager, hash(0x06), SMALL_BODY, second);
+        let _ = window.observe_blocked(front(5), &stager, &tree, second);
+        assert_eq!(
+            window.observe_blocked(front(5), &stager, &tree, second + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x05),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x05));
+        assert_eq!(
+            window.hedge_body_request(slow, hash(0x05)),
+            Some(super::HedgeBodyRequest::WarmRace),
+            "a live race is owed beside an older unanswered hedge"
+        );
+        window.mark_received_from(hash(0x05), 80, Some(fast), second + Duration::from_secs(5));
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_some());
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_some());
+
+        window.note_request_answered(slow, hash(0x01), second + Duration::from_secs(6));
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_none());
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_none());
     }
 
     #[test]

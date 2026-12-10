@@ -258,6 +258,13 @@ impl BlockSync {
             let tree = self.chain.block_tree();
             let mut scheduler = self.scheduler.lock();
             let SchedulerState { window, stager, .. } = &mut *scheduler;
+            window.reconcile_warm_hedge_branch(
+                chain.chain_tip.as_deref(),
+                chain.applied_tip.as_deref(),
+                &tree,
+                None,
+                now,
+            );
             let ctx = BlockedContext {
                 next_apply_height,
                 frontier_hash,
@@ -285,13 +292,8 @@ impl BlockSync {
         }
         if let BlockedDecision::HedgeColdFront { owner, front_hash } = decision
             && let Some(next_apply_height) = next_apply_height
-            && let Some(alternate) =
-                self.send_cold_front_hedge(owner, front_hash, next_apply_height, now)
         {
-            self.scheduler
-                .lock()
-                .window
-                .confirm_cold_front_hedge(owner, alternate, front_hash);
+            let _ = self.send_cold_front_hedge(owner, front_hash, next_apply_height, now);
         }
     }
 

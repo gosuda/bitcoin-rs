@@ -202,7 +202,7 @@ impl BlockSync {
         }
     }
 
-    pub(super) fn receive_historical(&self, mut inbound: InboundBlock) -> Option<InboundBlock> {
+    pub(super) fn receive_historical(&self, inbound: InboundBlock) -> Option<InboundBlock> {
         let _work = self.historical_work.lock();
         let hash = inbound.payload().block_hash().0;
         let Some(source) = inbound.source else {
@@ -211,18 +211,13 @@ impl BlockSync {
         if self.historical.lock().window.pending_owner(&hash) != Some(source) {
             return Some(inbound);
         }
-        if !self.peer_table.is_current(source) {
-            return None;
-        }
+        let binding = self.chain.check_body_binding(inbound.payload());
+        let tree = self.chain.block_tree();
+        let chain_tip = self.chain.chain_tip();
+        let applied_tip = self.chain.applied_tip();
         let now = Instant::now();
-        if let Err(error) = self.chain.check_body_binding(inbound.payload()) {
-            tracing::warn!(%error, "historical body rejected");
-            let mut historical = self.historical.lock();
-            historical.window.reject_delivery(hash, Some(source), now);
-            historical.window.mark_peer_unresponsive(source, now);
-            return None;
-        }
-        {
+        let mut inbound = Some(inbound);
+        let current = self.peer_table.with_current(source, || {
             let mut historical = self.historical.lock();
             let HistoricalDownload {
                 window,
@@ -230,6 +225,41 @@ impl BlockSync {
                 next_expected,
                 ..
             } = &mut *historical;
+            if window.pending_owner(&hash) != Some(source) {
+                return;
+            }
+            let Some(mut inbound) = inbound.take() else {
+                return;
+            };
+            if let Err(error) = binding {
+                tracing::warn!(%error, "historical body rejected");
+                window.reject_delivery(hash, Some(source), now);
+                window.mark_peer_unresponsive(source, now);
+                return;
+            }
+            {
+                let mut scheduler = self.scheduler.lock();
+                scheduler.window.reconcile_warm_hedge_branch(
+                    chain_tip.as_deref(),
+                    applied_tip.as_deref(),
+                    &tree,
+                    None,
+                    now,
+                );
+                if let Some(index) = scheduler.deferred_body_fetch_index(source, hash) {
+                    scheduler.owned_body_fetches.remove(index);
+                }
+                if scheduler.window.pending_owner(&hash) == Some(source) {
+                    scheduler.window.credit_duplicate_delivery(hash, source);
+                    if scheduler.stager.contains(&hash) {
+                        scheduler.window.release_pending(&hash, now);
+                    } else {
+                        scheduler.window.requeue_for_retry(&hash, None, now);
+                    }
+                }
+                scheduler.body_unavailable.clear(source, hash);
+                scheduler.window.note_request_answered(source, hash, now);
+            }
             let memory_credit = inbound.memory_credit.take();
             match stager.insert_with_credit(
                 hash,
@@ -252,8 +282,7 @@ impl BlockSync {
                     window.requeue_for_retry(&hash, None, now);
                 }
             }
-        }
-        self.scheduler.lock().body_unavailable.clear(source, hash);
-        None
+        });
+        if current { inbound } else { None }
     }
 }

@@ -469,7 +469,13 @@ impl BlockSync {
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
         )]);
         for source in candidates {
-            match self.peer_table.send(source, message) {
+            let sent = self.peer_table.send_then(source, message, || {
+                self.scheduler
+                    .lock()
+                    .window
+                    .confirm_cold_front_hedge(owner, source, front_hash);
+            });
+            match sent {
                 Ok(()) => {
                     tracing::info!(
                         owner = ?owner.endpoint,
