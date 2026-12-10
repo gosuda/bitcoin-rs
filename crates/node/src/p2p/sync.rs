@@ -9256,7 +9256,6 @@ mod tests {
                 inbound_headers_rx: headers_rx,
                 inbound_blocks_rx: blocks_rx,
                 ibd: crate::p2p::sync::syncing_ibd_latch(),
-                assumeutxo: None,
                 budget: state.budget(),
             });
             install_budget(
