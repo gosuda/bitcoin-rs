@@ -918,12 +918,19 @@ impl Worker {
             {
                 continue;
             }
-            if self
-                .retry_recorded_undo_gap(gap, target, pending)?
-                .is_break()
-            {
-                outcome = ControlFlow::Break(());
+            match self.retry_recorded_undo_gap(gap, target, pending) {
+                Ok(ControlFlow::Continue(())) => continue,
+                Ok(ControlFlow::Break(())) => {}
+                Err(DerivedIndexWorkerError::Storage(error @ StorageError::Backend(_))) => {
+                    log::warn!(
+                        target: "projection",
+                        "cannot check recorded undo gap at height {}: {error}",
+                        gap.height
+                    );
+                }
+                Err(error) => return Err(error),
             }
+            outcome = ControlFlow::Break(());
         }
         Ok(outcome)
     }

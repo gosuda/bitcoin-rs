@@ -369,7 +369,8 @@ Owners:
 - Sibling indexes and validation continue.
 - The operator restores required history and restarts the node to retry the unavailable capability.
 - An undo read that fails with a storage error is not an absent record.
-- It fails the worker with its own error and resets nothing.
+- A backend read error during a check of a recorded forward undo gap keeps the gap paused. The worker checks the gap again later.
+- A storage error from an undo read during forward replay or rollback stops the worker and does not reset indexes.
 - When `ScriptLive` has no watermark after restoration or reset, the worker uses complete retained-history replay if available, and otherwise reports `Unavailable`.
 - Only the offline snapshot import seeds `ScriptLive` from a verified UTXO artifact (`IDX-13`). The worker does not request artifacts.
 - Each seed batch and watermark stamp use fenced writes (reset, revision, every capability watermark).

@@ -7741,8 +7741,9 @@ mod recovery_tests {
         assert!(h.runtime.undo_gap().is_none());
     }
 
+    // IDX-07
     #[test]
-    fn undo_retry_propagates_backend_failures_from_probe_and_admitted_read() {
+    fn undo_retry_keeps_the_worker_live_on_probe_and_payload_read_errors() {
         let f = ForkFixture::new(2);
         f.persist_undo();
         let key = f.a_key(1);
@@ -7767,12 +7768,17 @@ mod recovery_tests {
             f.bodies.undo_read_failures.lock().insert(key, stage);
             assert!(matches!(
                 h.worker.reconcile_once(&mut None),
-                Err(DerivedIndexWorkerError::Storage(StorageError::Backend(_)))
+                Ok(ReconcileAction::Stalled)
             ));
             assert_eq!(h.watermarks(), paused);
+            assert_eq!(
+                h.runtime.undo_gap().map(|gap| (gap.height, gap.hash)),
+                Some((1, hash))
+            );
         }
         f.bodies.undo_read_failures.lock().remove(&key);
         h.settle(&mut None);
+        assert!(h.runtime.undo_gap().is_none());
         assert_eq!(h.watermarks().tx_lookup, Some(at(&a2)));
         assert_eq!(h.watermarks().script_history, Some(at(&a2)));
     }
