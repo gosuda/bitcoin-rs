@@ -1174,6 +1174,202 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    fn fixture_mark(
+        blocks: &[Block],
+        count: usize,
+    ) -> Result<Option<IndexWatermark>, std::num::TryFromIntError> {
+        count
+            .checked_sub(1)
+            .map(|height| frontier_mark(blocks, height))
+            .transpose()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum IndexStep {
+        Live,
+        History,
+        FailHistory,
+        Seal,
+        Rollback,
+        Reopen,
+    }
+
+    fn open_split_horizon_writer(
+        dir: &std::path::Path,
+        scratch: &std::path::Path,
+        generation: u64,
+    ) -> Result<IndexWriter<RocksDbStore>, crate::portable::TestError> {
+        let store = Arc::new(RocksDbStore::open_with_cache(dir, 8 << 20)?);
+        let mut writer =
+            IndexWriter::open(store, generation)?.with_seal_scratch(scratch.to_path_buf());
+        writer.restore_tail_bounds()?;
+        Ok(writer)
+    }
+
+    fn run_split_horizon(
+        seal_blocks: usize,
+        tail_blocks: usize,
+        extra: &[IndexStep],
+    ) -> Result<(), crate::portable::TestError> {
+        use IndexStep::{FailHistory, History, Live, Reopen, Rollback, Seal};
+        use std::iter::repeat_n;
+
+        let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+        let count = seal_blocks + tail_blocks + extra.len() + 2;
+        let (blocks, coins) = frontier_chain(u32::try_from(count)?);
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
+        let mut generation = 1;
+        let mut writer = open(generation)?;
+        assert_durable_split_horizon(&writer, &blocks, None, None)?;
+        let mut live = seal_blocks + 1;
+        let seed = fixture_mark(&blocks, live)?.ok_or("missing snapshot anchor")?;
+        let coin = crate::ScriptLiveCoin::new(
+            ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT),
+            5_000,
+            seed.height,
+            false,
+        );
+        writer.seed_script_live([(OutPoint::new(coins.0[live - 1], 0), coin)], seed)?;
+        assert_durable_split_horizon(&writer, &blocks, None, live.checked_sub(1))?;
+        let mut steps = vec![Live, History];
+        steps.extend(repeat_n(Live, tail_blocks));
+        steps.extend(repeat_n(History, seal_blocks - 1));
+        steps.extend([Seal, FailHistory, Reopen]);
+        steps.extend(repeat_n(History, tail_blocks));
+        steps.extend(repeat_n(Rollback, tail_blocks + 1));
+        steps.extend(extra);
+        let mut history = 0;
+        let mut seals = Vec::new();
+        for step in steps {
+            match step {
+                Live | History | FailHistory => {
+                    let (capabilities, cursor) = if matches!(step, Live) {
+                        (IndexCapabilities::SCRIPT_LIVE, &mut live)
+                    } else {
+                        (historical, &mut history)
+                    };
+                    if matches!(step, FailHistory) {
+                        writer
+                            .indexer
+                            .store
+                            .arm_persist_fault(PersistFault::FailApply);
+                    }
+                    let result = commit_frontier_block(
+                        &mut writer,
+                        capabilities,
+                        u32::try_from(*cursor)?,
+                        &blocks[*cursor],
+                        &coins,
+                    );
+                    if matches!(step, FailHistory) {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(crate::portable::TestError::Index(IndexError::Storage(
+                                    StorageError::Io(_)
+                                )))
+                            ),
+                            "{result:?}"
+                        );
+                    } else {
+                        result?;
+                        *cursor += 1;
+                    }
+                }
+                Seal if history > seals.last().copied().unwrap_or(0) => {
+                    let mark = writer.watermarks()?.tx_lookup;
+                    let tail = writer.tail_for(mark)?;
+                    writer.seal_through(&tail, u32::try_from(history - 1)?, historical)?;
+                    seals.push(history);
+                }
+                Rollback if history > 0 => {
+                    let i = history - 1;
+                    let prev = fixture_mark(&blocks, i)?;
+                    let (fence, _) = writer.fenced_watermarks()?;
+                    writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                        fence,
+                        historical,
+                        prev,
+                        &consensus_bytes(&blocks[i]),
+                        ConsumerCursorUpdate::Keep,
+                        &PriorFrontierCoins {
+                            coins: &coins,
+                            height: i,
+                        },
+                    )?;
+                    if seals.last() == Some(&history) {
+                        seals.pop();
+                        history = seals.last().copied().unwrap_or(0);
+                    } else {
+                        history -= 1;
+                    }
+                }
+                Seal | Rollback => {}
+                Reopen => {
+                    drop(writer);
+                    generation += 1;
+                    writer = open(generation)?;
+                }
+            }
+            assert_durable_split_horizon(
+                &writer,
+                &blocks,
+                history.checked_sub(1),
+                live.checked_sub(1),
+            )?;
+        }
+        for (caps, cursor) in [
+            (historical, history),
+            (IndexCapabilities::SCRIPT_LIVE, live),
+        ] {
+            for (i, block) in blocks.iter().enumerate().skip(cursor) {
+                commit_frontier_block(&mut writer, caps, u32::try_from(i)?, block, &coins)?;
+            }
+        }
+        drop(writer);
+        assert_durable_split_horizon(
+            &open(generation + 1)?,
+            &blocks,
+            count.checked_sub(1),
+            count.checked_sub(1),
+        )
+    }
+
+    fn split_horizon_proptest_config(default_cases: u32) -> proptest::test_runner::Config {
+        proptest::test_runner::Config {
+            cases: std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|cases| cases.parse().ok())
+                .unwrap_or(default_cases),
+            failure_persistence: Some(Box::new(
+                proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../testdata/projection/regressions/split_horizon_writer.txt"
+                )),
+            )),
+            ..proptest::test_runner::Config::default()
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(split_horizon_proptest_config(8))]
+        // IDX-05, IDX-06, PRJ-05
+        #[test]
+        fn split_horizon_history_recovers_across_seal_fault_and_reopen(
+            seal_blocks in 2usize..=4,
+            tail_blocks in 1usize..=3,
+            extra in proptest::collection::vec(proptest::sample::select(vec![
+                IndexStep::Live, IndexStep::History, IndexStep::FailHistory,
+                IndexStep::Seal, IndexStep::Rollback, IndexStep::Reopen,
+            ]), 4..=12),
+        ) {
+            run_split_horizon(seal_blocks, tail_blocks, &extra)
+                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))?;
+        }
+    }
+
     fn frontier_mark(
         blocks: &[Block],
         height: usize,
@@ -1210,12 +1406,13 @@ mod rollback_retire_tests {
         let script = ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT);
         let live = snapshot.live_rows(script, FRONTIER_LIMIT)?;
         assert!(live.complete);
-        match live_tip {
-            Some(height) => {
-                let outpoint = OutPoint::new(blocks[height].txs[0].txid(), 0);
+        match marks.script_live {
+            None | Some(IndexWatermark { height: 0, .. }) => assert!(live.rows.is_empty()),
+            Some(mark) => {
+                let block = &blocks[usize::try_from(mark.height)?];
+                let outpoint = OutPoint::new(block.txs[0].txid(), 0);
                 assert_eq!(live.rows, [crate::ScriptLiveRow::new(script, &outpoint)]);
             }
-            None => assert!(live.rows.is_empty()),
         }
         for (index, block) in blocks.iter().enumerate() {
             let height = u32::try_from(index)?;
@@ -1251,13 +1448,7 @@ mod rollback_retire_tests {
         let scratch = tempfile::tempdir()?;
         let (blocks, coins) = frontier_chain(7);
         let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
-        let open = |generation| -> Result<_, crate::portable::TestError> {
-            let store = Arc::new(RocksDbStore::open_with_cache(dir.path(), 8 << 20)?);
-            let mut writer = IndexWriter::open(store, generation)?
-                .with_seal_scratch(scratch.path().to_path_buf());
-            writer.restore_tail_bounds()?;
-            Ok(writer)
-        };
+        let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
         let commit = |writer: &mut IndexWriter<RocksDbStore>, caps, height: usize| {
             commit_frontier_block(
                 writer,
@@ -1906,6 +2097,7 @@ mod rollback_retire_tests {
             ConsumerCursorUpdate, FIXTURE_SPENT_SCRIPT, FRONTIER_LIMIT, FrontierCoins,
             IndexCapabilities, IndexWatermark, IndexWriter, PreparedBatch, PreparedBatchLimits,
             PriorFrontierCoins, assert_frontier_queries, frontier_chain,
+            split_horizon_proptest_config,
         };
         use crate::segment::tail::ScaledBlockBounds;
         use crate::{IndexReader, ScriptHash};
@@ -2316,19 +2508,7 @@ mod rollback_retire_tests {
 
         // PRJ-05, REO-04, REO-05, IDX-06, IDX-10
         proptest! {
-            #![proptest_config(ProptestConfig {
-                cases: std::env::var("PROPTEST_CASES")
-                    .ok()
-                    .and_then(|cases| cases.parse().ok())
-                    .unwrap_or(64),
-                failure_persistence: Some(Box::new(
-                    proptest::test_runner::FileFailurePersistence::Direct(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../testdata/projection/regressions/split_horizon_writer.txt"
-                    )),
-                )),
-                ..ProptestConfig::default()
-            })]
+            #![proptest_config(split_horizon_proptest_config(64))]
             #[test]
             fn split_horizon_writer_survives_restarts_rollbacks_and_failed_commits(
                 bounds in (3_u32..=7).prop_flat_map(|max_blocks| (Just(max_blocks), 1..max_blocks)),
