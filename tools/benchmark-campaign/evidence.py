@@ -38,6 +38,7 @@ class Summary(TypedDict):
     p50_ns: int
     p95_ns: int
     p99_ns: int
+    p99_supported: bool
     max_ns: int
 
 
@@ -185,6 +186,7 @@ def summarize(values: Sequence[int]) -> Summary:
         "p50_ns": nearest_rank(values, 0.50),
         "p95_ns": nearest_rank(values, 0.95),
         "p99_ns": nearest_rank(values, 0.99),
+        "p99_supported": len(values) >= 100,
         "max_ns": max(values),
     }
 

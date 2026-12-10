@@ -23,6 +23,7 @@ from evidence import (
     nearest_rank,
     process_start_time,
     publish_result,
+    summarize,
 )
 
 
@@ -98,6 +99,15 @@ class NearestRankTests(unittest.TestCase):
         self.assertEqual(
             [nearest_rank(spread, p) for p in (0.50, 0.95, 0.99)], [20, 40, 40]
         )
+
+    def test_p99_support_floor_preserves_the_observed_tail(self) -> None:
+        for count, supported in ((99, False), (100, True)):
+            with self.subTest(count=count, supported=supported):
+                summary = summarize(list(range(1, count + 1)))
+                self.assertEqual(summary["samples"], count)
+                self.assertIs(summary["p99_supported"], supported)
+                self.assertEqual(summary["p99_ns"], 99)
+                self.assertEqual(summary["max_ns"], count)
 
     def test_empty_and_out_of_range_percentiles_are_refused(self) -> None:
         with self.assertRaises(ContractError):
