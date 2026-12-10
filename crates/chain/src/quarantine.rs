@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use bitcoin_rs_consensus::primitives::{Hash256, Network};
@@ -121,6 +123,8 @@ struct Shared {
     state: ArcSwap<QuarantineState>,
     transition: Mutex<()>,
     gate: RecursiveRwLock<()>,
+    #[cfg(test)]
+    gate_attempted: AtomicBool,
     rejections: Mutex<Rejections>,
 }
 
@@ -174,6 +178,8 @@ impl ConsensusQuarantine {
                 state: ArcSwap::from_pointee(state),
                 transition: Mutex::new(()),
                 gate: RecursiveRwLock::new(()),
+                #[cfg(test)]
+                gate_attempted: AtomicBool::new(false),
                 rejections: Mutex::new(Rejections::default()),
             }),
         };
@@ -197,6 +203,8 @@ impl ConsensusQuarantine {
         let record =
             ConsensusQuarantineRecord::new(&self.shared.genesis_hash, set_at, evidence.cleaned())?;
         let outcome = self.set_record(record);
+        #[cfg(test)]
+        self.shared.gate_attempted.store(true, Ordering::Release);
         drop(self.shared.gate.write());
         outcome
     }
@@ -737,12 +745,27 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
+            let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !owner.shared.gate_attempted.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < gate_deadline,
+                    "the first set did not reach the gate"
+                );
+                std::thread::yield_now();
+            }
+            owner.shared.gate_attempted.store(false, Ordering::Release);
             scope.spawn(|| {
                 let again = owner.set(evidence("second"), 2).expect("second set");
                 assert!(!again.changed);
                 order.lock().push("second set returned");
             });
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            while !owner.shared.gate_attempted.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < gate_deadline,
+                    "the second set did not reach the gate"
+                );
+                std::thread::yield_now();
+            }
             order.lock().push("guarded commit");
             drop(guard);
         });

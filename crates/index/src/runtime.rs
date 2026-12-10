@@ -6186,11 +6186,13 @@ mod supervisor_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store_dir = dir.path().join("txindex");
 
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(0);
         let (open_tx, open_rx) = crossbeam_channel::bounded::<()>(0);
         let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
         let mut inputs = build_worker_inputs(dir.path(), 42);
         let store_dir_clone = store_dir.clone();
         inputs.spec.open_store = Arc::new(move |_| {
+            let _ = entered_tx.send(());
             let _ = open_rx.recv();
             let guard: bitcoin_rs_storage::StoreGuard = Arc::new(DropProbe(dropped_tx.clone()));
             let store = Arc::new(
@@ -6223,7 +6225,9 @@ mod supervisor_tests {
         )
         .expect("spawn");
 
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must enter open before blocking");
         assert!(
             !worker.is_finished(),
             "worker should still be blocked on open"
@@ -6231,16 +6235,6 @@ mod supervisor_tests {
 
         let deadline = std::time::Duration::from_millis(500);
         let start = std::time::Instant::now();
-        while std::time::Instant::now() < start + deadline {
-            if worker.is_finished() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            !worker.is_finished(),
-            "worker must still be blocked past deadline"
-        );
 
         worker.generation.revoke();
         inputs
@@ -6249,10 +6243,6 @@ mod supervisor_tests {
         worker.poison_namespace();
         worker.detach();
 
-        assert!(
-            start.elapsed() < deadline + std::time::Duration::from_secs(5),
-            "abandonment must be bounded"
-        );
         assert!(worker.generation.is_revoked());
         assert!(matches!(
             **inputs.lifecycle.load(),

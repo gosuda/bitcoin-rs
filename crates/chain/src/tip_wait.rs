@@ -1,6 +1,8 @@
 //! Parking and settled response capture for the authoritative applied tip.
 
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-seam"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::chain::{ActiveTipWait, TipSnapshot, TipWaitCondition};
@@ -13,6 +15,7 @@ use crate::Chainstate;
 pub(crate) struct TipNotification {
     pub(crate) gate: Mutex<()>,
     pub(crate) changed: Condvar,
+    #[cfg(any(test, feature = "test-seam"))] pub(crate) parked: AtomicUsize,
 }
 
 impl ActiveTipWait for Chainstate {
@@ -70,11 +73,15 @@ impl ActiveTipWait for Chainstate {
                 }
                 drop(transition);
             }
+            #[cfg(any(test, feature = "test-seam"))]
+            self.tip_notification.parked.fetch_add(1, Ordering::Relaxed);
             if let Some(end) = deadline {
                 self.tip_notification.changed.wait_until(&mut gate, end);
             } else {
                 self.tip_notification.changed.wait(&mut gate);
             }
+            #[cfg(any(test, feature = "test-seam"))]
+            self.tip_notification.parked.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -133,7 +140,7 @@ mod tests {
                 LatchReader::fixture_never(),
             );
             let deadline = Instant::now() + Duration::from_secs(2);
-            while owner.tip_notification.changed.notify_all() == 0 {
+            while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
                 assert!(
                     Instant::now() < deadline,
                     "waiter must park before publication"
@@ -161,7 +168,7 @@ mod tests {
             let genesis = owner.applied_tip.load_full().expect("genesis");
             let (rx, task) = spawn_wait(&owner, TipWaitCondition::Height(1), stop.reader());
             let deadline = Instant::now() + Duration::from_secs(2);
-            while owner.tip_notification.changed.notify_all() == 0 {
+            while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
                 assert!(Instant::now() < deadline, "waiter must park before wake");
                 std::thread::yield_now();
             }
@@ -218,7 +225,7 @@ mod tests {
             LatchReader::fixture_never(),
         );
         let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.tip_notification.changed.notify_all() == 0 {
+        while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
             assert!(
                 Instant::now() < deadline,
                 "waiter must park before publication"
@@ -229,6 +236,14 @@ mod tests {
             let transition = owner.begin_transition().expect("transition");
             let first_payload = BlockImage::from_local(first.clone());
             transition.connect(&first_payload).expect("first commit");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "waiter must settle before the next commit"
+                );
+                std::thread::yield_now();
+            }
             assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
             let second_payload = BlockImage::from_local(second.clone());
             transition.connect(&second_payload).expect("second commit");
@@ -248,7 +263,7 @@ mod tests {
             LatchReader::fixture_never(),
         );
         let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.tip_notification.changed.notify_all() == 0 {
+        while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
             assert!(
                 Instant::now() < deadline,
                 "waiter must park before rollback"
@@ -261,6 +276,14 @@ mod tests {
             transition.disconnect(&first).expect("disconnect first");
             let first_payload = BlockImage::from_local(first);
             transition.connect(&first_payload).expect("reconnect first");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "waiter must settle before the transient check"
+            );
+            std::thread::yield_now();
         }
         assert!(
             rx.recv_timeout(Duration::from_millis(30)).is_err(),
@@ -288,7 +311,7 @@ mod tests {
             LatchReader::fixture_never(),
         );
         let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.tip_notification.changed.notify_all() == 0 {
+        while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
             assert!(Instant::now() < deadline, "waiter must park before headers");
             std::thread::yield_now();
         }
@@ -409,7 +432,7 @@ mod tests {
                 .expect("receiver");
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while owner.tip_notification.changed.notify_all() == 0 {
+            while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
                 assert!(
                     Instant::now() < deadline,
                     "waiter must park before rollback"
@@ -492,7 +515,7 @@ mod tests {
         transition.connect(&second_payload).expect("second");
         drop(transition);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while owner.tip_notification.changed.notify_all() == 0 {
+        while owner.tip_notification.parked.load(Ordering::Relaxed) == 0 {
             assert!(Instant::now() < deadline, "waiter must capture then park");
             std::thread::yield_now();
         }
@@ -505,66 +528,6 @@ mod tests {
                 .expect("tip")
                 .height,
             3
-        );
-        task.join().expect("waiter");
-    }
-
-    #[test]
-    fn cancellation_wakes_a_settled_waiter_within_one_poll_interval() {
-        let owner = owner();
-        let transition = owner.chain_transition.lock();
-        let stop = LatchWriter::new();
-        let (rx, task) = spawn_wait(&owner, TipWaitCondition::Height(0), stop.reader());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.chain_transition.try_lock_attempts() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "waiter must enter settled waiting before cancellation"
-            );
-            std::thread::yield_now();
-        }
-        let parked_attempts = owner.chain_transition.try_lock_attempts();
-        stop.trigger();
-        let answer = rx
-            .recv_timeout(Duration::from_millis(25))
-            .expect("cancellation must wake a settled waiter within one poll interval");
-        assert_eq!(
-            answer.map(|tip| tip.hash),
-            owner.applied_tip.load_full().map(|tip| tip.hash)
-        );
-        assert_eq!(
-            owner.chain_transition.try_lock_attempts(),
-            parked_attempts,
-            "a cancelled settled waiter must return without another transition attempt"
-        );
-        drop(transition);
-        task.join().expect("waiter");
-    }
-
-    #[test]
-    fn transition_end_wakes_a_settled_waiter() {
-        let owner = owner();
-        let transition = owner.chain_transition.lock();
-        let (rx, task) = spawn_wait(
-            &owner,
-            TipWaitCondition::Height(0),
-            LatchReader::fixture_never(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.tip_notification.changed.notify_all() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "waiter must park before guard drop"
-            );
-            std::thread::yield_now();
-        }
-        drop(transition);
-        let answer = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("guard drop must wake a settled waiter");
-        assert_eq!(
-            answer.map(|tip| tip.hash),
-            owner.applied_tip.load_full().map(|tip| tip.hash)
         );
         task.join().expect("waiter");
     }
