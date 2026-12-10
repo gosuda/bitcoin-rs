@@ -228,6 +228,9 @@ pub struct TransactionBlock {
     pub hash: Hash256,
 }
 
+/// The index admits transaction reads and decoding against its query budget.
+/// `transaction` and `transaction_block` transfer the decoded transaction to
+/// the caller. The query budget does not account for caller-held results.
 pub trait DerivedIndexQuery: Send + Sync {
     fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError>;
     fn outpoint_value(&self, outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError>;

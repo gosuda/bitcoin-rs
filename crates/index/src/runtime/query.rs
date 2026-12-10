@@ -1548,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn decoded_transaction_blocks_competing_admission_until_dropped()
+    fn decoded_transaction_budget_tracks_index_owned_lifetime()
     -> Result<(), crate::portable::TestError> {
         use bitcoin_rs_chain::chain::{BlockTreeReader, NodeStatus, TipSnapshot};
         use bitcoin_rs_consensus::primitives::{BlockHash, Network, consensus_bytes};
@@ -1653,6 +1653,25 @@ mod tests {
             drop(owned);
             assert_eq!(competitor.charge(CAPACITY), Ok(()));
             competitor.release(CAPACITY);
+            let caller_tx = engine
+                .transaction(&txid)?
+                .ok_or("genesis coinbase was not found")?;
+            assert_eq!(competitor.charge(CAPACITY), Ok(()));
+            competitor.release(CAPACITY);
+            let (caller_block_tx, location) = engine
+                .transaction_block(&txid)?
+                .ok_or("genesis coinbase location was not found")?;
+            assert_eq!(competitor.charge(CAPACITY), Ok(()));
+            competitor.release(CAPACITY);
+            assert_eq!(caller_tx.txid(), txid);
+            assert_eq!(caller_block_tx, caller_tx);
+            assert_eq!(
+                location,
+                TransactionBlock {
+                    height: 0,
+                    hash: genesis.block_hash().0,
+                }
+            );
         }
         Ok(())
     }
