@@ -136,3 +136,7 @@ path = "fuzz_targets/pool_ledger_tx.rs"
 [[bin]]
 name = "pool_payout_codec"
 path = "fuzz_targets/pool_payout_codec.rs"
+
+[[bin]]
+name = "compressed_tx_decompress"
+path = "fuzz_targets/compressed_tx_decompress.rs"
