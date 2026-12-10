@@ -36,7 +36,7 @@ pub enum IndexError {
         expected: [u8; 32],
         actual: [u8; 32],
     },
-    #[error("block transactions do not match the header at height {height}: {source}")]
+    #[error("block transaction commitment is invalid at height {height}: {source}")]
     BlockTransactionCommitment {
         height: u32,
         #[source]
