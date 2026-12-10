@@ -11,6 +11,7 @@ use crate::durable_head::{
 };
 use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
+use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
 
 /// Receipt certifying that an accepted prefix has committed durably.
@@ -69,7 +70,8 @@ impl DurableReceipt {
     }
 }
 
-/// Staged data for a valid prefix of blocks ready for atomic commit.
+/// Staged rows of one epoch ready for atomic commit. The coin rows are the
+/// dirty records of the coin store.
 #[derive(Clone, Debug)]
 pub struct AcceptedPrefix {
     pub expected_head: Option<DurableHead>,
@@ -77,7 +79,6 @@ pub struct AcceptedPrefix {
     pub undo_rows: Vec<(u32, Hash256, Bytes)>,
     pub body_rows: Vec<(u32, Hash256, BlockFilePosition)>,
     pub attestation: Option<ScriptAttestation>,
-    pub coin_delta: WindowDelta,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +87,8 @@ pub enum CommitError {
     AdmissionClosed,
     #[error("durable head moved since it was read")]
     PreconditionFailed,
+    #[error("a direct coin write was requested while an epoch holds dirty coin records")]
+    EpochOpen,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -166,11 +169,15 @@ impl CommitAuthority {
         }
     }
 
-    /// One atomic engine batch: head, attestation, undo rows, body index, coins
-    /// (TLA `CommitBatch`, RCV-02, CMT-01, CMT-02 step 4).
+    /// One atomic engine batch: head, attestation, undo rows, body index and
+    /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
+    /// CMT-01, CMT-02 step 4), plus the coin statistics row of a new head
+    /// (RCV-19).
     ///
-    /// Cache install runs strictly after durable success (TLA `InstallCache`, CMT-02 step 5, CMT-03).
-    /// Ambiguous storage failures close admission permanently (TLA `FailAmbiguous`, CMT-04).
+    /// The dirty records become clean strictly after durable success (TLA
+    /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
+    /// records; ambiguous storage failures also close admission permanently
+    /// (TLA `FailAmbiguous`, CMT-04).
     ///
     /// The parameter is the accepted-prefix type, never a plain block (MOD-02):
     ///
@@ -184,15 +191,32 @@ impl CommitAuthority {
     /// }
     /// ```
     pub fn commit_prefix(&self, prefix: AcceptedPrefix) -> Result<DurableReceipt, CommitError> {
+        let committed = self.commit_epoch(&prefix);
+        if committed.is_err() {
+            self.coins.discard_dirty();
+        }
+        committed
+    }
+
+    fn commit_epoch(&self, prefix: &AcceptedPrefix) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
         }
         #[cfg(any(test, feature = "test-seam"))]
-        self.check_fault(&prefix)?;
+        self.check_fault(prefix)?;
 
+        let coin_delta = self.coins.dirty_delta();
         let mut batch = self.store.new_batch();
-        self.stage_commit_rows(&mut batch, &prefix)?;
-        let stats_feed = self.coins.plan_stats_feed(&prefix.coin_delta)?;
+        self.stage_commit_rows(&mut batch, prefix)?;
+        self.coins.append_window(&mut batch, &coin_delta)?;
+        let new_head = prefix.expected_head != Some(prefix.next_head);
+        let stats = (new_head && self.coins.tracks_coin_stats())
+            .then(|| self.coins.dirty_stats_change())
+            .transpose()?;
+        if let Some(stats) = &stats {
+            self.coins
+                .append_stats(&mut batch, stats, &prefix.next_head);
+        }
         let fence = self.head_fence(prefix.expected_head.as_ref())?;
         batch.put(
             ColumnFamily::UtxoMeta,
@@ -204,8 +228,9 @@ impl CommitAuthority {
         match write_result {
             Ok(true) => {
                 #[cfg(any(test, feature = "test-seam"))]
-                self.notify_commit(&prefix);
-                self.coins.install_committed(&prefix.coin_delta, stats_feed);
+                self.notify_commit(prefix);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
+                self.coins.discard_dirty();
                 Ok(DurableReceipt::from_head(&prefix.next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -285,8 +310,6 @@ impl CommitAuthority {
                 &crate::encode_block_file_max_height(maximum),
             );
         }
-
-        self.coins.append_window(batch, &prefix.coin_delta)?;
         Ok(())
     }
 
@@ -328,6 +351,9 @@ impl CommitAuthority {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
         }
+        if self.coins.has_dirty() {
+            return Err(CommitError::EpochOpen);
+        }
         let stored_bytes = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
         let condition = match &stored_bytes {
             Some(bytes) => {
@@ -353,11 +379,14 @@ impl CommitAuthority {
             &next_head.encode(),
         );
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        let stats = self.batch_stats(&coin_delta)?;
+        if let Some(stats) = &stats {
+            self.coins.append_stats(&mut batch, stats, next_head);
+        }
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
                 Ok(DurableReceipt::from_head(next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -371,10 +400,13 @@ impl CommitAuthority {
     /// Write a coin-only delta under the current head precondition.
     ///
     /// Used during boot rewind when the checkpoint image has coins ahead of
-    /// the durable head. The head row is unchanged.
+    /// the durable head. The head row and the coin statistics row are unchanged.
     pub fn rewind_coins(&self, coin_delta: &WindowDelta) -> Result<(), CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
+        }
+        if self.coins.has_dirty() {
+            return Err(CommitError::EpochOpen);
         }
         let Some(head_bytes) = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)? else {
             return Ok(());
@@ -387,11 +419,11 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes);
         self.coins.append_window(&mut batch, coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(coin_delta)?;
+        let stats = self.batch_stats(coin_delta)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(coin_delta, stats_feed);
+                self.coins.install_committed(coin_delta, stats.as_ref());
                 Ok(())
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -400,6 +432,13 @@ impl CommitAuthority {
                 Err(CommitError::Storage(err))
             }
         }
+    }
+
+    fn batch_stats(&self, coin_delta: &WindowDelta) -> Result<Option<StatsDelta>, StorageError> {
+        self.coins
+            .tracks_coin_stats()
+            .then(|| self.coins.stats_change(coin_delta))
+            .transpose()
     }
 
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {
@@ -457,7 +496,6 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: WindowDelta::default(),
             })
             .unwrap_or_else(|error| panic!("first commit: {error}"));
         assert_eq!(receipt.commit_id(), 1);
