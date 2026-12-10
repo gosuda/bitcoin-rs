@@ -155,7 +155,7 @@ Commit details:
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
 - The epoch byte limit is a close threshold at the end of a window. Refusal of the `StagedImages` charge for retained undo and dirty coin records also closes the epoch at the end of that window (`BUD-06`).
-- If the budget refuses a window reservation while an epoch is open, the transition commits the verified prefix and retries the unapplied blocks once.
+- If the budget refuses a window reservation while an epoch is open, the transition commits the verified prefix and retries the unapplied blocks once (`BUD-07`).
 - A non-fatal block failure commits the valid prefix. For a permanent validation failure at block j, the transition commits through block j-1 before it marks block j invalid (`WIN-08`).
 - A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
@@ -214,6 +214,8 @@ The crash and error points produce exactly these results:
 | Body append mid-frame | The in-progress frame is discarded on next start; no durable head references it. |
 | Crash while an epoch is open | Restart at the durable head. The node gets the blocks above the head again and validates them fully. |
 | Crash after the epoch block-file sync and before the epoch batch | Restart at the durable head. The synchronized frames are orphans (`RCV-03`). |
+| RocksDB: Process kill inside the epoch batch write, after the engine write and before its sync | Restart at the epoch head with its engine coins. A process kill does not remove the write from the operating system. |
+| RocksDB: Simulated power loss cuts the engine log inside the epoch batch | Restart at the durable head before the epoch with its engine coins. The engine discards the incomplete batch. |
 | Crash after the epoch batch and before publication | Restart at the epoch head with the engine coins of that head. |
 | Epoch batch fails | Close admission. Drop all dirty coin records. Do not retry. |
 | Undo row written, head batch not committed | An undo row without a committed head reference is not authoritative. The head batch atomically commits the head, coin replacements, and undo rows. |
@@ -230,6 +232,7 @@ The crash and error points produce exactly these results:
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
 - Fault-injection storage tests must exercise lost writes, partial writes, and failures around sync completion in addition to child-process kill tests.
+- A crash test that compares coins with a replay reads the durable head and the engine coins before restart. Restart can replace the engine coins by replaying the block files. A comparison after restart alone proves only the replay.
 
 ### `RCV-05`: Deep rollback and selective rebuild
 
