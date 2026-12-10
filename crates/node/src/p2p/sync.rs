@@ -124,7 +124,17 @@ pub struct BlockSync {
     refused_rerequest_at: Mutex<Option<Instant>>,
     block_announcements: Mutex<hashbrown::HashMap<PeerSource, Hash256>>,
     stale_tips: Arc<StaleTipRetainer>,
+    open_epoch: Mutex<OpenEpoch>,
+    epoch_close_wanted: core::sync::atomic::AtomicBool,
 }
+
+#[derive(Default)]
+struct OpenEpoch {
+    blocks: Vec<crate::p2p::block_stager::DrainedBlock>,
+    last_connect: Option<Instant>,
+}
+
+const EPOCH_IDLE_CLOSE: Duration = Duration::from_secs(1);
 
 const MAX_DEFERRED_OWNED_FETCHES: usize = 16;
 
@@ -295,6 +305,8 @@ impl BlockSync {
             refused_rerequest_at: Mutex::new(None),
             block_announcements: Mutex::new(hashbrown::HashMap::new()),
             stale_tips,
+            open_epoch: Mutex::new(OpenEpoch::default()),
+            epoch_close_wanted: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -398,7 +410,7 @@ impl BlockSync {
                 parent.height.saturating_add(1),
             )
         };
-        let extends_applied = self.chain.applied_tip().is_none_or(|tip| {
+        let extends_applied = self.chain.connected_tip().is_none_or(|tip| {
             candidate_work > tip.chainwork
                 && candidate_height <= tip.height.saturating_add(COMPACT_RECONSTRUCTION_MAX_AHEAD)
         });
@@ -418,6 +430,7 @@ impl BlockSync {
         self.drain_inbound_blocks();
 
         let now = Instant::now();
+        self.close_idle_epoch(now);
         let chain = self.observe_chain_frontier();
         self.reconcile_window_recovery(&chain, now);
         self.reconcile_peer_sessions();
@@ -542,7 +555,7 @@ impl BlockSync {
 
     pub(super) fn next_required_body(&self) -> Option<RequiredBody> {
         let chain_tip = self.chain.chain_tip()?;
-        let applied_tip = self.chain.applied_tip()?;
+        let applied_tip = self.chain.connected_tip()?;
         let tree = self.chain.block_tree();
         Self::required_body_from_tips(&tree, applied_tip.hash, chain_tip.tip_id)
     }
@@ -562,7 +575,7 @@ impl BlockSync {
     }
 
     pub(super) fn observe_chain_frontier(&self) -> ChainFrontier {
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let chain_tip = self.chain.chain_tip();
         self.captured_chain_frontier(applied_tip, chain_tip)
     }
@@ -1755,7 +1768,10 @@ mod tests {
         );
         assert_eq!(sync.apply_buffered_blocks(Some(hash)), (1, 0));
         assert_eq!(
-            sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+            sync.chain
+                .connected_tip()
+                .ok_or("missing applied tip")?
+                .hash,
             hash
         );
         Ok(())
@@ -2867,7 +2883,10 @@ mod tests {
                 "an uncommittable winner body must stay staged for the branch switch"
             );
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 applied.hash,
                 "the losing applied tip must not be displaced by the extension path"
             );
@@ -4710,6 +4729,68 @@ mod tests {
         use super::*;
 
         #[test]
+        fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
+            let (mut tree, blocks) = mined_chain(2, 0)?;
+            let chain_tip = tree.tip_handle();
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let mut chain = fixture_endpoint(
+                chain_tip,
+                Arc::clone(&applied_tip),
+                Arc::new(RwLock::new(tree)),
+            );
+            chain.commit_fixture_epoch = false;
+            let chain = Arc::new(chain);
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let sync = BlockSync::new(
+                Arc::clone(&chain),
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            chain.bootstrap_genesis();
+            let expected = [
+                Hash256::from(blocks[0].block_hash()),
+                Hash256::from(blocks[1].block_hash()),
+            ];
+            chain
+                .refuse_next_close
+                .store(true, std::sync::atomic::Ordering::Release);
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+            assert_eq!(sync.apply_buffered_blocks(None), (blocks.len(), 0));
+            sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
+            let refused_at = Instant::now();
+            assert!(
+                !chain
+                    .refuse_next_close
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "the first idle close must reach the scripted refusal"
+            );
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(
+                sync.open_epoch
+                    .lock()
+                    .blocks
+                    .iter()
+                    .map(|block| block.hash)
+                    .collect::<Vec<_>>(),
+                expected,
+                "a refused close retains the same blocks in connect order"
+            );
+            sync.close_idle_epoch(refused_at + super::super::EPOCH_IDLE_CLOSE);
+            assert_eq!(
+                applied_tip.load_full().map(|tip| (tip.height, tip.hash)),
+                Some((2, expected[1])),
+                "the next due tick settles the retained epoch without new blocks"
+            );
+            assert!(sync.open_epoch.lock().blocks.is_empty());
+            Ok(())
+        }
+
+        #[test]
         fn fatal_settlement_halts_further_apply_attempts() -> TestResult {
             let (mut tree, blocks) = mined_chain(1, 0)?;
             let chain_tip = tree.tip_handle();
@@ -4752,6 +4833,50 @@ mod tests {
                 "halted ticks must preserve staged blocks for recreation"
             );
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1));
+            Ok(())
+        }
+
+        // RCV-02
+        #[test]
+        fn one_apply_pass_hands_every_ready_block_to_one_epoch() -> TestResult {
+            let (mut tree, blocks) = mined_chain(1030, 0)?;
+            let chain_tip = tree.tip_handle();
+            let block_tree = Arc::new(RwLock::new(tree));
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let mut chain =
+                fixture_endpoint(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree));
+            chain.commit_fixture_epoch = false;
+            let sync = BlockSync::new(
+                Arc::new(chain),
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2048,
+                max_pending_bytes: usize::MAX,
+                max_received_blocks: 2048,
+                max_received_bytes: usize::MAX,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
+            sync.chain.bootstrap_genesis();
+            for block in &blocks {
+                stage_body(&sync, block);
+            }
+
+            assert_eq!(
+                sync.apply_buffered_blocks(None),
+                (blocks.len(), 0),
+                "every ready block applies"
+            );
+            assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(1030));
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(sync.open_epoch.lock().blocks.len(), blocks.len());
+            sync.close_epoch_now("test");
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
             Ok(())
         }
 
@@ -4821,7 +4946,7 @@ mod tests {
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 0),
-                "a halted sync must not re-enter commit_window"
+                "a halted sync must not re-enter connect_window"
             );
             assert!(sync.scheduler.lock().stager.contains(&suffix));
             assert_eq!(
@@ -4890,7 +5015,7 @@ mod tests {
             assert_eq!(
                 sync.apply_buffered_blocks(None),
                 (0, 0),
-                "a halted sync must not re-enter commit_window"
+                "a halted sync must not re-enter connect_window"
             );
             Ok(())
         }
@@ -7068,9 +7193,9 @@ mod tests {
 
         #[test]
         fn restore_split_pins_off_by_one() {
-            assert_eq!(super::super::restore_split(2, 2, 2), 4);
-            assert_eq!(super::super::restore_split(2, 1, 2), 4);
-            assert_eq!(super::super::restore_split(0, 0, 0), 0);
+            assert_eq!(super::super::restore_split(2, 2), 2);
+            assert_eq!(super::super::restore_split(1, 2), 2);
+            assert_eq!(super::super::restore_split(0, 0), 0);
         }
 
         #[test]
@@ -7818,7 +7943,10 @@ mod tests {
             sync.buffer_received_block_chunk(&mut vec![delivered], Some(hash));
             sync.tick();
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 hash
             );
             assert_no_getdata(&good_rx)?;
@@ -10049,7 +10177,7 @@ mod tests {
             let tip_work = harness
                 .sync
                 .chain
-                .applied_tip()
+                .connected_tip()
                 .ok_or("missing applied tip")?
                 .chainwork;
             let gate = tip_work.saturating_sub(ChainWork::from(WORK_PER_HEADER * 144));
@@ -10113,7 +10241,7 @@ mod tests {
             let applied = harness
                 .sync
                 .chain
-                .applied_tip()
+                .connected_tip()
                 .ok_or("missing applied tip")?;
             harness.applied_tip.store(Some(Arc::new(TipSnapshot {
                 tip_id: bitcoin_rs_chain::chain::NodeId::new(u32::MAX),
@@ -13578,7 +13706,10 @@ mod tests {
             }
             sync.tick();
             assert_eq!(
-                sync.chain.applied_tip().ok_or("missing applied tip")?.hash,
+                sync.chain
+                    .connected_tip()
+                    .ok_or("missing applied tip")?
+                    .hash,
                 Hash256::from(blocks[2].block_hash()),
                 "the losing branch must be applied to height 3"
             );
@@ -13614,7 +13745,7 @@ mod tests {
             })?;
             sync.tick();
 
-            let applied = sync.chain.applied_tip().ok_or("missing applied tip")?;
+            let applied = sync.chain.connected_tip().ok_or("missing applied tip")?;
             assert_eq!(
                 applied.hash,
                 Hash256::from(blocks[2].block_hash()),
@@ -15200,16 +15331,6 @@ mod tests {
     }
 
     #[test]
-    fn mutated_body_does_not_disconnect_the_delivering_source() -> TestResult {
-        let fixture = punishment_fixture()?;
-        let mut mutated = fixture.block2.clone();
-        mutated.txs[0].lock_time = bitcoin_rs_consensus::primitives::LockTime::from_consensus(1);
-        deliver_attributed_body(&fixture, mutated)?;
-        assert!(fixture.peers.is_current(fixture.source));
-        Ok(())
-    }
-
-    #[test]
     fn telemetry_ibd_bit_agrees_with_the_shared_latch() -> TestResult {
         let now = bitcoin_rs_consensus::primitives::unix_time_secs();
 
@@ -15981,14 +16102,16 @@ pub(crate) mod test_support {
             )),
             Arc::new(bitcoin_rs_chain::events::ChainEventPublisher::detached(0)),
         );
-        super::SyncEndpoint::new(
+        let mut endpoint = super::SyncEndpoint::new(
             Arc::new(chain),
             crate::ChainFollowers::noop(),
             Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
                 bitcoin_rs_storage::split_chainstate_cache_budget(16),
                 1,
             )),
-        )
+        );
+        endpoint.commit_fixture_epoch = true;
+        endpoint
     }
     pub(crate) fn synced_ibd_latch() -> Arc<InitialBlockDownload> {
         let applied_tip = Arc::new(ArcSwapOption::empty());

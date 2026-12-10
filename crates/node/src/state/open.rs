@@ -202,7 +202,7 @@ impl NodeState {
             }
         })?;
         let data_dir_guard: bitcoin_rs_storage::StoreGuard = Arc::new(
-            super::data_dir_lock::DataDirLock::acquire(&config.data_dir)?,
+            bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(&config.data_dir)?,
         );
         let epoch = initialize_data_dir(&config.data_dir)?;
 
@@ -250,10 +250,6 @@ impl NodeState {
                         bitcoin_rs_storage::budget::BudgetOwner::EngineCache,
                     )
                 }),
-        };
-        let window_limits_source: bitcoin_rs_chain::WindowLimitsSource = {
-            let budget = Arc::clone(&budget);
-            Arc::new(move || budget.window_limits())
         };
         let (mut storage, block_files) = NodeStorage::open(
             &config,
@@ -429,7 +425,6 @@ impl NodeState {
             capture_rawtx: false,
             capture_block_bytes: false,
             retention: storage.mandatory_retention(),
-            window_limits: window_limits_source,
             history: storage.bounded_history(),
             consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::open(
                 &config.data_dir,
@@ -832,7 +827,6 @@ impl NodeState {
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
             mining_block_memory,
-            #[cfg(any(test, feature = "test-seam"))]
             budget,
         })
     }

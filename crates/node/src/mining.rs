@@ -859,6 +859,7 @@ fn bip22_reject_reason(error: &ApplyError) -> Result<CompactString, MiningContro
         | ApplyError::DisconnectOffDurableHead { .. }
         | ApplyError::DurableHeadGapUnrecoverable { .. }
         | ApplyError::WindowWorkspaceIncomplete { .. }
+        | ApplyError::EpochPrefixMismatch
         | ApplyError::RecoveryPublication(_)
         | ApplyError::RecoveryCoinStats(_)
         | ApplyError::CoinStoreRead(_)

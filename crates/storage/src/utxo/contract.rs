@@ -146,6 +146,11 @@ impl UndoRecord {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
 }
 
 pub trait SpentOutputLookup {
@@ -434,8 +439,9 @@ pub fn block_spent_outputs(
 
 /// Applies UTXO changes directly to the coin store without advancing chain durability.
 ///
-/// This updates coin rows and CoinStore statistics only; it does not advance the durable head
-/// or write undo data. Offline fixtures and rebuilds may use it. Active chainstate commits MUST
+/// This updates coin rows and CoinStore statistics and deletes the durable
+/// `node:coin-stats` row; it does not advance the durable head or write undo data.
+/// Offline fixtures and rebuilds may use it. Active chainstate commits MUST
 /// use [`crate::CommitAuthority`] so coin rows, the durable head, and undo data are published as
 /// one commit.
 pub fn populate_block_changes<T: Borrow<TxOut>>(
@@ -443,8 +449,21 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     changes: &BlockChanges<T>,
 ) -> Result<(), UtxoError> {
     use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
-    use crate::{Bytes, CoinKey, WindowDelta};
+    use crate::utxo::snapshot::SnapshotCoin;
+    use crate::utxo::stats::StatsDelta;
+    use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
+    use crate::{Bytes, CoinKey, ColumnFamily, WindowDelta};
     use std::collections::{HashMap, HashSet};
+    fn coin(txid: Hash256, out: &OwnedUtxoOut) -> SnapshotCoin<'_> {
+        SnapshotCoin {
+            txid,
+            vout: out.vout,
+            value: out.value,
+            script_pubkey: &out.script_pubkey,
+            height: out.height,
+            coinbase: out.coinbase,
+        }
+    }
     let mut touched = HashSet::new();
     let mut adds_by_txid: HashMap<Hash256, Vec<&UtxoAdd<T>>> = HashMap::new();
     let mut removes_by_txid: HashMap<Hash256, Vec<u32>> = HashMap::new();
@@ -460,12 +479,20 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         removes_by_txid.entry(txid).or_default().push(remove.vout);
     }
 
+    if touched.is_empty() {
+        return Ok(());
+    }
+
     let mut delta = WindowDelta::default();
+    let mut stats = StatsDelta::default();
     for txid in touched {
         let key = CoinKey(txid.to_le_bytes());
         let existing = coin_store.get(&key)?;
         let mut outputs: Vec<OwnedUtxoOut> = if let Some(bytes) = existing {
             let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
+            if record.txid() != txid {
+                return Err(UtxoError::CorruptRecord);
+            }
             record
                 .outputs()
                 .map(|out| OwnedUtxoOut {
@@ -480,26 +507,43 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
             Vec::new()
         };
 
-        if let Some(removes) = removes_by_txid.get(&txid) {
-            let remove_set: HashSet<u32> = removes.iter().copied().collect();
-            outputs.retain(|out| !remove_set.contains(&out.vout));
-        }
+        let removed: HashSet<u32> = removes_by_txid
+            .get(&txid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(
+                adds_by_txid
+                    .get(&txid)
+                    .into_iter()
+                    .flatten()
+                    .map(|add| add.outpoint.vout),
+            )
+            .collect();
+        outputs.retain(|out| {
+            let keep = !removed.contains(&out.vout);
+            if !keep {
+                stats.remove(coin(txid, out));
+            }
+            keep
+        });
 
         if let Some(adds) = adds_by_txid.get(&txid) {
             let mut add_vouts: HashSet<u32> = adds.iter().map(|add| add.outpoint.vout).collect();
-            outputs.retain(|out| !add_vouts.contains(&out.vout));
             for add in adds.iter().rev() {
                 let vout = add.outpoint.vout;
                 if !add_vouts.remove(&vout) {
                     continue;
                 }
-                outputs.push(OwnedUtxoOut {
+                let out = OwnedUtxoOut {
                     vout,
                     value: add.txout.borrow().value.to_sat(),
                     script_pubkey: add.txout.borrow().script_pubkey.to_vec(),
                     coinbase: add.coinbase,
                     height: add.height,
-                });
+                };
+                stats.insert(coin(txid, &out));
+                outputs.push(out);
             }
         }
 
@@ -515,9 +559,9 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     delta.records.sort_by_key(|(k, _)| *k);
     let mut batch = coin_store.store().new_batch();
     coin_store.append_window(&mut batch, &delta)?;
-    let stats_feed = coin_store.plan_stats_feed(&delta)?;
+    batch.delete(ColumnFamily::UtxoMeta, COIN_STATS_KEY);
     coin_store.store().write_durable(batch)?;
-    coin_store.install_committed(&delta, stats_feed);
+    coin_store.install_committed(&delta, Some(&stats));
     Ok(())
 }
 
@@ -1317,10 +1361,12 @@ mod tests {
     #[test]
     fn coin_stats_feed_tracks_utxo_accounting_through_populate() -> TestResult {
         use crate::utxo::stats::{CoinStats, CoinStatsListener};
-        use crate::{CoinStore, MemoryKvStore};
+        use crate::{
+            AcceptedPrefix, CoinStore, CommitAuthority, DurableHead, KvStore, MemoryKvStore,
+        };
         use std::sync::Arc;
-        let store = Arc::new(MemoryKvStore::new());
-        let coin_store = CoinStore::open(store, 64 * 1024 * 1024);
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        let coin_store = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
         let listener = CoinStatsListener::new(CoinStats::new());
         coin_store.track_coin_stats(listener.clone());
 
@@ -1335,11 +1381,30 @@ mod tests {
         expected.insert_utxo(&CREATED, &coin(700), 1, true);
         expected.finish_block(1, 2);
         assert_eq!(listener.snapshot(), expected);
+        let head = DurableHead {
+            commit_id: 1,
+            height: 1,
+            tip: HASH,
+            chain_tx_count: 2,
+            body_extent: None,
+            undo_extent: None,
+        };
+        CommitAuthority::new(store, Arc::clone(&coin_store))
+            .commit_prefix(AcceptedPrefix {
+                expected_head: None,
+                next_head: head,
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            })
+            .map_err(StorageError::backend)?;
+        assert_eq!(coin_store.committed_stats(&head)?.as_ref(), Some(&expected));
 
         let mut block2 = BlockChanges::default();
         block2.remove(CREATED);
         block2.add(UtxoAdd::new(FUNDED, coin(800), false, 2));
         populate_block_changes(&coin_store, &block2)?;
+        assert_eq!(coin_store.committed_stats(&head)?, None);
         listener.finish_block(2, 1);
 
         expected.remove_utxo(&CREATED, &coin(700), 1, true);

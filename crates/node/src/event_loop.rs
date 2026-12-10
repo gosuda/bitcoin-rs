@@ -75,6 +75,7 @@ impl EventLoop {
                 last_progress = now;
             }
         }
+        self.sync.close_epoch_now("event loop stopped");
     }
 
     fn poke_chain_writer(&self) {

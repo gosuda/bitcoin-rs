@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::utxo::contract::{UndoBatch, UtxoAdd};
 
-pub(crate) const UNDO_FORMAT_VERSION: u8 = 2;
+pub const UNDO_FORMAT_VERSION: u8 = 2;
 
 #[cfg(test)]
 const VERSION_BYTES: usize = 1;

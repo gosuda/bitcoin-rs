@@ -1,21 +1,23 @@
 use super::BlockSync;
+use super::EPOCH_IDLE_CLOSE;
 use super::ExpectedApplyCache;
 use super::ExpectedBlockHashes;
+use super::OpenEpoch;
 use super::SchedulerState;
 use bitcoin_rs_chain::WindowApplyDisposition;
-use bitcoin_rs_chain::mutation::ConnectFailure;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
+use core::sync::atomic::Ordering;
 use std::time::Instant;
 use std::vec::Vec;
 
 use crate::p2p::block_stager::DrainedBlock;
+use crate::sync::WindowStop;
 
-pub(super) fn restore_split(chunk_start: usize, stopped: usize, chunk_len: usize) -> usize {
-    let base = chunk_start.saturating_add(stopped);
+pub(super) fn restore_split(stopped: usize, chunk_len: usize) -> usize {
     if stopped < chunk_len {
-        base.saturating_add(1)
+        stopped.saturating_add(1)
     } else {
-        base
+        stopped
     }
 }
 
@@ -68,6 +70,7 @@ impl BlockSync {
         &self,
         next_expected_hash: Option<Hash256>,
     ) -> (usize, usize) {
+        let mut open = self.open_epoch.lock();
         if self.chain.closed_for_recovery() {
             metrics::counter!("node.sync.apply_halted_ticks").increment(1);
             return (0, 0);
@@ -75,8 +78,6 @@ impl BlockSync {
         if !self.applied_is_chain_ancestor() {
             return (0, 0);
         }
-        let mut applied = 0_usize;
-        let mut failed = 0_usize;
         let Some(staged_count) = self
             .scheduler
             .lock()
@@ -86,63 +87,68 @@ impl BlockSync {
             return (0, 0);
         };
         let started = Instant::now();
-        let (mut drained, expected_len) = self.drain_blocks_for_apply(staged_count);
-        let mut applied_hashes = ExpectedBlockHashes::with_capacity(expected_len);
-        let mut failed_hash = None;
-        let mut failed_disposition: Option<WindowApplyDisposition> = None;
-        let mut chunk_start = 0_usize;
-        while chunk_start < drained.len() {
-            let chunk_end = chunk_start.saturating_add(
-                self.chain.window_len(
-                    &mut drained[chunk_start..]
-                        .iter()
-                        .map(|d| d.payload().bytes().len()),
-                ),
-            );
-            let chunk = &drained[chunk_start..chunk_end];
-            let payloads: Vec<&BlockImage> = chunk
-                .iter()
-                .map(super::super::block_stager::DrainedBlock::payload)
-                .collect();
-            match self.chain.commit_window(&payloads) {
-                Ok(committed) => {
-                    for drained in chunk.iter().take(committed) {
-                        applied_hashes.push(drained.hash);
-                        if let Some(source) = drained.source() {
-                            self.peer_table.note_useful_block(source);
-                        }
-                    }
-                    applied = applied.saturating_add(committed);
-                    chunk_start = chunk_end;
-                }
-                Err(error) => {
-                    failed = failed.saturating_add(1);
-                    let outcome = self.handle_commit_window_error(
-                        &error,
-                        chunk,
-                        chunk_start,
-                        drained.len(),
-                        &mut applied_hashes,
-                    );
-                    self.scheduler
-                        .lock()
-                        .stager
-                        .restore_many(drained.drain(outcome.restore_from..));
-                    if error.disposition == WindowApplyDisposition::Permanent {
-                        self.purge_invalidated(&error.invalidated);
-                        metrics::counter!("node.sync.invalidated_blocks")
-                            .increment(u64::try_from(error.invalidated.len()).unwrap_or(u64::MAX));
-                        if let Some((source, hash)) = outcome.failed_delivery {
-                            self.punish_permanent_delivery_source(source, hash);
-                        }
-                    }
-                    applied = applied.saturating_add(outcome.stopped);
-                    failed_hash = outcome.failed_hash;
-                    failed_disposition = Some(error.disposition);
-                    break;
-                }
-            }
+        let (drained, expected_len) = self.drain_blocks_for_apply(staged_count);
+        if drained.is_empty() {
+            return (0, 0);
         }
+        let mut applied_hashes = ExpectedBlockHashes::with_capacity(expected_len);
+        let held = open.blocks.len();
+        if held == 0 {
+            self.epoch_close_wanted.store(false, Ordering::Release);
+        }
+        open.blocks.extend(drained);
+        let connected = {
+            let payloads: Vec<&BlockImage> =
+                open.blocks.iter().map(DrainedBlock::payload).collect();
+            self.chain.connect_window(&payloads)
+        };
+        let (applied, failed, failed_hash, failed_disposition) = match connected {
+            Ok(durable) => {
+                for block in &open.blocks[held..] {
+                    applied_hashes.push(block.hash);
+                    if let Some(source) = block.source() {
+                        self.peer_table.note_useful_block(source);
+                    }
+                }
+                let total = open.blocks.len();
+                open.blocks.drain(..durable.min(total));
+                open.last_connect = Some(Instant::now());
+                (total - held, 0, None, None)
+            }
+            Err(error) => {
+                let outcome = self.handle_commit_window_error(
+                    &error,
+                    &open.blocks,
+                    held,
+                    &mut applied_hashes,
+                );
+                self.scheduler
+                    .lock()
+                    .stager
+                    .restore_many(open.blocks.drain(outcome.restore_from..));
+                open.blocks.clear();
+                if error.disposition == WindowApplyDisposition::Permanent {
+                    self.purge_invalidated(&error.invalidated);
+                    metrics::counter!("node.sync.invalidated_blocks")
+                        .increment(u64::try_from(error.invalidated.len()).unwrap_or(u64::MAX));
+                    if let Some((source, hash)) = outcome.failed_delivery {
+                        self.punish_permanent_delivery_source(source, hash);
+                    }
+                }
+                (
+                    outcome.stopped.saturating_sub(held),
+                    1,
+                    outcome.failed_hash,
+                    Some(error.disposition),
+                )
+            }
+        };
+        if failed == 0
+            && let Some(reason) = self.epoch_close_reason()
+        {
+            self.close_open_epoch(&mut open, reason);
+        }
+        drop(open);
         self.finish_apply_buffered_blocks(
             &applied_hashes,
             failed_hash,
@@ -150,6 +156,64 @@ impl BlockSync {
             started,
         );
         (applied, failed)
+    }
+
+    fn epoch_close_reason(&self) -> Option<&'static str> {
+        if !self.in_initial_block_download() {
+            Some("initial block download ended")
+        } else if self.epoch_close_wanted.swap(false, Ordering::AcqRel) {
+            Some("staged-image reclaim")
+        } else if self.chain.epoch_contended() {
+            Some("transition waiter")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn close_idle_epoch(&self, now: Instant) {
+        let mut open = self.open_epoch.lock();
+        let idle = open
+            .last_connect
+            .is_some_and(|last| now.saturating_duration_since(last) >= EPOCH_IDLE_CLOSE);
+        if let Some(reason) = idle.then_some("idle").or_else(|| self.epoch_close_reason()) {
+            self.close_open_epoch(&mut open, reason);
+        }
+    }
+
+    pub fn close_epoch_now(&self, reason: &'static str) {
+        self.close_open_epoch(&mut self.open_epoch.lock(), reason);
+    }
+
+    pub(super) fn close_open_epoch(&self, open: &mut OpenEpoch, reason: &'static str) -> bool {
+        open.last_connect = None;
+        if open.blocks.is_empty() {
+            return true;
+        }
+        log::debug!(
+            "block sync: closing the live epoch of {} blocks: {reason}",
+            open.blocks.len()
+        );
+        let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
+        match self.chain.close_epoch(&payloads) {
+            Ok(()) => {
+                open.blocks.clear();
+                true
+            }
+            Err(error) if error.disposition == WindowApplyDisposition::Fatal => {
+                self.note_fatal_settlement(error.applied, &error.source);
+                open.blocks.clear();
+                false
+            }
+            Err(error) => {
+                open.last_connect = Some(Instant::now());
+                log::warn!(
+                    "block sync: the live epoch of {} blocks could not close yet: {}",
+                    open.blocks.len(),
+                    error.source
+                );
+                false
+            }
+        }
     }
 
     fn drain_blocks_for_apply(&self, staged_count: usize) -> (Vec<DrainedBlock>, usize) {
@@ -171,12 +235,9 @@ impl BlockSync {
     }
     fn handle_commit_window_error(
         &self,
-        error: &bitcoin_rs_chain::WindowApplyError<
-            ConnectFailure<bitcoin_rs_mempool::MempoolError>,
-        >,
+        error: &WindowStop,
         chunk: &[DrainedBlock],
-        chunk_start: usize,
-        drained_len: usize,
+        held: usize,
         applied_hashes: &mut ExpectedBlockHashes,
     ) -> CommitWindowErrorOutcome {
         let stopped = error.applied.min(chunk.len());
@@ -192,13 +253,13 @@ impl BlockSync {
                 "block sync: failed to apply buffered block"
             );
         }
-        for drained in chunk.iter().take(stopped) {
+        for drained in chunk.iter().take(stopped).skip(held) {
             applied_hashes.push(drained.hash);
             if let Some(source) = drained.source() {
                 self.peer_table.note_useful_block(source);
             }
         }
-        let restore_from = restore_split(chunk_start, stopped, chunk.len()).min(drained_len);
+        let restore_from = restore_split(stopped, chunk.len());
         CommitWindowErrorOutcome {
             stopped,
             failed_hash,
@@ -245,7 +306,7 @@ impl BlockSync {
             return None;
         }
         let chain_tip = self.chain.chain_tip()?;
-        let applied_tip = self.chain.applied_tip()?;
+        let applied_tip = self.chain.connected_tip()?;
         let start_height = applied_tip.height.checked_add(1)?;
         if start_height > chain_tip.height {
             return None;
@@ -293,7 +354,7 @@ impl BlockSync {
         max_count: usize,
     ) -> Option<(Vec<DrainedBlock>, usize)> {
         let chain_tip = self.chain.chain_tip()?;
-        let applied_tip = self.chain.applied_tip()?;
+        let applied_tip = self.chain.connected_tip()?;
         let mut scheduler = self.scheduler.lock();
         let SchedulerState {
             stager,
@@ -333,7 +394,7 @@ impl BlockSync {
             scheduler.expected_apply_cache = None;
             return;
         };
-        let Some(applied_tip) = self.chain.applied_tip() else {
+        let Some(applied_tip) = self.chain.connected_tip() else {
             scheduler.expected_apply_cache = None;
             return;
         };
@@ -368,7 +429,7 @@ impl BlockSync {
 
     fn applied_is_chain_ancestor(&self) -> bool {
         let (Some(chain_tip), Some(applied_tip)) =
-            (self.chain.chain_tip(), self.chain.applied_tip())
+            (self.chain.chain_tip(), self.chain.connected_tip())
         else {
             return false;
         };

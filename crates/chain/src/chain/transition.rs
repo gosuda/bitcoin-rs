@@ -1,6 +1,6 @@
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::marker::PhantomData;
+use std::ops::Deref;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-seam"))]
 use std::sync::atomic::AtomicUsize;
@@ -47,10 +47,12 @@ pub struct TransitionAuthority {
 
 impl TransitionAuthority {
     pub fn try_lock_for(&self, timeout: Duration) -> Option<TransitionAuthorityGuard<'_>> {
-        self.stable
-            .gate
-            .acquire(Lane::Background, Instant::now().checked_add(timeout))
-            .map(|grant| TransitionAuthorityGuard { _grant: grant })
+        TransitionGate::acquire(
+            self.stable.gate.as_ref(),
+            Lane::Background,
+            Instant::now().checked_add(timeout),
+        )
+        .map(|grant| TransitionAuthorityGuard { _grant: grant })
     }
 
     pub fn lock(&self) -> TransitionAuthorityGuard<'_> {
@@ -65,6 +67,23 @@ impl TransitionAuthority {
         }
     }
 
+    pub(crate) fn lock_owned(&self) -> OwnedTransitionAuthorityGuard {
+        OwnedTransitionAuthorityGuard {
+            _grant: TransitionGate::acquire(Arc::clone(&self.stable.gate), Lane::Background, None)
+                .unwrap_or_else(|| unreachable!("no acquisition deadline")),
+        }
+    }
+
+    pub(crate) fn contended(&self) -> bool {
+        self.stable
+            .gate
+            .state
+            .lock()
+            .waiting
+            .iter()
+            .any(|lane| !lane.is_empty())
+    }
+
     pub(crate) const fn stable_read(&self) -> &StableRead {
         &self.stable
     }
@@ -77,9 +96,11 @@ pub struct StableRead {
 
 impl StableRead {
     pub fn try_lock_for(&self, timeout: Duration) -> Option<StableReadGuard<'_>> {
-        let grant = self
-            .gate
-            .acquire(Lane::Read, Instant::now().checked_add(timeout))?;
+        let grant = TransitionGate::acquire(
+            self.gate.as_ref(),
+            Lane::Read,
+            Instant::now().checked_add(timeout),
+        )?;
         Some(self.record_acquisition(grant))
     }
 
@@ -87,7 +108,10 @@ impl StableRead {
         self.record_acquisition(self.gate.lock(Lane::Read))
     }
 
-    fn record_acquisition<'a>(&self, grant: TransitionGrant<'a>) -> StableReadGuard<'a> {
+    fn record_acquisition<'a>(
+        &self,
+        grant: TransitionGrant<&'a TransitionGate>,
+    ) -> StableReadGuard<'a> {
         #[cfg(any(test, feature = "test-seam"))]
         self.gate
             .acquisitions
@@ -111,11 +135,15 @@ impl StableRead {
 }
 
 pub struct TransitionAuthorityGuard<'a> {
-    _grant: TransitionGrant<'a>,
+    _grant: TransitionGrant<&'a TransitionGate>,
+}
+
+pub(crate) struct OwnedTransitionAuthorityGuard {
+    _grant: TransitionGrant<Arc<TransitionGate>>,
 }
 
 pub struct StableReadGuard<'a> {
-    _grant: TransitionGrant<'a>,
+    _grant: TransitionGrant<&'a TransitionGate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,49 +214,52 @@ impl GrantState {
 }
 
 impl TransitionGate {
-    fn lock(&self, lane: Lane) -> TransitionGrant<'_> {
-        self.acquire(lane, None)
-            .unwrap_or_else(|| unreachable!("no acquisition deadline"))
+    fn lock(&self, lane: Lane) -> TransitionGrant<&Self> {
+        Self::acquire(self, lane, None).unwrap_or_else(|| unreachable!("no acquisition deadline"))
     }
 
-    fn acquire(&self, lane: Lane, deadline: Option<Instant>) -> Option<TransitionGrant<'_>> {
+    fn acquire<G: Deref<Target = Self>>(
+        gate: G,
+        lane: Lane,
+        deadline: Option<Instant>,
+    ) -> Option<TransitionGrant<G>> {
         let mut state = match deadline {
-            Some(deadline) => self.state.try_lock_until(deadline)?,
-            None => self.state.lock(),
+            Some(deadline) => gate.state.try_lock_until(deadline)?,
+            None => gate.state.lock(),
         };
         let mut queued = None;
         while !state.grant(lane, queued) {
+            if queued.is_none() && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return None;
+            }
             let waiter = *queued.get_or_insert_with(|| {
                 let waiter = thread::current().id();
                 state.waiting[lane.index()].push_back(waiter);
                 #[cfg(test)]
-                self.changed.notify_all();
+                gate.changed.notify_all();
                 waiter
             });
             let Some(deadline) = deadline else {
-                self.changed.wait(&mut state);
+                gate.changed.wait(&mut state);
                 continue;
             };
-            self.changed.wait_until(&mut state, deadline);
+            gate.changed.wait_until(&mut state, deadline);
             if Instant::now() >= deadline {
                 state.waiting[lane.index()].retain(|id| *id != waiter);
-                self.changed.notify_all();
+                gate.changed.notify_all();
                 return None;
             }
         }
-        Some(TransitionGrant {
-            gate: self,
-            not_send: PhantomData,
-        })
+        drop(state);
+        Some(TransitionGrant { gate })
     }
 }
 
-struct TransitionGrant<'a> {
-    gate: &'a TransitionGate,
-    not_send: PhantomData<MutexGuard<'a, ()>>,
+struct TransitionGrant<G: Deref<Target = TransitionGate>> {
+    gate: G,
 }
 
-impl Drop for TransitionGrant<'_> {
+impl<G: Deref<Target = TransitionGate>> Drop for TransitionGrant<G> {
     fn drop(&mut self) {
         self.gate.state.lock().held = false;
         self.gate.changed.notify_all();
@@ -240,6 +271,29 @@ mod tests {
     use super::{GrantState, Lane, TransitionDomain, TransitionGate};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    // SYNC-03
+    #[test]
+    fn a_blocked_transition_or_stable_read_marks_the_domain_contended() {
+        let domain = TransitionDomain::new();
+        let authority = domain.authority();
+        let reader = domain.stable_read();
+        let held = authority.lock_owned();
+        assert!(reader.try_lock_for(Duration::ZERO).is_none());
+        assert!(
+            !authority.contended(),
+            "a zero-timeout try does not wait, so it does not contend"
+        );
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| drop(reader.lock()));
+            while !authority.contended() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(waiter.join().is_ok());
+        });
+        assert!(!authority.contended());
+    }
 
     #[test]
     fn stable_read_counts_only_successful_acquisitions_across_all_entry_paths() {
@@ -286,10 +340,11 @@ mod tests {
         for lane in [Lane::Foreground, Lane::Background, Lane::Read] {
             let gate = TransitionGate::default();
             let held = gate.lock(lane);
-            assert!(gate.acquire(lane, Some(Instant::now())).is_none());
+            let deadline = Instant::now() + Duration::from_millis(1);
+            assert!(TransitionGate::acquire(&gate, lane, Some(deadline)).is_none());
             drop(held);
 
-            let successor = gate.acquire(lane, Some(Instant::now()));
+            let successor = TransitionGate::acquire(&gate, lane, Some(Instant::now()));
             assert!(
                 successor.is_some(),
                 "{lane:?} loses no turn to a timed-out caller"

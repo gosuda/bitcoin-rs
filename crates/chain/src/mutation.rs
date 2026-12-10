@@ -1,8 +1,11 @@
+use crate::chain::{OwnedTransitionAuthorityGuard, TipSnapshot};
+use crate::window::EpochState;
 use crate::{
-    ApplyError, ChainTransition, Chainstate, ConnectOutcome, WindowApplyDisposition,
-    WindowApplyError,
+    ApplyError, ChainTransition, Chainstate, ConnectOutcome, HeaderAdmissionError,
+    HeaderAdmissionOutcome, WindowApplyDisposition, WindowApplyError,
 };
-use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header};
+use parking_lot::{ArcRwLockReadGuard, RawRwLock};
 
 pub trait ConnectObserver {
     type Change;
@@ -27,6 +30,117 @@ pub enum ConnectFailure<E> {
 
 pub type ConnectResult<T, E> = Result<T, WindowApplyError<ConnectFailure<E>>>;
 
+/// A live epoch owns chain mutation and observer settlement until it commits or refuses work.
+/// Dropping it before settlement closes the chain for recovery.
+pub struct HeldEpoch<O: ConnectObserver> {
+    state: EpochState,
+    change: Option<O::Change>,
+    observer: O,
+    _transition: OwnedTransitionAuthorityGuard,
+    _admission: ArcRwLockReadGuard<RawRwLock, ()>,
+    chainstate: std::sync::Arc<Chainstate>,
+}
+
+impl<O: ConnectObserver> HeldEpoch<O> {
+    /// Pass the verified prefix first, followed by the new blocks.
+    pub fn connect_window(
+        &mut self,
+        payloads: &[&BlockImage],
+    ) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
+        if self.change.is_none() {
+            return Err(uncommitted(ApplyError::Shutdown));
+        }
+        if !self.state.matches_prefix(payloads) {
+            return Err(self.refuse_prefix());
+        }
+        let held = self.state.len();
+        let applied = self.state.connect(&self.chainstate, &payloads[held..]);
+        match settle_followers(&self.chainstate, payloads, &self.observer, applied) {
+            Ok(committed) => Ok(committed),
+            Err(error) => {
+                if error.disposition == WindowApplyDisposition::Fatal {
+                    self.state.abandon(&self.chainstate);
+                }
+                self.finish(Err(error))
+            }
+        }
+    }
+
+    /// Pass the verified prefix. The reservation stays active through observer settlement.
+    pub fn commit(
+        mut self,
+        payloads: &[&BlockImage],
+    ) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
+        if !self.state.matches_prefix(payloads) {
+            return Err(self.refuse_prefix());
+        }
+        let applied = self.state.close(&self.chainstate);
+        let result = settle_followers(&self.chainstate, payloads, &self.observer, applied);
+        self.finish(result)
+    }
+
+    #[must_use]
+    pub fn tip(&self) -> Option<&TipSnapshot> {
+        self.state.tip()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    #[must_use]
+    pub fn contended(&self) -> bool {
+        self.chainstate.chain_transition.contended() || self.chainstate.admission.exclusive_wanted()
+    }
+
+    pub fn admit_headers(
+        &self,
+        headers: &[Header],
+    ) -> Result<HeaderAdmissionOutcome, HeaderAdmissionError> {
+        if self.change.is_none() {
+            return Err(HeaderAdmissionError::Refused(ApplyError::Shutdown));
+        }
+        self.chainstate.admit_headers_held(headers)
+    }
+
+    fn finish(
+        &mut self,
+        result: ConnectResult<Vec<ConnectOutcome>, O::Error>,
+    ) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
+        match self.change.take() {
+            Some(change) => finish_connect(&self.chainstate, &self.observer, change, result),
+            None => result,
+        }
+    }
+
+    fn refuse_prefix(&mut self) -> WindowApplyError<ConnectFailure<O::Error>> {
+        self.state.abandon(&self.chainstate);
+        self.chainstate.fail_closed_for_recovery();
+        drop(self.change.take());
+        refused(
+            Vec::new(),
+            Box::default(),
+            ConnectFailure::Apply(ApplyError::EpochPrefixMismatch),
+            WindowApplyDisposition::Fatal,
+        )
+    }
+}
+
+impl<O: ConnectObserver> Drop for HeldEpoch<O> {
+    fn drop(&mut self) {
+        if self.change.is_some() || std::thread::panicking() {
+            self.state.abandon(&self.chainstate);
+            self.chainstate.fail_closed_for_recovery();
+        }
+    }
+}
+
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -38,6 +152,30 @@ pub enum BlockSubmission {
 }
 
 impl Chainstate {
+    pub fn hold_epoch<O: ConnectObserver>(
+        self: &std::sync::Arc<Self>,
+        observer: O,
+    ) -> ConnectResult<HeldEpoch<O>, O::Error> {
+        if self.shutdown.reader().is_triggered() {
+            return Err(uncommitted(ApplyError::Shutdown));
+        }
+        let admission = self.admission.enter_owned().map_err(uncommitted)?;
+        let transition = self.chain_transition.lock_owned();
+        self.admission.ensure_open().map_err(uncommitted)?;
+        if self.shutdown.reader().is_triggered() {
+            return Err(uncommitted(ApplyError::Shutdown));
+        }
+        let change = observer.begin().map_err(uncommitted)?;
+        Ok(HeldEpoch {
+            state: EpochState::new(self),
+            change: Some(change),
+            observer,
+            _transition: transition,
+            _admission: admission,
+            chainstate: std::sync::Arc::clone(self),
+        })
+    }
+
     pub fn spawn_network_writer(
         self: &std::sync::Arc<Self>,
         mut apply_pending: impl FnMut() + Send + 'static,
@@ -164,7 +302,22 @@ fn settle_connect<O: ConnectObserver>(
     change: O::Change,
 ) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
     let chain = transition.chainstate();
-    let (committed, failure) = match transition.connect_window(payloads) {
+    let result = settle_followers(
+        chain,
+        payloads,
+        observer,
+        transition.connect_window(payloads),
+    );
+    finish_connect(chain, observer, change, result)
+}
+
+fn settle_followers<O: ConnectObserver>(
+    chain: &Chainstate,
+    payloads: &[&BlockImage],
+    observer: &O,
+    result: Result<Vec<ConnectOutcome>, WindowApplyError>,
+) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
+    let (committed, failure) = match result {
         Ok(outcomes) => (outcomes, None),
         Err(error) => (
             error.committed,
@@ -182,19 +335,6 @@ fn settle_connect<O: ConnectObserver>(
             ));
         }
     }
-    if failure
-        .as_ref()
-        .is_none_or(|(_, disposition, _)| *disposition != WindowApplyDisposition::Fatal)
-        && let Err(source) = observer.finish(change)
-    {
-        chain.fail_closed_for_recovery();
-        return Err(refused(
-            committed,
-            failure.map_or_else(Box::default, |(_, _, invalidated)| invalidated),
-            ConnectFailure::Settlement(source),
-            WindowApplyDisposition::Fatal,
-        ));
-    }
     match failure {
         Some((source, disposition, invalidated)) => Err(refused(
             committed,
@@ -204,6 +344,34 @@ fn settle_connect<O: ConnectObserver>(
         )),
         None => Ok(committed),
     }
+}
+
+fn finish_connect<O: ConnectObserver>(
+    chain: &Chainstate,
+    observer: &O,
+    change: O::Change,
+    result: ConnectResult<Vec<ConnectOutcome>, O::Error>,
+) -> ConnectResult<Vec<ConnectOutcome>, O::Error> {
+    if result
+        .as_ref()
+        .is_err_and(|error| error.disposition == WindowApplyDisposition::Fatal)
+    {
+        return result;
+    }
+    let Err(source) = observer.finish(change) else {
+        return result;
+    };
+    chain.fail_closed_for_recovery();
+    let (committed, invalidated) = match result {
+        Ok(committed) => (committed, Box::default()),
+        Err(error) => (error.committed, error.invalidated),
+    };
+    Err(refused(
+        committed,
+        invalidated,
+        ConnectFailure::Settlement(source),
+        WindowApplyDisposition::Fatal,
+    ))
 }
 
 fn uncommitted<E: core::error::Error + 'static>(
@@ -308,6 +476,45 @@ mod tests {
         ));
         assert_eq!(fence.delivered.load(Ordering::SeqCst), 1);
         assert_eq!(chain.durable_head.load()?, head);
+        Ok(())
+    }
+
+    // SYNC-02, SYNC-03
+    #[test]
+    fn epoch_refuses_different_bytes_for_a_held_header() -> TestResult {
+        let chain = Arc::new(handles(Network::Regtest, Arc::new(UtxoSet::new())));
+        let genesis = Network::Regtest.genesis_block();
+        let block = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        let prior = chain.durable_head.load()?;
+        let mut different = block.clone();
+        different
+            .txs
+            .push(crate::chain::regtest_fixture::coinbase(2));
+        let block = BlockImage::from_local(block);
+        let different = BlockImage::from_local(different);
+        assert_eq!(block.block_hash(), different.block_hash());
+        let mut epoch = chain
+            .hold_epoch(Fence::default())
+            .map_err(|_| TestError::Missing("epoch reservation"))?;
+        let staged = epoch
+            .connect_window(&[&block])
+            .map_err(|_| TestError::Missing("staged block"))?;
+        assert!(staged.is_empty());
+        assert_eq!(epoch.tip().map(|tip| tip.hash), Some(block.block_hash().0));
+        let refused = epoch.commit(&[&different]);
+        assert!(matches!(
+            refused,
+            Err(error) if error.disposition == WindowApplyDisposition::Fatal
+                && error.committed.is_empty()
+                && matches!(
+                    *error.source,
+                    ConnectFailure::Apply(ApplyError::EpochPrefixMismatch)
+                )
+        ));
+        assert_eq!(chain.durable_head.load()?, prior);
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.height), Some(0));
+        assert!(chain.is_closed_for_recovery());
         Ok(())
     }
 

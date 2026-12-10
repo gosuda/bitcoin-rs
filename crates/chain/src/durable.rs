@@ -1596,7 +1596,7 @@ mod tests {
     #[test]
     fn wide_authenticated_gap_replays_to_durable_head() -> TestResult {
         let (mut handles, first) = restored_chainstate()?;
-        let width = crate::window_limits::DURABLE_HEAD_GROUP_BLOCKS + 1;
+        let width = 65_usize;
         let bodies = Arc::new(MemoryBodies::default());
         let mut tip_hash = Hash256::from(first.block_hash());
         bodies.persist_block_body(1, tip_hash, &consensus_bytes(&first))?;
@@ -1875,7 +1875,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2011,6 +2010,7 @@ mod tests {
             undo_extent: None,
         };
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
         chain
             .commit_authority
             .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
@@ -2019,10 +2019,10 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;
+        chain.coin_stats.finish_block(0, 1);
         let shared_bodies = Arc::clone(&bodies);
         let body_store: Arc<dyn BlockBodyStore> = shared_bodies;
         chain.block_body_store = Some(body_store);
@@ -2055,6 +2055,23 @@ mod tests {
                 "coin set after rewind must equal the set before connect",
             ));
         }
+        let scanned = chain.utxo_reader().with_stable_view(|view| {
+            bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, 0, true)
+        })??;
+        let listener = chain.coin_stats.snapshot();
+        assert_eq!(
+            (
+                listener.utxo_count,
+                listener.total_amount,
+                listener.bogo_size
+            ),
+            (scanned.utxo_count, scanned.total_amount, scanned.bogo_size),
+            "a rewind moves the listener with its coin rows"
+        );
+        assert_eq!(
+            listener.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
         Ok(())
     }
 }

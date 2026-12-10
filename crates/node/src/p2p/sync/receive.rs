@@ -258,7 +258,7 @@ impl BlockSync {
             return;
         }
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let switch_pending = match (chain_tip.as_deref(), applied_tip.as_deref()) {
@@ -360,7 +360,7 @@ impl BlockSync {
         &self,
         blocks: &mut Vec<InboundBlock>,
     ) -> Vec<(Hash256, Option<PeerSource>)> {
-        let Some(applied_tip) = self.chain.applied_tip() else {
+        let Some(applied_tip) = self.chain.connected_tip() else {
             return Vec::new();
         };
         let tree = self.chain.block_tree();
@@ -388,7 +388,7 @@ impl BlockSync {
 
     fn plan_block_admissions(&self, blocks: &mut Vec<InboundBlock>) -> Vec<BodyAdmission> {
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let scheduler = self.scheduler.lock();
@@ -676,6 +676,15 @@ impl BlockSync {
             }
             if rejected == RejectDelivery::ReleasedPending {
                 *retry_count = retry_count.saturating_add(1);
+                if let Some(source) = source {
+                    if self.peer_table.disconnect_source(source) {
+                        self.scheduler
+                            .lock()
+                            .window
+                            .mark_peer_unresponsive(source, now);
+                        tracing::warn!(peer_addr = ?source.endpoint, %hash, "block sync: peer served mutated block body; disconnecting");
+                    }
+                }
             }
         }
     }
@@ -695,6 +704,8 @@ impl BlockSync {
         bytes: u64,
         budget: &crate::budget::NodeBudget,
     ) -> u64 {
+        self.epoch_close_wanted
+            .store(true, core::sync::atomic::Ordering::Release);
         let expected = self.next_expected_block_hash();
         let target = usize::try_from(bytes).unwrap_or(usize::MAX);
         let charged =

@@ -1070,7 +1070,7 @@ impl BlockSync {
 
     fn near_tip_work_threshold(&self, tree: &BlockTree) -> ChainWork {
         let minimum_work = self.chain.minimum_chain_work();
-        let Some(tip) = self.chain.applied_tip() else {
+        let Some(tip) = self.chain.connected_tip() else {
             return minimum_work;
         };
         let Ok(node) = tree.node(tip.tip_id) else {

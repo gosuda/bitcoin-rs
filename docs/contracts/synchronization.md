@@ -80,9 +80,10 @@ These contracts remain authoritative. This page adds no second source of truth f
 
 ### `SYNC-02`: Canonical applied progress; transient work is a hint
 
-- The selected header ancestry plus the chainstate's committed applied frontier decide what block must be applied next.
+- The selected header ancestry plus the connected frontier decide what block must be applied next. The connected frontier is the newest verified block of the open live epoch, or the committed applied frontier when no epoch is open.
 - Download-window cursors, scheduled requests, peer claims, staged bodies, and cached snapshots are transient work.
 - Transient work MUST NOT act as a chain authority.
+- Verified blocks above the durable head are transient work. They do not publish progress. When the epoch that holds them fails or a crash drops them, the connected frontier falls back to the durable head.
 - `P2P-05` owns the rule that an unowned frontier becomes discoverable again after cancellation, peer replacement, rejection, rollback, or reorg.
 - A stalled or cancelled scheduler run never leaves the node without a discoverable next block.
 - No transient completed state is read back as chain progress.
@@ -98,6 +99,16 @@ These contracts remain authoritative. This page adds no second source of truth f
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
 - Known bounded holds: apply holds both fences only around the mutation window (`EVT-02`).
+- The live sync epoch holds the chain transition reservation across apply passes (`RCV-02`). The epoch keeps the blocks that the passes took from the block stager. Each pass takes at most the received-block limits of the sync budget (256 blocks and 512 MiB by default). The epoch limits of `RCV-02` bound the epoch; its retained-byte limit counts block, undo, and dirty-coin bytes. A `StagedImages` charge refusal and a non-fatal block failure also close an epoch.
+- The sync owner ends the live epoch when one listed condition is observed, either after an apply pass or on a sync tick:
+  - Another thread waits for the transition domain (a transition or a stable read) or for the admission barrier.
+  - Staged-image reclaim asks for memory (`BUD-06`).
+  - The node is not in initial block download.
+  - No block connected during the last second.
+  The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter waits for the current apply pass, or for at most one sync tick (1 second) when no pass runs. It then waits for the epoch commit and the follower settlement of the epoch blocks. This hold is longer than one apply pass: on a loopback sync to height 150,000, one epoch commit took 0.9 to 1.7 seconds.
+- A reader that only tries the stable read without a wait (`chain_feed`) does not count as a waiter. It answers `Unavailable` while the live epoch is open.
+- Header admission by the sync owner runs under the reservation that the live epoch holds.
+- The sync owner schedules downloads from the connected tip: the newest block of the open epoch, or the durable head. The connected tip is never published (`SYNC-02`).
 - `ScriptLive` seeding never holds the live UTXO stable-view lock.
 - Seeding consumes an accepted immutable snapshot artifact or replays retained block bodies and undo records through the existing worker.
 - Missing history produces a scoped `ScriptLive` `Unavailable` response.
@@ -116,6 +127,7 @@ Distinguish, and never conflate:
   - `RCV-07` missing-body recovery owns the canonical rebuild.
   - `IDX-03` reports `TxQueryError::Unavailable`.
 - **Durable corruption**: fail closed with the owning recovery story (`RCV-01`).
+- If the block bodies supplied for a held epoch differ from its verified prefix, the chainstate discards the uncommitted epoch and closes admission for recovery.
 - **Unusable storage engine**: a failed undo, block-body, coin, or durable-head write, and a failed recovery checkpoint publication settle `Fatal`. `fail_closed_for_recovery` closes the chainstate admission latch, schedules no retry, and the event loop requests node shutdown; a supervisor restart replays the durable state with a clean engine (`SYNC-06`). Teardown of a closed chainstate publishes no checkpoint and saves no mempool snapshot, the process exits nonzero, and `getblockchaininfo` reports `is_apply_halted` until the process exits.
 - Every outstanding work item ends in one of these outcomes or is retried under the owning mechanism (`RCV-08` reconnection, `RCV-07` reconstruction).
 - This is the recovery-closure obligation of `CONV-1`.

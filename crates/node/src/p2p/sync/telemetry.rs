@@ -6,7 +6,8 @@ impl BlockSync {
         let chain = self.observe_chain_frontier();
         let frontier = self.observe_frontier(chain, now);
         let plan = frontier.plan();
-        let (applied_height, header_height) = frontier.heights();
+        let (connected_height, header_height) = frontier.heights();
+        let applied_height = self.chain.durable_height();
         let live_peers = frontier.usable_peers.len();
         let in_ibd = self.in_initial_block_download();
         let gap = header_height.saturating_sub(applied_height);
@@ -16,6 +17,7 @@ impl BlockSync {
         {
             tracing::warn!(
                 applied_height,
+                connected_height,
                 header_height,
                 gap,
                 peers = live_peers,
@@ -28,6 +30,7 @@ impl BlockSync {
         if in_ibd {
             tracing::info!(
                 applied_height,
+                connected_height,
                 header_height,
                 gap,
                 peers = live_peers,
@@ -37,6 +40,7 @@ impl BlockSync {
         } else {
             tracing::info!(
                 applied_height,
+                connected_height,
                 header_height,
                 peers = live_peers,
                 ibd = false,

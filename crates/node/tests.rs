@@ -6422,7 +6422,6 @@ mod overhaul_durable_head {
                     undo_rows: vec![(1, hash_of(1), bytes::Bytes::from(undo_one.clone()))],
                     body_rows: vec![(1, hash_of(1), position_one)],
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 
@@ -6450,7 +6449,6 @@ mod overhaul_durable_head {
                     undo_rows: vec![(2, hash_of(2), bytes::Bytes::from(undo_two.clone()))],
                     body_rows: vec![(2, hash_of(2), position_two)],
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 });
             drop(family);
 
@@ -6489,8 +6487,11 @@ mod overhaul_durable_head {
                 undo_extent: Some((1, hash_of(1))),
             };
             let coin_key = bitcoin_rs_storage::CoinKey([0x42_u8; 32]);
-            let mut created = bitcoin_rs_storage::WindowDelta::default();
-            created.push_final(coin_key, Some(bytes::Bytes::from_static(b"coin-row")));
+            family.authority.coins().stage(
+                coin_key,
+                Some(bytes::Bytes::from_static(b"coin-row")),
+                bitcoin_rs_storage::PriorCoin::Absent,
+            );
             family
                 .authority
                 .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
@@ -6499,7 +6500,6 @@ mod overhaul_durable_head {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: created,
                 })
                 .map_err(|error| TestError::message(error.to_string()))?;
 
@@ -8030,6 +8030,7 @@ mod sync_smoke {
             .map_err(|_| TestError::message("send block failed"))?;
 
         sync.tick();
+        sync.close_epoch_now("test");
 
         let applied = applied_tip
             .load_full()
@@ -8154,6 +8155,7 @@ mod sync_smoke {
                 break;
             }
         }
+        sync.close_epoch_now("test");
 
         let applied = handles
             .applied_tip_snapshot()
@@ -8245,6 +8247,7 @@ mod sync_smoke {
         }
 
         sync.tick();
+        sync.close_epoch_now("test");
 
         let applied = applied_tip
             .load_full()

@@ -4,6 +4,8 @@ pub enum ApplyError {
     Shutdown,
     #[error("another chain change is already active")]
     ConcurrentChainChange,
+    #[error("the supplied block bodies do not match the held epoch prefix")]
+    EpochPrefixMismatch,
     #[error("chain-change generation exhausted")]
     ChainChangeGenerationOverflow,
     #[error("prev hash mismatch: tip {tip}, block prev {prev}")]

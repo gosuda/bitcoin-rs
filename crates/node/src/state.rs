@@ -27,19 +27,19 @@ use std::time::Duration;
 use storage::NodeStorage;
 use storage::StoredBlockBodySource;
 
-mod data_dir_lock;
-
 #[cfg(feature = "pool")]
 pub(crate) fn lock_pool_directory(
     path: &std::path::Path,
 ) -> core::result::Result<bitcoin_rs_storage::StoreGuard, DataDirLockError> {
-    Ok(Arc::new(data_dir_lock::DataDirLock::acquire(path)?))
+    Ok(Arc::new(
+        bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(path)?,
+    ))
 }
 mod index;
 pub(crate) mod open;
 mod storage;
 
-pub use data_dir_lock::DataDirLockError;
+pub use bitcoin_rs_storage::data_dir_lock::DataDirLockError;
 pub use index::IndexWorkerError;
 
 struct IndexChainCursorSource(Arc<ChainEventPublisher>);
@@ -98,13 +98,13 @@ pub struct NodeState {
     _p2p_shutdown_guard: bitcoin_rs_consensus::latch::HookGuard,
     mining_block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
-    #[cfg(any(test, feature = "test-seam"))]
     budget: Arc<crate::budget::NodeBudget>,
 }
 
 impl Drop for NodeState {
     fn drop(&mut self) {
         self.shutdown.trigger();
+        self.sync.close_epoch_now("node state dropped");
         if let Err(error) = self
             .derived_index
             .shutdown(core::time::Duration::from_secs(5))
@@ -141,6 +141,11 @@ impl NodeState {
         &self,
     ) -> Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory> {
         Arc::clone(&self.mining_block_memory)
+    }
+
+    pub(crate) fn staged_image_headroom(&self) -> u64 {
+        self.budget
+            .available(bitcoin_rs_storage::budget::BudgetOwner::StagedImages)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -831,6 +836,97 @@ mod tests {
             Ok(())
         }
 
+        // RCV-19
+        #[test]
+        fn durable_head_replay_scans_coins_when_the_stats_row_is_absent() -> Result<(), TestError> {
+            use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut, Txid};
+            use bitcoin_rs_storage::utxo::contract::{
+                BlockChanges, UtxoAdd, populate_block_changes,
+            };
+
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().join("checkpoint-resume-without-stats-row");
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = data_dir;
+            config.p2p.listen.clear();
+
+            let genesis = BlockImage::from_local(
+                bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
+            );
+            let first = NodeState::open(config.clone(), None)?;
+            first.apply_block(&genesis)?;
+            let _ = first.publish_checkpoint()?;
+            drop(first);
+
+            let child = regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1)?;
+            let funded_outputs = [7_500, 1_250].map(|sats| TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            });
+            let expected_outputs: Vec<u64> = child
+                .txs
+                .iter()
+                .flat_map(|tx| &tx.outputs)
+                .chain(&funded_outputs)
+                .map(|output| output.value.to_sat())
+                .collect();
+            let expected_amount = expected_outputs.iter().sum::<u64>();
+            let expected_count = u64::try_from(expected_outputs.len())?;
+
+            let base = NodeState::open(config.clone(), None)?;
+            assert_eq!(base.resume_source(), ResumeSource::Checkpoint);
+            let expected_tip = base.apply_block(&BlockImage::from_local(child))?;
+            let head = base
+                .durable_head()
+                .load()?
+                .ok_or_else(|| std::io::Error::other("applied block published no durable head"))?;
+            let funded_txid = Txid::from(Hash256::from_le_bytes(&[0xA5; 32]));
+            let mut funded = BlockChanges::with_capacity(funded_outputs.len(), 0);
+            for (vout, txout) in funded_outputs.iter().enumerate() {
+                funded.add(UtxoAdd::new(
+                    OutPoint::new(funded_txid, u32::try_from(vout)?),
+                    txout.clone(),
+                    false,
+                    expected_tip.height,
+                ));
+            }
+            assert!(
+                base.coins().committed_stats(&head)?.is_some(),
+                "an applied head publishes its coin statistics row"
+            );
+            populate_block_changes(&base.coins(), &funded)?;
+            assert!(
+                base.coins().committed_stats(&head)?.is_none(),
+                "a fixture coin write removes the derived coin statistics row"
+            );
+            drop(base);
+
+            let resumed = NodeState::open(config, None)?;
+            assert_eq!(resumed.resume_source(), ResumeSource::Checkpoint);
+            let resumed_tip = resumed
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or_else(|| std::io::Error::other("checkpoint replay did not publish a tip"))?;
+            assert_eq!(resumed_tip.as_ref(), &expected_tip);
+            let resumed_head = resumed.durable_head().load()?;
+            assert_eq!(
+                resumed_head,
+                Some(head),
+                "the gap replay must keep the durable head"
+            );
+            assert!(
+                resumed.coins().committed_stats(&head)?.is_none(),
+                "a gap replay batch must not write a coin statistics row"
+            );
+            let served = resumed.chainstate().coin_stats_handle().snapshot();
+            assert_eq!(
+                (served.height, served.total_amount, served.utxo_count),
+                (expected_tip.height, expected_amount, expected_count),
+                "recovery must scan the committed coins when the coin statistics row is absent"
+            );
+            Ok(())
+        }
+
         #[test]
         fn publish_checkpoint_returns_none_when_no_applied_tip() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
@@ -1151,8 +1247,8 @@ mod tests {
         use crate::test_support::TestError;
 
         use crate::lifecycle::start_node;
-        use crate::state::data_dir_lock::{DataDirLock, DataDirLockError};
         use crate::state::open::NodeOpenError;
+        use bitcoin_rs_storage::data_dir_lock::{DataDirLock, DataDirLockError};
         use std::net::SocketAddr;
 
         const CHILD_DIR_ENV: &str = "BITCOIN_RS_TEST_DATA_DIR_LOCK_CHILD_DIR";

@@ -146,7 +146,7 @@ the identical start and shutdown path.
 ### Data-dir lock
 The process-exclusive lock a node takes on its data directory before
 the schema check or process epoch runs
-(`crates/node/src/state/data_dir_lock.rs`). The lock file is
+(`crates/storage/src/data_dir_lock.rs`). The lock file is
 `{datadir}/.lock`. Ownership is the open-file lock, never the file's
 existence, so a stale file after a crash opens normally. The lock has
 no owner of its own. Every store the node opens carries it and drops it
@@ -265,10 +265,10 @@ The failure mode where a batched fast path recomputes the sequential path's prep
 A stage that is parallel in shape but serial in effect because each dispatch is too small to amortise waking the workers. Diagnose with a scaling sweep (1, 4, 32 threads), not a profiler. On the apply path, issuing fewer, larger dispatches (*Window script batching*) addresses it.
 
 ### Parallel granularity (per-item cost rule)
-Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 32, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
+Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 16, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
 
 ### CPU permits and the Rayon pool
-The node does not set a process-wide Rayon cap. The node sizes CPU permits from the existing Rayon pool. Chain validation and live index preparation use these permits; index preparation starts no work without a background permit. These permits bound the named work, not all process CPU use. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
+The node uses the existing global Rayon pool. It does not set a process-wide cap. Offline import also uses the existing pool. The node sizes CPU permits from that pool. Chain validation and live index preparation use these permits. Live index preparation starts work only with a background permit. The permits bound that work, not all process CPU use. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
 
 ### Chain generation
 The even/odd atomic counter on `MempoolGateway` that fences admission

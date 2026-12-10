@@ -68,6 +68,9 @@ impl EpochCell {
     }
 }
 
+#[cfg(test)]
+type BeforeFinish = dyn Fn() -> Result<(), bitcoin_rs_chain::ApplyError> + Send + Sync;
+
 #[derive(Clone)]
 pub struct ChainFollowers {
     blocks: Arc<RwLock<BlockLog>>,
@@ -78,6 +81,8 @@ pub struct ChainFollowers {
     mempool: Option<Arc<MempoolGateway>>,
     block_announcer: Option<crate::p2p::block_announce::BlockAnnounceQueue>,
     epoch: EpochCell,
+    #[cfg(test)]
+    pub(crate) before_finish: Option<Arc<BeforeFinish>>,
 }
 
 impl ChainFollowers {
@@ -99,6 +104,8 @@ impl ChainFollowers {
             mempool,
             block_announcer: None,
             epoch: EpochCell::default(),
+            #[cfg(test)]
+            before_finish: None,
         }
     }
 
@@ -380,6 +387,10 @@ impl ConnectObserver for ChainFollowers {
     }
 
     fn finish(&self, change: Self::Change) -> Result<(), bitcoin_rs_chain::ApplyError> {
+        #[cfg(test)]
+        if let Some(before_finish) = &self.before_finish {
+            before_finish()?;
+        }
         Self::finish_mempool_change(change)
     }
 }

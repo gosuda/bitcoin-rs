@@ -1297,6 +1297,56 @@ mod tests {
             self.inner.get(cf, key)
         }
 
+        fn get_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            let row = self.inner.get_bounded(cf, key, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .inner
+                .first_prefix_from_bounded(cf, prefix, start, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .inner
+                .last_prefix_from_bounded(cf, prefix, start, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
         fn iter_prefix<'b>(
             &'b self,
             cf: bitcoin_rs_storage::ColumnFamily,
