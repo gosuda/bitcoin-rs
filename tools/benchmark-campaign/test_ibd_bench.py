@@ -224,17 +224,19 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
 
     def test_comparison_requires_each_corpus_identity_on_both_sides(self) -> None:
         for field in (None, "id", "manifest_sha256", "start_height", "stop_height", "stop_hash"):
-            with self.subTest(field=field):
-                report = _sample_report()
-                workload = report["harness_result"]["workloads"][0]
-                if field is None:
-                    del workload["corpus"]
-                else:
-                    del workload["corpus"][field]
-                for baseline in (report, _sample_report()):
+            for missing_from in (("baseline",), ("candidate",), ("baseline", "candidate")):
+                with self.subTest(field=field, missing_from=missing_from):
+                    reports = {"baseline": _sample_report(), "candidate": _sample_report()}
+                    for side in missing_from:
+                        workload = reports[side]["harness_result"]["workloads"][0]
+                        if field is None:
+                            del workload["corpus"]
+                        else:
+                            del workload["corpus"][field]
+                    baseline, candidate = reports["baseline"], reports["candidate"]
                     with self.assertRaises(ContractError):
-                        compare_reports(baseline, report)
-                    result, _ = compare_reports(baseline, report, allow_unmatched=True)
+                        compare_reports(baseline, candidate)
+                    result, _ = compare_reports(baseline, candidate, allow_unmatched=True)
                     self.assertTrue(result["diagnostic_unmatched"])
                     self.assertTrue(
                         any(
