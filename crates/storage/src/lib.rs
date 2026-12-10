@@ -66,6 +66,7 @@ pub use surrealkv_impl::{SURREALKV_DEFAULT_CACHE_BYTES, SurrealKvStore};
 #[cfg(feature = "mdbx")]
 pub use mdbx_impl::{MAX_KEY_SIZE, MAX_VAL_SIZE, MdbxStore};
 
+pub mod data_dir_lock;
 pub mod engine_detect;
 pub use checkpoint::open_checkpoint_store;
 pub use engine_detect::detect_engine;

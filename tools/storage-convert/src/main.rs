@@ -6,7 +6,9 @@ mod fs_util;
 mod legacy_undo;
 mod rebuild;
 mod report;
+mod snapshot;
 mod source;
+mod swiftsync;
 mod target;
 
 use clap::Parser;
@@ -16,6 +18,23 @@ use std::process::ExitCode;
 use cli::{CliArgs, Command};
 use convert::run_conversion;
 use rebuild::run_rebuild_index;
+
+fn snapshot_outcome(outcome: Result<String, snapshot::BootstrapError>) -> ExitCode {
+    let (line, code) = match outcome {
+        Ok(json) => (json, ExitCode::SUCCESS),
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "bitcoin-rs-storage-convert: {error}");
+            let refusal = sonic_rs::json!({"error": error.kind(), "message": error.to_string()});
+            (refusal.to_string(), ExitCode::FAILURE)
+        }
+    };
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+        Ok(()) => code,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
 
 fn main() -> ExitCode {
     let args = CliArgs::parse();
@@ -27,6 +46,100 @@ fn main() -> ExitCode {
             run_rebuild_index(datadir, budget_bytes).map(|report| {
                 sonic_rs::to_string_pretty(&report).map(|json| (json, "rebuild-index report"))
             })
+        }
+        Some(Command::SnapshotExport {
+            datadir,
+            network,
+            out,
+            utxo_only,
+        }) => {
+            return snapshot_outcome(snapshot::parse_network(network).and_then(|network| {
+                snapshot::run_snapshot_export(&snapshot::ExportRequest {
+                    datadir,
+                    network,
+                    out,
+                    utxo_only: *utxo_only,
+                })
+                .and_then(|report| {
+                    sonic_rs::to_string_pretty(&report)
+                        .map_err(snapshot::BootstrapError::ReportEncode)
+                })
+            }));
+        }
+        Some(Command::SnapshotImport {
+            network,
+            manifest,
+            chunks,
+            blocks,
+            to,
+            trust_manifest_sha256,
+        }) => {
+            let run = || {
+                let network = snapshot::parse_network(network)?;
+                let trust = trust_manifest_sha256
+                    .as_deref()
+                    .map(snapshot::parse_trust_value)
+                    .transpose()?;
+                let report = snapshot::run_snapshot_import(&snapshot::ImportRequest {
+                    network,
+                    manifest,
+                    chunks,
+                    blocks,
+                    to,
+                    trust,
+                })?;
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
+            };
+            return snapshot_outcome(run());
+        }
+        Some(Command::SwiftsyncImport {
+            network,
+            manifest,
+            chunks,
+            blocks,
+            to,
+            trust_manifest_sha256,
+        }) => {
+            let run = || {
+                let network = snapshot::parse_network(network)?;
+                let trust = trust_manifest_sha256
+                    .as_deref()
+                    .map(snapshot::parse_trust_value)
+                    .transpose()?;
+                let report = swiftsync::run_swiftsync_import(&swiftsync::ImportRequest {
+                    network,
+                    manifest,
+                    chunks,
+                    blocks,
+                    to,
+                    trust,
+                })?;
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
+            };
+            return snapshot_outcome(run());
+        }
+        Some(Command::SwiftsyncExport {
+            network,
+            blocks,
+            tip,
+            height,
+            chunk_blocks,
+            out,
+        }) => {
+            let run = || {
+                let network = snapshot::parse_network(network)?;
+                let tip = snapshot::parse_display_hash("--tip", &tip.to_ascii_lowercase())?;
+                let report = swiftsync::run_swiftsync_export(&swiftsync::ExportRequest {
+                    network,
+                    blocks,
+                    tip,
+                    height: *height,
+                    chunk_blocks: *chunk_blocks,
+                    out,
+                })?;
+                sonic_rs::to_string_pretty(&report).map_err(snapshot::BootstrapError::ReportEncode)
+            };
+            return snapshot_outcome(run());
         }
         None => run_conversion(args).map(|report| {
             sonic_rs::to_string_pretty(&report).map(|json| (json, "conversion report"))

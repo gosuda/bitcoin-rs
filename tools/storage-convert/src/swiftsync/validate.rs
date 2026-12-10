@@ -1,0 +1,748 @@
+use std::collections::{HashMap, HashSet};
+
+use bitcoin_rs_consensus::bip30::is_bip30_exception;
+use bitcoin_rs_consensus::bip34::check_bip34;
+use bitcoin_rs_consensus::bip68::{check_sequence_lock, sequence_lock_is_time_based};
+use bitcoin_rs_consensus::primitives::layout::ParsedBlock;
+use bitcoin_rs_consensus::primitives::{
+    Block, Hash256, Header, Network, OutPoint, SEQUENCE_LOCKTIME_DISABLE_FLAG, Script, Tx, TxIn,
+    TxOut, Txid,
+};
+use bitcoin_rs_consensus::script::{VerifyFlags, is_op_return};
+use bitcoin_rs_consensus::{
+    BlockFacts, BlockRuleContext, ConsensusError, LocktimeRule, MAX_BLOCK_SIGOPS_COST,
+    MAX_SCRIPT_SIZE, SoftforkState, UtxoView, ValidationEngine, check_coinbase_maturity,
+    locktime_cutoff, transaction_sigop_cost, verify_block_rules_precomputed,
+    verify_coinbase_amount, verify_flags, verify_transaction,
+};
+use bitcoin_rs_storage::utxo::contract::{UndoBatch, UtxoAdd, encode_undo_record};
+use bitcoin_rs_storage::utxo::record::OwnedUtxoOut;
+use bitcoin_rs_storage::utxo::stats::CoinStats;
+use rayon::prelude::*;
+
+use super::aggregate::{Aggregate, Salt};
+use super::artifact::{Artifacts, HintCoin};
+use crate::snapshot::BootstrapError;
+
+const PRIME_STRIDE: u64 = 4_294_967_291;
+
+const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
+    0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+pub(crate) struct ChainView<'a> {
+    pub(crate) bodies: Vec<&'a [u8]>,
+    pub(crate) headers: Vec<(Header, Hash256)>,
+    pub(crate) mtp: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Validated {
+    pub(crate) transactions: u64,
+    pub(crate) inputs: u64,
+    pub(crate) outputs: u64,
+    pub(crate) repeated_transactions: usize,
+    pub(crate) stats: CoinStats,
+    pub(crate) coins: Vec<(Txid, OwnedUtxoOut)>,
+    pub(crate) undo: Vec<(usize, Vec<u8>)>,
+}
+
+struct Context<'a> {
+    chain: &'a ChainView<'a>,
+    artifacts: &'a Artifacts,
+    salt: Salt,
+    network: Network,
+}
+
+struct Tally {
+    residuals: Vec<Aggregate>,
+    stats: CoinStats,
+    transactions: u64,
+    inputs: u64,
+    outputs: u64,
+    aggregate_added: u64,
+    aggregate_removed: u64,
+    coins: Vec<(Txid, OwnedUtxoOut)>,
+    undo: Vec<(usize, Vec<u8>)>,
+}
+
+impl Tally {
+    fn new(chunks: usize) -> Self {
+        Self {
+            residuals: vec![Aggregate::ZERO; chunks],
+            stats: CoinStats::new(),
+            transactions: 0,
+            inputs: 0,
+            outputs: 0,
+            aggregate_added: 0,
+            aggregate_removed: 0,
+            coins: Vec::new(),
+            undo: Vec::new(),
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        for (mine, theirs) in self.residuals.iter_mut().zip(other.residuals) {
+            mine.merge(theirs);
+        }
+        self.stats.muhash.combine(&other.stats.muhash);
+        self.stats.total_amount = self
+            .stats
+            .total_amount
+            .saturating_add(other.stats.total_amount);
+        self.stats.bogo_size = self.stats.bogo_size.saturating_add(other.stats.bogo_size);
+        self.stats.utxo_count = self.stats.utxo_count.saturating_add(other.stats.utxo_count);
+        self.transactions = self.transactions.saturating_add(other.transactions);
+        self.inputs = self.inputs.saturating_add(other.inputs);
+        self.outputs = self.outputs.saturating_add(other.outputs);
+        self.aggregate_added = self.aggregate_added.saturating_add(other.aggregate_added);
+        self.aggregate_removed = self
+            .aggregate_removed
+            .saturating_add(other.aggregate_removed);
+        self.coins.extend(other.coins);
+        self.undo.extend(other.undo);
+        self
+    }
+}
+
+struct TxUndoView<'a> {
+    prevouts: HashMap<&'a OutPoint, &'a TxOut>,
+}
+
+impl UtxoView for TxUndoView<'_> {
+    fn lookup(&self, outpoint: &OutPoint) -> Option<TxOut> {
+        self.prevouts.get(outpoint).map(|txout| (*txout).clone())
+    }
+}
+
+/// Accepts only when the chunk residuals sum to zero.
+///
+/// Then the undo coins that every rule reads are exactly the outputs that the
+/// hints mark spent, and the hinted-unspent outputs are the coin set at the tip.
+pub(crate) fn validate(
+    chain: &ChainView<'_>,
+    artifacts: &Artifacts,
+    salt: Salt,
+    network: Network,
+) -> Result<Validated, BootstrapError> {
+    let blocks = chain.bodies.len();
+    let manifest = artifacts.manifest();
+    if usize::try_from(manifest.blocks).ok() != Some(blocks)
+        || chain.headers.len() != blocks
+        || chain.mtp.len() != blocks
+    {
+        return Err(BootstrapError::HintShape {
+            blocks,
+            hinted: manifest.blocks,
+        });
+    }
+    let context = Context {
+        chain,
+        artifacts,
+        salt,
+        network,
+    };
+    let chunks = artifacts.chunk_count();
+    let count = u64::try_from(blocks).unwrap_or(u64::MAX);
+    let tally = (0..blocks)
+        .into_par_iter()
+        .map(|index| {
+            usize::try_from(
+                u64::try_from(index)
+                    .unwrap_or(u64::MAX)
+                    .wrapping_mul(PRIME_STRIDE)
+                    % count,
+            )
+            .unwrap_or(usize::MAX)
+        })
+        .try_fold(
+            || Tally::new(chunks),
+            |mut tally, height| {
+                check_block(&context, height, &mut tally)?;
+                Ok::<Tally, BootstrapError>(tally)
+            },
+        )
+        .try_reduce(|| Tally::new(chunks), |left, right| Ok(left.merge(right)))?;
+    let mut total = Aggregate::ZERO;
+    for residual in &tally.residuals {
+        total.merge(*residual);
+    }
+    if !total.is_zero() {
+        return Err(BootstrapError::AggregateUnbalanced {
+            added: tally.aggregate_added,
+            removed: tally.aggregate_removed,
+        });
+    }
+    let repeated_transactions = check_bip30(chain)?;
+    let mut stats = tally.stats;
+    stats.height = u32::try_from(blocks.saturating_sub(1)).unwrap_or(u32::MAX);
+    stats.tx_count = tally.transactions;
+    Ok(Validated {
+        transactions: tally.transactions,
+        inputs: tally.inputs,
+        outputs: tally.outputs,
+        repeated_transactions,
+        stats,
+        coins: tally.coins,
+        undo: tally.undo,
+    })
+}
+
+pub(crate) fn is_unspendable(script: &Script) -> bool {
+    let bytes = script.as_bytes();
+    is_op_return(bytes) || bytes.len() > MAX_SCRIPT_SIZE
+}
+
+pub(crate) const fn softfork_state(network: Network, height: u32) -> SoftforkState {
+    SoftforkState {
+        csv_active: network.is_csv_active(height),
+        segwit_active: network.is_segwit_active(height),
+    }
+}
+
+/// Core 31.1 `GetBlockScriptFlags` (`validation.cpp:2254-2292`): P2SH,
+/// WITNESS and TAPROOT hold on every block except the two
+/// `script_flag_exceptions`; the other flags follow `verify_flags`.
+pub(crate) fn script_flags(
+    network: Network,
+    height: u32,
+    hash: Hash256,
+    softforks: SoftforkState,
+) -> VerifyFlags {
+    let by_height = VerifyFlags::DERSIG.bits()
+        | VerifyFlags::CHECKLOCKTIMEVERIFY.bits()
+        | VerifyFlags::CHECKSEQUENCEVERIFY.bits()
+        | VerifyFlags::NULLDUMMY.bits();
+    let always = if network.is_bip16_p2sh_exception(hash) {
+        VerifyFlags::NONE
+    } else if network == Network::Mainnet && hash == TAPROOT_EXCEPTION_MAINNET {
+        VerifyFlags::P2SH.union(VerifyFlags::WITNESS)
+    } else {
+        VerifyFlags::P2SH
+            .union(VerifyFlags::WITNESS)
+            .union(VerifyFlags::TAPROOT)
+    };
+    VerifyFlags::from_bits_retain(
+        always.bits() | (verify_flags(network, height, hash, softforks).bits() & by_height),
+    )
+}
+
+pub(crate) fn check_block_rules(
+    network: Network,
+    height: u32,
+    block: &Block,
+    facts: &BlockFacts,
+) -> Result<(), BootstrapError> {
+    let consensus = |source| BootstrapError::Consensus { height, source };
+    verify_block_rules_precomputed(
+        block,
+        BlockRuleContext {
+            segwit_active: network.is_segwit_active(height),
+        },
+        facts,
+    )
+    .map_err(consensus)?;
+    if network.is_bip34_active(height) {
+        let script_sig = block
+            .txs
+            .first()
+            .and_then(|coinbase| coinbase.inputs.first())
+            .map(|input| input.script_sig.as_bytes())
+            .ok_or_else(|| consensus(ConsensusError::MissingCoinbase))?;
+        check_bip34(height, script_sig).map_err(consensus)?;
+    }
+    Ok(())
+}
+
+struct BlockScope<'a> {
+    context: &'a Context<'a>,
+    height: u32,
+    txids: &'a [Txid],
+    softforks: SoftforkState,
+    previous_mtp: u32,
+    positions: std::cell::OnceCell<HashMap<Txid, usize>>,
+}
+
+impl BlockScope<'_> {
+    fn consensus(&self, source: ConsensusError) -> BootstrapError {
+        BootstrapError::Consensus {
+            height: self.height,
+            source,
+        }
+    }
+
+    fn check_spend(
+        &self,
+        tx: &Tx,
+        tx_index: usize,
+        input: &TxIn,
+        coin: &HintCoin,
+    ) -> Result<(), BootstrapError> {
+        let outpoint = input.previous_output;
+        let created_later = coin.height > self.height
+            || (coin.height == self.height
+                && self
+                    .positions
+                    .get_or_init(|| {
+                        self.txids
+                            .iter()
+                            .enumerate()
+                            .map(|(position, id)| (*id, position))
+                            .collect()
+                    })
+                    .get(&outpoint.txid)
+                    .is_none_or(|position| *position >= tx_index));
+        if created_later {
+            return Err(BootstrapError::SpendOrder {
+                height: self.height,
+                outpoint: format!("{}:{}", { outpoint.txid }, { outpoint.vout }),
+            });
+        }
+        check_coinbase_maturity(coin.coinbase, coin.height, self.height)
+            .map_err(|source| self.consensus(source))?;
+        if !self.softforks.csv_active {
+            return Ok(());
+        }
+        let sequence = input.sequence.to_consensus();
+        let timed = tx.version >= 2
+            && sequence & SEQUENCE_LOCKTIME_DISABLE_FLAG == 0
+            && sequence_lock_is_time_based(sequence);
+        let coin_mtp = if timed {
+            self.context.chain.mtp[usize::try_from(coin.height.saturating_sub(1)).unwrap_or(0)]
+        } else {
+            0
+        };
+        check_sequence_lock(
+            tx.version,
+            sequence,
+            coin.height,
+            coin_mtp,
+            self.height,
+            self.previous_mtp,
+        )
+        .map_err(|source| self.consensus(source))
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one block's checks in consensus order read best as one pass"
+)]
+fn check_block(
+    context: &Context<'_>,
+    height: usize,
+    tally: &mut Tally,
+) -> Result<(), BootstrapError> {
+    let block_number = u32::try_from(height).unwrap_or(u32::MAX);
+    let parsed = ParsedBlock::parse_exact(context.chain.bodies[height]).map_err(|source| {
+        BootstrapError::BlockDecode {
+            height: block_number,
+            source,
+        }
+    })?;
+    let facts = BlockFacts::from_parsed(&parsed);
+    let block = parsed.materialize();
+    check_block_rules(context.network, block_number, &block, &facts)?;
+    let (header, hash) = context.chain.headers[height];
+    let softforks = softfork_state(context.network, block_number);
+    let previous_mtp = height
+        .checked_sub(1)
+        .map_or(0, |parent| context.chain.mtp[parent]);
+    let scope = BlockScope {
+        context,
+        height: block_number,
+        txids: facts.txids(),
+        softforks,
+        previous_mtp,
+        positions: std::cell::OnceCell::new(),
+    };
+    let flags = script_flags(context.network, block_number, hash, softforks);
+    let cutoff = locktime_cutoff(
+        LocktimeRule::from_csv_active(softforks.csv_active),
+        previous_mtp,
+        header.time,
+    );
+    let missing = BootstrapError::BlockMissing {
+        height: block_number,
+    };
+    let (artifact, local) = context.artifacts.chunk(height).ok_or(missing)?;
+    let (first_output, output_count) =
+        artifact
+            .outputs(local)
+            .ok_or(BootstrapError::BlockMissing {
+                height: block_number,
+            })?;
+    let block_outputs: usize = block.txs.iter().map(|tx| tx.outputs.len()).sum();
+    if usize::try_from(output_count).ok() != Some(block_outputs) {
+        return Err(BootstrapError::HintCount {
+            height: block_number,
+            hinted: output_count,
+            found: block_outputs,
+        });
+    }
+    let undo = artifact.block_undo(local)?;
+    let block_inputs: usize = block
+        .txs
+        .iter()
+        .filter(|tx| !tx.is_coinbase())
+        .map(|tx| tx.inputs.len())
+        .sum();
+    let undo_length = BootstrapError::UndoLength {
+        height: block_number,
+        carried: undo.spent.len(),
+        resolved: block_inputs,
+    };
+    if undo.spent.len() != block_inputs {
+        return Err(undo_length);
+    }
+    tally.transactions = tally
+        .transactions
+        .saturating_add(u64::try_from(block.txs.len()).unwrap_or(u64::MAX));
+    tally.outputs = tally.outputs.saturating_add(u64::from(output_count));
+    if height == 0 {
+        tally.undo.push((
+            height,
+            encode_undo_record(&UndoBatch::from_parts(Vec::new(), Vec::new()), hash),
+        ));
+        return Ok(());
+    }
+    let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];
+    let mut spent = undo.spent.iter();
+    let mut restores = Vec::with_capacity(block_inputs);
+    let mut output_index = first_output;
+    let mut fees = 0_u64;
+    let mut coinbase_value = 0_u64;
+    let mut sigops = 0_u32;
+    let mut prevouts: Vec<(OutPoint, TxOut)> = Vec::new();
+    for (tx_index, (tx, txid)) in block.txs.iter().zip(scope.txids).enumerate() {
+        let coinbase = tx.is_coinbase();
+        prevouts.clear();
+        for input in tx.inputs.iter().filter(|_| !coinbase) {
+            let coin = spent.next().ok_or(BootstrapError::UndoLength {
+                height: block_number,
+                carried: undo.spent.len(),
+                resolved: block_inputs,
+            })?;
+            scope.check_spend(tx, tx_index, input, coin)?;
+            let outpoint = input.previous_output;
+            residual.subtract(&context.salt.element(&outpoint, coin));
+            tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
+            if coin.height < block_number {
+                restores.push(UtxoAdd::new(
+                    outpoint,
+                    coin.txout.clone(),
+                    coin.coinbase,
+                    coin.height,
+                ));
+            }
+            prevouts.push((outpoint, coin.txout.clone()));
+        }
+        let mut indexed: HashMap<&OutPoint, &TxOut> = HashMap::with_capacity(prevouts.len());
+        for (outpoint, txout) in &prevouts {
+            indexed.entry(outpoint).or_insert(txout);
+        }
+        let view = TxUndoView { prevouts: indexed };
+        verify_transaction(
+            tx,
+            &view,
+            block_number,
+            cutoff,
+            flags,
+            ValidationEngine::Native,
+            None,
+        )
+        .map_err(|source| scope.consensus(source))?;
+        sigops = sigops.saturating_add(transaction_sigop_cost(tx, &prevouts, flags));
+        let output_value: u64 = tx.outputs.iter().map(|txout| txout.value.to_sat()).sum();
+        if coinbase {
+            coinbase_value = output_value;
+        } else {
+            tally.inputs = tally
+                .inputs
+                .saturating_add(u64::try_from(tx.inputs.len()).unwrap_or(u64::MAX));
+            let input_value: u64 = prevouts.iter().map(|(_, txout)| txout.value.to_sat()).sum();
+            fees = fees.saturating_add(input_value.saturating_sub(output_value));
+        }
+        for (vout, txout) in tx.outputs.iter().enumerate() {
+            let index = output_index;
+            output_index = output_index.saturating_add(1);
+            let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+            let unspent = artifact.is_unspent(index);
+            if is_unspendable(&txout.script_pubkey) {
+                if unspent {
+                    return Err(BootstrapError::HintOnUnspendable {
+                        height: block_number,
+                        index,
+                    });
+                }
+                continue;
+            }
+            let outpoint = OutPoint::new(*txid, vout);
+            if unspent {
+                tally
+                    .stats
+                    .insert_utxo(&outpoint, txout, block_number, coinbase);
+                tally.coins.push((
+                    *txid,
+                    OwnedUtxoOut::new(
+                        vout,
+                        txout.value.to_sat(),
+                        txout.script_pubkey.as_bytes().to_vec(),
+                        coinbase,
+                        block_number,
+                    ),
+                ));
+            } else {
+                let coin = HintCoin {
+                    height: block_number,
+                    coinbase,
+                    txout: txout.clone(),
+                };
+                residual.add(&context.salt.element(&outpoint, &coin));
+                tally.aggregate_added = tally.aggregate_added.saturating_add(1);
+            }
+        }
+    }
+    if sigops > MAX_BLOCK_SIGOPS_COST {
+        return Err(scope.consensus(ConsensusError::SigopsLimit {
+            cost: sigops,
+            max: MAX_BLOCK_SIGOPS_COST,
+        }));
+    }
+    verify_coinbase_amount(
+        coinbase_value,
+        fees,
+        block_number,
+        context.network.subsidy_halving_interval(),
+    )
+    .map_err(|source| scope.consensus(source))?;
+    let coinbase_txid = scope.txids.first().copied();
+    let exception = is_bip30_exception(block_number, hash);
+    for (outpoint, coin) in &undo.overwritten {
+        if !exception || Some(outpoint.txid) != coinbase_txid || coin.height >= block_number {
+            return Err(BootstrapError::Overwrite {
+                height: block_number,
+            });
+        }
+        residual.subtract(&context.salt.element(outpoint, coin));
+        tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
+    }
+    tally.undo.push((
+        height,
+        encode_undo_record(&UndoBatch::from_parts(restores, Vec::new()), hash),
+    ));
+    Ok(())
+}
+
+/// BIP30 (`validation.cpp:2406-2479`): a transaction fails when its txid keeps
+/// a spendable unspent output from an earlier block. The bodies replay once, in
+/// chain order, with one position per block, so forged hints cannot excuse a
+/// repeat. The check reads the coins before the repeat block, so a spend inside
+/// the repeat block never excuses it. The two exception blocks overwrite
+/// instead of failing. A block that repeats a txid inside itself fails as an
+/// invalid block. That is the Core rule (`check_bip30_and_bip34` refuses
+/// only a txid that still has coins).
+fn check_bip30(chain: &ChainView<'_>) -> Result<usize, BootstrapError> {
+    let mut unspent: HashMap<Txid, HashMap<u32, u32>> = HashMap::new();
+    let mut seen: HashSet<Txid> = HashSet::new();
+    let mut coinbase_duplicates = 0_usize;
+    for index in 0..chain.bodies.len() {
+        let block_number = u32::try_from(index).unwrap_or(u32::MAX);
+        let parsed = ParsedBlock::parse_exact(chain.bodies[index]).map_err(|source| {
+            BootstrapError::BlockDecode {
+                height: block_number,
+                source,
+            }
+        })?;
+        if block_number == 0 {
+            continue;
+        }
+        let block = parsed.materialize();
+        let exception = is_bip30_exception(block_number, chain.headers[index].1);
+        for tx in &block.txs {
+            let txid = tx.txid();
+            if !exception && unspent.contains_key(&txid) {
+                return Err(BootstrapError::Bip30 {
+                    height: block_number,
+                    txid: txid.to_string(),
+                });
+            }
+        }
+        let mut cleared: HashSet<Txid> = HashSet::new();
+        let mut applied: HashSet<Txid> = HashSet::new();
+        for tx in &block.txs {
+            let txid = tx.txid();
+            if !tx.is_coinbase() {
+                for input in &tx.inputs {
+                    let previous = input.previous_output;
+                    let prev_txid = previous.txid;
+                    let prev_vout = previous.vout;
+                    let empty = if let Some(outputs) = unspent.get_mut(&prev_txid) {
+                        outputs.remove(&prev_vout);
+                        outputs.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        unspent.remove(&prev_txid);
+                    }
+                }
+            }
+            if tx.is_coinbase() && !seen.insert(txid) {
+                coinbase_duplicates = coinbase_duplicates.saturating_add(1);
+            }
+            if !applied.insert(txid) {
+                return Err(BootstrapError::DuplicateTxid {
+                    height: block_number,
+                    txid: txid.to_string(),
+                });
+            }
+            if exception && cleared.insert(txid) {
+                unspent.remove(&txid);
+            }
+            for (vout, txout) in tx.outputs.iter().enumerate() {
+                if is_unspendable(&txout.script_pubkey) {
+                    continue;
+                }
+                let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+                unspent
+                    .entry(txid)
+                    .or_default()
+                    .entry(vout)
+                    .and_modify(|count| *count = count.saturating_add(1))
+                    .or_insert(1);
+            }
+        }
+    }
+    Ok(coinbase_duplicates)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions")]
+mod tests {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header as BitcoinHeader, Version as BlockVersion};
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxMerkleNode, TxOut, Txid, Witness,
+    };
+
+    use bitcoin_rs_consensus::primitives::{Hash256, Header, deserialize};
+
+    use super::{ChainView, check_bip30};
+    use crate::snapshot::BootstrapError;
+
+    fn true_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn coinbase(height: u32) -> Transaction {
+        let mut script_sig = vec![0x04];
+        script_sig.extend_from_slice(&height.to_le_bytes());
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(script_sig),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000_000),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn spend(previous_output: OutPoint, value: u64) -> Transaction {
+        Transaction {
+            version: TxVersion::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: true_script(),
+            }],
+        }
+    }
+
+    fn block(txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: BitcoinHeader {
+                version: BlockVersion::ONE,
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 1_700_000_000,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: 0,
+            },
+            txdata,
+        }
+    }
+
+    fn headers_of(bodies: &[Vec<u8>]) -> Vec<(Header, Hash256)> {
+        bodies
+            .iter()
+            .map(|body| {
+                let header = deserialize::<Header>(&body[..Header::LEN]).expect("header decodes");
+                let hash = Hash256::from(header.compute_hash());
+                (header, hash)
+            })
+            .collect()
+    }
+
+    fn view_of<'a>(bodies: &'a [Vec<u8>], refs: &mut Vec<&'a [u8]>) -> ChainView<'a> {
+        refs.extend(bodies.iter().map(Vec::as_slice));
+        ChainView {
+            bodies: refs.to_vec(),
+            headers: headers_of(bodies),
+            mtp: vec![0_u32; bodies.len()],
+        }
+    }
+
+    // RCV-20
+    #[test]
+    fn a_second_copy_of_a_txid_inside_one_block_fails_the_replay() {
+        let first = spend(OutPoint::new(Txid::all_zeros(), 0), 1_000);
+        let child = spend(OutPoint::new(first.compute_txid(), 0), 900);
+        let other = spend(OutPoint::new(Txid::all_zeros(), 1), 500);
+        let prefix = vec![
+            block(vec![coinbase(0)]),
+            block(vec![coinbase(1), first.clone()]),
+            block(vec![coinbase(2), child]),
+        ];
+        let single = block(vec![coinbase(3), first.clone(), other.clone()]);
+        let doubled = block(vec![coinbase(3), first.clone(), other, first]);
+
+        let mut control = prefix.clone();
+        control.push(single);
+        let control_bodies: Vec<Vec<u8>> = control.iter().map(serialize).collect();
+        let mut control_refs = Vec::new();
+        let control_chain = view_of(&control_bodies, &mut control_refs);
+        assert!(
+            matches!(check_bip30(&control_chain), Ok(0)),
+            "one copy of each txid replays clean"
+        );
+
+        let mut duplicated = prefix;
+        duplicated.push(doubled);
+        let duplicated_bodies: Vec<Vec<u8>> = duplicated.iter().map(serialize).collect();
+        let mut duplicated_refs = Vec::new();
+        let duplicated_chain = view_of(&duplicated_bodies, &mut duplicated_refs);
+        let result = check_bip30(&duplicated_chain);
+        assert!(
+            matches!(result, Err(BootstrapError::DuplicateTxid { height: 3, .. })),
+            "the second copy of a txid in one block fails closed, got {result:?}"
+        );
+    }
+}
