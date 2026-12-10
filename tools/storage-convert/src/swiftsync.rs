@@ -382,14 +382,18 @@ mod tests {
         bodies.iter().map(Vec::as_slice).collect()
     }
 
+    fn read_artifacts(out: &Path) -> Result<Artifacts, BootstrapError> {
+        let path = out.join(artifact::MANIFEST_FILE);
+        let manifest = Manifest::decode(&std::fs::read(&path).expect("manifest reads"), &path)?;
+        Artifacts::load(out, manifest)
+    }
+
     fn validate_dir(
         bodies: &[Vec<u8>],
         out: &Path,
         network: Network,
     ) -> Result<Validated, BootstrapError> {
-        let path = out.join(artifact::MANIFEST_FILE);
-        let manifest = Manifest::decode(&std::fs::read(&path).expect("manifest reads"), &path)?;
-        let artifacts = Artifacts::load(out, manifest)?;
+        let artifacts = read_artifacts(out)?;
         let (chain, _) = chain_view(refs(bodies), network)?;
         validate::validate(&chain, &artifacts, Salt::new([5; 32]), network)
     }
@@ -399,10 +403,21 @@ mod tests {
         network: Network,
         chunk_blocks: u32,
     ) -> Result<Validated, BootstrapError> {
+        certify_with(bodies, network, chunk_blocks, |bodies, out| {
+            validate_dir(bodies, out, network)
+        })
+    }
+
+    fn certify_with(
+        bodies: &[Vec<u8>],
+        network: Network,
+        chunk_blocks: u32,
+        validate: impl FnOnce(&[Vec<u8>], &Path) -> Result<Validated, BootstrapError>,
+    ) -> Result<Validated, BootstrapError> {
         let directory = tempfile::tempdir().expect("temporary directory");
         let out = directory.path().join("artifacts");
         let produced = produce::produce(&refs(bodies), network, chunk_blocks, &out)?;
-        let validated = validate_dir(bodies, &out, network)?;
+        let validated = validate(bodies, &out)?;
         assert_eq!(
             produced.stats.muhash.finalize_hash(),
             validated.stats.muhash.finalize_hash(),
@@ -482,7 +497,13 @@ mod tests {
         let bytes = consensus::consensus_bytes(block);
         let parsed = ParsedBlock::parse_exact(&bytes).expect("block layout");
         let facts = BlockFacts::from_parsed(&parsed);
-        validate::check_block_rules(Network::Mainnet, height, block, &facts)
+        validate::check_block_rules(
+            Network::Mainnet,
+            Network::Mainnet.bip34_activation_height(),
+            height,
+            block,
+            &facts,
+        )
     }
 
     fn remerkle(block: &mut consensus::Block) {
@@ -1290,6 +1311,42 @@ mod tests {
         );
     }
 
+    fn validate_pre_bip34_regtest_dir(
+        bodies: &[Vec<u8>],
+        out: &Path,
+    ) -> Result<Validated, BootstrapError> {
+        let headers = bodies
+            .iter()
+            .map(|body| {
+                let header =
+                    deserialize::<Header>(&body[..Header::LEN]).expect("fixture header decodes");
+                (header, Hash256::from(header.compute_hash()))
+            })
+            .collect();
+        let chain = ChainView {
+            bodies: refs(bodies),
+            headers,
+            mtp: (0..bodies.len())
+                .map(|height| {
+                    regtest::median_time_past(u32::try_from(height).expect("fixture height"))
+                })
+                .collect(),
+        };
+        validate::validate_pre_bip34_regtest(&chain, &read_artifacts(out)?, Salt::new([5; 32]))
+    }
+
+    fn certify_short(
+        blocks: &[bitcoin::Block],
+        chunk_blocks: u32,
+    ) -> Result<Validated, BootstrapError> {
+        certify_with(
+            &regtest_bodies(blocks),
+            Network::Regtest,
+            chunk_blocks,
+            validate_pre_bip34_regtest_dir,
+        )
+    }
+
     fn short_fixture() -> &'static short::Fixture {
         static FIXTURE: std::sync::OnceLock<short::Fixture> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(short::build)
@@ -1336,7 +1393,7 @@ mod tests {
             "Core accepted a chain that repeats T after the first T:0 is spent"
         );
         let (txouts, total_amount, muhash) = verdicts.utxo;
-        let report = certify(&fixture.blocks, 50).expect("the Core-accepted chain validates");
+        let report = certify_short(&fixture.blocks, 50).expect("the Core-accepted chain validates");
         assert_eq!(
             (
                 report.stats.utxo_count,
@@ -1378,7 +1435,7 @@ mod tests {
             }
         });
         reseal(&out);
-        validate_dir(&bodies, &out, Network::Regtest)
+        validate_pre_bip34_regtest_dir(&bodies, &out)
     }
 
     // RCV-20
@@ -1398,7 +1455,7 @@ mod tests {
             height + 1,
         ));
         assert!(
-            matches!(certify(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
+            matches!(certify_short(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
             "honest artifacts record an overwrite, which only a BIP30 exception may carry"
         );
         let both_unspent = crafted_repeat(&repeated, *height, |out, clear| {
@@ -1434,7 +1491,7 @@ mod tests {
             .find(|(name, ..)| name == "bip30-spend-and-repeat-in-one-block")
             .expect("judged");
         assert_eq!(core, "bad-txns-BIP30");
-        let result = certify(&short_variant("bip30-spend-and-repeat-in-one-block"), 50);
+        let result = certify_short(&short_variant("bip30-spend-and-repeat-in-one-block"), 50);
         assert!(
             matches!(&result, Err(BootstrapError::Bip30 { height: at, .. }) if at == height),
             "{}",
@@ -1458,7 +1515,7 @@ mod tests {
         let child = repeated.last().expect("repeat").txdata[1].compute_txid();
         assert_eq!(child, repeated[202].txdata[1].compute_txid(), "U repeats");
         assert!(
-            matches!(certify(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
+            matches!(certify_short(&repeated, 50), Err(BootstrapError::Overwrite { height: at }) if at == *height),
             "honest artifacts record an overwrite, which only a BIP30 exception may carry"
         );
         let first_unspent = crafted_repeat(&repeated, *height, |out, clear| {
@@ -1628,7 +1685,7 @@ mod tests {
                         set_unspent(out, 50, *height, *offset);
                     }
                 }),
-                None => certify(&row.blocks, 50),
+                None => certify_short(&row.blocks, 50),
             };
             match (&row.expected, &result) {
                 (None, Ok(report)) => assert_eq!(
@@ -1664,7 +1721,7 @@ mod tests {
             .expect("judged");
         assert_eq!(core, "bad-blk-sigops");
         let blocks = short_variant("p2sh-sigops-over-limit");
-        let result = certify(&blocks, 50);
+        let result = certify_short(&blocks, 50);
         assert!(
             matches!(
                 &result,
@@ -1706,9 +1763,6 @@ mod tests {
         const SEQUENCE_FINAL: u32 = 0xffff_ffff;
         const SEQUENCE_LOCKTIME: u32 = 0xffff_fffe;
         const TIME_FLAG: u32 = 1 << 22;
-        const BIP34_HEIGHT: u32 = 500;
-        const BIP66_HEIGHT: u32 = 1_251;
-        const BIP65_HEIGHT: u32 = 1_351;
         const PUBKEY: [u8; 33] = [0x02; 33];
 
         #[derive(Clone, Debug)]
@@ -1908,26 +1962,14 @@ mod tests {
             }
         }
 
-        fn old_coinbase_sig(height: u32) -> Vec<u8> {
-            let mut sig = vec![0x04];
-            sig.extend_from_slice(&height.to_le_bytes());
-            sig
-        }
-
         fn bip34_coinbase_sig(height: u32) -> Vec<u8> {
-            Builder::new()
-                .push_int(i64::from(height))
-                .into_script()
-                .to_bytes()
-        }
-
-        fn base_version(height: u32) -> i32 {
-            match height {
-                h if h >= BIP65_HEIGHT => 4,
-                h if h >= BIP66_HEIGHT => 3,
-                h if h >= BIP34_HEIGHT => 2,
-                _ => 1,
-            }
+            let builder = Builder::new().push_int(i64::from(height));
+            let builder = if height <= 16 {
+                builder.push_int(0)
+            } else {
+                builder
+            };
+            builder.into_script().into_bytes()
         }
 
         fn fees_of(txs: &[Transaction], values: &HashMap<OutPoint, u64>) -> u64 {
@@ -2057,11 +2099,11 @@ mod tests {
             let named = |state: &mut State, name| Spend::to(state.take(name));
             let spend = match height {
                 400 => Spend {
-                    version: 1,
+                    sequence: 1,
                     ..named(state, "csv-pre")
                 },
                 420 | 450 => Spend {
-                    lock_time: median_time_past(height - 1) - u32::from(height == 450),
+                    lock_time: median_time_past(height - 1) - 1,
                     sequence: SEQUENCE_LOCKTIME,
                     ..named(
                         state,
@@ -2086,14 +2128,18 @@ mod tests {
                 },
                 470 => named(state, "witness"),
                 1_240 => Spend {
-                    script_sig: Some([push(&[0x01]), push(&PUBKEY)].concat()),
+                    script_sig: Some([push(&[]), push(&PUBKEY)].concat()),
                     ..named(state, "der-pre")
                 },
                 1_260 => Spend {
                     script_sig: Some([push(&[]), push(&PUBKEY)].concat()),
                     ..named(state, "der-post")
                 },
-                1_340 => named(state, "cltv-pre"),
+                1_340 => Spend {
+                    lock_time: 500,
+                    sequence: SEQUENCE_LOCKTIME,
+                    ..named(state, "cltv-pre")
+                },
                 1_360 => Spend {
                     lock_time: 500,
                     sequence: SEQUENCE_LOCKTIME,
@@ -2177,6 +2223,20 @@ mod tests {
                 out.push((name, variant(&plan, prev, values, commit)));
             };
             match plan.height {
+                1 => {
+                    let mut missing = plan.clone();
+                    missing.coinbase_sig = vec![0, 0];
+                    add("bip34-height-missing", missing, &values, true);
+                    for (name, version) in [
+                        ("version-1-after-bip34", 1),
+                        ("version-2-after-bip66", 2),
+                        ("version-3-after-bip65", 3),
+                    ] {
+                        let mut old = plan.clone();
+                        old.version = version;
+                        add(name, old, &values, true);
+                    }
+                }
                 350 => {
                     let plan = with_extra(Spend::to(state.take("p2sh-false")), &mut values);
                     add("p2sh-redeem-false", plan, &values, true);
@@ -2237,23 +2297,10 @@ mod tests {
                     let plan = with_extra(spend, &mut values);
                     add("weight-over-limit", plan, &values, true);
                 }
-                500 => {
-                    let mut missing = plan.clone();
-                    missing.coinbase_sig = old_coinbase_sig(500);
-                    add("bip34-height-missing", missing, &values, true);
-                    let mut old = plan.clone();
-                    old.version = 1;
-                    add("version-1-after-bip34", old, &values, true);
-                }
                 600 => {
                     let mut wrong = plan.clone();
                     wrong.coinbase_sig = bip34_coinbase_sig(601);
                     add("bip34-height-wrong", wrong, &values, true);
-                }
-                1_251 => {
-                    let mut old = plan.clone();
-                    old.version = 2;
-                    add("version-2-after-bip66", old, &values, true);
                 }
                 1_260 => {
                     let spend = Spend {
@@ -2262,11 +2309,6 @@ mod tests {
                     };
                     let plan = with_last(spend, &mut values);
                     add("dersig-non-der-signature", plan, &values, true);
-                }
-                1_351 => {
-                    let mut old = plan.clone();
-                    old.version = 3;
-                    add("version-3-after-bip65", old, &values, true);
                 }
                 1_360 => {
                     let plan = with_last(Spend::to(state.take("cltv-post")), &mut values);
@@ -2292,13 +2334,9 @@ mod tests {
                 let before = state.clone();
                 let plan = Plan {
                     height,
-                    version: base_version(height),
+                    version: 4,
                     time: block_time(height),
-                    coinbase_sig: if height >= BIP34_HEIGHT {
-                        bip34_coinbase_sig(height)
-                    } else {
-                        old_coinbase_sig(height)
-                    },
+                    coinbase_sig: bip34_coinbase_sig(height),
                     txs: base_txs(height, &mut state),
                 };
                 let block = assemble(&plan, prev, &state.values, true);

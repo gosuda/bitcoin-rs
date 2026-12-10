@@ -18,6 +18,7 @@ members = [
     "tools/p2pk-scan",
     "tools/exposure-census",
     "tools/storage-convert",
+    "tools/divergence-monitor",
 ]
 
 [workspace.package]
@@ -167,6 +168,7 @@ compact_str = { version = ">=0.9, <1", default-features = false, features = ["st
 bytemuck = { version = ">=1.25, <2", default-features = false, features = ["derive"] }
 bytes    = { version = ">=1.11.1, <2", default-features = false }
 zerocopy = { version = "0.8.57", default-features = false, features = ["derive", "std"] }
+zstd     = { version = ">=0.13.3, <0.14", default-features = false }
 
 # --- Storage backends ---------------------------------------------------------
 # rust-rocksdb 0.54 line.

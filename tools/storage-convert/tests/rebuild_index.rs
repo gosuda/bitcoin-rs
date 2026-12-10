@@ -64,7 +64,7 @@ fn parse_rebuild_report(output: &Output) -> TestResult<RebuildIndexReport> {
 fn seeded_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
     let scripthash = bitcoin_rs_index::ScriptHash::from_script_bytes(&[0x51, 0x01]);
@@ -174,7 +174,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -205,7 +205,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -222,7 +222,7 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("chainstate"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let cs_store = RocksDbStore::open(datadir.join("chainstate"))?;
     drop(cs_store);
 
@@ -657,7 +657,7 @@ fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("blocks"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     drop(store);
     Ok(datadir)
@@ -1426,7 +1426,7 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
     drop(store);
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "7\n")?;
     symlink(&victim, datadir.join("txindex"))?;
     let output = rebuild(&datadir)?;
     assert!(
@@ -1463,7 +1463,8 @@ fn rebuild_index_corrupt_source_leaves_existing_index_intact() -> TestResult {
     write_block_records(&datadir, &refs)?;
     let path = datadir.join("blocks").join("blk00000.dat");
     let mut bytes = fs::read(&path)?;
-    let second_record = 44 + blocks[0].body.len();
+    let stored_len = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+    let second_record = 48 + usize::try_from(stored_len)?;
     bytes[second_record] = b'X';
     fs::write(&path, bytes)?;
     let output = rebuild(&datadir)?;

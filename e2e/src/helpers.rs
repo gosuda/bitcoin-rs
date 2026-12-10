@@ -354,14 +354,10 @@ pub fn wait_for_mempool_tx(node: &mut ProcessNode, txid: &str, timeout: Duration
 }
 
 fn bip34_script_sig(height: u32, tag: u8) -> Vec<u8> {
-    let le = height.to_le_bytes();
-    let used = le
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(1, |last| last + 1);
-    let mut script = Vec::with_capacity(used + 3);
-    script.push(u8::try_from(used).unwrap_or(1));
-    script.extend_from_slice(&le[..used]);
+    let mut script = Builder::new()
+        .push_int(i64::from(height))
+        .into_script()
+        .into_bytes();
     script.extend_from_slice(&[0x01, tag]);
     script
 }
@@ -396,7 +392,7 @@ pub fn segwit_coinbase_block(parent: &Block, height: u32, tag: u8) -> Block {
     };
     let mut block = Block {
         header: Header {
-            version: parent.header.version,
+            version: BlockVersion::from_consensus(0x2000_0000),
             prev_blockhash: parent.block_hash(),
             merkle_root: parent.header.merkle_root,
             time: parent.header.time.saturating_add(1),

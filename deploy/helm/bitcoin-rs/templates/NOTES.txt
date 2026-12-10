@@ -1,0 +1,24 @@
+bitcoin-rs runs on {{ .Values.network }} as StatefulSet {{ include "bitcoin-rs.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+Wait for the pod to become Ready:
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "bitcoin-rs.fullname" . }}
+
+Ready means that RPC answers. It does not mean that the initial sync is complete.
+
+Reach RPC from this machine without exposing it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "bitcoin-rs.fullname" . }}-rpc {{ include "bitcoin-rs.rpcPort" . }}:{{ include "bitcoin-rs.rpcPort" . }}
+
+RPC uses unencrypted HTTP Basic authentication. Keep it inside the cluster.
+{{- if .Values.networkPolicy.enabled }}
+Only pods with the label bitcoin-rs/rpc-client={{ include "bitcoin-rs.fullname" . }} can reach RPC.
+Put that label in the pod template of each RPC client.
+{{- end }}
+
+Stop the node cleanly before a backup or an upgrade, and wait until the pod is gone:
+  kubectl -n {{ .Release.Namespace }} scale statefulset/{{ include "bitcoin-rs.fullname" . }} --replicas=0
+  kubectl -n {{ .Release.Namespace }} wait --for=delete pod/{{ include "bitcoin-rs.fullname" . }}-0 --timeout={{ add .Values.terminationGracePeriodSeconds 60 }}s
+
+After a change to the RPC Secret, restart the pod. The node reads the credentials only at startup:
+  kubectl -n {{ .Release.Namespace }} rollout restart statefulset/{{ include "bitcoin-rs.fullname" . }}
+
+helm uninstall keeps the data volume claim data-{{ include "bitcoin-rs.fullname" . }}-0.
