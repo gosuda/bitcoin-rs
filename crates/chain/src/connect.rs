@@ -1687,35 +1687,155 @@ mod tests {
         Ok(())
     }
 
+    // SCR-06
     #[test]
     fn version_max_tx_enforces_bip68_relative_lock() -> TestResult {
-        let handles = empty_handles();
-        seed_genesis(&handles)?;
+        let mut chain = handles(
+            Network::Regtest,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+        );
+        seed_genesis(&chain)?;
 
         let spend = version_max_spend(1000, u32::MAX);
-        let tip_hash = apply_regtest_chain_to_height(&handles, 500)?;
-        let mut block = mined_block_with_prev_hash(tip_hash, 501, vec![coinbase(501), spend])?;
-        let error = handles
-            .apply_block(&BlockImage::from_local(block.clone()))
-            .err()
-            .ok_or(TestError::UnexpectedSuccess(
-                "an unmet relative lock must reject the block",
-            ))?;
-        let ApplyError::Consensus(bitcoin_rs_consensus::ConsensusError::Bip { bip, .. }) = error
-        else {
-            panic!("expected a BIP68 consensus error, got {error:?}");
-        };
-        assert_eq!(bip, "BIP68");
+        let tip_hash = apply_regtest_chain_to_height(&chain, 500)?;
+        let block = mined_block_with_prev_hash(tip_hash, 501, vec![coinbase(501), spend])?;
+        let tip = chain
+            .applied_tip_snapshot()
+            .ok_or(TestError::Missing("tip"))?;
+        let softfork = crate::chain::softfork_state(
+            &chain.block_tree.read(),
+            Network::Regtest,
+            Some(tip.tip_id),
+            501,
+        );
+        let flags = bitcoin_rs_consensus::verify_block::verify_flags(
+            Network::Regtest,
+            501,
+            block.block_hash().0,
+            softfork,
+        );
+        let cache = Arc::new(bitcoin_rs_consensus::ScriptExecutionCache::new());
+        cache.insert(block.txs[1].wtxid(), flags);
+        chain.script_cache = Some(cache);
+        let image = BlockImage::from_local(block);
+        for result in [
+            chain.validate_mining_candidate(&image),
+            chain.apply_block(&image).map(|_| ()),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(ApplyError::Consensus(ConsensusError::Bip {
+                        bip: "BIP68",
+                        ..
+                    }))
+                ),
+                "expected BIP68 rejection: {result:?}"
+            );
+        }
 
         let handles = empty_handles();
         seed_genesis(&handles)?;
         let tip_hash = apply_regtest_chain_to_height(&handles, 500)?;
-        block = mined_block_with_prev_hash(
+        let block = mined_block_with_prev_hash(
             tip_hash,
             501,
             vec![coinbase(501), version_max_spend(1000, 1)],
         )?;
         handles.apply_block(&BlockImage::from_local(block))?;
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn mining_cache_leaves_current_coins_and_local_overlay_authoritative() -> TestResult {
+        let mut chain = handles(
+            Network::Regtest,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+        );
+        seed_genesis(&chain)?;
+        let parent = apply_regtest_chain_to_height(&chain, 100)?;
+        let cache = Arc::new(bitcoin_rs_consensus::ScriptExecutionCache::new());
+        chain.script_cache = Some(Arc::clone(&cache));
+        let image_with = |parent, height, spends: &[Tx]| -> TestResult<BlockImage> {
+            let txs = core::iter::once(coinbase(height))
+                .chain(spends.iter().cloned())
+                .collect();
+            let block = mined_block_with_prev_hash(parent, height, txs)?;
+            let image = BlockImage::from_local(block);
+            let tip = chain
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("tip"))?;
+            let softfork = crate::chain::softfork_state(
+                &chain.block_tree.read(),
+                Network::Regtest,
+                Some(tip.tip_id),
+                height,
+            );
+            let flags = bitcoin_rs_consensus::verify_block::verify_flags(
+                Network::Regtest,
+                height,
+                image.block_hash().0,
+                softfork,
+            );
+            for tx in spends {
+                cache.insert(tx.wtxid(), flags);
+            }
+            Ok(image)
+        };
+        let funding = OutPoint::new(coinbase(1).txid(), 0);
+        let first = op_true_spend(funding, 1_000);
+        let output = OutPoint::new(first.txid(), 0);
+        let second = op_true_spend(output, 500);
+        let ordered = image_with(parent, 101, &[first.clone(), second.clone()])?;
+        chain.validate_block(&ordered)?;
+        chain.validate_mining_candidate(&ordered)?;
+        for spends in [
+            [second.clone(), first.clone()],
+            [
+                first.clone(),
+                op_true_spend(OutPoint::new(first.txid(), 1), 500),
+            ],
+            [first.clone(), op_true_spend(funding, 400)],
+        ] {
+            let invalid = image_with(parent, 101, &spends)?;
+            assert!(matches!(
+                chain.validate_mining_candidate(&invalid),
+                Err(ApplyError::Consensus(ConsensusError::MissingPrevout {
+                    input_index: 0
+                }))
+            ));
+        }
+
+        let mut bad_script = second;
+        bad_script.inputs[0].script_sig = Script::from_bytes(vec![0x6a]);
+        let invalid = image_with(parent, 101, &[first.clone(), bad_script])?;
+        assert!(matches!(
+            chain.validate_mining_candidate(&invalid),
+            Err(ApplyError::Consensus(ConsensusError::Script {
+                input_index: 0,
+                ..
+            }))
+        ));
+
+        let immature = op_true_spend(OutPoint::new(coinbase(100).txid(), 0), 1_000);
+        let invalid = image_with(parent, 101, &[immature])?;
+        assert!(matches!(
+            chain.validate_mining_candidate(&invalid),
+            Err(ApplyError::Consensus(ConsensusError::Bip {
+                bip: "COINBASE_MATURITY",
+                ..
+            }))
+        ));
+
+        chain.apply_block(&ordered)?;
+        let invalid = image_with(ordered.block_hash(), 102, &[first])?;
+        assert!(matches!(
+            chain.validate_mining_candidate(&invalid),
+            Err(ApplyError::Consensus(ConsensusError::MissingPrevout {
+                input_index: 0
+            }))
+        ));
         Ok(())
     }
 
@@ -1904,6 +2024,7 @@ use crate::chain::TipSnapshot;
 use crate::chain::node::NodeId;
 use crate::error::ApplyError;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header, Txid};
+use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
 use bitcoin_rs_consensus::{MAX_SCRIPT_SIZE, UtxoView};
 use bitcoin_rs_storage::ScriptAttestation;
 use bitcoin_rs_storage::utxo::contract::{
@@ -2254,10 +2375,14 @@ impl ScriptVerification<'_, '_> {
         timings: &mut ApplyTimings,
     ) -> core::result::Result<(ScriptsRan, Option<super::PrevoutHold>), ApplyError> {
         let script_verify_started = quanta::Instant::now();
-        let script_cache = if self.intent == ApplyIntent::Commit {
-            self.handles.script_cache.as_deref()
-        } else {
-            None
+        let script_cache = match (self.intent, self.handles.script_cache.as_deref()) {
+            (ApplyIntent::Commit, Some(cache)) => BlockScriptCache::Consume(cache),
+            (ApplyIntent::MiningCandidate, Some(cache))
+                if !self.tx_plan.needs_local_utxo_overlay =>
+            {
+                BlockScriptCache::ReadForMining(cache)
+            }
+            _ => BlockScriptCache::Uncached,
         };
         let script_verify_result = if self.transactions_proven {
             Ok((ScriptsRan::Executed, None))
@@ -3000,7 +3125,7 @@ fn commit_application(
         resolved: &resolved,
     })?;
     check_coinbase_value(handles, height, &value_totals)?;
-    if intent == ApplyIntent::Propose {
+    if intent != ApplyIntent::Commit {
         return Ok(ApplyFinish::Proposed);
     }
 

@@ -110,6 +110,11 @@ Nothing below the owner facade can interpret or copy the same data again.
 - A signature cache entry must bind the exact verification inputs.
 - A script-result cache entry must bind the transaction, the resolved prevouts, and the verification flags.
 - Cache eviction must not change validation results.
+- Locally assembled Native mining candidates MAY read existing script results after resolving inputs from the current snapshot.
+- A mining cache read MUST use the block image's exact witness transaction id and the current verification flags.
+- The read MUST NOT consume, insert, or refresh an entry.
+- Current coin availability, maturity, relative locks, value, and sigop checks MUST still run.
+- RPC proposals, non-Native verification, and candidates that need a local UTXO overlay MUST use the full verifier.
 
 ### `WIN-01`: Ordered transaction resolution
 

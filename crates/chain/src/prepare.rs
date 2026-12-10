@@ -343,7 +343,7 @@ pub(super) fn verify_block_transactions(
     context: &BlockValidationContext,
     skip_scripts: bool,
     script_source: &bitcoin_rs_consensus::kernel::BlockScriptSource,
-    script_cache: Option<&bitcoin_rs_consensus::ScriptExecutionCache>,
+    script_cache: bitcoin_rs_consensus::verify_tx::BlockScriptCache<'_>,
 ) -> core::result::Result<(ScriptsRan, Option<super::PrevoutHold>), ApplyError> {
     debug_assert_eq!(view.tx_count(), view.txids().len());
     if tx_plan.only_coinbase {

@@ -680,6 +680,7 @@ pub struct DisconnectOutcome {
 enum ApplyIntent {
     Commit,
     Propose,
+    MiningCandidate,
 }
 
 enum ApplyFinish {
@@ -1546,6 +1547,22 @@ impl Chainstate {
     }
 
     pub fn validate_block(&self, payload: &BlockImage) -> core::result::Result<(), ApplyError> {
+        self.validate_uncommitted_block(payload, ApplyIntent::Propose)
+    }
+
+    /// Validate a locally assembled mining candidate against the current applied snapshot.
+    pub fn validate_mining_candidate(
+        &self,
+        payload: &BlockImage,
+    ) -> core::result::Result<(), ApplyError> {
+        self.validate_uncommitted_block(payload, ApplyIntent::MiningCandidate)
+    }
+
+    fn validate_uncommitted_block(
+        &self,
+        payload: &BlockImage,
+        intent: ApplyIntent,
+    ) -> core::result::Result<(), ApplyError> {
         self.admission.ensure_open()?;
         if self.shutdown.reader().is_triggered() {
             return Err(ApplyError::Shutdown);
@@ -1586,7 +1603,7 @@ impl Chainstate {
                     scripts_verified,
                 }),
             },
-            ApplyIntent::Propose,
+            intent,
             PublishMode::Now,
         );
         drop(snapshot);
@@ -1616,7 +1633,7 @@ impl Chainstate {
         match result? {
             ApplyFinish::Proposed => Ok(()),
             ApplyFinish::Committed(_) => {
-                unreachable!("propose intent does not persist")
+                unreachable!("uncommitted validation does not persist")
             }
         }
     }
@@ -3628,44 +3645,49 @@ mod tests {
         fn proposal_snapshot_allows_a_commit_and_refuses_its_stale_verdict() -> TestResult {
             use std::time::Duration;
 
-            let store = PoisonedStore::new();
-            let chain = handles_with_store(
-                Network::Regtest,
-                Arc::new(UtxoSet::new()),
-                Arc::clone(&store),
-            );
-            let genesis = Network::Regtest.genesis_block();
-            let child = BlockImage::from_local(mined_child(genesis.block_hash(), 1)?);
-            chain.apply_block(&BlockImage::from_local(genesis))?;
-            let (captured, entered) = crossbeam_channel::bounded(1);
-            let (advance, resume) = crossbeam_channel::bounded(1);
-            *store.snapshot_gate.lock() = Some(SnapshotGate { captured, resume });
-            let (committed, finished) = crossbeam_channel::bounded(1);
-            let (verdict, published_first) = std::thread::scope(|scope| {
-                let advance_guard = advance;
-                let proposal = scope.spawn(|| chain.validate_block(&child));
-                entered
-                    .recv_timeout(Duration::from_secs(2))
-                    .map_err(|_| TestError::Missing("proposal did not capture its snapshot"))?;
-                let chain = &chain;
-                let child = &child;
-                let writer = scope.spawn(move || {
-                    let _ = committed.send(chain.apply_block(child));
-                });
-                let published_first = finished.recv_timeout(Duration::from_secs(2));
-                let _ = advance_guard.send(());
-                writer
-                    .join()
-                    .map_err(|_| TestError::Missing("writer panicked"))?;
-                let verdict = proposal
-                    .join()
-                    .map_err(|_| TestError::Missing("proposal panicked"))?;
-                Ok::<_, TestError>((verdict, published_first))
-            })?;
-            let outcome = published_first
-                .map_err(|_| TestError::Missing("proposal blocked the writer"))??;
-            assert_eq!(outcome.hash, child.block_hash().0);
-            assert!(matches!(verdict, Err(ApplyError::ConcurrentChainChange)));
+            for validate in [
+                Chainstate::validate_block,
+                Chainstate::validate_mining_candidate,
+            ] {
+                let store = PoisonedStore::new();
+                let chain = handles_with_store(
+                    Network::Regtest,
+                    Arc::new(UtxoSet::new()),
+                    Arc::clone(&store),
+                );
+                let genesis = Network::Regtest.genesis_block();
+                let child = BlockImage::from_local(mined_child(genesis.block_hash(), 1)?);
+                chain.apply_block(&BlockImage::from_local(genesis))?;
+                let (captured, entered) = crossbeam_channel::bounded(1);
+                let (advance, resume) = crossbeam_channel::bounded(1);
+                *store.snapshot_gate.lock() = Some(SnapshotGate { captured, resume });
+                let (committed, finished) = crossbeam_channel::bounded(1);
+                let (verdict, published_first) = std::thread::scope(|scope| {
+                    let advance_guard = advance;
+                    let proposal = scope.spawn(|| validate(&chain, &child));
+                    entered
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(|_| TestError::Missing("proposal did not capture its snapshot"))?;
+                    let chain = &chain;
+                    let child = &child;
+                    let writer = scope.spawn(move || {
+                        let _ = committed.send(chain.apply_block(child));
+                    });
+                    let published_first = finished.recv_timeout(Duration::from_secs(2));
+                    let _ = advance_guard.send(());
+                    writer
+                        .join()
+                        .map_err(|_| TestError::Missing("writer panicked"))?;
+                    let verdict = proposal
+                        .join()
+                        .map_err(|_| TestError::Missing("proposal panicked"))?;
+                    Ok::<_, TestError>((verdict, published_first))
+                })?;
+                let outcome = published_first
+                    .map_err(|_| TestError::Missing("proposal blocked the writer"))??;
+                assert_eq!(outcome.hash, child.block_hash().0);
+                assert!(matches!(verdict, Err(ApplyError::ConcurrentChainChange)));
+            }
             Ok(())
         }
 

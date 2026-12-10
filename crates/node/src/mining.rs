@@ -452,7 +452,7 @@ impl ChainContextSource for ChainContextAdapter {
             .map_err(|error| MiningControlError::Failed(CompactString::from(error.to_string())))?;
         let payload = AccountedBlock::encode(&self.block_memory, block)?;
         self.chainstate
-            .validate_block(&payload.image)
+            .validate_mining_candidate(&payload.image)
             .map_err(|error| test_block_validity_error(&error))
     }
 
