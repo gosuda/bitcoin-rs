@@ -42,7 +42,8 @@ pub fn snapshot_provenance(store: &dyn KvStore) -> Result<Option<[u8; 32]>, Inde
     store
         .get(ColumnFamily::UtxoMeta, SNAPSHOT_PROVENANCE_KEY)?
         .map(|value| {
-            <[u8; 32]>::try_from(value.as_ref()).map_err(|_| {
+            let bytes: &[u8] = value.as_ref();
+            <[u8; 32]>::try_from(bytes).map_err(|_| {
                 IndexError::Storage(bitcoin_rs_storage::StorageError::IncompatibleData(
                     "the snapshot provenance row is not 32 bytes".to_owned(),
                 ))
