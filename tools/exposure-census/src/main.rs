@@ -16,7 +16,9 @@ use bitcoin_rs_storage::{CoinStore, RocksDbStore};
 use clap::{ArgGroup, Parser};
 use serde::Serialize;
 
-use census::{Anchor, Breakdown, Census, DRAFT_REV, Error, MatchWriter, Totals, VECTOR_REV};
+use census::{
+    Anchor, Breakdown, Census, DRAFT_REV, Error, MatchWriter, SCHEMA_VERSION, Totals, VECTOR_REV,
+};
 use evidence::Disclosures;
 use snapshot::{Format, SnapshotInfo};
 
@@ -71,6 +73,7 @@ fn parse_network(s: &str) -> Result<Network, String> {
 
 #[derive(Serialize)]
 struct Report {
+    schema_version: &'static str,
     network: &'static str,
     height: u32,
     block_hash: String,
@@ -190,6 +193,7 @@ fn run(args: &Args) -> Result<Report, Error> {
         _ => "supplied snapshot",
     };
     Ok(Report {
+        schema_version: SCHEMA_VERSION,
         network: anchor.network.identity_name(),
         height: anchor.height,
         block_hash: anchor.hash.to_string(),
