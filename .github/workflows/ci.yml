@@ -16,6 +16,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "5"
 
 jobs:
   lint:
@@ -26,6 +27,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: ${{ runner.os }}-cargo-deny-db-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-deny-db-
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
@@ -158,6 +164,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
       - run: bash scripts/ci-setup.sh apt nextest corpus
       - name: Run lane
         run: |

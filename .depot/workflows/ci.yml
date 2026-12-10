@@ -22,6 +22,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "5"
 
 jobs:
   lint:
