@@ -11,15 +11,15 @@
 - [dependency-range.md](dependency-range.md): `DEP-01`–`DEP-03`, `FEAT-01`–`FEAT-02`.
 - [ecosystem-compatibility.md](ecosystem-compatibility.md): `ECO-01`–`ECO-09`.
 - [embedding.md](embedding.md): `EMB-01`–`EMB-10`.
-- [external-api.md](external-api.md): `API-01`–`API-38`.
+- [external-api.md](external-api.md): `API-01`–`API-40`.
 - [formal-verification.md](formal-verification.md): no clause IDs.
 - [indexing.md](indexing.md): `IDX-01`–`IDX-12`.
 - [mempool-mutations.md](mempool-mutations.md): `MPL-01`–`MPL-04`.
 - [mempool-policy.md](mempool-policy.md): `POL-01`–`POL-07`.
 - [p2p-wire.md](p2p-wire.md): `P2P-01`–`P2P-11`.
-- [pool.md](pool.md): `POOL-01`–`POOL-09`.
+- [pool.md](pool.md): `POOL-01`–`POOL-10`.
 - [qa-corpus.md](qa-corpus.md): `QAC-01`–`QAC-05`.
-- [recovery.md](recovery.md): `RCV-01`–`RCV-15`, `RCV-19`.
+- [recovery.md](recovery.md): `RCV-01`–`RCV-16`, `RCV-19`.
 - [reference-set.md](reference-set.md): `REF-01`–`REF-04`, `REF-06`–`REF-07`.
 - [storage-footprint.md](storage-footprint.md): `FP-01`–`FP-04`.
 - [synchronization.md](synchronization.md): `CONV-1`, `SYNC-01`–`SYNC-07`.
