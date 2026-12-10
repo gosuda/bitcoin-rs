@@ -256,7 +256,7 @@ impl BlockSync {
             return;
         }
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let switch_pending = match (chain_tip.as_deref(), applied_tip.as_deref()) {
@@ -307,7 +307,7 @@ impl BlockSync {
         next_expected_hash: Option<Hash256>,
     ) -> usize {
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         {
             let tree = self.chain.block_tree();
@@ -358,7 +358,7 @@ impl BlockSync {
             let outcome = {
                 let tree = self.chain.block_tree();
                 let chain_tip = self.chain.chain_tip();
-                let applied_tip = self.chain.applied_tip();
+                let applied_tip = self.chain.connected_tip();
                 let context = DeliveryContext {
                     tree: &tree,
                     chain_tip: chain_tip.as_deref(),
@@ -591,6 +591,8 @@ impl BlockSync {
         bytes: u64,
         budget: &crate::budget::NodeBudget,
     ) -> u64 {
+        self.epoch_close_wanted
+            .store(true, core::sync::atomic::Ordering::Release);
         let expected = self.next_expected_block_hash();
         let target = usize::try_from(bytes).unwrap_or(usize::MAX);
         let charged =
