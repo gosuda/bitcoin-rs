@@ -1,18 +1,5 @@
 \* CMT-03, SYNC-05
 ---------------------------- MODULE Commit ----------------------------
-(***************************************************************************)
-(* Epoch commit over a write-back coin view.                               *)
-(*                                                                         *)
-(* The apply owner connects blocks into the coin view as dirty records,    *)
-(* then closes the epoch: sync the block files, write one atomic batch     *)
-(* that holds the dirty records and the head, mark the records clean, and  *)
-(* publish. hist[h] is the coin state after block h under write-through,   *)
-(* the oracle. A crash drops every non-durable variable and forgets the    *)
-(* synced block-file height above the head. Disconnect needs a closed      *)
-(* epoch, restores the coin state of the parent, and lowers the synced     *)
-(* height with the head. Each key holds one output; the Rust model         *)
-(* coins_model.rs covers partial spends. Design model only.                *)
-(***************************************************************************)
 
 EXTENDS Naturals
 
@@ -74,10 +61,6 @@ After(op, val, k) ==
     [] op[k] = "spend" -> None
     [] OTHER -> val[k]
 
-(* The entry written for one key. A creation is fresh only when the key
-   has no view entry and no engine row. A BIP30 overwrite is never fresh.
-   Spending a fresh entry removes it and leaves no row. Spending any other
-   entry leaves a dirty tombstone that the batch deletes. *)
 Written(op, val, k) ==
   CASE op[k] = "keep" -> view[k]
     [] op[k] = "spend" /\ view[k].st = "dirty" /\ view[k].fresh -> Absent
@@ -123,7 +106,6 @@ WriteBatch ==
   /\ fill' = IF fill.key = "idle" THEN fill ELSE [fill EXCEPT !.stale = TRUE]
   /\ UNCHANGED << hist, tip, pub, bodySynced, view >>
 
-(* The flip to clean clears every fresh flag and drops every tombstone. *)
 FlipClean ==
   /\ pc = "written"
   /\ view' = [k \in Keys |->

@@ -127,6 +127,8 @@ Nothing below the owner facade can interpret or copy the same data again.
 - The window delta must aggregate net coin changes across all admitted blocks in the prefix.
 - The valid prefix must merge its window delta into the dirty coin records of the open epoch.
 
+Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. `crates/storage/src/utxo/stats/coin_stats.rs::partial_stats_changes_combine_in_any_order` checks that the order of delta aggregation does not change the statistics. `crates/chain/src/lib.rs::every_committed_prefix_equals_sequential_execution` compares the head and coin rows of each committed prefix with sequential execution.
+
 ### `WIN-04`: Ephemeral output suppression
 
 - An output that is created and spent inside one epoch must appear in the ordered transitions.
@@ -153,7 +155,7 @@ Nothing below the owner facade can interpret or copy the same data again.
 ### `WIN-08`: Partial window prefix commitment
 
 - If block j of a window has a non-fatal failure, the engine can commit the valid prefix that ends at block j-1.
-- For a non-fatal failure of block j, the engine must commit the open epoch through block j-1 before it marks block j.
+- For a permanent validation failure at block j, the engine MUST commit the open epoch through block j-1 before it marks block j invalid.
 - A fatal storage or state failure must abandon the epoch, discard speculative and dirty state, close mutation admission, and commit no prefix.
 - The engine must discard all speculative state for block j and subsequent blocks.
 
@@ -402,12 +404,14 @@ Nothing below the owner facade can interpret or copy the same data again.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
 - Projection catch-up prepares blocks on the global pool when no background CPU share table is configured or when it holds a background permit. Otherwise it prepares them on the calling thread.
-- The coin statistics change of a commit batch runs on the global pool as one parallel map over the coin rows of the batch only for a tracked coin store whose batch writes a new head, as required by `RCV-19`. The map runs before the batch is written.
+- A tracked coin store whose batch writes a new head computes the coin statistics change before the write (`RCV-19`). For each chunk of up to 4,096 keys, the calling thread reads the committed coin rows. The global pool decodes and hashes the committed and final rows in that chunk. Pool workers do not read storage.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large batches.
 - Background CPU permits count the background operations in flight. The node grants at most the total workers minus the foreground reserve.
 - Bulk scoring holds one background permit while it runs, when one is free. It runs on the calling thread.
 - Blocking storage operations must run on the calling thread. Projection catch-up is the exception: when it runs in parallel, its pool workers read undo records from storage.
 - The node must not nest worker thread pools or construct per-input task graphs. The node builds one worker pool, and script checks form one flat map with no dependency graph.
+
+Proof: `crates/node/global_pool_tests.rs::node_start_caps_the_global_rayon_pool_at_four_threads` checks the pool bound. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` compares the listener and the row with a full scan at each epoch commit. No test checks the thread placement or timing of the map.
 
 ### `BUD-05`: Reserved foreground progress
 

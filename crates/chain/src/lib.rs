@@ -2203,7 +2203,7 @@ mod test_fixtures {
     impl PrefetchMeasurements {
         const NAMES: [&str; 6] = [
             "storage.coins.backend_read_groups",
-            "storage.coins.rocksdb_group_read_calls",
+            "storage.coins.rocksdb_read_api_calls",
             "storage.coins.backend_requested_keys",
             "storage.coins.batch_cache_hits",
             "storage.coins.backend_value_bytes",
@@ -2556,7 +2556,9 @@ mod test_fixtures {
                                 .checked_sub(1)
                                 .ok_or(TestError::Missing("mature coinbase height"))?;
                             let coinbase = funded
-                                .get(index)
+                                .iter()
+                                .chain(generated.iter())
+                                .nth(index)
                                 .ok_or(TestError::Missing("mature coinbase block"))?;
                             OutPoint::new(coinbase.txs[0].txid(), 0)
                         }
@@ -6169,14 +6171,33 @@ mod tests {
         #[test]
         fn bip30_overwrite_stays_explicit() -> TestResult {
             let genesis = Network::Regtest.genesis_block();
-            let b1 = mined_child(genesis.block_hash(), 1)?;
+            let funding =
+                bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[0x5a; 32]));
+            let repeated = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(funding, 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(40_000),
+                    script_pubkey: Script::from_bytes(vec![OP_PUSHNUM_1]),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let mut b1 = mined_child(genesis.block_hash(), 1)?;
+            b1.txs.push(repeated.clone());
+            remine(&mut b1)?;
             let b2 = mined_child(b1.block_hash(), 2)?;
             let mut duplicate = mined_child(b2.block_hash(), 3)?;
-            duplicate.txs[0] = b1.txs[0].clone();
+            duplicate.txs.push(repeated);
             remine(&mut duplicate)?;
             let blocks = [b1.clone(), b2.clone(), duplicate.clone()];
 
             let windowed = fresh_regtest_chain_with_bodies()?;
+            insert_engine_coin(&windowed, funding)?;
             let block_refs: Vec<&Block> = blocks.iter().collect();
             apply_headers(&windowed, &block_refs)?;
             let payloads = dump_payloads(&blocks);
@@ -6191,7 +6212,7 @@ mod tests {
             assert!(
                 matches!(
                     *error.source,
-                    ApplyError::Consensus(ConsensusError::Bip { .. })
+                    ApplyError::Consensus(ConsensusError::Bip { bip: "BIP30", .. })
                 ),
                 "the duplicate must be refused by the BIP30 rule, got {:?}",
                 error.source
@@ -6212,6 +6233,7 @@ mod tests {
             assert_eq!(committed_head.tip, b2.block_hash().0);
             let committed = committed_head.height;
             let sequential = fresh_regtest_chain_with_bodies()?;
+            insert_engine_coin(&sequential, funding)?;
             for block in blocks.iter().take(usize::try_from(committed)?) {
                 sequential.apply_block(&BlockImage::from_local(block.clone()))?;
             }
@@ -6739,8 +6761,26 @@ mod tests {
             let b1_payload = BlockImage::from_local(b1.clone());
             chain.apply_window(&[&b1_payload])?;
 
-            let b2 = mined_block_with_prev_hash(b1.block_hash(), 2, vec![b1.txs[0].clone()])?;
-            assert_eq!(b1.txs[0].txid(), b2.txs[0].txid());
+            let b2 = mined_child(b1.block_hash(), 2)?;
+            let control = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            seed_genesis(&control)?;
+            commit_genesis_head(&control)?;
+            for target in [&chain, &control] {
+                insert_engine_coin(target, b2.txs[0].txid())?;
+            }
+            apply_headers(&control, &[&b1, &b2])?;
+            control.apply_block(&b1_payload)?;
+            let refused = control.apply_block(&BlockImage::from_local(b2.clone()));
+            assert!(
+                matches!(
+                    refused,
+                    Err(ApplyError::Consensus(ConsensusError::Bip {
+                        bip: "BIP30",
+                        ..
+                    }))
+                ),
+                "without the replay token the seeded coin is a BIP30 duplicate, got {refused:?}"
+            );
             apply_headers(&chain, &[&b2])?;
             let b2_payload = BlockImage::from_local(b2);
 
@@ -7177,17 +7217,17 @@ mod tests {
                         let staged_peak = *budget.peak.lock();
                         let [
                             read_groups,
-                            read_calls,
+                            read_api_calls,
                             requested_keys,
                             hits,
                             bytes,
                             wait_ns,
                         ] = std::array::from_fn(|i| after[i] - before[i]);
-                        assert!(read_calls >= read_groups);
+                        assert!(read_api_calls >= read_groups);
                         if !warm {
                             assert!(read_groups > 0 && bytes > 0);
                             let read_counts =
-                                (read_groups, read_calls, requested_keys, hits, bytes);
+                                (read_groups, read_api_calls, requested_keys, hits, bytes);
                             if lanes == 0 {
                                 baseline_cold_reads = Some(read_counts);
                             }
@@ -7211,7 +7251,7 @@ mod tests {
                         );
                         assert_eq!(expected_coins.get_or_insert_with(|| coins.clone()), &coins);
                         eprintln!(
-                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_calls={read_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
+                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_api_calls={read_api_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
                             keys.len(),
                             elapsed.as_micros()
                         );
@@ -7306,7 +7346,7 @@ mod tests {
             let payloads = dump_payloads(&[b1.clone(), b2.clone()]);
 
             let mut separate = bip30_tail_chain(&b1, &b2, &engine_coins)?;
-            let first_window = Arc::new(BoundedCharge::new(u64::MAX));
+            let first_window = Arc::new(RecordingCharge::default());
             separate.set_prevout_charge(bitcoin_rs_storage::budget::ChargeHandle::new(
                 first_window.clone(),
                 bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
@@ -7325,14 +7365,17 @@ mod tests {
                 *refused.source,
                 ApplyError::Consensus(ConsensusError::Bip { .. })
             ));
-            let (first_settled, first_peak) =
-                (*first_window.current.lock(), *first_window.peak.lock());
+            let first_settled = first_window.balance.lock().0;
+            let first_prevout_peak = peak_before_epoch_charge(&first_window.history.lock());
             let (tail_settled, tail_peak) = (*tail_window.current.lock(), *tail_window.peak.lock());
             assert_eq!((first_settled, tail_settled), (0, 0));
-            assert!(first_peak > 0, "the first window must charge its prevouts");
             assert!(
-                tail_peak > first_peak,
-                "the tail window must need more than the first window"
+                first_prevout_peak > 0,
+                "the first window must charge its prevouts"
+            );
+            assert!(
+                tail_peak > first_prevout_peak,
+                "the tail window must need more prevout bytes than the first window"
             );
 
             let mut chained = bip30_tail_chain(&b1, &b2, &engine_coins)?;
@@ -7877,26 +7920,18 @@ mod tests {
                 .collect()
         }
 
-        fn reused_coinbase_corpus() -> TestResult<Corpus> {
-            const REUSE: usize = 4;
+        fn corpus_with_coinbase_spent_at_maturity() -> TestResult<Corpus> {
+            let maturity = usize::try_from(crate::test_fixtures::CORPUS_MATURITY_BLOCKS)?;
             let mut plans = chained_plans(12);
-            plans.resize_with(REUSE + 100, CorpusBlockPlan::default);
+            plans.resize_with(maturity, CorpusBlockPlan::default);
             plans.push(CorpusBlockPlan {
                 spends: vec![CorpusSpendPlan {
-                    spend: CorpusSpend::MatureCoinbase { height: 1 },
+                    spend: CorpusSpend::MatureCoinbase {
+                        height: crate::test_fixtures::CORPUS_MATURITY_BLOCKS + 1,
+                    },
                 }],
             });
-            let mut corpus = Corpus::build(&plans)?;
-            corpus.blocks[REUSE].txs[0] = corpus.prefix[0].txs[0].clone();
-            let mut parent = corpus.blocks[REUSE - 1].block_hash();
-            for block in &mut corpus.blocks[REUSE..] {
-                block.header.prev_blockhash = parent;
-                block.header.merkle_root = crate::chain::regtest_fixture::merkle_root(&block.txs)
-                    .ok_or(TestError::Missing("merkle root"))?;
-                crate::chain::regtest_fixture::mine_block_to_declared_target(block)?;
-                parent = block.block_hash();
-            }
-            Ok(corpus)
+            Corpus::build(&plans)
         }
 
         fn family(chain: &Chainstate, family: ColumnFamily) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -7929,7 +7964,7 @@ mod tests {
         // WIN-04, WIN-05, RCV-03, CMT-02
         #[test]
         fn one_epoch_and_one_epoch_per_window_leave_byte_equal_coins_and_undo() -> TestResult {
-            let corpus = reused_coinbase_corpus()?;
+            let corpus = corpus_with_coinbase_spent_at_maturity()?;
             let payloads = corpus.payloads();
             let per_window = funded_chain(&corpus, EVERY_WINDOW)?;
             let single = funded_chain(&corpus, NEVER)?;
@@ -8058,7 +8093,7 @@ mod tests {
         fn empty_child(prev_blockhash: BlockHash, height: u32) -> TestResult<Block> {
             let mut block = Block {
                 header: Header {
-                    version: 1,
+                    version: 4,
                     prev_blockhash,
                     merkle_root: Hash256::default(),
                     time: 1_296_688_602_u32.saturating_add(height),
@@ -8092,7 +8127,7 @@ mod tests {
             let merkle_root = crate::chain::regtest_fixture::merkle_root(&txs)
                 .ok_or(TestError::Missing("test body has no root"))?;
             let mut header = Header {
-                version: 1,
+                version: 4,
                 prev_blockhash,
                 merkle_root,
                 time: 1_296_688_603,

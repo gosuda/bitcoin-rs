@@ -29,6 +29,41 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
+const BIP16_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
+    0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+const BIP16_EXCEPTION_TESTNET3: Hash256 = Hash256::from_le_bytes(&[
+    0x05, 0xb1, 0x32, 0xa4, 0xf7, 0x4a, 0x87, 0x99, 0xa5, 0x7a, 0x42, 0x02, 0xd0, 0xee, 0xb0, 0x96,
+    0x12, 0xcc, 0x08, 0xd2, 0x95, 0x40, 0x1f, 0x00, 0x7c, 0x45, 0x30, 0xdd, 0x00, 0x00, 0x00, 0x00,
+]);
+
+const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
+    0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+fn script_flag_exception(
+    network: Network,
+    block_hash: Hash256,
+) -> Option<crate::script::VerifyFlags> {
+    use crate::script::VerifyFlags;
+
+    match network {
+        Network::Mainnet if block_hash == BIP16_EXCEPTION_MAINNET => Some(VerifyFlags::NONE),
+        Network::Mainnet if block_hash == TAPROOT_EXCEPTION_MAINNET => {
+            Some(VerifyFlags::P2SH.union(VerifyFlags::WITNESS))
+        }
+        Network::Testnet3 if block_hash == BIP16_EXCEPTION_TESTNET3 => Some(VerifyFlags::NONE),
+        Network::Mainnet
+        | Network::Testnet3
+        | Network::Testnet4
+        | Network::Signet
+        | Network::Regtest => None,
+    }
+}
+
 #[must_use]
 pub fn verify_flags(
     network: Network,
@@ -38,10 +73,11 @@ pub fn verify_flags(
 ) -> crate::script::VerifyFlags {
     use crate::script::VerifyFlags;
 
-    let mut flags = VerifyFlags::NONE;
-    if !network.is_bip16_p2sh_exception(block_hash) {
-        flags = flags.union(VerifyFlags::P2SH);
-    }
+    let mut flags = script_flag_exception(network, block_hash).unwrap_or(
+        VerifyFlags::P2SH
+            .union(VerifyFlags::WITNESS)
+            .union(VerifyFlags::TAPROOT),
+    );
     if network.is_bip66_active(height) {
         flags = flags.union(VerifyFlags::DERSIG);
     }
@@ -52,12 +88,7 @@ pub fn verify_flags(
         flags = flags.union(VerifyFlags::CHECKSEQUENCEVERIFY);
     }
     if softfork_state.segwit_active {
-        flags = flags
-            .union(VerifyFlags::WITNESS)
-            .union(VerifyFlags::NULLDUMMY);
-    }
-    if network.is_taproot_active(height) {
-        flags = flags.union(VerifyFlags::TAPROOT);
+        flags = flags.union(VerifyFlags::NULLDUMMY);
     }
     flags
 }
@@ -767,7 +798,7 @@ mod tests {
     use crate::ConsensusError;
     use crate::bip9::SoftforkState;
     use crate::block_view::BlockFacts;
-    use crate::script::VerifyFlags;
+    use crate::script::{PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags};
 
     type BindingCase = (Vec<[u8; 32]>, Vec<Vec<u8>>, Result<(), ConsensusError>);
 
@@ -1080,44 +1111,217 @@ mod tests {
         .map(bitcoin::hashes::Hash::to_byte_array)
     }
 
-    #[test]
-    fn verify_flags_follow_activation_and_the_bip16_exception() {
-        let flags = verify_flags(
-            Network::Mainnet,
-            481_824,
-            Hash256::from_le_bytes(&[0x11; 32]),
-            SoftforkState {
-                csv_active: true,
-                segwit_active: true,
-            },
-        );
-        for expected in [
-            VerifyFlags::P2SH,
-            VerifyFlags::DERSIG,
-            VerifyFlags::CHECKLOCKTIMEVERIFY,
-            VerifyFlags::CHECKSEQUENCEVERIFY,
-            VerifyFlags::WITNESS,
-            VerifyFlags::NULLDUMMY,
-        ] {
-            assert!(flags.contains(expected), "missing {expected:?}");
-        }
-
-        let exception = match "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22"
-            .parse::<BlockHash>()
-        {
+    fn core_block_hash(hex: &str) -> Hash256 {
+        match hex.parse::<BlockHash>() {
             Ok(hash) => Hash256::from(hash),
-            Err(error) => panic!("invalid BIP16 exception hash: {error}"),
+            Err(error) => panic!("invalid Core block hash {hex}: {error}"),
+        }
+    }
+
+    const CORE_BIP16_EXCEPTION_MAINNET: &str =
+        "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22";
+    const CORE_TAPROOT_EXCEPTION_MAINNET: &str =
+        "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad";
+    const CORE_BIP16_EXCEPTION_TESTNET3: &str =
+        "00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105";
+
+    fn core_flags(names: &[&str]) -> VerifyFlags {
+        names.iter().fold(VerifyFlags::NONE, |flags, name| {
+            flags.union(match *name {
+                "CHECKLOCKTIMEVERIFY" => VerifyFlags::CHECKLOCKTIMEVERIFY,
+                "CHECKSEQUENCEVERIFY" => VerifyFlags::CHECKSEQUENCEVERIFY,
+                "DERSIG" => VerifyFlags::DERSIG,
+                "NULLDUMMY" => VerifyFlags::NULLDUMMY,
+                "P2SH" => VerifyFlags::P2SH,
+                "TAPROOT" => VerifyFlags::TAPROOT,
+                "WITNESS" => VerifyFlags::WITNESS,
+                other => panic!("unknown Core script flag {other}"),
+            })
+        })
+    }
+
+    const CORE_ALL_FLAGS: [&str; 7] = [
+        "CHECKLOCKTIMEVERIFY",
+        "CHECKSEQUENCEVERIFY",
+        "DERSIG",
+        "NULLDUMMY",
+        "P2SH",
+        "TAPROOT",
+        "WITNESS",
+    ];
+
+    // FLG-01
+    #[test]
+    fn verify_flags_equal_core_block_script_flags() {
+        let ordinary = Hash256::from_le_bytes(&[0x11; 32]);
+        let none = SoftforkState {
+            csv_active: false,
+            segwit_active: false,
         };
-        let exempt = verify_flags(
+        let csv_only = SoftforkState {
+            csv_active: true,
+            segwit_active: false,
+        };
+        let both = SoftforkState {
+            csv_active: true,
+            segwit_active: true,
+        };
+        let cases: [(Network, u32, Hash256, SoftforkState, &[&str]); 10] = [
+            (
+                Network::Mainnet,
+                0,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Mainnet,
+                170_060,
+                core_block_hash(CORE_BIP16_EXCEPTION_MAINNET),
+                none,
+                &[],
+            ),
+            (
+                Network::Mainnet,
+                400_000,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (
+                Network::Mainnet,
+                692_261,
+                core_block_hash(CORE_TAPROOT_EXCEPTION_MAINNET),
+                both,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "CHECKSEQUENCEVERIFY",
+                    "DERSIG",
+                    "NULLDUMMY",
+                    "P2SH",
+                    "WITNESS",
+                ],
+            ),
+            (Network::Mainnet, 692_261, ordinary, both, &CORE_ALL_FLAGS),
+            (
+                Network::Testnet3,
+                394,
+                core_block_hash(CORE_BIP16_EXCEPTION_TESTNET3),
+                none,
+                &[],
+            ),
+            (
+                Network::Testnet3,
+                692_261,
+                core_block_hash(CORE_TAPROOT_EXCEPTION_MAINNET),
+                both,
+                &CORE_ALL_FLAGS,
+            ),
+            (
+                Network::Testnet4,
+                170_060,
+                core_block_hash(CORE_BIP16_EXCEPTION_MAINNET),
+                both,
+                &CORE_ALL_FLAGS,
+            ),
+            (
+                Network::Regtest,
+                50,
+                ordinary,
+                csv_only,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "CHECKSEQUENCEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (Network::Regtest, 1, ordinary, both, &CORE_ALL_FLAGS),
+        ];
+        for (network, height, hash, softforks, expected) in cases {
+            assert_eq!(
+                verify_flags(network, height, hash, softforks),
+                core_flags(expected),
+                "{network:?} at {height}"
+            );
+        }
+    }
+
+    fn spend_of(script_pubkey: Vec<u8>, witness: Vec<Vec<u8>>) -> (Tx, [(OutPoint, TxOut); 1]) {
+        let tx = spend_tx(7, witness);
+        let prevout = TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: Script::from_bytes(script_pubkey),
+        };
+        let rows = [(tx.inputs[0].previous_output, prevout)];
+        (tx, rows)
+    }
+
+    // FLG-01
+    #[test]
+    fn pre_activation_blocks_reject_the_witness_spends_core_rejects() {
+        let mut p2wsh = vec![0x00, 0x20];
+        p2wsh.extend_from_slice(&[0x4a; 32]);
+        let mut p2tr = vec![0x51, 0x20];
+        p2tr.extend_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let ordinary = Hash256::from_le_bytes(&[0x11; 32]);
+        let pre_segwit = verify_flags(
             Network::Mainnet,
-            170_060,
-            exception,
+            400_000,
+            ordinary,
             SoftforkState {
                 csv_active: false,
                 segwit_active: false,
             },
         );
-        assert!(!exempt.contains(VerifyFlags::P2SH));
+        let pre_taproot = verify_flags(
+            Network::Testnet3,
+            1_000_000,
+            ordinary,
+            SoftforkState {
+                csv_active: true,
+                segwit_active: true,
+            },
+        );
+        for (name, script_pubkey, witness, flags, code) in [
+            (
+                "p2wsh without witness",
+                p2wsh,
+                Vec::new(),
+                pre_segwit,
+                ScriptErrCode::WitnessProgramWitnessEmpty,
+            ),
+            (
+                "p2tr bad key-path signature",
+                p2tr,
+                vec![vec![0x01; 64]],
+                pre_taproot,
+                ScriptErrCode::SchnorrSig,
+            ),
+        ] {
+            let (tx, rows) = spend_of(script_pubkey, witness);
+            let prepared = match PreparedTransaction::new(&tx, &rows) {
+                Ok(prepared) => prepared,
+                Err(error) => panic!("{name}: prevouts must bind: {error:?}"),
+            };
+            assert_eq!(
+                prepared.verify_input(0, flags, None),
+                Err(ScriptError::Invalid { code }),
+                "{name}"
+            );
+        }
     }
 
     #[test]
