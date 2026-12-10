@@ -299,7 +299,7 @@ impl Node {
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<Batch, ModelError> {
-        let forced = self.close_epoch();
+        let mut batch = self.close_epoch();
         let undo = self
             .durable_undo
             .pop()
@@ -308,14 +308,12 @@ impl Node {
             self.view.write(key, prior, Write::Connect);
         }
         self.tip -= 1;
-        let batch = self.close_epoch();
-        let mut merged = forced;
-        for key in 0..KEYS {
-            if batch[key].is_some() {
-                merged[key] = batch[key];
+        for (row, undo_row) in batch.iter_mut().zip(self.close_epoch()) {
+            if undo_row.is_some() {
+                *row = undo_row;
             }
         }
-        Ok(merged)
+        Ok(batch)
     }
 }
 
@@ -645,16 +643,25 @@ mod tests {
         );
         assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(first))]);
         assert_eq!(
+            node.connect(&[Op::Create {
+                key: 1,
+                record: first
+            }]),
+            Ok(())
+        );
+        assert_eq!(
             node.connect(&[Op::Bip30Overwrite {
                 key: 0,
                 record: duplicate
             }]),
             Ok(())
         );
-        assert_eq!(rows(node.close_epoch()), vec![(0, Row::Put(duplicate))]);
-        assert_eq!(node.disconnect().map(rows), Ok(vec![(0, Row::Delete)]));
+        assert_eq!(
+            node.disconnect().map(rows),
+            Ok(vec![(0, Row::Delete), (1, Row::Put(first))])
+        );
         assert_eq!(node.view.read(0), None);
-        assert_eq!(node.view.engine, [None; KEYS]);
+        assert_eq!(node.view.engine, [None, Some(first), None]);
     }
 
     // RCV-03
@@ -733,6 +740,7 @@ mod tests {
         assert_eq!(rows(view.commit()), vec![(0, Row::Delete)]);
         assert_eq!(view.engine, [None; KEYS]);
     }
+
     // RCV-03
     #[test]
     fn disconnect_merges_the_forced_epoch_batch_with_the_disconnect_batch() {
@@ -765,5 +773,291 @@ mod tests {
         );
         assert_eq!(node.view.engine, [Some(first), None, None]);
         assert_eq!((node.head, node.tip), (1, 1));
+    }
+
+    mod production {
+        use std::sync::Arc;
+
+        use bitcoin_rs_consensus::primitives::Hash256;
+        use bytes::Bytes;
+
+        use super::super::{Batch, Coins, KEYS, Node, OUTPUTS, Op, Record, Row, Undo};
+        use super::{Step, WriteThrough, block, key};
+        use crate::durable_head::DurableHead;
+        use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use crate::{
+            AcceptedPrefix, CoinKey, CoinStore, ColumnFamily, CommitAuthority, KvStore,
+            MemoryKvStore, PriorCoin,
+        };
+
+        fn coin_key(key: usize) -> CoinKey {
+            CoinKey([u8::try_from(key).unwrap_or(u8::MAX); 32])
+        }
+
+        fn encode(key: usize, record: Record) -> Bytes {
+            let outputs: Vec<OwnedUtxoOut> = (0..OUTPUTS)
+                .filter(|&output| record.has(output))
+                .map(|output| {
+                    OwnedUtxoOut::new(
+                        u32::from(output),
+                        u64::from(record.tag),
+                        vec![0x51],
+                        false,
+                        1,
+                    )
+                })
+                .collect();
+            let txid = Hash256::from_le_bytes(coin_key(key).as_bytes());
+            let encoded = UtxoRecord::from_owned_outputs(txid, &outputs)
+                .unwrap_or_else(|error| panic!("model record encodes: {error:?}"));
+            Bytes::copy_from_slice(encoded.bytes())
+        }
+
+        fn decode(bytes: Option<&[u8]>) -> Option<Record> {
+            let bytes = bytes?;
+            let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+                .unwrap_or_else(|error| panic!("production record decodes: {error:?}"));
+            let mut decoded = Record { tag: 0, unspent: 0 };
+            for output in record.outputs() {
+                decoded.tag = u8::try_from(output.value).unwrap_or(u8::MAX);
+                decoded.unspent |= 1 << output.vout;
+            }
+            Some(decoded)
+        }
+
+        struct Production {
+            store: Arc<MemoryKvStore>,
+            authority: CommitAuthority,
+            head: Option<DurableHead>,
+        }
+
+        impl Production {
+            fn new() -> Self {
+                let store = Arc::new(MemoryKvStore::new());
+                let authority = Self::authority(&store);
+                Self {
+                    store,
+                    authority,
+                    head: None,
+                }
+            }
+
+            fn authority(store: &Arc<MemoryKvStore>) -> CommitAuthority {
+                let engine: Arc<dyn KvStore> = Arc::<MemoryKvStore>::clone(store);
+                let coins = Arc::new(CoinStore::open(Arc::clone(&engine), 1 << 20));
+                CommitAuthority::new(engine, coins)
+            }
+
+            fn coins(&self) -> &CoinStore {
+                self.authority.coins()
+            }
+
+            fn read(&self, key: usize) -> Option<Record> {
+                let value = self
+                    .coins()
+                    .get(&coin_key(key))
+                    .unwrap_or_else(|error| panic!("view read: {error}"));
+                decode(value.as_deref())
+            }
+
+            fn connect(&self, block: &[Op]) {
+                for op in block {
+                    match *op {
+                        Op::Create { key, record } => {
+                            let prior = match self.read(key) {
+                                Some(_) => PriorCoin::Present,
+                                None => PriorCoin::Absent,
+                            };
+                            self.coins()
+                                .stage(coin_key(key), Some(encode(key, record)), prior);
+                        }
+                        Op::Spend { key, output } => {
+                            let next = self
+                                .read(key)
+                                .and_then(|record| record.spend(output))
+                                .map(|record| encode(key, record));
+                            self.coins().stage(coin_key(key), next, PriorCoin::Present);
+                        }
+                        Op::Bip30Overwrite { key, record } => {
+                            let prior = match self.read(key) {
+                                Some(_) => PriorCoin::Present,
+                                None => PriorCoin::Absent,
+                            };
+                            self.coins()
+                                .stage(coin_key(key), Some(encode(key, record)), prior);
+                        }
+                    }
+                }
+            }
+
+            fn close(&mut self, height: usize) {
+                let next = DurableHead {
+                    commit_id: self.head.map_or(1, |head| head.commit_id + 1),
+                    height: u32::try_from(height).unwrap_or(u32::MAX),
+                    tip: Hash256::from_le_bytes(&[u8::try_from(height).unwrap_or(u8::MAX); 32]),
+                    chain_tx_count: 0,
+                    body_extent: None,
+                    undo_extent: None,
+                };
+                self.authority
+                    .commit_prefix(AcceptedPrefix {
+                        expected_head: self.head,
+                        next_head: next,
+                        undo_rows: Vec::new(),
+                        body_rows: Vec::new(),
+                        attestation: None,
+                    })
+                    .unwrap_or_else(|error| panic!("epoch commit: {error}"));
+                self.head = Some(next);
+            }
+
+            fn crash(&mut self) {
+                self.authority = Self::authority(&self.store);
+            }
+
+            fn restore(&self, undo: &Undo) {
+                for &(key, prior) in undo.iter().rev() {
+                    let read = match self.read(key) {
+                        Some(_) => PriorCoin::Present,
+                        None => PriorCoin::Absent,
+                    };
+                    self.coins().stage(
+                        coin_key(key),
+                        prior.map(|record| encode(key, record)),
+                        read,
+                    );
+                }
+            }
+
+            fn disconnect(&mut self, tip: usize, undo: &Undo, model_batch: Batch) {
+                let before: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.close(tip);
+                let closed: Coins = std::array::from_fn(|key| self.engine_row(key));
+                self.restore(undo);
+                self.close(tip - 1);
+                for (key, model_row) in model_batch.into_iter().enumerate() {
+                    let persisted = self.engine_row(key);
+                    if model_row.is_some() || before[key] != closed[key] || closed[key] != persisted
+                    {
+                        assert_eq!(
+                            model_row,
+                            Some(persisted.map_or(Row::Delete, Row::Put)),
+                            "merged disconnect row of {key}"
+                        );
+                    }
+                }
+            }
+
+            fn engine_row(&self, key: usize) -> Option<Record> {
+                let row = self
+                    .store
+                    .get(ColumnFamily::Coins, coin_key(key).as_bytes())
+                    .unwrap_or_else(|error| panic!("engine read: {error}"));
+                decode(row.as_deref())
+            }
+
+            fn assert_matches(&self, node: &Node) {
+                for key in 0..KEYS {
+                    assert_eq!(self.read(key), node.view.read(key), "view read of {key}");
+                    let committed = self
+                        .coins()
+                        .get_committed(&coin_key(key))
+                        .unwrap_or_else(|error| panic!("committed read: {error}"));
+                    assert_eq!(
+                        decode(committed.as_deref()),
+                        node.view.published(key),
+                        "committed read of {key}"
+                    );
+                    assert_eq!(
+                        self.engine_row(key),
+                        node.view.engine[key],
+                        "engine row of {key}"
+                    );
+                }
+            }
+        }
+
+        fn run(steps: &[Step]) {
+            let mut node = Node::new();
+            let mut oracle = WriteThrough::new();
+            let mut production = Production::new();
+            for step in steps {
+                match step {
+                    Step::Connect(choices) => {
+                        let ops = block(choices, oracle.tip_state());
+                        production.connect(&ops);
+                        assert_eq!(node.connect(&ops), Ok(()));
+                        oracle.connect(&ops);
+                    }
+                    Step::CloseEpoch => {
+                        production.close(node.tip);
+                        node.close_epoch();
+                    }
+                    Step::Crash => {
+                        production.crash();
+                        node.crash();
+                        oracle.truncate(node.head);
+                    }
+                    Step::CrashInCommit(lands) => {
+                        if *lands {
+                            production.close(node.tip);
+                        }
+                        production.crash();
+                        node.crash_in_commit(*lands);
+                        oracle.truncate(node.head);
+                    }
+                    Step::Evict(selector) => node.view.evict(key(*selector)),
+                    Step::Fill(selector) => {
+                        let fill = key(*selector);
+                        production
+                            .coins()
+                            .get_committed(&coin_key(fill))
+                            .unwrap_or_else(|error| panic!("fill read: {error}"));
+                        node.view.fill(fill);
+                    }
+                    Step::Disconnect => {
+                        if node.tip == 0 {
+                            continue;
+                        }
+                        let tip = node.tip;
+                        let Some(undo) = oracle.undo.last() else {
+                            panic!("non-genesis tip has no undo");
+                        };
+                        let batch = node
+                            .disconnect()
+                            .unwrap_or_else(|error| panic!("model disconnect: {error}"));
+                        production.disconnect(tip, undo, batch);
+                        oracle.disconnect();
+                    }
+                }
+                production.assert_matches(&node);
+            }
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: Some(std::boxed::Box::new(
+                    proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../testdata/storage/regressions/coins_model_production.txt"
+                    )),
+                )),
+                ..(proptest::prelude::ProptestConfig {
+                    cases: std::env::var("PROPTEST_CASES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(2048),
+                    ..proptest::prelude::ProptestConfig::default()
+                })
+            })]
+
+            // WIN-04, WIN-05, RCV-03
+            #[test]
+            fn the_production_coin_view_follows_the_model_on_random_traces(
+                steps in proptest::collection::vec(super::step(), 0..48)
+            ) {
+                run(&steps);
+            }
+        }
     }
 }
