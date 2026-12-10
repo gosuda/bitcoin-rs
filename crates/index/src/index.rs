@@ -530,18 +530,27 @@ mod tail_gate_tests {
             crate::segment::format::tx_dir_kind_prefix(0, crate::segment::format::TX_KIND_TXID);
         for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::TxDir, &prefix)? {
             let (key, value) = item?;
-            let Some((_, txid, height)) = crate::segment::format::decode_tx_dir_key(&key) else {
+            let Some((_, txid_prefix, ordinal)) = crate::segment::format::decode_tx_dir_key(&key)
+            else {
                 continue;
             };
-            let Some((block_hash, ordinal, offset, len)) =
-                crate::segment::format::decode_tx_dir_value(&value)
+            let Some((height, offset, len)) = crate::segment::format::decode_tx_dir_value(&value)
             else {
                 return Err("tx dir value".into());
             };
+            let row = snapshot
+                .get(
+                    bitcoin_rs_storage::ColumnFamily::TxDir,
+                    &crate::segment::format::encode_tx_ordinal_key(0, ordinal),
+                )?
+                .and_then(|value| crate::segment::format::decode_tx_ordinal_value(&value))
+                .ok_or("tx ordinal row")?;
+            assert_eq!(row.txid[..8], txid_prefix);
+            assert_eq!((row.height, row.offset, row.len), (height, offset, len));
             found.push(TxDirEntry {
-                txid,
+                txid: row.txid,
                 height,
-                block_hash,
+                block_hash: row.block_hash,
                 ordinal,
                 offset,
                 len,
@@ -1427,7 +1436,7 @@ mod tests {
     #[test]
     fn a_spend_of_an_output_sealed_under_the_other_capability_preserves_its_identity()
     -> Result<(), crate::portable::TestError> {
-        use crate::segment::format::{decode_spend_dir_key, decode_spend_dir_value};
+        use crate::segment::format::{SpendDirKey, decode_spend_dir_key};
         use bitcoin_rs_storage::committed_facts::{
             CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
         };
@@ -1512,42 +1521,57 @@ mod tests {
         );
         assert_eq!(
             decode_spend_dir_key(&spends[0].0),
-            Some((0, [0xA1; 32], 0, 2))
-        );
-        assert_eq!(
-            decode_spend_dir_value(&spends[0].1),
-            Some(spending_ordinal),
+            Some(SpendDirKey {
+                gen_id: 0,
+                txid_prefix: [0xA1; 8],
+                vout: 0,
+                spending_height: 2,
+                spending_ordinal,
+            }),
             "the spender follows every transaction in the sealed creation block"
         );
+        assert!(spends[0].1.is_empty());
         Ok(())
     }
 
     // IDX-02
     #[test]
-    fn spend_event_codec_preserves_full_identity_and_rejects_noncanonical_lengths() {
+    fn spend_event_codec_keeps_the_outpoint_prefix_and_rejects_noncanonical_lengths() {
         use crate::segment::format::{
-            decode_spend_dir_key, decode_spend_dir_value, encode_spend_dir_key,
-            encode_spend_dir_value, spend_dir_outpoint_prefix,
+            SpendDirKey, decode_spend_dir_key, encode_spend_dir_key, spend_dir_outpoint_prefix,
+            spend_txid_prefix,
         };
 
-        let key = encode_spend_dir_key(7, &[0xA5; 32], u32::MAX, 42);
-        assert_eq!(
-            decode_spend_dir_key(&key),
-            Some((7, [0xA5; 32], u32::MAX, 42))
+        let mut txid = [0xA5; 32];
+        txid[8..].fill(0x5A);
+        let spend = SpendDirKey {
+            gen_id: 7,
+            txid_prefix: spend_txid_prefix(&txid),
+            vout: u32::MAX,
+            spending_height: 42,
+            spending_ordinal: 0x0102_0304,
+        };
+        let key = encode_spend_dir_key(&spend);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&7_u64.to_be_bytes());
+        expected.extend_from_slice(&[0xA5; 8]);
+        expected.extend_from_slice(&[0xFF; 4]);
+        expected.extend_from_slice(&[0, 0, 0, 42]);
+        expected.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(key.as_slice(), expected.as_slice());
+        assert_eq!(decode_spend_dir_key(&key), Some(spend));
+        assert_eq!(&key[..20], &spend_dir_outpoint_prefix(7, &txid, u32::MAX));
+        assert_ne!(
+            key,
+            encode_spend_dir_key(&SpendDirKey {
+                spending_ordinal: 0x0102_0305,
+                ..spend
+            }),
+            "two spending transactions at one height keep one row each"
         );
-        assert_eq!(
-            &key[..44],
-            &spend_dir_outpoint_prefix(7, &[0xA5; 32], u32::MAX)
-        );
-        assert_ne!(key, encode_spend_dir_key(7, &[0xA5; 32], u32::MAX, 43));
-        assert_eq!(decode_spend_dir_key(&key[..47]), None);
+        assert_eq!(decode_spend_dir_key(&key[..27]), None);
         let mut extended = key.to_vec();
         extended.push(0);
         assert_eq!(decode_spend_dir_key(&extended), None);
-
-        let value = encode_spend_dir_value(u32::MAX);
-        assert_eq!(decode_spend_dir_value(&value), Some(u32::MAX));
-        assert_eq!(decode_spend_dir_value(&value[..3]), None);
-        assert_eq!(decode_spend_dir_value(&[0; 5]), None);
     }
 }
