@@ -1,6 +1,9 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -368,21 +371,107 @@ fn serve_metrics(
     let _guard = cancel.on_cancel(move || {
         let _ = TcpStream::connect(connect_addr);
     });
+    serve_metrics_accept_loop(handle, cancel, || listener.accept());
+}
+
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+const MAX_SCRAPE_WORKERS: usize = 16;
+
+fn accept_error_is_transient(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset => true,
+        _ => {
+            #[cfg(unix)]
+            {
+                let code = error.raw_os_error();
+                code.is_some_and(|code| {
+                    code == rustix::io::Errno::MFILE.raw_os_error()
+                        || code == rustix::io::Errno::NFILE.raw_os_error()
+                        || code == rustix::io::Errno::NOMEM.raw_os_error()
+                        || code == rustix::io::Errno::NOBUFS.raw_os_error()
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+    }
+}
+
+fn wait_accept_backoff(cancel: &bitcoin_rs_consensus::latch::LatchReader) -> bool {
+    if cancel.is_triggered() {
+        return false;
+    }
+    crossbeam_channel::select! {
+        recv(crossbeam_channel::after(ACCEPT_ERROR_BACKOFF)) -> _ => true,
+        recv(cancel.closed()) -> _ => false,
+    }
+}
+
+fn serve_metrics_accept_loop(
+    handle: &PrometheusHandle,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    mut accept: impl FnMut() -> std::io::Result<(TcpStream, SocketAddr)>,
+) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
     while !cancel.is_triggered() {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
+        match accept() {
+            Ok((stream, _)) => {
                 if cancel.is_triggered() {
                     break;
                 }
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                serve_scrape(&mut stream, handle);
+                if in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_SCRAPE_WORKERS {
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                    log::warn!("metrics scrape shed: scrape worker pool saturated");
+                    continue;
+                }
+                let handle = handle.clone();
+                let worker_in_flight = Arc::clone(&in_flight);
+                let spawned = thread::Builder::new()
+                    .name("bitcoin-rs-metrics-scrape".into())
+                    .spawn(move || {
+                        serve_scrape_connection(stream, &handle);
+                        worker_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    });
+                if spawned.is_err() {
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                    log::warn!("metrics scrape worker spawn failed");
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(error) if accept_error_is_transient(&error) => {
+                log::warn!("metrics accept failed; retrying after backoff: {error}");
+                if !wait_accept_backoff(cancel) {
+                    break;
+                }
+            }
+            Err(error) => {
+                log::error!("metrics accept failed; stopping metrics server: {error}");
+                break;
+            }
         }
     }
+}
+
+fn serve_scrape_connection(stream: TcpStream, handle: &PrometheusHandle) {
+    let mut stream = stream;
+    if stream.set_nodelay(true).is_err() {
+        log::warn!("metrics scrape could not set nodelay");
+    }
+    if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
+        log::warn!("metrics scrape could not set read timeout: {error}");
+        return;
+    }
+    if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(2))) {
+        log::warn!("metrics scrape could not set write timeout: {error}");
+        return;
+    }
+    serve_scrape(&mut stream, handle);
 }
 
 fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
@@ -462,6 +551,7 @@ mod tests {
     use bitcoin_rs_index::{
         CapabilityState, CapabilityStatus, DerivedIndexCapabilitySource, derived_index_status,
     };
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use parking_lot::Mutex;
 
     use super::{
@@ -510,6 +600,12 @@ mod tests {
         for _ in 0..50 {
             match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
                 Ok(mut stream) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap_or_else(|error| panic!("scrape read timeout: {error}"));
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap_or_else(|error| panic!("scrape write timeout: {error}"));
                     stream
                     .write_all(
                         b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
@@ -817,41 +913,79 @@ mod tests {
     #[test]
     fn published_gauge_flips_its_active_label_with_the_rpc_source() {
         let _guard = SERVER_TEST_LOCK.lock();
-        let shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
-        let mut server = MetricsServer::bind(unused_ephemeral(), shutdown, &identity())
-            .unwrap_or_else(|error| panic!("bind metrics: {error}"));
-
-        publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Ready");
-
-        publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Rebuilding {
-            processed_height: 40,
-            target_height: 101,
-        }));
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Rebuilding");
-        assert!(
-            samples
-                .iter()
-                .all(|(state, value)| state != "Ready" || is_zero(*value)),
-            "the retired Ready label must read 0 after the transition: {samples:?}"
-        );
-
-        publish_txindex_readiness(&FixedSource {
-            enabled: false,
-            state: CapabilityState::Disabled,
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let samples = || readiness_samples(&handle.render());
+        let active = || {
+            samples()
+                .into_iter()
+                .filter(|(_, value)| is_one(*value))
+                .map(|(state, _)| state)
+                .collect::<Vec<_>>()
+        };
+        let value_of = |state: &str| {
+            samples()
+                .into_iter()
+                .find(|(name, _)| name == state)
+                .map(|(_, value)| value)
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let hammer_barrier = Arc::clone(&barrier);
+        let hammer = thread::spawn(move || {
+            for _ in 0..6 {
+                hammer_barrier.wait();
+                for _ in 0..5 {
+                    publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
+                }
+                hammer_barrier.wait();
+            }
         });
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Disabled");
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..3 {
+                publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
+                assert_eq!(active(), ["Ready"]);
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(
+                    active(),
+                    ["Ready"],
+                    "a concurrent global publish must not move the local handle"
+                );
 
-        server
-            .stop_and_join()
-            .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
+                publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Rebuilding {
+                    processed_height: 40,
+                    target_height: 101,
+                }));
+                assert_eq!(active(), ["Rebuilding"]);
+                assert!(
+                    value_of("Ready").is_some_and(is_zero),
+                    "the retired Ready label must read 0 after the transition"
+                );
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(
+                    active(),
+                    ["Rebuilding"],
+                    "a concurrent global publish must not move the local handle"
+                );
+            }
+            publish_txindex_readiness(&FixedSource {
+                enabled: false,
+                state: CapabilityState::Disabled,
+            });
+            assert_eq!(active(), ["Disabled"]);
+            assert!(
+                value_of("Ready").is_some_and(is_zero)
+                    && value_of("Rebuilding").is_some_and(is_zero),
+                "retired labels must read 0 after the transition"
+            );
+        });
+        hammer.join().unwrap_or_else(|_| panic!("hammer panicked"));
     }
 
     #[test]
     fn readiness_sampler_stops_promptly_on_cancellation() {
+        let _guard = SERVER_TEST_LOCK.lock();
         let writer = bitcoin_rs_consensus::latch::LatchWriter::new();
         let reader = writer.reader();
         let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
@@ -948,5 +1082,93 @@ mod tests {
         };
         assert!(outcome.is_ok(), "stop_and_join failed: {outcome:?}");
         assert!(handle.join().is_ok(), "thread panicked");
+    }
+
+    #[test]
+    fn accept_recovers_from_transient_errors_then_serves_scrape() {
+        use std::io;
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let accept_listener = listener
+            .try_clone()
+            .unwrap_or_else(|error| panic!("clone listener: {error}"));
+        let mut errors = vec![
+            io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()),
+            io::Error::from(io::ErrorKind::Interrupted),
+        ];
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let start = Instant::now();
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || {
+                if errors.is_empty() {
+                    accept_listener.accept()
+                } else {
+                    Err(errors.remove(0))
+                }
+            });
+        });
+        let (status, _) = scrape(addr);
+        assert_eq!(status, 200, "the loop must survive EMFILE and Interrupted");
+        assert!(
+            start.elapsed() >= super::ACCEPT_ERROR_BACKOFF,
+            "transient errors must back off before retrying"
+        );
+        cancel.trigger();
+        let _ = TcpStream::connect(addr);
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
+    }
+
+    #[test]
+    fn concurrent_scrapes_are_not_serialized_behind_a_silent_connection() {
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let _silent_client = TcpStream::connect(addr)
+            .unwrap_or_else(|error| panic!("connect silent client: {error}"));
+        let (stuck, stuck_peer) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept silent connection: {error}"));
+        let accept_listener = listener
+            .try_clone()
+            .unwrap_or_else(|error| panic!("clone listener: {error}"));
+        let mut stuck = Some((stuck, stuck_peer));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || {
+                stuck
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| accept_listener.accept())
+            });
+        });
+        let (tx, rx) = crossbeam_channel::bounded::<(u16, String)>(1);
+        thread::spawn(move || {
+            let outcome = scrape(addr);
+            let _ = tx.send(outcome);
+        });
+        let (status, _) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| panic!("a second scrape must not wait out the silent connection"));
+        assert_eq!(status, 200);
+        cancel.trigger();
+        let _ = TcpStream::connect(addr);
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
     }
 }
