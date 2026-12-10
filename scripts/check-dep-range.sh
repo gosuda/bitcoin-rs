@@ -3,8 +3,8 @@
 # committed lockfile, and prove it still compiles.
 #
 #   scripts/check-dep-range.sh minimal
-#     cargo +nightly update -Zdirect-minimal-versions
-#     then cargo +nightly check --workspace --all-targets --all-features
+#     cargo +<pinned nightly from scripts/ci-setup.sh nightly-pin> update -Zdirect-minimal-versions
+#     then cargo +<pinned nightly from scripts/ci-setup.sh nightly-pin> check --workspace --all-targets --all-features
 #     then cargo deny check bans (cargo-deny must be installed)
 #
 #   scripts/check-dep-range.sh maximum
@@ -68,7 +68,8 @@ fi
 log() { printf '[dep-range %s] %s\n' "${RANGE}" "$*"; }
 
 if [[ "${RANGE}" == "minimal" ]]; then
-  CARGO=(cargo +nightly)
+  NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash "$(dirname -- "$0")/ci-setup.sh" nightly-pin)}"
+  CARGO=(cargo +"${NIGHTLY_TOOLCHAIN}")
 else
   CARGO=(cargo)
 fi

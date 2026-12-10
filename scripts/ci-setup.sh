@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single pinned nightly for every +nightly caller. Dated toolchains stay
+# Single pinned nightly for every toolchain-flag caller. Dated toolchains stay
 # available upstream; the bare `nightly` alias floats and breaks reruns.
 BITCOIN_RS_NIGHTLY_PIN="nightly-2026-11-13"
 
