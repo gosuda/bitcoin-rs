@@ -1,6 +1,8 @@
 pub mod block_announce;
 pub mod block_stager;
 pub mod chain_query;
+#[cfg(any(test, kani))]
+pub(crate) mod download_model;
 pub mod download_window;
 pub mod sync;
 pub mod tx_policy;

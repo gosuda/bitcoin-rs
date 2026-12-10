@@ -11,6 +11,8 @@ use bitcoin_rs_e2e::helpers::{
 };
 use bitcoin_rs_e2e::node::bitcoin_rs_storage_convert_binary;
 use bitcoin_rs_e2e::{Error, Kind, ProcessNode, Result, SpawnOptions, ValueExt};
+use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
+use bitcoin_rs_storage::{encode_block_record, read_block_record};
 use sonic_rs::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value, json};
 use tempfile::TempDir;
 
@@ -587,7 +589,17 @@ fn chunk_path(dir: &Path, name: &str) -> PathBuf {
     dir.join("chunks").join(format!("{name}.0000"))
 }
 
-fn frames(blocks: &Path) -> Result<Vec<(PathBuf, usize, usize, u32)>> {
+const BLOCK_RECORD_HEADER_LEN: usize = 48;
+
+struct BlockFrame {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    span: std::ops::Range<usize>,
+    body_len: u32,
+    hash: [u8; 32],
+}
+
+fn find_block_frame(blocks: &Path, height: u32) -> Result<BlockFrame> {
     let mut files: Vec<PathBuf> = fs::read_dir(blocks)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
@@ -596,48 +608,82 @@ fn frames(blocks: &Path) -> Result<Vec<(PathBuf, usize, usize, u32)>> {
         })
         .collect();
     files.sort();
-    let mut out = Vec::new();
-    for file in files {
-        let bytes = fs::read(&file)?;
-        let mut at = 0_usize;
-        while at + 44 <= bytes.len() {
-            let len = usize::try_from(u32::from_le_bytes([
-                bytes[at + 4],
-                bytes[at + 5],
-                bytes[at + 6],
-                bytes[at + 7],
-            ]))
-            .unwrap_or(0);
-            let height =
-                u32::from_le_bytes([bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]]);
-            out.push((file.clone(), at + 44, len, height));
-            at += 44 + len;
+    for path in files {
+        let bytes = fs::read(&path)?;
+        let mut at = 0;
+        while at < bytes.len() {
+            let payload_at = at + BLOCK_RECORD_HEADER_LEN;
+            let header = bytes.get(at..payload_at).ok_or_else(|| {
+                Error::Assertion(format!(
+                    "truncated block header at {at} in {}",
+                    path.display()
+                ))
+            })?;
+            if header[..4] != *b"BRSZ" {
+                return Err(Error::Assertion(format!(
+                    "bad block frame magic at {at} in {}",
+                    path.display()
+                )));
+            }
+            let stored_len = u32::from_le_bytes([header[44], header[45], header[46], header[47]]);
+            let end = usize::try_from(stored_len)
+                .ok()
+                .and_then(|len| payload_at.checked_add(len))
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| {
+                    Error::Assertion(format!(
+                        "truncated block frame at {at} in {}",
+                        path.display()
+                    ))
+                })?;
+            let frame_height = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+            if frame_height != height {
+                at = end;
+                continue;
+            }
+            let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            let mut hash = [0; 32];
+            hash.copy_from_slice(&header[12..44]);
+            return Ok(BlockFrame {
+                path,
+                bytes,
+                span: at..end,
+                body_len,
+                hash,
+            });
         }
     }
-    Ok(out)
+    Err(Error::Assertion(format!("no frame at {height}")))
 }
 
 fn patch_block(blocks: &Path, height: u32, patch: impl FnOnce(&mut [u8]) -> bool) -> Result<()> {
-    let (file, offset, len, _) = frames(blocks)?
-        .into_iter()
-        .find(|frame| frame.3 == height)
-        .ok_or_else(|| Error::Assertion(format!("no frame at {height}")))?;
-    let mut bytes = fs::read(&file)?;
-    if !patch(&mut bytes[offset..offset + len]) {
+    let mut frame = find_block_frame(blocks, height)?;
+    let offset = u64::try_from(frame.span.start)
+        .map_err(|_| Error::Assertion(format!("block frame offset exceeds u64 at {height}")))?;
+    let mut body = read_block_record(
+        &frame.path,
+        offset,
+        frame.body_len,
+        height,
+        frame.hash,
+        None,
+    )
+    .map_err(|error| Error::Assertion(format!("read block at {height}: {error}")))?
+    .ok_or_else(|| Error::Assertion(format!("no frame at {height}")))?;
+    if !patch(&mut body) {
         return Err(Error::Assertion(format!("patch did not apply at {height}")));
     }
-    fs::write(file, bytes)?;
+    let record = encode_block_record(height, frame.hash, &body)
+        .map_err(|error| Error::Assertion(format!("encode block at {height}: {error}")))?;
+    frame.bytes.splice(frame.span, record);
+    fs::write(frame.path, frame.bytes)?;
     Ok(())
 }
 
 fn drop_block(blocks: &Path, height: u32) -> Result<()> {
-    let (file, offset, len, _) = frames(blocks)?
-        .into_iter()
-        .find(|frame| frame.3 == height)
-        .ok_or_else(|| Error::Assertion(format!("no frame at {height}")))?;
-    let mut bytes = fs::read(&file)?;
-    bytes.drain(offset - 44..offset + len);
-    fs::write(file, bytes)?;
+    let mut frame = find_block_frame(blocks, height)?;
+    frame.bytes.drain(frame.span);
+    fs::write(frame.path, frame.bytes)?;
     Ok(())
 }
 
@@ -838,8 +884,8 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
     )?;
     fx.refuse_edited(
         &case("schema", "schema_mismatch"),
-        "\"schema\":6",
-        "\"schema\":5",
+        &format!("\"schema\":{CURRENT_SCHEMA_VERSION}"),
+        &format!("\"schema\":{}", CURRENT_SCHEMA_VERSION - 1),
     )?;
     fx.refuse_edited(
         &case("index-format", "index_format_mismatch"),

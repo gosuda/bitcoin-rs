@@ -255,8 +255,8 @@ fn verifychain_reports_damaged_native_frames_without_repairing_them() {
         .position(|bytes| bytes == original_body)
         .expect("tip body in file");
     let frame_start = body_start
-        .checked_sub(4 + 4 + 4 + 32)
-        .expect("frame header");
+        .checked_sub(4 + 4 + 4 + 32 + 4 + 4)
+        .expect("frame header and one raw chunk entry");
     let tip = node
         .rpc("getbestblockhash", &json!([]))
         .expect("applied tip");
