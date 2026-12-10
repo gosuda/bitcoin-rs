@@ -8,7 +8,7 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip.
 
-At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records.
+At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records. The batch writes the final coin puts and deletes for the whole epoch with its durable head.
 
 Live sync can keep one epoch open across apply passes. Only builds of the chain tests with `prevout-prefetch` can compare bounded cache hints with ordered demand reads. A hint cannot replace a dirty record or suppress a required read.
 

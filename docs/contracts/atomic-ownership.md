@@ -196,8 +196,12 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - Recovery records MUST contain only spent coins.
 - Recovery records MUST NOT contain created outpoints.
 - The node MUST derive created outputs from block bytes.
-- The undo codec version MUST be 2.
-- The converter MUST recode version 1 rows to version 2 offline.
+- The undo codec version MUST be 3.
+- A version 3 record MUST NOT store the outpoint of a coin that an input of its block spends. The record holds one bit for each non-coinbase input of the block, in block order, and the coins of the set bits in the same order.
+- The decoder MUST take the outpoints from the block inputs. It MUST NOT compute a transaction id to decode a record.
+- A coin that is not an input of the block MUST keep its outpoint in the record.
+- A record with an input count of zero is the explicit form. Each coin in the explicit form keeps its outpoint. Only the offline converter writes the explicit form, for a record whose block body is absent.
+- The converter MUST recode version 1 and version 2 rows to version 3 offline.
 ### `CMT-07`: Publication protocol in configured engine
 
 - The block archive, the recovery records, and the index segments can live in separate physical streams.
@@ -397,7 +401,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 
 ### `BUD-04`: Bounded scheduling domains
 
-- CPU work must use one bounded scheduling domain. The node requests one global Rayon pool at node startup and at offline import, sized to the lower of the available parallelism and 4 threads. If a global pool already exists, the node keeps that pool.
+- CPU work must use one bounded scheduling domain. The node requests one global Rayon pool at node startup and at offline import, sized to the lower of the available parallelism and 8 threads. If a global pool already exists, the node keeps that pool.
 - Window parse runs on the global pool as one parallel map over the block payloads.
 - Offline import reads the archive on the calling thread. It parses each import buffer as one parallel map on the global pool. One pool task hashes the same buffer while the calling thread connects it.
 - Script checks run on the global pool as one parallel map over all input checks of a batch, when the batch has at least 16 checks. Otherwise they run on the calling thread.
@@ -427,10 +431,10 @@ Proof: `crates/node/src/budget.rs::saturated_ingress_preserves_execution_headroo
 
 ### `BUD-06`: Unified retained memory budget
 
-- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch serializes the undo and dirty coin records that the epoch accounts for. The batch does not remain allocated after the write returns.
+- One memory budget must cover all retained allocations: block images and layouts, resolved prevouts, window workspaces, dirty coin records, staged undo records, verification scratch, coin cache, projection buffers, query snapshots, and backend caches. The epoch commit batch serializes the undo and dirty coin records that the epoch accounts for. The batch is temporary and does not remain allocated after the write returns.
 - The open epoch charges its staged undo records and its dirty coin records to `StagedImages` at the end of each window. It releases the charge when it commits or when it is abandoned. A refused charge closes the epoch at the end of that window. The epoch charge does not reclaim: it uses a plain reservation, so a growing epoch closes and does not evict staged blocks for its own charge. The epoch does not charge its block images again: a live block drained from the block stager keeps its staged-image credit (`DrainedBlock`) until the epoch that holds it commits. The drained blocks of a live epoch thus count against `StagedImages`. When ingress needs staged-image bytes, the reclaimer evicts staged blocks other than the frontier, requeues them for download, and asks the sync owner to end the live epoch at the end of the current apply pass or on the next sync tick (`SYNC-03`). The commit releases the credits of the epoch blocks. On a loopback sync to height 150,000, this request ended the first live epoch at about 124,000 blocks.
 - The epoch byte limit is 1 GiB. It counts the block, undo, and dirty coin bytes of the epoch. The epoch age limit is 600 seconds. These ceilings are not exhaustive. A non-fatal block failure closes the epoch after committing the valid prefix. The live sync owner can close the epoch after an apply pass or on a sync tick when a `SYNC-03` condition is observed.
-- Gap: Offline import buffers raw corpus blocks without a charge. Before it reads the next block, it compares the combined size with the live `StagedImages` headroom, capped at 1 GiB. If the combined size exceeds the limit, it submits the buffered blocks first. An empty buffer admits one block so the import can continue. The import has no peers, so peer ingress does not use this headroom. Each buffer goes to `SyncChain::connect_window` and then `SyncChain::close_epoch` for the remainder. Internal limits can close more than one epoch per buffer.
+- Gap: Offline import buffers raw corpus blocks without a charge. Before it reads the next block, it compares that block's declared payload length plus the buffered bytes with the live `StagedImages` headroom, capped at 1 GiB. If the sum exceeds the limit, the import submits the nonempty buffer first. An empty buffer admits one block so the import can continue. A buffer that reaches the 1 GiB cap is submitted immediately. The import has no peers, so peer ingress does not use this headroom. Each buffer goes to `SyncChain::connect_window` and then `SyncChain::close_epoch` for the remainder. Internal limits can close more than one epoch per buffer.
 - Proof: Tagged tests check the epoch charge, release at commit, close on refusal, and batching against changing headroom during offline import. The [evidence index](evidence-index.md) lists these checks under `BUD-06`.
 - A shared buffer is charged once to its owner.
 - The peer-serving `RecentBlockSlot` reserves the cloned block layout and identities, its transaction index, and its held-owner allocation through the node's existing `BlockMemory` ledger before allocation. Peer-origin shared raw bytes keep their existing receipt. The cache receipt follows the immutable body/index owner until its last reader drops. A local refusal preserves the old cache and does not change validation. `crates/node/src/p2p/block_announce.rs::recent_block_budget_refusal_preserves_slot_and_last_reader` checks refusal, concurrent replacement, and final release.

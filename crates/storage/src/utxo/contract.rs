@@ -10,7 +10,8 @@ use crate::utxo::set::{UtxoCoin, UtxoError, UtxoSet};
 use crate::utxo::undo_codec;
 
 pub use crate::utxo::undo_codec::{
-    UndoCodecError, decode as decode_undo_record, encode as encode_undo_record,
+    UndoCodecError, block_image_input_outpoints, block_input_outpoints,
+    decode as decode_undo_record, encode as encode_undo_record,
     record_size_limit as undo_record_size_limit,
 };
 
@@ -313,6 +314,7 @@ pub fn decode_undo_record_for_block(
     let batch = undo_codec::decode_bounded(
         bytes,
         block.block_hash().into(),
+        &block_input_outpoints(block),
         inputs.saturating_add(outputs),
     )?;
     let restores = batch.into_restores();
@@ -656,8 +658,10 @@ pub fn persist_block_undo(
     height: u32,
     hash: Hash256,
     undo: &UndoBatch,
+    inputs: &[OutPoint],
 ) -> Result<UndoRecord, StorageError> {
-    let record = undo_codec::encode(undo, hash);
+    let record = undo_codec::encode(undo, hash, inputs)
+        .map_err(|error| StorageError::IncompatibleData(error.to_string()))?;
     store.persist_undo(height, hash, &record)?;
     Ok(UndoRecord::new(record))
 }
@@ -666,12 +670,14 @@ pub fn load_block_undo(
     store: &dyn UndoStore,
     height: u32,
     hash: Hash256,
+    inputs: &[OutPoint],
 ) -> Result<UndoBatch, UndoLoadError> {
     let record = store
         .load_undo(height, hash)
         .map_err(UndoLoadError::Read)?
         .ok_or(UndoLoadError::Missing { hash, height })?;
-    undo_codec::decode(&record, hash).map_err(|source| UndoLoadError::Unreadable { hash, source })
+    undo_codec::decode(&record, hash, inputs)
+        .map_err(|source| UndoLoadError::Unreadable { hash, source })
 }
 
 pub struct BlockUndoCheck<'a> {
@@ -686,7 +692,7 @@ pub fn load_block_undo_for_block(
     hash: Hash256,
     check: &BlockUndoCheck<'_>,
 ) -> Result<UndoBatch, UndoLoadError> {
-    let undo = load_block_undo(store, height, hash)?;
+    let undo = load_block_undo(store, height, hash, &block_input_outpoints(check.block))?;
     validate_undo_for_block(check, height, &undo)
         .map_err(|source| UndoLoadError::Unreadable { hash, source })?;
     if height == 0 {
@@ -767,9 +773,10 @@ fn validate_undo_for_block(
 pub fn rewrite_overwrite_restores(
     record: &[u8],
     block_hash: Hash256,
+    inputs: &[OutPoint],
     created_txids: &HashSet<Txid>,
 ) -> Result<Option<Vec<u8>>, UndoCodecError> {
-    let batch = undo_codec::decode(record, block_hash)?;
+    let batch = undo_codec::decode(record, block_hash, inputs)?;
     let mut restores = Vec::with_capacity(batch.restores.len());
     let mut dropped = false;
     for add in batch.restores {
@@ -782,10 +789,12 @@ pub fn rewrite_overwrite_restores(
     if !dropped {
         return Ok(None);
     }
-    Ok(Some(undo_codec::encode(
+    undo_codec::encode(
         &UndoBatch::from_parts(restores, Vec::new()),
         block_hash,
-    )))
+        inputs,
+    )
+    .map(Some)
 }
 
 fn block_outputs(
@@ -930,8 +939,8 @@ mod tests {
             header: block.header,
             txs: vec![cb],
         };
-        let bytes = crate::utxo::undo_codec::encode(&undo, no_outputs.block_hash().into());
-        assert!(decode_undo_record(&bytes, no_outputs.block_hash().into()).is_ok());
+        let bytes = crate::utxo::undo_codec::encode(&undo, no_outputs.block_hash().into(), &[])?;
+        assert!(decode_undo_record(&bytes, no_outputs.block_hash().into(), &[]).is_ok());
         assert!(matches!(
             decode_undo_record_for_block(&bytes, &no_outputs),
             Err(UndoCodecError::BlockCountLimit { .. })
@@ -964,25 +973,26 @@ mod tests {
             HEIGHT,
             HASH,
             &undo,
+            &[FUNDED],
         )?;
         let reopened = KvUndoStore::new(Arc::new(RocksDbStore::open(dir.path())?));
-        assert_eq!(load_block_undo(&reopened, HEIGHT, HASH)?, undo);
+        assert_eq!(load_block_undo(&reopened, HEIGHT, HASH, &[FUNDED])?, undo);
         Ok(())
     }
 
     #[test]
     fn missing_and_foreign_records_are_refused() -> TestResult {
         let store = InMemoryUndoStore::default();
-        let outcome = load_block_undo(&store, HEIGHT, HASH);
+        let outcome = load_block_undo(&store, HEIGHT, HASH, &[]);
         assert!(
             matches!(outcome, Err(UndoLoadError::Missing { hash, height }) if hash == HASH && height == HEIGHT),
             "{outcome:?}"
         );
 
         let other = Hash256::from_le_bytes(&[0xab; 32]);
-        let record = persist_block_undo(&store, HEIGHT, other, &UndoBatch::empty())?;
+        let record = persist_block_undo(&store, HEIGHT, other, &UndoBatch::empty(), &[])?;
         store.persist_undo(HEIGHT, HASH, record.as_bytes())?;
-        let outcome = load_block_undo(&store, HEIGHT, HASH);
+        let outcome = load_block_undo(&store, HEIGHT, HASH, &[]);
         assert!(
             matches!(outcome, Err(UndoLoadError::Unreadable { hash, .. }) if hash == HASH),
             "{outcome:?}"
@@ -994,9 +1004,12 @@ mod tests {
     fn persisted_record_bytes_decode_back_to_the_batch() -> TestResult {
         let undo = sample_undo();
         let store = InMemoryUndoStore::default();
-        let record = persist_block_undo(&store, HEIGHT, HASH, &undo)?;
-        assert_eq!(decode_undo_record(record.as_bytes(), HASH)?, undo);
-        assert_eq!(load_block_undo(&store, HEIGHT, HASH)?, undo);
+        let record = persist_block_undo(&store, HEIGHT, HASH, &undo, &[FUNDED])?;
+        assert_eq!(
+            decode_undo_record(record.as_bytes(), HASH, &[FUNDED])?,
+            undo
+        );
+        assert_eq!(load_block_undo(&store, HEIGHT, HASH, &[FUNDED])?, undo);
         Ok(())
     }
 
@@ -1256,10 +1269,13 @@ mod tests {
             false,
             12,
         ));
-        let bytes = crate::utxo::undo_codec::encode(&batch, hash);
+        let third = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x33; 32])), 1);
+        batch.restore(UtxoAdd::new(third, coin(7), false, 9));
+        let inputs = [FUNDED, CREATED, second];
+        let bytes = crate::utxo::undo_codec::encode(&batch, hash, &inputs)?;
         for cut in 0..bytes.len() {
             assert!(
-                crate::utxo::undo_codec::decode(&bytes[..cut], hash).is_err(),
+                crate::utxo::undo_codec::decode(&bytes[..cut], hash, &inputs).is_err(),
                 "truncation at {cut} decoded"
             );
         }
@@ -1267,11 +1283,12 @@ mod tests {
             for bit in 0..8_u8 {
                 let mut mutated = bytes.clone();
                 mutated[index] = *byte ^ (1 << bit);
-                let Ok(decoded) = crate::utxo::undo_codec::decode(&mutated, hash) else {
+                let Ok(decoded) = crate::utxo::undo_codec::decode(&mutated, hash, &inputs) else {
                     continue;
                 };
+                let form: &[OutPoint] = if mutated[33] == 0 { &[] } else { &inputs };
                 assert_eq!(
-                    crate::utxo::undo_codec::encode(&decoded, hash),
+                    crate::utxo::undo_codec::encode(&decoded, hash, form)?,
                     mutated,
                     "flip at byte {index} bit {bit} decoded to a non-canonical batch"
                 );
@@ -1385,24 +1402,29 @@ mod tests {
                 undo.restore(UtxoAdd::new(*prev, coin(90), false, HEIGHT - 1));
             }
             let hash = block.block_hash().0;
-            let bytes = crate::utxo::undo_codec::encode(&undo, hash);
-            let mut expected_len = 37_usize;
+            let inputs = block_input_outpoints(block);
+            let bytes = crate::utxo::undo_codec::encode(&undo, hash, &inputs)?;
+            let input_count_len = if inputs.len() < 128 { 1 } else { 2 };
+            let mut expected_len = 33 + input_count_len + inputs.len().div_ceil(8) + 1;
             for add in undo.restores() {
-                let script_len = add.txout.script_pubkey.len();
-                let varint_len = if script_len < 253 { 1 } else { 3 };
+                let amount_len = 1_usize;
+                let script_code_len = 1_usize;
+                let height_len = if (u64::from(add.height) << 1) < 128 {
+                    1
+                } else {
+                    2
+                };
                 expected_len = expected_len
-                    .saturating_add(36)
-                    .saturating_add(8)
-                    .saturating_add(varint_len)
-                    .saturating_add(script_len)
-                    .saturating_add(1)
-                    .saturating_add(4);
+                    .saturating_add(amount_len)
+                    .saturating_add(script_code_len)
+                    .saturating_add(add.txout.script_pubkey.len())
+                    .saturating_add(height_len);
             }
             assert_eq!(bytes.len(), expected_len);
-            for point in &created {
-                if undo.restores().iter().any(|add| add.outpoint == *point) {
-                    continue;
-                }
+            for point in created
+                .iter()
+                .chain(undo.restores().iter().map(|add| &add.outpoint))
+            {
                 let mut needle = [0_u8; 36];
                 needle[..32].copy_from_slice(point.txid.as_bytes());
                 needle[32..].copy_from_slice(&point.vout.to_le_bytes());
@@ -1415,7 +1437,7 @@ mod tests {
                         }
                     }
                 }
-                assert!(!found, "encoded record holds a created outpoint");
+                assert!(!found, "encoded record holds an outpoint");
             }
             let decoded = decode_undo_record_for_block(&bytes, block)?;
             assert_eq!(decoded.restores().len(), undo.restores().len());

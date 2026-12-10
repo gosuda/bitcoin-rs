@@ -119,6 +119,14 @@ pub(crate) enum ConvertError {
         computed: String,
     },
 
+    #[error("block {hash} at height {height} has an invalid transaction commitment: {source}")]
+    BlockTransactionCommitment {
+        height: u32,
+        hash: String,
+        #[source]
+        source: bitcoin_rs_consensus::ConsensusError,
+    },
+
     #[error(
         "block record {hash} at height {height} conflicts with an earlier record of the same hash"
     )]

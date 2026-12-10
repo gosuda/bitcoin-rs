@@ -5,7 +5,7 @@ use bitcoin_rs_node::{Network, NodeConfig};
 // BUD-04
 #[test]
 #[expect(clippy::expect_used)]
-fn offline_import_bounds_the_global_rayon_pool_before_certification() {
+fn offline_import_sizes_the_global_rayon_pool_to_the_host_up_to_8_threads() {
     use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
     let genesis = Network::Regtest.genesis_block();
     let mut parent = genesis.block_hash();
@@ -29,8 +29,10 @@ fn offline_import_bounds_the_global_rayon_pool_before_certification() {
         &dir.path().join("state.json"),
     )
     .expect("import succeeds");
-    assert!(
-        rayon::current_num_threads() <= 4,
-        "offline import must bound the global pool before its parallel certification"
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!(
+        rayon::current_num_threads(),
+        available.min(8),
+        "the global pool follows the host parallelism up to 8 threads"
     );
 }

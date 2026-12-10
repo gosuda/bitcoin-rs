@@ -105,21 +105,21 @@ impl WindowDelta {
     }
 }
 
-/// What a writer's own read found for a key before its change.
+/// Evidence about the prior row when a writer first stages a key.
 ///
-/// `Absent` is a confirmed miss: neither the dirty records nor the engine
-/// hold the key. Only a confirmed miss lets a new record skip the engine
-/// when it is spent before the epoch commits (WIN-04).
+/// Only `Absent` lets a later spend remove the dirty row without a delete
+/// (WIN-04). `AbsentForStats` skips the prior-image read but keeps deletes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PriorCoin {
     Absent,
+    AbsentForStats,
     Present,
 }
 
 #[derive(Clone, Debug)]
 struct DirtyCoin {
     record: Option<Bytes>,
-    fresh: bool,
+    prior: PriorCoin,
 }
 
 const DIRTY_ENTRY_BYTES: usize = size_of::<CoinKey>() + size_of::<DirtyCoin>();
@@ -128,22 +128,29 @@ const DIRTY_ENTRY_BYTES: usize = size_of::<CoinKey>() + size_of::<DirtyCoin>();
 struct DirtyCoins {
     entries: HashMap<CoinKey, DirtyCoin>,
     bytes: usize,
+    #[cfg(debug_assertions)]
+    absent_checks: HashSet<CoinKey>,
 }
 
 impl DirtyCoins {
     fn stage(&mut self, key: CoinKey, record: Option<Bytes>, prior: PriorCoin) {
-        let fresh = match (&record, self.entries.get(&key).map(|entry| entry.fresh)) {
-            (None, Some(true)) => {
+        let existing_prior = self.entries.get(&key).map(|entry| entry.prior);
+        #[cfg(debug_assertions)]
+        if existing_prior.is_none() && prior != PriorCoin::Present {
+            self.absent_checks.insert(key);
+        }
+        let prior = match (&record, existing_prior) {
+            (None, Some(PriorCoin::Absent)) => {
                 if let Some(removed) = self.entries.remove(&key) {
                     self.bytes -= entry_bytes(&removed);
                 }
                 return;
             }
-            (None, _) => false,
-            (Some(_), None) => prior == PriorCoin::Absent,
-            (Some(_), Some(fresh)) => fresh,
+            (None, None) if prior == PriorCoin::Absent => PriorCoin::AbsentForStats,
+            (_, Some(prior)) => prior,
+            (_, None) => prior,
         };
-        let entry = DirtyCoin { record, fresh };
+        let entry = DirtyCoin { record, prior };
         self.bytes += entry_bytes(&entry);
         if let Some(previous) = self.entries.insert(key, entry) {
             self.bytes -= entry_bytes(&previous);
@@ -237,7 +244,7 @@ fn record_stats_change<'a>(
 /// epoch.
 ///
 /// Invariant: a dirty record reaches the engine only in the batch that
-/// commits its epoch head (RCV-03). A dirty record marked fresh has no
+/// commits its epoch head (RCV-03). A dirty row with an absence hint has no
 /// engine row. Committed readers never see a dirty record.
 pub struct CoinStore {
     store: Arc<dyn KvStore>,
@@ -311,13 +318,38 @@ impl CoinStore {
         self.rows_stats_change(&rows)
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn validate_dirty_absence(&self) -> Result<(), StorageError> {
+        let dirty = self.dirty.lock();
+        if dirty.absent_checks.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<&[u8]> = dirty
+            .absent_checks
+            .iter()
+            .map(|key| key.as_bytes().as_slice())
+            .collect();
+        let engine = self.store.multi_get(ColumnFamily::Coins, &keys)?;
+        assert!(
+            engine.iter().all(Option::is_none),
+            "an absence hint names a key with a committed coin row"
+        );
+        Ok(())
+    }
+
     pub(crate) fn dirty_stats_change(&self) -> Result<StatsDelta, StorageError> {
         let rows: Vec<(CoinKey, Option<Bytes>, bool)> = self
             .dirty
             .lock()
             .entries
             .iter()
-            .map(|(key, entry)| (*key, entry.record.clone(), entry.fresh))
+            .map(|(key, entry)| {
+                (
+                    *key,
+                    entry.record.clone(),
+                    entry.prior != PriorCoin::Present,
+                )
+            })
             .collect();
         self.rows_stats_change(&rows)
     }
@@ -328,23 +360,12 @@ impl CoinStore {
     ) -> Result<StatsDelta, StorageError> {
         let mut total = StatsDelta::default();
         for chunk in rows.chunks(STATS_CHANGE_KEYS_PER_READ) {
-            let committed = |fresh: bool| {
-                let keys: Vec<CoinKey> = chunk
-                    .iter()
-                    .filter(|row| row.2 == fresh)
-                    .map(|row| row.0)
-                    .collect();
-                self.read_rows(&keys, None)
-            };
-            debug_assert!(
-                committed(true)?.iter().all(Option::is_none),
-                "a fresh dirty record has no committed row"
-            );
-            let mut before = committed(false)?.into_iter();
+            let known: Vec<CoinKey> = chunk.iter().filter(|row| !row.2).map(|row| row.0).collect();
+            let mut before = self.read_rows(&known, None)?.into_iter();
             let images: Vec<(&CoinKey, Option<Bytes>, &Option<Bytes>)> = chunk
                 .iter()
-                .map(|(key, record, fresh)| {
-                    let before = if *fresh {
+                .map(|(key, record, absent)| {
+                    let before = if *absent {
                         None
                     } else {
                         before.next().flatten()
@@ -682,6 +703,83 @@ mod commitment_tests {
         );
         coins.ingest_chunk(&delta).expect("ingest");
         coins
+    }
+
+    // WIN-03
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stats_feed_refuses_an_absent_hint_for_an_engine_coin() {
+        let record =
+            UtxoRecord::from_owned_outputs(Hash256::from_le_bytes(&[9_u8; 32]), &[output(0)])
+                .expect("record");
+        let key = CoinKey(record.txid().to_le_bytes());
+        for cancel_before_commit in [false, true] {
+            let coins = Arc::new(engine_with(&record));
+            let authority =
+                crate::CommitAuthority::new(Arc::clone(coins.store()), Arc::clone(&coins));
+            assert!(!coins.tracks_coin_stats());
+            if cancel_before_commit {
+                coins.stage(
+                    key,
+                    Some(Bytes::copy_from_slice(record.bytes())),
+                    PriorCoin::Absent,
+                );
+                coins.stage(key, None, PriorCoin::Present);
+                assert!(!coins.has_dirty());
+            } else {
+                coins.stage(key, None, PriorCoin::AbsentForStats);
+            }
+            let prefix = crate::AcceptedPrefix {
+                expected_head: None,
+                next_head: DurableHead {
+                    commit_id: 1,
+                    height: 5,
+                    tip: Hash256::default(),
+                    chain_tx_count: 1,
+                    body_extent: None,
+                    undo_extent: None,
+                },
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            };
+
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                authority.commit_prefix(prefix.clone())
+            }));
+            assert!(refused.is_err());
+            assert_eq!(
+                coins
+                    .store()
+                    .get(ColumnFamily::Coins, key.as_bytes())
+                    .expect("committed coin read")
+                    .as_deref(),
+                Some(record.bytes())
+            );
+            assert!(
+                coins
+                    .store()
+                    .get(
+                        ColumnFamily::UtxoMeta,
+                        crate::durable_head::DURABLE_HEAD_KEY
+                    )
+                    .expect("durable head read")
+                    .is_none()
+            );
+            coins.discard_dirty();
+            coins.stage(key, None, PriorCoin::Present);
+            let receipt = authority
+                .commit_prefix(prefix)
+                .expect("valid epoch commits");
+            assert_eq!((receipt.commit_id(), receipt.height()), (1, 5));
+            assert!(
+                coins
+                    .store()
+                    .get(ColumnFamily::Coins, key.as_bytes())
+                    .expect("committed coin read")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

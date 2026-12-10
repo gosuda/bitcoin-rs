@@ -105,11 +105,11 @@ fn undo_value_v1_empty(hash_byte: u8) -> Vec<u8> {
     value
 }
 
-fn undo_value_v2(hash_byte: u8) -> Vec<u8> {
-    let mut value = Vec::with_capacity(37);
-    value.push(2);
+fn undo_value_v3(hash_byte: u8) -> Vec<u8> {
+    let mut value = Vec::with_capacity(35);
+    value.push(3);
     value.extend_from_slice(&[hash_byte; 32]);
-    value.extend_from_slice(&0u32.to_le_bytes());
+    value.extend_from_slice(&[0, 0]);
     value
 }
 
@@ -686,7 +686,7 @@ fn copy_memory_fixture_tree(from: &Path, to: &Path) -> TestResult<()> {
 // RCV-09, RCV-10
 #[test]
 fn engine_copy_preserves_memory_checkpoint_for_historical_restore() -> TestResult<()> {
-    for epoch in [4, 5, 6] {
+    for epoch in [4, 5, 6, 7, 8] {
         check_memory_checkpoint_for_historical_restore(epoch)?;
     }
     Ok(())
@@ -783,8 +783,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
         )],
         Vec::new(),
     );
-    let target_undo = bitcoin_rs_storage::utxo::contract::encode_undo_record(&undo, undo_hash);
-    let undo_value = if epoch < 6 {
+    let target_undo = bitcoin_rs_storage::utxo::contract::encode_undo_record(&undo, undo_hash, &[])
+        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let undo_value = if epoch < 8 {
         let mut value = undo_value_v1_empty(0x38);
         value.truncate(33);
         value.extend_from_slice(&1_u32.to_le_bytes());
@@ -793,7 +794,11 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
         value.extend_from_slice(&19_003_u64.to_le_bytes());
         value.extend_from_slice(&[1, 0x51, 0]);
         value.extend_from_slice(&1_u32.to_le_bytes());
-        value.extend_from_slice(&0_u32.to_le_bytes());
+        if epoch >= 6 {
+            value[0] = 2;
+        } else {
+            value.extend_from_slice(&0_u32.to_le_bytes());
+        }
         value
     } else {
         target_undo.clone()
@@ -841,7 +846,7 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
     let restored_generation = destination
         .join(HISTORICAL_CHECKPOINT_ROOT)
         .join(&current.directory);
-    if epoch == 6 {
+    if epoch == 8 {
         assert_eq!(
             fs::read(restored_generation.join("chainstate").join(MEMORY_KV_FILE))?,
             memory_bytes,
@@ -888,8 +893,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
     let restored_undo = restored
         .get(ColumnFamily::UndoData, &undo_key(2, 0x38))?
         .ok_or_else(|| TestError::Assertion("missing undo".into()))?;
-    let decoded = bitcoin_rs_storage::utxo::contract::decode_undo_record(&restored_undo, undo_hash)
-        .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let decoded =
+        bitcoin_rs_storage::utxo::contract::decode_undo_record(&restored_undo, undo_hash, &[])
+            .map_err(|error| TestError::Assertion(error.to_string()))?;
     assert_eq!(decoded.restores().len(), 1);
     assert_eq!(decoded.restores()[0].outpoint, spent);
     assert_eq!(decoded.restores()[0].txout.value.to_sat(), 19_003);
@@ -965,8 +971,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
         oracle_digests.insert(("txindex", cf.name()), compute_oracle_digest(rows));
     }
     let recoded_undo_rows = vec![
-        (undo_key(101, 0x11), undo_value_v2(0x11)),
-        (undo_key(102, 0x22), undo_value_v2(0x22)),
+        (undo_key(101, 0x11), undo_value_v3(0x11)),
+        (undo_key(102, 0x22), undo_value_v3(0x22)),
     ];
     let mut expected_recoded_chainstate = Vec::new();
     for (cf, rows) in &chainstate_data {
@@ -1008,7 +1014,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 7 {
+    if report1.source_epoch != 4 || report1.target_epoch != 8 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1046,8 +1052,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(mdbx_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
+    if dest_schema1 != "8\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&mdbx_path, &independent_files)?;
     assert_block_reads_in_current_format(&mdbx_path)?;
@@ -1088,7 +1094,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 7 || report2.target_epoch != 7 {
+    if report2.source_epoch != 8 || report2.target_epoch != 8 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1126,8 +1132,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
+    if dest_schema2 != "8\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
     assert_block_reads_in_current_format(&final_path)?;
@@ -1191,8 +1197,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
         oracle_digests.insert(("txindex", cf.name()), compute_oracle_digest(rows));
     }
     let recoded_undo_rows = vec![
-        (undo_key(101, 0x11), undo_value_v2(0x11)),
-        (undo_key(102, 0x22), undo_value_v2(0x22)),
+        (undo_key(101, 0x11), undo_value_v3(0x11)),
+        (undo_key(102, 0x22), undo_value_v3(0x22)),
     ];
     let mut expected_recoded_chainstate = Vec::new();
     for (cf, rows) in &chainstate_data {
@@ -1241,7 +1247,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 7 {
+    if report1.source_epoch != 4 || report1.target_epoch != 8 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1278,8 +1284,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(surrealkv_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 1".into()));
+    if dest_schema1 != "8\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&surrealkv_path, &independent_files)?;
     assert_block_reads_in_current_format(&surrealkv_path)?;
@@ -1320,7 +1326,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 7 || report2.target_epoch != 7 {
+    if report2.source_epoch != 8 || report2.target_epoch != 8 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1358,8 +1364,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "7\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 7 in hop 2".into()));
+    if dest_schema2 != "8\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
     assert_block_reads_in_current_format(&final_path)?;
@@ -1392,7 +1398,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     let dest_temp = tempdir()?;
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted_mdbx");
-    write_schema_marker(from_path, 7)?;
+    write_schema_marker(from_path, 8)?;
     let chainstate_data = vec![
         (
             ColumnFamily::UtxoMeta,
@@ -1400,7 +1406,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         ),
         (
             ColumnFamily::UndoData,
-            vec![(undo_key(101, 0x33), undo_value_v2(0x33))],
+            vec![(undo_key(101, 0x33), undo_value_v3(0x33))],
         ),
     ];
     let txindex_data = vec![(
@@ -1435,7 +1441,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         )));
     }
     let report = parse_report(&output)?;
-    if report.source_epoch != 7 || report.target_epoch != 7 {
+    if report.source_epoch != 8 || report.target_epoch != 8 {
         return Err(TestError::Assertion(
             "epoch mismatch in current-epoch copy".into(),
         ));
@@ -1453,9 +1459,9 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("missing txindex report".into()))?;
     verify_namespace_families(tx_report, &txindex_data, &oracle_digests, "current tx")?;
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "7\n" {
+    if dest_schema != "8\n" {
         return Err(TestError::Assertion(
-            "CURRENT_SCHEMA != 7 in current-epoch copy".into(),
+            "CURRENT_SCHEMA != 8 in current-epoch copy".into(),
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
@@ -1465,7 +1471,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
 
 #[cfg(feature = "surrealkv")]
 #[test]
-fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> {
+fn epoch5_nested_images_reopen_as_rocksdb_with_schema8_undo() -> TestResult<()> {
     let source = tempdir()?;
     let destination = tempdir()?;
     let from = source.path();
@@ -1496,7 +1502,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
         for image in &mut fixture.generations {
             for (family, rows) in &mut image.rows {
                 if *family == ColumnFamily::UndoData {
-                    *rows = vec![(undo_key(101, 0x33), undo_value_v2(0x33))];
+                    *rows = vec![(undo_key(101, 0x33), undo_value_v3(0x33))];
                 }
             }
         }
@@ -1597,14 +1603,14 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
     );
     assert_eq!(recursive_dir_digest(from)?, before);
     let report = parse_report(&output)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (5, 7));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"7\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (5, 8));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
     verify_final_rocksdb_data(
         &to,
         "chainstate",
         &[(
             ColumnFamily::UndoData,
-            vec![(undo_key(101, 0x33), undo_value_v2(0x33))],
+            vec![(undo_key(101, 0x33), undo_value_v3(0x33))],
         )],
     )?;
     verify_final_rocksdb_data(
@@ -1650,7 +1656,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema6_undo() -> TestResult<()> 
             root,
             &fixture,
             StorageBackend::RocksDb,
-            "epoch 5 to 6",
+            "epoch 5 to 8",
         )?;
     }
     Ok(())

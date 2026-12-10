@@ -216,7 +216,7 @@ impl RocksDbStore {
         count_write(durability.label(), batch.encoded_bytes);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         #[cfg(any(test, feature = "test-seam"))]
         let sync_fault = if durability.syncs() {
@@ -241,7 +241,7 @@ impl RocksDbStore {
         outcome?;
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         Ok(())
     }
@@ -359,7 +359,7 @@ impl KvStore for RocksDbStore {
         metrics::counter!("storage.flushes_total", "backend" => "rocksdb").increment(1);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Flush) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         self.db.flush_wal(true).map_err(StorageError::backend)
     }
@@ -601,7 +601,7 @@ impl KvStore for RocksDbStore {
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         #[cfg(any(test, feature = "test-seam"))]
         let sync_fault = self.faults.take_at(crate::trait_::PersistBoundary::Sync);
@@ -619,7 +619,7 @@ impl KvStore for RocksDbStore {
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
 
         Ok(())

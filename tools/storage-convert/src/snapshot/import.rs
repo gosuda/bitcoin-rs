@@ -15,7 +15,7 @@ use bitcoin_rs_index::portable::{
 };
 use bitcoin_rs_index::types::{ScriptLiveCoin, ScriptLiveRow};
 use bitcoin_rs_index::{IndexWatermark, IndexWriter, live_admission};
-use bitcoin_rs_storage::utxo::contract::decode_undo_record;
+use bitcoin_rs_storage::utxo::contract::{block_image_input_outpoints, decode_undo_record};
 use bitcoin_rs_storage::utxo::core_snapshot::{CoreSnapshotStream, SnapshotError};
 use bitcoin_rs_storage::{CoinKey, CoinStore, RocksDbStore, ScriptAttestation};
 use sha2::Digest as _;
@@ -555,7 +555,8 @@ fn restore_blocks(
             if record.hash_le != hash_le {
                 return Err(BootstrapError::UndoCoverage { height });
             }
-            let restores = decode_undo_record(&record.value, hash)
+            let block_inputs = block_image_input_outpoints(&image);
+            let restores = decode_undo_record(&record.value, hash, &block_inputs)
                 .map_err(|source| BootstrapError::UndoDecode { height, source })?
                 .restores()
                 .len();

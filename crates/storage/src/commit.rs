@@ -205,6 +205,8 @@ impl CommitAuthority {
         #[cfg(any(test, feature = "test-seam"))]
         self.check_fault(prefix)?;
 
+        #[cfg(debug_assertions)]
+        self.coins.validate_dirty_absence()?;
         let coin_delta = self.coins.dirty_delta();
         let mut batch = self.store.new_batch();
         self.stage_commit_rows(&mut batch, prefix)?;
