@@ -1810,8 +1810,8 @@ mod bip30_presence_tests {
     use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
     use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
     use bitcoin_rs_storage::{
-        BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault,
-        PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
+        BoundedReadError, BufferedWriteBatch, CoinKey, ColumnFamily, KvIter, KvSnapshot, KvStore,
+        PersistFault, PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
     };
     use parking_lot::Mutex;
 
@@ -1843,6 +1843,18 @@ mod bip30_presence_tests {
                 self.coin_get_keys.lock().push(key.to_vec());
             }
             self.inner.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+            if cf == ColumnFamily::Coins {
+                self.coin_get_keys.lock().push(key.to_vec());
+            }
+            self.inner.get_bounded(cf, key, max_bytes)
         }
 
         fn iter_prefix<'a>(
