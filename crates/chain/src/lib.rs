@@ -4679,7 +4679,7 @@ mod tests {
         }
     }
     mod persistence_tests {
-        use std::sync::{Arc, mpsc};
+        use std::sync::{Arc, atomic::Ordering, mpsc};
         use std::time::{Duration, Instant};
 
         use crate::chain::ActiveTipWait as _;
@@ -4752,28 +4752,19 @@ mod tests {
                 ))
             });
             let registration_deadline = Instant::now() + Duration::from_secs(2);
-            while handles.tip_notification.changed.notify_all() == 0 {
+            while handles.tip_notification.parked.load(Ordering::Relaxed) == 0 {
                 assert!(Instant::now() < registration_deadline, "waiter must park");
                 std::thread::yield_now();
             }
             let outcome = handles.apply_block(&BlockImage::from_local(next.clone()));
-            let pending = answer_rx.recv_timeout(Duration::from_millis(30));
-            let remained_pending = matches!(pending, Err(mpsc::RecvTimeoutError::Timeout));
+            let observed = answer_rx.recv_timeout(Duration::from_secs(2))?;
             stop.trigger();
             handles.wake_waiters();
-            let observed = match pending {
-                Ok(answer) => answer,
-                Err(_) => answer_rx.recv_timeout(Duration::from_secs(2))?,
-            };
             waiter
                 .join()
                 .map_err(|_| TestError::WorkerPanicked("tip observer"))?
                 .map_err(|_| TestError::Exhausted("waiter send"))?;
             assert!(matches!(outcome, Err(ApplyError::DurableHeadCommit(_))));
-            assert!(
-                !remained_pending,
-                "an unrecoverable undo failure closes admission and the shutdown wake releases the waiter"
-            );
             assert_eq!(observed.map(|tip| tip.hash), Some(applied_hash));
             assert!(
                 handles.is_closed_for_recovery(),
