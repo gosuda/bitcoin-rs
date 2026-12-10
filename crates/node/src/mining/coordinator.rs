@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_chain::chain::current_unix_seconds;
@@ -248,7 +247,7 @@ impl MiningService {
         tip_hash: Hash256,
         timeout: Duration,
     ) -> Option<Arc<Candidate>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + timeout;
         let mut mailbox = self.prep.mailbox();
         loop {
             if mailbox.stopped || self.shutdown.is_triggered() {
@@ -264,7 +263,7 @@ impl MiningService {
                 },
                 _ => {}
             }
-            let now = Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
             }
