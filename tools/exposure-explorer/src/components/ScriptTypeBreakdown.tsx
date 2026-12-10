@@ -24,6 +24,11 @@ interface ScriptTypeBreakdownProps {
 
 type SortKey = 'script' | 'outputs' | 'sats' | 'direct' | 'historical';
 
+const COMPACT_LEGEND_LABELS: Record<string, string> = {
+  'Exposed at Rest (Direct)': 'Direct (Rest)',
+  'Exposed at Rest (Historical)': 'Historical (Rest)',
+};
+
 function LevelAmount({ totals, metric }: { totals: Totals; metric: MetricMode }) {
   const amount = metric === 'sats' ? totals.sats : totals.outputs;
   if (amount === 0n) {
@@ -95,7 +100,7 @@ export function ScriptTypeBreakdown({
     }
     const chart = echarts.init(barRef.current);
     const val = (t: Totals) => (metric === 'sats' ? Number(t.sats) / 1e8 : Number(t.outputs));
-
+    const HIDDEN_UNTIL_SPENT = 'Hidden until spent';
     chart.setOption({
       backgroundColor: 'transparent',
       textStyle: { fontFamily: CHART_FONT_FAMILY },
@@ -108,15 +113,33 @@ export function ScriptTypeBreakdown({
       },
       legend: {
         top: 0,
+        left: 0,
+        right: 0,
+        width: '100%',
+        data: [
+          'Exposed at Rest (Direct)',
+          'Exposed at Rest (Historical)',
+          { name: HIDDEN_UNTIL_SPENT, icon: 'rect' },
+          { name: 'Not Exposed', icon: 'circle' },
+          { name: 'Undetermined', icon: 'diamond' },
+        ],
         textStyle: { color: '#3b3e46', fontSize: 11 },
+        formatter: (name: string) => name,
       },
-      grid: { left: 8, right: 48, top: 40, bottom: 8, containLabel: true },
+      grid: {
+        left: 8,
+        right: 48,
+        top: 40,
+        bottom: 8,
+        containLabel: true,
+      },
       xAxis: {
         type: 'value',
         name: metric === 'sats' ? 'BTC' : 'UTXOs',
         nameTextStyle: { color: '#3b3e46' },
-        axisLabel: { color: '#3b3e46' },
+        axisLabel: { color: '#3b3e46', hideOverlap: true },
         splitLine: { lineStyle: { color: '#ececee' } },
+        splitNumber: 5,
       },
       yAxis: {
         type: 'category',
@@ -140,7 +163,7 @@ export function ScriptTypeBreakdown({
           data: aggregates.map((a) => val(a.historicalExposedAtRest)),
         },
         {
-          name: 'Exposed on Spend',
+          name: HIDDEN_UNTIL_SPENT,
           type: 'bar',
           stack: 'exposure',
           itemStyle: { color: LEVEL_COLORS.EXPOSED_ON_SPEND },
@@ -163,7 +186,29 @@ export function ScriptTypeBreakdown({
       ],
     });
 
-    const onResize = () => chart.resize();
+    const updateLayout = () => {
+      const width = chart.getWidth();
+      const compact = width < 520;
+      chart.setOption({
+        legend: {
+          formatter: (name: string) =>
+            compact ? (COMPACT_LEGEND_LABELS[name] ?? name) : name,
+        },
+        grid: {
+          top: compact ? 88 : width < 860 ? 64 : 40,
+        },
+        xAxis: {
+          splitNumber: compact ? 3 : 5,
+        },
+      });
+    };
+
+    updateLayout();
+
+    const onResize = () => {
+      chart.resize();
+      updateLayout();
+    };
     window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
@@ -213,6 +258,7 @@ export function ScriptTypeBreakdown({
           className="chart-box-compact"
           role="img"
           aria-label="Stacked bar chart of exposure by script type and disclosure source"
+          aria-description="Square markers mean hidden until spent, circles mean not exposed, and diamonds mean undetermined. Categories do not rely on color alone."
         />
       )}
 

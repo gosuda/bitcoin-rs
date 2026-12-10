@@ -8,6 +8,7 @@ vi.mock('echarts', async (importOriginal) => {
     init: vi.fn(() => ({
       setOption: vi.fn(),
       resize: vi.fn(),
+      getWidth: vi.fn(() => 0),
       dispose: vi.fn(),
       on: vi.fn(),
       off: vi.fn(),
