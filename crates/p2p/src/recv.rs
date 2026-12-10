@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use crate::inbound::block_memory::{BlockMemory, BlockMemoryCredit};
+use crate::inbound::block_memory::{BlockMemory, BlockMemoryCredit, IngressRefusal};
 
 #[derive(Debug, Default)]
 pub(crate) struct Backing {
@@ -52,9 +52,15 @@ impl Backing {
     /// `false` means the image lane refused: drop the frame (the untouched
     /// receive charge releases with `self`) and keep the connection.
     pub(crate) fn transfer_to_image(&mut self) -> bool {
-        self.credit
+        let admitted = self
+            .credit
             .as_mut()
-            .is_none_or(BlockMemoryCredit::transfer_to_image)
+            .is_none_or(BlockMemoryCredit::transfer_to_image);
+        if !admitted {
+            metrics::counter!("p2p.ingress_dropped_frames", "reason" => "raw_transfer")
+                .increment(1);
+        }
+        admitted
     }
 
     pub(crate) fn into_bytes(self) -> bytes::Bytes {
@@ -76,9 +82,14 @@ impl Backing {
         if self.bytes.len().saturating_add(additional) <= self.bytes.capacity() {
             return Ok(None);
         }
-        memory
-            .map(|memory| memory.reserve_receive(self.growth_capacity(additional)))
-            .transpose()
+        let Some(memory) = memory else {
+            return Ok(None);
+        };
+        let next = self.growth_capacity(additional);
+        if next.saturating_add(self.bytes.capacity()) > memory.ledger().receive_capacity() {
+            return Err(IngressRefusal::ReceiveTooLarge.into());
+        }
+        memory.reserve_receive(next).map(Some)
     }
 
     fn append(&mut self, bytes: &[u8], mut credit: Option<BlockMemoryCredit>) -> io::Result<()> {

@@ -9,6 +9,11 @@ pub trait BlockSyncObserver: Send + Sync {
         source: crate::PeerSource,
         items: &[bitcoin::p2p::message_blockdata::Inventory],
     ) -> bool;
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        item: &bitcoin::p2p::message_blockdata::Inventory,
+    ) -> bool;
     fn note_header_response_received(&self, source: crate::PeerSource);
     fn owns_body_fetch(
         &self,
@@ -442,6 +447,23 @@ impl ConnectionShared {
             return;
         };
         if sync.block_not_found(source, items) {
+            wake_sync(self.wake_tx.as_ref());
+        }
+    }
+
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        block: crate::peer::DroppedBlock,
+        reconstruction: &mut crate::compact_blocks::Reconstruction,
+    ) {
+        let Some(item) = reconstruction.discard_response(block, Instant::now()) else {
+            return;
+        };
+        let Some(sync) = self.block_sync.as_ref() else {
+            return;
+        };
+        if sync.block_dropped_locally(source, &item) {
             wake_sync(self.wake_tx.as_ref());
         }
     }
@@ -1795,6 +1817,74 @@ impl Keepalive {
     }
 }
 
+const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct ReceivePressureClock {
+    since: Option<(Instant, usize)>,
+}
+
+impl ReceivePressureClock {
+    fn stalled(&mut self, received: usize, now: Instant) -> bool {
+        match self.since {
+            Some((since, seen)) if received <= seen => {
+                now.saturating_duration_since(since) >= RECEIVE_STALL_TIMEOUT
+            }
+            _ => {
+                self.since = Some((now, received));
+                false
+            }
+        }
+    }
+
+    fn clear_if_progressed(&mut self, received: usize) {
+        if matches!(self.since, Some((_, seen)) if received > seen) {
+            self.since = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod receive_pressure_tests {
+    use super::{RECEIVE_STALL_TIMEOUT, ReceivePressureClock};
+    use std::time::{Duration, Instant};
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn receive_stall_clock_restarts_on_progress_and_fires_without_it() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        let step = Duration::from_secs(1);
+        let mut now = start;
+        for received in (200..=1_000).step_by(100) {
+            now += step;
+            assert!(
+                !clock.stalled(received, now),
+                "a peer whose frame keeps growing is not stalled at {received} bytes"
+            );
+        }
+        assert!(now.saturating_duration_since(start) > RECEIVE_STALL_TIMEOUT);
+        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT.saturating_sub(step)));
+        assert!(clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT));
+    }
+
+    // P2P-01
+    #[test]
+    fn receive_stall_clock_preserves_deadline_across_empty_socket_polls() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        clock.clear_if_progressed(100);
+        assert!(clock.stalled(100, start + RECEIVE_STALL_TIMEOUT));
+
+        let mut progressed = ReceivePressureClock::default();
+        assert!(!progressed.stalled(100, start));
+        progressed.clear_if_progressed(101);
+        assert!(!progressed.stalled(101, start + RECEIVE_STALL_TIMEOUT));
+    }
+}
+
 #[cfg(test)]
 mod keepalive_tests {
     use super::{Keepalive, KeepaliveAction, PING_INTERVAL, TIMEOUT_INTERVAL};
@@ -2235,6 +2325,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     }
     let budget = lease.budget_handle();
     let mut parked_since: Option<Instant> = None;
+    let mut receive_pressure = ReceivePressureClock::default();
     let mut compact_reconstruction = crate::compact_blocks::Reconstruction::new();
     let mut address_budget = 32_u64;
     let mut last_address_refill = crate::addrman::now();
@@ -2399,9 +2490,35 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 );
                 return Ok(());
             }
+            if let Err(crate::wire::PeerError::Io(error)) = &read_result
+                && crate::inbound::block_memory::IngressRefusal::ReceivePressure.is_cause_of(error)
+            {
+                if receive_pressure.stalled(peer.received_len(), Instant::now()) {
+                    return Err(std::io::Error::from(
+                        crate::inbound::block_memory::IngressRefusal::ReceiveStalled,
+                    )
+                    .into());
+                }
+                shared
+                    .block_memory
+                    .ledger()
+                    .wait_released(crate::inbound::block_memory::RECEIVE_PRESSURE_POLL);
+                continue;
+            }
+            if let Some(dropped) = peer.dropped_block.take() {
+                shared.block_dropped_locally(
+                    lease.source(endpoint),
+                    dropped,
+                    &mut compact_reconstruction,
+                );
+            }
             match read_result {
-                Ok(None) => continue,
+                Ok(None) => {
+                    receive_pressure = ReceivePressureClock::default();
+                    continue;
+                }
                 Ok(Some(received)) => {
+                    receive_pressure = ReceivePressureClock::default();
                     let (memory_credit, message, raw) = {
                         let (message, raw, memory_credit) = received;
                         (memory_credit, message, raw)
@@ -2449,9 +2566,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    receive_pressure.clear_if_progressed(peer.received_len());
                     continue;
                 }
                 Err(error) if lease.ignores_protocol_error(&error) => {
+                    receive_pressure = ReceivePressureClock::default();
                     shared.note_misbehavior(peer_addr, lease, &error);
                     continue;
                 }
@@ -2691,6 +2810,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 }
             }
             crate::Message::Block(payload) => {
+                compact_reconstruction.note_full_block_received(payload.block_hash());
                 shared.send_block(lease, peer_addr, payload, memory_credit);
             }
             crate::Message::Tx(tx) => {
@@ -3097,8 +3217,11 @@ pub fn process_compact_wire_message(
     if let Some((hash, follow_up)) =
         handle_compact_outcome(outcome, sink, peer_addr, shared, produced_credit)
         && let Some(sync) = shared.block_sync.as_ref()
+        && sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok())
+        && matches!(follow_up, crate::Message::GetData(_))
     {
-        sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok());
+        compact_reconstruction
+            .note_full_block_requested(bitcoin_rs_consensus::primitives::BlockHash::from(hash));
     }
     if let Some(header) = announced_header {
         shared.send_embedded_headers(lease, source, vec![header]);
@@ -9362,6 +9485,9 @@ mod aggregate_budget_tests {
         fn block_not_found(&self, _: crate::PeerSource, _: &[Inventory]) -> bool {
             false
         }
+        fn block_dropped_locally(&self, _: crate::PeerSource, _: &Inventory) -> bool {
+            false
+        }
         fn note_header_response_received(&self, _: crate::PeerSource) {}
         fn owns_body_fetch(
             &self,
@@ -9424,6 +9550,87 @@ mod aggregate_budget_tests {
         ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
             None
         }
+    }
+
+    // BUD-07, P2P-01, SYNC-04
+    #[test]
+    fn compact_retry_after_dropped_full_fallback_uses_same_peer() -> CompactTestResult {
+        let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let coinbase = block
+            .txdata
+            .first()
+            .cloned()
+            .ok_or(CompactIngressTestError::Missing("genesis coinbase"))?;
+        block.txdata.extend((0..129).map(|vout| {
+            let mut tx = coinbase.clone();
+            tx.input[0].previous_output =
+                bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), vout);
+            tx
+        }));
+        block.header.merkle_root = block
+            .compute_merkle_root()
+            .ok_or(CompactIngressTestError::Missing("fixture merkle root"))?;
+        let message = Message::CmpctBlock(CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&block, 7, 2, &[0])?,
+        });
+        let item = Inventory::WitnessBlock(block.block_hash());
+        let expected = Message::GetData(vec![item]);
+        let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+        shared.block_sync = Some(Arc::new(CompactAdmissionObserver { forwarding: None }));
+        let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
+        shared.headers_tx = headers_tx;
+        let (queue, receiver) = crate::test_support::message_channel();
+        let lease = PeerLease::new(queue);
+        let endpoint = bitcoin_rs_consensus::primitives::PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        let mut reconstruction = crate::compact_blocks::Reconstruction::new();
+        let process =
+            |reconstruction: &mut crate::compact_blocks::Reconstruction| -> CompactTestResult {
+                let bound = super::reply_bound(&message, false)
+                    .ok_or(CompactIngressTestError::Missing("compact reply bound"))?;
+                let credit = lease
+                    .try_reserve_reply(bound)
+                    .map_err(|_| CompactIngressTestError::Missing("compact reply credit"))?;
+                super::process_compact_wire_message(
+                    &message,
+                    reconstruction,
+                    Some(2),
+                    Some(&NoCompactTransactions),
+                    &ProductionSink::new(&lease, Some(credit)),
+                    endpoint,
+                    &shared,
+                );
+                Ok(())
+            };
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected.clone()));
+        assert_eq!(reconstruction.pending_len(), 0);
+        process(&mut reconstruction)?;
+        assert_eq!(
+            receiver.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+        let full = Message::BlockBytes(bytes::Bytes::from(bitcoin::consensus::serialize(&block)));
+        let mut frame = Vec::new();
+        crate::wire::write_message(&mut frame, MAGIC, &full)?;
+        let mut peer = crate::Peer::new(std::io::Cursor::new(frame), MAGIC);
+        peer.state = crate::PeerState::Ready;
+        let hold = shared
+            .block_memory
+            .try_reserve(shared.block_memory.ledger().capacity())?;
+        assert!(
+            peer.read_message_bounded(&shared.block_memory, || false)?
+                .is_none()
+        );
+        let dropped = peer
+            .dropped_block
+            .take()
+            .ok_or(CompactIngressTestError::Missing("dropped fallback body"))?;
+        assert_eq!(dropped, crate::peer::DroppedBlock::Body(item));
+        shared.block_dropped_locally(lease.source(Some(endpoint)), dropped, &mut reconstruction);
+        drop(hold);
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected));
+        Ok(())
     }
 
     // BUD-03, BUD-07, P2P-06, SYNC-03

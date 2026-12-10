@@ -85,29 +85,21 @@ fn release_unavailable_body(
     hash: Hash256,
     now: Instant,
 ) -> bool {
-    let SchedulerState {
-        window,
-        owned_body_fetches,
-        body_unavailable,
-        ..
-    } = scheduler;
-    let owns_window_request = window.pending_owner(&hash) == Some(source);
-    let deferred = owned_body_fetches
-        .iter()
-        .position(|(owner, owned)| *owner == source && *owned == hash);
+    let owns_window_request = scheduler.window.pending_owner(&hash) == Some(source);
+    let deferred = scheduler.deferred_body_fetch_index(source, hash);
     if !owns_window_request && deferred.is_none() {
-        if window.contains_pending(&hash) {
-            body_unavailable.note(source, hash, now);
+        if scheduler.window.contains_pending(&hash) {
+            scheduler.body_unavailable.note(source, hash, now);
         }
         return false;
     }
-    if owns_window_request {
-        window.reject_delivery(hash, Some(source), now);
+    if owns_window_request || scheduler.window.hedge_offered(source, &hash) {
+        scheduler.window.reject_delivery(hash, Some(source), now);
     }
     if let Some(index) = deferred {
-        owned_body_fetches.remove(index);
+        scheduler.owned_body_fetches.remove(index);
     }
-    body_unavailable.note(source, hash, now);
+    scheduler.body_unavailable.note(source, hash, now);
     true
 }
 
@@ -149,6 +141,34 @@ impl BlockSync {
             );
         }
         released > 0
+    }
+
+    pub(crate) fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
+        let Some(hash) = not_found_block_hash(item) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut released = false;
+        self.peer_table.with_current(source, || {
+            let mut scheduler = self.scheduler.lock();
+            let deferred = scheduler.deferred_body_fetch_index(source, hash);
+            if let Some(index) = deferred {
+                scheduler.owned_body_fetches.remove(index);
+            }
+            released = scheduler
+                .window
+                .release_locally_dropped_body(source, hash, now)
+                || deferred.is_some();
+        });
+        if released {
+            metrics::counter!("node.sync.body_local_drop_releases").increment(1);
+            log::debug!(
+                "block sync: released request for locally dropped block {hash} from {:?}",
+                source.endpoint
+            );
+            return true;
+        }
+        false
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {

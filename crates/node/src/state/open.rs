@@ -216,8 +216,12 @@ impl NodeState {
         let txindex_cache_bytes = cache_shares[1].bytes;
         let cache_allocation =
             bitcoin_rs_storage::split_chainstate_cache_budget(chainstate_cache_bytes);
-        let budget = Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
-            cache_allocation,
+        let mut caps = crate::budget::BudgetCaps::from_chainstate_cache_budget(cache_allocation);
+        if config.p2p.fast_sync {
+            caps.staged_images = crate::budget::FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES;
+        }
+        let budget = Arc::new(crate::budget::NodeBudget::new(
+            caps,
             crate::lifecycle::worker_shares(),
         ));
         let (mut storage, block_files) = NodeStorage::open(

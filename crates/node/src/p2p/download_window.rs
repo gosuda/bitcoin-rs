@@ -817,7 +817,9 @@ impl DownloadWindow {
         if front.height != next_apply_height {
             return None;
         }
-        if stager.received_len() < self.budget.max_received_blocks / 2 {
+        if stager.received_len() < self.budget.max_received_blocks / 2
+            && stager.retained_attributed_bytes() < self.budget.max_retained_bytes / 2
+        {
             return None;
         }
         let has_staged_successor = stager.staged_hashes().any(|hash| {
@@ -1182,7 +1184,8 @@ impl DownloadWindow {
         let other = u32::try_from(active_downloading_peers.saturating_sub(1)).unwrap_or(u32::MAX);
         let raw_factor = BLOCK_DOWNLOAD_TIMEOUT_BASE
             .saturating_add(BLOCK_DOWNLOAD_TIMEOUT_PER_PEER.saturating_mul(other));
-        self.budget.block_spacing.saturating_mul(raw_factor) / 2
+        (self.budget.block_spacing.saturating_mul(raw_factor) / 2)
+            .min(self.budget.block_spacing.max(Duration::from_mins(20)))
     }
 
     fn owner_download_expired(
@@ -2112,6 +2115,29 @@ impl DownloadWindow {
         for stall in self.unanswered_stalls.values_mut() {
             stall.since = stall.since.checked_sub(elapsed).unwrap_or(stall.since);
         }
+    }
+
+    pub(super) fn release_locally_dropped_body(
+        &mut self,
+        source: PeerSource,
+        hash: Hash256,
+        now: Instant,
+    ) -> bool {
+        let cancelled_warm_hedge = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| {
+                hedge.owner == source && hedge.front_hash == hash && !hedge.front_answered
+            })
+            .and_then(|hedge| hedge.confirmed_since.take())
+            .is_some();
+        let released = cancelled_warm_hedge
+            || self.pending_owner(&hash) == Some(source)
+            || self.hedge_offered(source, &hash);
+        if released {
+            self.reject_delivery(hash, Some(source), now);
+        }
+        released
     }
 
     pub(crate) fn reject_delivery(
@@ -3428,6 +3454,48 @@ mod tests {
             None
         );
         assert!(window.stalling_peer().is_none());
+    }
+
+    // SYNC-02, SYNC-04
+    #[test]
+    fn stall_clock_recovers_below_count_threshold_when_retained_bytes_fill_the_window() {
+        let now = Instant::now();
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_received_blocks: 256,
+            max_retained_bytes: 3 * 1024 * 1024,
+            ..stall_budget()
+        });
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let staller = staller_addr();
+        insert_pending(&mut window, test_source(staller), hash(1), 1, now);
+        stage_body(&mut stager, hash(2), 2 * 1024 * 1024, None, now);
+        assert_eq!(stager.received_len(), 1);
+
+        assert_eq!(
+            stall_owner(&mut window, &stager, &tree, 1, false, now),
+            None
+        );
+        assert_eq!(
+            stall_owner(
+                &mut window,
+                &stager,
+                &tree,
+                1,
+                false,
+                now + Duration::from_secs(2)
+            ),
+            Some(staller)
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_timeout_is_bounded_with_thirty_two_downloading_peers() {
+        let window = DownloadWindow::new(fast_sync_budget(Network::Mainnet));
+        assert_eq!(window.effective_owner_timeout(1), Duration::from_mins(10));
+        assert_eq!(window.effective_owner_timeout(2), Duration::from_mins(15));
+        assert_eq!(window.effective_owner_timeout(32), Duration::from_mins(20));
     }
 
     #[test]
