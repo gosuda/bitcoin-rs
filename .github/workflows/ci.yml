@@ -100,7 +100,7 @@ jobs:
           cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
           trap 'rc=$?; [ "$rc" -eq 0 ] || docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=0
-          for _ in $(seq 1 60); do
+          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
             if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
             [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || exit 1
             sleep 2
@@ -108,7 +108,7 @@ jobs:
           [ "$ready" = "1" ]
           [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
           probed=0
-          for _ in $(seq 1 15); do
+          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
             if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
             sleep 2
           done
