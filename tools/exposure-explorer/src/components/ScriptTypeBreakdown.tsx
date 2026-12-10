@@ -117,11 +117,11 @@ export function ScriptTypeBreakdown({
         right: 0,
         width: '100%',
         data: [
-          'Exposed at Rest (Direct)',
-          'Exposed at Rest (Historical)',
-          { name: HIDDEN_UNTIL_SPENT, icon: 'rect' },
-          { name: 'Not Exposed', icon: 'circle' },
-          { name: 'Undetermined', icon: 'diamond' },
+          { name: 'Exposed at Rest (Direct)', icon: 'triangle' },
+          { name: 'Exposed at Rest (Historical)', icon: 'rect' },
+          { name: HIDDEN_UNTIL_SPENT, icon: 'circle' },
+          { name: 'Not Exposed', icon: 'diamond' },
+          { name: 'Undetermined', icon: 'arrow' },
         ],
         textStyle: { color: '#3b3e46', fontSize: 11 },
         formatter: (name: string) => name,
@@ -258,7 +258,7 @@ export function ScriptTypeBreakdown({
           className="chart-box-compact"
           role="img"
           aria-label="Stacked bar chart of exposure by script type and disclosure source"
-          aria-description="Square markers mean hidden until spent, circles mean not exposed, and diamonds mean undetermined. Categories do not rely on color alone."
+          aria-description="Categories are distinguished by marker shape: triangle markers mean Exposed at Rest (Direct), rectangle markers mean Exposed at Rest (Historical), circle markers mean Hidden until spent, diamond markers mean Not Exposed, and arrow markers mean Undetermined. Markers distinguish categories without relying on color alone."
         />
       )}
 
