@@ -22,7 +22,7 @@ In-repo seeds under fuzz/seeds/ are read-only starter sets. Copy the target dire
 |-----------------------------|-------------------------------------------------------------------------|
 | `p2p_message`               | P2P wire message decoder (`read_message`)                               |
 | `p2p_message_structured`    | Structured P2P wire message parser and state handling                   |
-| `bip324_transport`          | BIP324 v2 encrypted transport framing, packet headers, and AEAD tags     |
+| `bip324_transport`          | BIP324 v2 transport framing, packet headers, and handshake advance      |
 | `addrman_load`              | Address manager (`peers.dat`) deserialization and network addresses     |
 | `compact_block_reconstruct` | BIP152 compact block reconstruction and short transaction ID decoding   |
 | `socks_sam_reply`           | SOCKS5 and I2P SAM proxy handshake and command reply parsing            |
