@@ -51,14 +51,11 @@ impl<S: KvStore> IndexWriter<S> {
         crate::segment::recover_segments(indexer.store.as_ref())?;
         crate::segment::import::clear_unpublished_segment_rows(indexer.store.as_ref())?;
         resume_capability_reset(indexer.store.as_ref(), generation, 0)?;
-        let tail = {
-            let snapshot = indexer.store.snapshot()?;
-            crate::segment::tail::load(snapshot.as_ref())?
-        };
+        crate::segment::tail::validate_latest_log(indexer.store.snapshot()?.as_ref())?;
         Ok(Self {
             indexer,
             generation,
-            tail: Some(tail),
+            tail: None,
             seal_scratch: None,
         })
     }
@@ -657,6 +654,15 @@ impl<S: KvStore> IndexWriter<S> {
         pending: &mut VecDeque<PreparedBlock>,
         cursor: ConsumerCursorUpdate<'_>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
+        if capabilities.without(IndexCapability::ScriptLive).is_empty() {
+            let run: Vec<PreparedBlock> = pending.drain(..).collect();
+            if run.is_empty() {
+                return Ok(None);
+            }
+            let watermark = self.forward_run(*fence, capabilities, run, cursor)?;
+            *fence = self.fenced_watermarks()?.0;
+            return Ok(Some(watermark));
+        }
         let current = fence.watermarks.selected(capabilities)?;
         let state = self.tail_for(current)?;
         let take = Self::admitted_prefix(&state, pending);
@@ -761,9 +767,9 @@ impl<S: KvStore> IndexWriter<S> {
                 .map_err(|_| IndexError::NonContiguousPrepared { watermark: current })?;
         }
         let batch_family_bytes = batch.family_bytes();
+        let tail_capabilities = capabilities.without(IndexCapability::ScriptLive);
         let (merged, final_watermark, blocks) =
             chain_forward_blocks(batch, current, expected_height, expected_parent)?;
-        let mut tail = self.tail_for(current)?;
         let mut store_batch = self.indexer.store.new_batch();
         put_rows(&mut store_batch, &merged)?;
         store_batch.put(
@@ -772,12 +778,18 @@ impl<S: KvStore> IndexWriter<S> {
             &FORMAT_VERSION_VALUE,
         );
         put_selected_watermarks(&mut store_batch, capabilities, Some(final_watermark));
-        self.append_forward_tail(&mut tail, &blocks, &mut store_batch)?;
-        crate::segment::tail::put_generation_descriptors(
-            &mut store_batch,
-            capabilities.iter(),
-            tail.bounds(),
-        );
+        let next_tail = if tail_capabilities.is_empty() {
+            None
+        } else {
+            let mut tail = self.tail_for(current)?;
+            self.append_forward_tail(&mut tail, &blocks, &mut store_batch)?;
+            crate::segment::tail::put_generation_descriptors(
+                &mut store_batch,
+                tail_capabilities.iter(),
+                tail.bounds(),
+            );
+            Some(tail)
+        };
         apply_cursor_update(&mut store_batch, cursor);
         commit_ordinary(
             self.indexer.store.as_ref(),
@@ -786,7 +798,9 @@ impl<S: KvStore> IndexWriter<S> {
             store_batch,
         )?;
         record_family_byte_histograms(&batch_family_bytes);
-        self.tail = Some(tail);
+        if let Some(tail) = next_tail {
+            self.tail = Some(tail);
+        }
         Ok(final_watermark)
     }
 
