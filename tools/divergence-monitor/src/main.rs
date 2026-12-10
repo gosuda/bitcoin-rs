@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
+use clap::{CommandFactory as _, Parser};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use thiserror::Error;
 
@@ -20,7 +20,9 @@ use crate::rpc::{ConfigError, Endpoint, describe};
     long_about = "Polls the local bitcoin-rs node and each reference node over JSON-RPC. \
         Writes one JSON status line per poll to standard output and alarms to the log. \
         Exit status after --polls: 0 clear, 3 inconclusive, 4 suspected, 5 confirmed, \
-        1 setup failure, 2 usage error. Credentials come only from auth files that hold \
+        1 setup failure, 2 usage error. If writing a status line fails, exits with \
+        the worst observed status (3 to 5), or 6 if every poll was clear. \
+        Credentials come only from auth files that hold \
         one user:password line, such as a cookie file."
 )]
 struct Args {
@@ -52,14 +54,10 @@ struct Args {
 enum SetupError {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("give one --reference-auth-file for each --reference-url")]
-    UnpairedReference,
     #[error("--stall-polls does not fit this platform")]
     StallPolls(#[source] std::num::TryFromIntError),
     #[error("cannot install the logger: {0}")]
     Logger(log::SetLoggerError),
-    #[error("cannot write the status line")]
-    Output(#[source] std::io::Error),
 }
 
 struct StderrLogger;
@@ -99,8 +97,10 @@ fn describe_finding(finding: &Finding) -> String {
             local_verdict,
             confirmations,
         } => format!(
-            "the reference has block {} at height {} in its active chain with {confirmations} confirmations; this node rejects it ({local_verdict:?})",
-            block.hash, block.height
+            "the reference has block {} at height {} in its active chain with {confirmations} confirmations; this node rejects it ({})",
+            block.hash,
+            block.height,
+            local_verdict.as_str()
         ),
         Finding::LocalAcceptsReferenceRejects {
             block,
@@ -131,6 +131,10 @@ fn describe_finding(finding: &Finding) -> String {
 }
 
 fn log_report(report: &Report) {
+    if let Some(error) = &report.local_error {
+        log::warn!("the local node is unavailable this poll: {error}");
+        return;
+    }
     for reference in &report.references {
         for graded in &reference.findings {
             let level = if graded.status == Status::Confirmed {
@@ -182,21 +186,16 @@ fn log_report(report: &Report) {
     }
     if report.status == Status::Clear {
         log::debug!("poll clear");
-    } else if let Some(error) = &report.local_error {
-        log::warn!("the local node is unavailable this poll: {error}");
     }
 }
 
-fn run(args: Args) -> Result<Status, SetupError> {
+fn run(args: Args) -> Result<ExitCode, SetupError> {
     log::set_logger(&LOGGER).map_err(SetupError::Logger)?;
     log::set_max_level(if args.verbose {
         LevelFilter::Debug
     } else {
         LevelFilter::Info
     });
-    if args.reference_urls.len() != args.reference_auth_files.len() {
-        return Err(SetupError::UnpairedReference);
-    }
     let timeout = Duration::from_secs(args.request_timeout_secs);
     let local = Endpoint::new(&args.local_url, &args.local_auth_file, timeout)?;
     let references = args
@@ -225,22 +224,38 @@ fn run(args: Args) -> Result<Status, SetupError> {
         let report = monitor.poll(now());
         log_report(&report);
         worst = worst.max(report.status);
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", report.json())
-            .and_then(|()| stdout.flush())
-            .map_err(SetupError::Output)?;
-        drop(stdout);
+        let output = {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", report.json()).and_then(|()| stdout.flush())
+        };
+        if let Err(error) = output {
+            log::error!("cannot write the status line: {}", describe(&error));
+            return Ok(ExitCode::from(if worst == Status::Clear {
+                6
+            } else {
+                worst.exit_code()
+            }));
+        }
         done += 1;
         if args.polls.is_some_and(|polls| done >= polls) {
-            return Ok(worst);
+            return Ok(ExitCode::from(worst.exit_code()));
         }
         std::thread::sleep(Duration::from_secs(args.interval_secs));
     }
 }
 
 fn main() -> ExitCode {
-    match run(Args::parse()) {
-        Ok(status) => ExitCode::from(status.exit_code()),
+    let args = Args::parse();
+    if args.reference_urls.len() != args.reference_auth_files.len() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::ValueValidation,
+                "give one --reference-auth-file for each --reference-url",
+            )
+            .exit();
+    }
+    match run(args) {
+        Ok(code) => code,
         Err(error) => {
             let _stderr_gone = writeln!(
                 std::io::stderr(),

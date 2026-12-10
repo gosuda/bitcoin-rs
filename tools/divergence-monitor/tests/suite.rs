@@ -25,9 +25,10 @@ struct Pair {
 }
 
 impl Pair {
-    fn monitor(&self, extra: &[&str]) -> Result<(Option<i32>, Value), TestError> {
+    fn monitor_command(&self) -> Command {
         let auth = self.auth.path().join("auth");
-        let output: Output = Command::new(env!("CARGO_BIN_EXE_divergence-monitor"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_divergence-monitor"));
+        command
             .arg("--local-url")
             .arg(format!("http://{}", self.node.rpc_addr))
             .arg("--local-auth-file")
@@ -36,15 +37,33 @@ impl Pair {
             .arg(format!("http://{}", self.core.rpc_addr))
             .arg("--reference-auth-file")
             .arg(&auth)
-            .args(["--polls", "1", "--confirm-depth", "2"])
-            .args(extra)
-            .output()?;
+            .args(["--polls", "1", "--confirm-depth", "2"]);
+        command
+    }
+
+    fn monitor(&self, extra: &[&str]) -> Result<(Option<i32>, Value, Vec<u8>), TestError> {
+        let output: Output = self.monitor_command().args(extra).output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !stderr.contains("parity"),
             "credentials reached the log: {stderr}"
         );
-        Ok((output.status.code(), sonic_rs::from_slice(&output.stdout)?))
+        Ok((
+            output.status.code(),
+            sonic_rs::from_slice(&output.stdout)?,
+            output.stderr,
+        ))
+    }
+
+    fn monitor_with_closed_stdout(&self) -> Result<Option<i32>, TestError> {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        Ok(self
+            .monitor_command()
+            .stdout(writer)
+            .output()?
+            .status
+            .code())
     }
 }
 
@@ -96,6 +115,27 @@ fn assert_saved_record(node: &mut ProcessNode, block: &str) -> Result<(), TestEr
     Ok(())
 }
 
+#[test]
+fn unpaired_reference_arguments_are_usage_errors() -> Result<(), TestError> {
+    let directory = tempfile::tempdir()?;
+    let missing_auth = directory.path().join("missing");
+    for (urls, auth_files, code) in [(2, 1, 2), (1, 2, 2), (1, 1, 1)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_divergence-monitor"));
+        command
+            .args(["--local-url", "http://127.0.0.1:8332"])
+            .arg("--local-auth-file")
+            .arg(&missing_auth);
+        for _ in 0..urls {
+            command.args(["--reference-url", "http://127.0.0.1:8333"]);
+        }
+        for _ in 0..auth_files {
+            command.arg("--reference-auth-file").arg(&missing_auth);
+        }
+        assert_eq!(command.output()?.status.code(), Some(code));
+    }
+    Ok(())
+}
+
 // CORE-08, CORE-09
 #[test]
 fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
@@ -115,11 +155,12 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
     write_auth(auth.path())?;
     let mut pair = Pair { core, node, auth };
 
-    let (code, report) = pair.monitor(&["--set-quarantine"])?;
+    let (code, report, _) = pair.monitor(&["--set-quarantine"])?;
     assert_eq!((code, text(&report, &["status"])), (Some(0), Some("clear")));
+    assert_eq!(pair.monitor_with_closed_stdout()?, Some(6));
 
     pair.core.rpc("invalidateblock", &json!([second]))?;
-    let (code, report) = pair.monitor(&["--set-quarantine"])?;
+    let (code, report, _) = pair.monitor(&["--set-quarantine"])?;
     assert_eq!(
         (code, text(&report, &["status"])),
         (Some(5), Some("confirmed"))
@@ -144,6 +185,7 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
     );
     assert!(request.get("error").is_some_and(|error| error.is_null()));
     assert_saved_record(&mut pair.node, &second)?;
+    assert_eq!(pair.monitor_with_closed_stdout()?, Some(5));
 
     pair.node.rpc(
         "clearconsensusquarantine",
@@ -151,7 +193,7 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
     )?;
     let staging = record_dir.join("consensus-quarantine.json.tmp");
     std::fs::create_dir(&staging)?;
-    let (code, report) = pair.monitor(&["--set-quarantine"])?;
+    let (code, report, _) = pair.monitor(&["--set-quarantine"])?;
     assert_eq!(
         (code, text(&report, &["status"])),
         (Some(5), Some("confirmed"))
@@ -173,7 +215,7 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
     assert!(text(&quarantine, &["unsaved_record"]).is_some());
 
     std::fs::remove_dir(&staging)?;
-    let (code, report) = pair.monitor(&["--set-quarantine"])?;
+    let (code, report, _) = pair.monitor(&["--set-quarantine"])?;
     assert_eq!(
         (code, text(&report, &["status"])),
         (Some(5), Some("confirmed"))
@@ -186,7 +228,7 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
         &json!(["divergence-monitor process test"]),
     )?;
     pair.node.rpc("invalidateblock", &json!([second]))?;
-    let (code, report) = pair.monitor(&["--set-quarantine"])?;
+    let (code, report, stderr) = pair.monitor(&["--set-quarantine"])?;
     assert_eq!(
         (code, text(&report, &["status"])),
         (Some(4), Some("suspected"))
@@ -199,6 +241,13 @@ fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()
     assert_eq!(
         text(finding, &["local_verdict"]),
         Some("operator-invalidated")
+    );
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            .any(|word| word == "operator-invalidated"),
+        "{stderr}"
     );
     assert_eq!(text(finding, &["block", "hash"]), Some(second.as_str()));
     let quarantine = pair.node.rpc("getconsensusquarantine", &json!([]))?;
