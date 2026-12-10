@@ -80,4 +80,4 @@ This chapter does not run the watchdog; it needs a live stalled process and GDB 
 
 ## Next
 
-Use the public surfaces: [RPC](../use/rpc.md).
+Run the node in containers: [Docker Compose](docker-compose.md).

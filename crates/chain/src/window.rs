@@ -84,7 +84,7 @@ impl EpochState {
 
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
-        let undo_bytes = pending.undo_record.as_bytes().len();
+        let undo_bytes = pending.undo_record.retained_heap_bytes();
         self.retained_bytes += pending.outcome.block_bytes.len() + undo_bytes;
         self.undo_bytes += undo_bytes;
         self.pending.push(pending);
@@ -1005,20 +1005,12 @@ fn prefetch_coins(handles: &Chainstate, payloads: &[&BlockImage], window_txids: 
     }
 }
 
-fn window_commitments_match(
-    payloads: &[&BlockImage],
-    prepared: &mut [PreparedApply<'_>],
-    contexts: &[BlockValidationContext],
-) -> bool {
-    for ((&payload, unit), context) in payloads.iter().zip(prepared.iter_mut()).zip(contexts) {
+fn window_commitments_match(payloads: &[&BlockImage], prepared: &mut [PreparedApply<'_>]) -> bool {
+    for (&payload, unit) in payloads.iter().zip(prepared.iter_mut()) {
         if !unit.view.merkle_root_matches(payload.header().merkle_root) {
             return false;
         }
-        if context
-            .flags
-            .contains(bitcoin_rs_consensus::script::VerifyFlags::WITNESS)
-            && unit.view.facts().has_witness()
-        {
+        if unit.view.facts().has_witness() {
             let commitment_matches = {
                 let wtxids = unit.view.witness_ids();
                 bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
@@ -1158,7 +1150,7 @@ fn prove_window<'a, 'h>(
         return Ok(ProvenWindow::default());
     };
     let (proven, takes, take_starts, prevouts) =
-        if window_commitments_match(payloads, &mut prepared, &contexts) {
+        if window_commitments_match(payloads, &mut prepared) {
             match prove_window_scripts(handles, payloads, &mut prepared, &contexts) {
                 Some((takes, take_starts, skipped, prevouts)) => {
                     let proven = prepared
@@ -1589,9 +1581,11 @@ mod workspace_guard_tests {
     use bitcoin_rs_storage::commit::AcceptedPrefix;
     use bitcoin_rs_storage::durable_head::DurableHead;
     use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::utxo::contract::UndoRecord;
 
+    use super::{EpochState, PendingBlockCommit};
     use crate::test_fixtures::{handles, seed_genesis};
-    use crate::{ApplyError, Chainstate, WindowApplyDisposition};
+    use crate::{ApplyError, Chainstate, ConnectOutcome, WindowApplyDisposition};
 
     fn commit_genesis_head(chain: &Chainstate) {
         let genesis = Network::Regtest.genesis_block();
@@ -1612,6 +1606,37 @@ mod workspace_guard_tests {
                 attestation: None,
             })
             .expect("genesis head");
+    }
+
+    // BUD-07
+    #[test]
+    fn epoch_byte_limit_counts_retained_undo_capacity() {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let tip = seed_genesis(&chain).expect("genesis tip");
+        let mut raw = Vec::with_capacity(128);
+        raw.extend_from_slice(&[0x51, 0x87]);
+        let capacity = raw.capacity();
+        chain.epoch_limits.max_bytes = capacity + 1;
+        chain.epoch_limits.max_age = std::time::Duration::MAX;
+        let mut epoch = EpochState::new(&chain);
+        epoch.stage(PendingBlockCommit {
+            outcome: ConnectOutcome {
+                commit_id: 0,
+                height: tip.height,
+                hash: tip.hash,
+                tip,
+                txids: Vec::new(),
+                block_bytes: bytes::Bytes::new(),
+                raw_txs: None,
+                committed_facts: None,
+            },
+            undo_record: UndoRecord::new(raw),
+            prev_hash: Hash256::from_le_bytes(&[0; 32]),
+            attestation: None,
+        });
+        assert!(!epoch.must_close(&chain));
+        chain.epoch_limits.max_bytes = capacity;
+        assert!(epoch.must_close(&chain));
     }
 
     // CMT-02, CMT-03, SYNC-05, WIN-03
@@ -2397,7 +2422,9 @@ mod coin_stats_tests {
     };
     use bitcoin_rs_storage::commit::CommitFault;
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
-    use bitcoin_rs_storage::utxo::stats::{CoinStats, scan_coin_stats};
+    use bitcoin_rs_storage::utxo::stats::{
+        CoinStats, CoinStatsListener, StatsDelta, scan_coin_stats,
+    };
     use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
     use bitcoin_rs_storage::{
         AcceptedPrefix, CoinStore, CommitError, DurableHead, DurableReceipt, KvStore, StorageError,
@@ -2549,6 +2576,46 @@ mod coin_stats_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    // RCV-19
+    #[test]
+    fn a_row_that_names_an_older_commit_falls_back_to_a_full_scan() -> TestResult {
+        let corpus = Corpus::build(&[CorpusBlockPlan {
+            spends: vec![CorpusSpendPlan {
+                spend: CorpusSpend::MatureCoinbase { height: 1 },
+            }],
+        }])?;
+        let store = Arc::new(MemoryKvStore::new());
+        let chain = funded_chain(&store, &corpus)?;
+        let older_head = durable_head(&chain)?;
+        let older_stats = chain.coin_stats.snapshot();
+        apply_headers(&chain, &corpus.blocks.iter().collect::<Vec<_>>())?;
+        let images = corpus.payloads();
+        chain.apply_window(&images.iter().collect::<Vec<_>>())?;
+        let head = durable_head(&chain)?;
+        assert!(head.commit_id > older_head.commit_id);
+
+        let engine: Arc<dyn KvStore> = Arc::<MemoryKvStore>::clone(&store);
+        let older_binary = CoinStore::open(Arc::clone(&engine), 1 << 20);
+        older_binary.track_coin_stats(CoinStatsListener::new(older_stats));
+        let mut batch = engine.new_batch();
+        older_binary.append_stats(&mut batch, &StatsDelta::default(), &older_head);
+        engine.write(batch)?;
+
+        let reopened = tracked_chain(&store);
+        reopened.applied_tip.store(chain.applied_tip.load_full());
+        assert!(reopened.coins.committed_stats(&head)?.is_none());
+        crate::recovery::settle_restored_coin_stats(&reopened, None)
+            .map_err(|_| TestError::Missing("coin statistics seed"))?;
+        assert!(
+            same_coins(
+                &reopened.coin_stats.snapshot(),
+                &scan_engine(&store, head.height)?
+            ),
+            "a row of an older commit is rejected and recovery scans the coins"
+        );
         Ok(())
     }
 

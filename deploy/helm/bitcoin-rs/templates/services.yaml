@@ -1,0 +1,80 @@
+{{- $p2pPort := include "bitcoin-rs.p2pPort" . -}}
+{{- $rpcPort := include "bitcoin-rs.rpcPort" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}-headless
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: headless
+spec:
+  clusterIP: None
+  selector:
+    {{- include "bitcoin-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: p2p
+      port: {{ $p2pPort }}
+      targetPort: p2p
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}-p2p
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: p2p
+  {{- with .Values.service.p2p.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.p2p.type }}
+  selector:
+    {{- include "bitcoin-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: p2p
+      port: {{ $p2pPort }}
+      targetPort: p2p
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}-rpc
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rpc
+  {{- with .Values.service.rpc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "bitcoin-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: rpc
+      port: {{ $rpcPort }}
+      targetPort: rpc
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+    {{- end }}
+{{- if .Values.publicApi.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}-public
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: public
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "bitcoin-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: public
+      port: {{ .Values.publicApi.port }}
+      targetPort: public
+{{- end }}

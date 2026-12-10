@@ -1,0 +1,6 @@
+# Starting point for signet. The volume size is not measured.
+network: signet
+rpc:
+  existingSecret: bitcoin-rs-rpc
+persistence:
+  size: 100Gi

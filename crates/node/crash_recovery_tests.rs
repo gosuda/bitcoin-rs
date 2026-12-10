@@ -587,7 +587,7 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
         lock_time: LockTime::ZERO,
         inputs: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: Script::from_bytes(coinbase_height_push(height)?),
+            script_sig: Script::from_bytes(coinbase_height_push(height)),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
@@ -598,7 +598,7 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
     };
     let mut block = Block {
         header: Header {
-            version: 1,
+            version: 4,
             prev_blockhash,
             merkle_root: Hash256::default(),
             time: Network::Regtest.genesis_block().header.time + height,
@@ -614,17 +614,10 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
     Ok(block)
 }
 
-fn coinbase_height_push(height: u32) -> Result<Vec<u8>> {
-    let mut bytes = height.to_le_bytes().to_vec();
-    while bytes.len() > 1 && bytes.last() == Some(&0) {
-        bytes.pop();
-    }
-    if bytes.last().is_some_and(|last| last & 0x80 != 0) {
-        bytes.push(0);
-    }
-    let mut push = vec![u8::try_from(bytes.len())?];
-    push.extend(bytes);
-    Ok(push)
+fn coinbase_height_push(height: u32) -> Vec<u8> {
+    let mut push = regtest_fixture::script_num_push(i64::from(height));
+    push.push(0x00);
+    push
 }
 
 const WINDOW_OUTPUT_SAT: u64 = 1;
@@ -1221,13 +1214,6 @@ struct CoreVector {
     window_b: Vec<Block>,
 }
 
-fn core_height_push(height: u32) -> Result<Vec<u8>> {
-    match u8::try_from(height) {
-        Ok(small @ 1..=16) => Ok(vec![0x50 + small, 0x00]),
-        _ => coinbase_height_push(height),
-    }
-}
-
 fn core_spend(previous_output: OutPoint, script_sig: Vec<u8>, outputs: &[&[u8]]) -> Tx {
     Tx {
         version: 2,
@@ -1249,12 +1235,14 @@ fn core_spend(previous_output: OutPoint, script_sig: Vec<u8>, outputs: &[&[u8]])
 }
 
 fn core_block(prev_blockhash: BlockHash, height: u32, txs: Vec<Tx>) -> Result<Block> {
+    let mut height_push = regtest_fixture::script_num_push(i64::from(height));
+    height_push.resize(height_push.len().max(2), 0x00);
     let coinbase = Tx {
         version: 2,
         lock_time: LockTime::ZERO,
         inputs: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: Script::from_bytes(core_height_push(height)?),
+            script_sig: Script::from_bytes(height_push),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
