@@ -438,6 +438,24 @@ fn operational(source: SyncChainError) -> WindowCommitError {
     }
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "WindowCommitError stays unboxed on the sync commit path"
+)]
+pub(crate) fn connect_and_close_epoch(
+    chain: &dyn SyncChain,
+    payloads: &[&BlockImage],
+) -> Result<usize, WindowCommitError> {
+    let durable = chain.connect_window(payloads)?;
+    chain
+        .close_epoch(&payloads[durable..])
+        .map_err(|mut error| {
+            error.applied += durable;
+            error
+        })?;
+    Ok(payloads.len())
+}
+
 fn refused_window(source: bitcoin_rs_mempool::MempoolError) -> WindowCommitError {
     WindowCommitError {
         applied: 0,
@@ -724,7 +742,7 @@ mod tests {
         use bitcoin_rs_consensus::primitives::CompactTarget;
         let mut block = Block {
             header: Header {
-                version: 1,
+                version: 4,
                 prev_blockhash,
                 merkle_root: Hash256::default(),
                 time: GENESIS_TIME.saturating_add(height),

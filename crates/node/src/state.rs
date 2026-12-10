@@ -327,6 +327,22 @@ impl NodeState {
         Ok(outcome.tip)
     }
 
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn window_len(&self, serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
+        bitcoin_rs_chain::window_len_within(serialized_sizes, self.budget.script_batch_limits())
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    pub fn apply_window(
+        &self,
+        payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
+    ) -> core::result::Result<usize, Box<crate::p2p::sync::chain::WindowCommitError>> {
+        crate::sync::connect_and_close_epoch(self.sync.chain.as_ref(), payloads).map_err(Box::new)
+    }
+
     pub fn publish_checkpoint(
         &self,
     ) -> core::result::Result<Option<u64>, bitcoin_rs_chain::CheckpointError> {
@@ -3325,6 +3341,73 @@ mod tests {
                 }
             }
             Ok((dir, state, config))
+        }
+
+        // RCV-19
+        #[test]
+        fn gap_replay_keeps_the_coin_statistics_row_of_the_head() -> Result<(), TestError> {
+            use bitcoin_rs_storage::ColumnFamily::UtxoMeta;
+
+            let (_dir, state, config) = applied_regtest_chain(3, 1)?;
+            let head = state
+                .durable_head()
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.height, 3);
+            assert!(state.storage.coins.committed_stats(&head)?.is_some());
+            let key = b"node:coin-stats";
+            let unreadable_row = b"unreadable coin statistics";
+            let store = state.storage.coins.store();
+            let mut batch = store.new_batch();
+            batch.put(UtxoMeta, key, unreadable_row);
+            store.write_durable(batch)?;
+            assert!(
+                state.storage.coins.committed_stats(&head)?.is_none(),
+                "the sentinel must replace the head's readable statistics row"
+            );
+            drop(state);
+
+            let reopened = NodeState::open(config, None)?;
+            assert_eq!(reopened.resume_source(), ResumeSource::Checkpoint);
+            assert_eq!(reopened.durable_head().load()?, Some(head));
+            let applied = reopened
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("replayed applied tip"))?;
+            assert_eq!((applied.height, applied.hash), (head.height, head.tip));
+            assert_eq!(
+                reopened
+                    .storage
+                    .coins
+                    .store()
+                    .get(UtxoMeta, key)?
+                    .as_deref(),
+                Some(unreadable_row.as_slice()),
+                "gap replay must leave even an unreadable statistics row untouched"
+            );
+            let listener = reopened.chainstate().coin_stats_handle().snapshot();
+            let scanned = reopened
+                .chainstate()
+                .utxo_reader()
+                .with_stable_view(|view| {
+                    bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, head.height, true)
+                })??;
+            assert_eq!(
+                (
+                    listener.muhash.finalize_hash(),
+                    listener.total_amount,
+                    listener.utxo_count,
+                    listener.bogo_size
+                ),
+                (
+                    scanned.muhash.finalize_hash(),
+                    scanned.total_amount,
+                    scanned.utxo_count,
+                    scanned.bogo_size
+                ),
+                "recovery reseeds the listener at the head after the replay"
+            );
+            Ok(())
         }
 
         #[test]

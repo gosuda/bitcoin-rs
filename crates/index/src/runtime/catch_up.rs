@@ -424,8 +424,6 @@ impl Worker {
         if count == 0 {
             return Ok(None);
         }
-        drop(guard);
-        let guard = self.buffered_facts.lock();
         let mut prepared = Vec::with_capacity(count);
         for identity in &identities[..count] {
             if let Some(block) = guard.get(&(identity.hash, identity.height)).cloned() {

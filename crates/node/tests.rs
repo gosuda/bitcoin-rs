@@ -1651,7 +1651,7 @@ mod mining {
                 lock_time: LockTime::ZERO,
                 inputs: vec![TxIn {
                     previous_output: OutPoint::null(),
-                    script_sig: Script::from_bytes(vec![script_opcode, 0x51]),
+                    script_sig: Script::from_bytes(vec![0x51, script_opcode]),
                     sequence: Sequence::MAX,
                     witness: Witness::new(),
                 }],
@@ -5472,25 +5472,21 @@ mod mining {
             Ok(())
         }
 
+        // FLG-02
         #[test]
         fn submit_header_rejects_bad_version_after_bip34_activation() -> Result<()> {
             let (_state, mining) = regtest_mining()?;
             let genesis = Network::Regtest.genesis_block();
             let base_time = genesis.header.time;
-            let mut prev = genesis.block_hash();
-            for height in 1..=499_u32 {
-                let header = mined_regtest_header(prev, base_time + height * 600, 1);
-                mining.submit_header(header)?;
-                prev = header.compute_hash();
-            }
-            let rejected = mined_regtest_header(prev, base_time + 500 * 600, 1);
+            let prev = genesis.block_hash();
+            let rejected = mined_regtest_header(prev, base_time + 600, 1);
             match mining.submit_header(rejected) {
                 Err(MiningControlError::Rejected(reason)) => {
                     assert_eq!(reason.as_str(), "bad-version(0x00000001)");
                 }
                 other => panic!("expected bad-version rejection, got {other:?}"),
             }
-            let accepted = mined_regtest_header(prev, base_time + 500 * 600, 2);
+            let accepted = mined_regtest_header(prev, base_time + 600, 4);
             mining.submit_header(accepted)?;
             Ok(())
         }
@@ -5544,7 +5540,7 @@ mod mining {
             assert!(results.contains(&BlockValidationResult::Duplicate));
             assert!(state.mempool_gateway().stable_generation().is_some());
             assert_eq!(state.chainstate().chain_snapshot().tip_height, 1);
-            let mut next = mined_child_labeled(child.block_hash(), 2)?;
+            let mut next = regtest_fixture::mined_regtest_child_at(child.block_hash(), 2)?;
             next.header.time = child.header.time + 1;
             regtest_fixture::mine_block_to_declared_target(&mut next)?;
             assert_eq!(
@@ -8123,9 +8119,12 @@ mod sync_smoke {
     ) -> Result<Block, TestError> {
         let mut block = parent.clone();
         block.header.prev_blockhash = parent.block_hash();
+        block.header.version = 4;
         block.header.time = parent.header.time.saturating_add(1);
         block.txs.truncate(1);
-        block.txs[0].inputs[0].script_sig = vec![1, height].into();
+        let mut script_sig = regtest_fixture::script_num_push(i64::from(height));
+        script_sig.push(0x00);
+        block.txs[0].inputs[0].script_sig = script_sig.into();
         block.txs[0].outputs[0].script_pubkey = script_pubkey;
         block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
             .ok_or_else(|| std::io::Error::other("child block should have merkle root"))?;

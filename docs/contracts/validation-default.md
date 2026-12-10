@@ -160,3 +160,28 @@
 - Retarget boundaries MUST take precedence over that exception.
 - Rules map to Core `GetNextWorkRequired` and `CalculateNextWorkRequired`.
 - Update contract and reference identity together on consensus review.
+
+## Script flags and activation
+
+### `FLG-01`: Bitcoin Core 31.1 block script flags
+
+- **Owner**: `verify_flags` in `crates/consensus/src/verify_block.rs`.
+- In the `bitcoin` rule profile, the script flags of a block MUST equal the flags that Core 31.1 `GetBlockScriptFlags` (`src/validation.cpp`) gives for that block.
+- The opt-in regtest `bip360-p2mr-pqsig` rule profile MUST add only `P2MR` and `P2MR_PQSIG` to those flags ([SCR-07](atomic-ownership.md#scr-07-post-quantum-signature-opcodes-in-p2mr-leaves)).
+- A block starts with P2SH, WITNESS, and TAPROOT at every height.
+- A block in the Core `script_flag_exceptions` table (`src/kernel/chainparams.cpp`) starts with the flags of that table instead.
+- The table has three blocks: mainnet block 170060 with no flags, mainnet block 692261 with P2SH and WITNESS, and testnet3 block 394 with no flags.
+- The table identifies a block by its hash, not by its height.
+- DERSIG and CHECKLOCKTIMEVERIFY are added from the BIP66 and BIP65 heights.
+- CHECKSEQUENCEVERIFY is added when CSV is active. NULLDUMMY is added when segwit is active.
+- Segwit and Taproot activation do not control WITNESS or TAPROOT. Segwit activation continues to control the witness commitment and the unexpected-witness rule.
+- On mainnet and testnet3, CSV and segwit state comes from BIP9, and Core 31.1 uses buried heights ([external-api.md](external-api.md#native-deployment-reporting)). The two give the same flags only on the historical chains.
+
+### `FLG-02`: Regtest activation heights
+
+- **Owner**: `Network` in `crates/consensus/src/primitives/network.rs`.
+- Regtest MUST use the Core 31.1 regtest defaults (`src/kernel/chainparams.cpp`): BIP34, BIP66, BIP65, and CSV at height 1, and segwit and Taproot at height 0.
+- The header version floors, the BIP34 coinbase height, and the script flags MUST apply from these heights.
+- The node has no `-testactivationheight` option. A regtest chain that needs other heights is not supported.
+- Evidence MUST compare live regtest verdicts with the pinned Core 31.1 `bitcoind`.
+- Proof: `softfork_activations_match_core_chainparams` and `taproot_activation_height_matches_core_oracle` in `crates/consensus/src/primitives/network.rs` check each activation boundary. `deployment_info_historical_rpc_rest_and_native_deviations` in `e2e/tests/deployment_info.rs` compares live regtest verdicts with Core 31.1 `bitcoind`.

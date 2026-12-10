@@ -100,6 +100,9 @@ macro_rules! emit_cli {
             pub(crate) manifest: Option<PathBuf>,
             #[arg(long, help = "Directory for offline-import certification state")]
             pub(crate) state: Option<PathBuf>,
+            #[cfg(feature = "ibd-bench")]
+            #[arg(long, hide = true)]
+            pub(crate) benchmark_identity: bool,
             $(
                 $(#[$fdoc])*
                 $($fcli)*

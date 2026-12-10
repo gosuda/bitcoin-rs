@@ -193,6 +193,61 @@ fn core_candidate(core: &mut ProcessNode, transactions: &[String]) -> Result<Blo
     Ok(block)
 }
 
+fn commit_witness_root(block: &mut Block) -> Result<()> {
+    let root = block
+        .witness_root()
+        .ok_or_else(|| Error::Assertion("fixture has no witness root".into()))?;
+    let commitment = Block::compute_witness_commitment(&root, &[0; 32]);
+    let coinbase = &mut block.txdata[0];
+    let index = coinbase
+        .output
+        .iter()
+        .position(|output| {
+            output.script_pubkey.as_bytes().first() == Some(&0x6a)
+                && output.script_pubkey.len() >= 38
+        })
+        .ok_or_else(|| Error::Assertion("candidate has no witness commitment".into()))?;
+    coinbase.output[index].script_pubkey = ScriptBuf::from_bytes(
+        [
+            &[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed][..],
+            commitment.as_byte_array(),
+        ]
+        .concat(),
+    );
+    Ok(())
+}
+
+fn script_failure_block(
+    core: &mut ProcessNode,
+    valid: &Transaction,
+    prevout: bitcoin::TxOut,
+    lock_script: Vec<u8>,
+    unlock_script_sig: Vec<u8>,
+) -> Result<Block> {
+    let mut block = core_candidate(core, &[serialize_hex(valid)])?;
+    let lock = &mut block.txdata[1];
+    lock.output[0].script_pubkey = ScriptBuf::from_bytes(lock_script);
+    sign_p2pkh_inputs(lock, &[prevout])?;
+    let unlock = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(lock.compute_txid(), 0),
+            script_sig: ScriptBuf::from_bytes(unlock_script_sig),
+            sequence: Sequence::ZERO,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: lock.output[0].value - Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    block.txdata.push(unlock);
+    commit_witness_root(&mut block)?;
+    update_merkle_and_pow(&mut block)?;
+    Ok(block)
+}
+
 fn update_merkle_and_pow(block: &mut Block) -> Result<()> {
     block.header.merkle_root = block
         .compute_merkle_root()
@@ -293,6 +348,7 @@ fn spawn_isolated_node() -> Result<ProcessNode> {
     )
 }
 
+// FLG-02
 #[test]
 fn coinbase_structure_finality_and_legacy_sigops_match_core() -> Result<()> {
     let mut core = spawn_isolated_core()?;
@@ -309,6 +365,12 @@ fn coinbase_structure_finality_and_legacy_sigops_match_core() -> Result<()> {
     let mut excess_sigops = template.clone();
     excess_sigops.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xae; 1_001]);
     update_merkle_and_pow(&mut excess_sigops)?;
+    let mut version_one = template.clone();
+    version_one.header.version = bitcoin::block::Version::ONE;
+    grind_pow(&mut version_one.header)?;
+    let mut no_height = template.clone();
+    no_height.txdata[0].input[0].script_sig = ScriptBuf::from_bytes(vec![0x00, 0x00]);
+    update_merkle_and_pow(&mut no_height)?;
     let mut at_sigop_limit = template;
     at_sigop_limit.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xae; 1_000]);
     update_merkle_and_pow(&mut at_sigop_limit)?;
@@ -316,6 +378,8 @@ fn coinbase_structure_finality_and_legacy_sigops_match_core() -> Result<()> {
         ("coinbase-empty-outputs", empty_outputs, false),
         ("coinbase-non-final", non_final, false),
         ("coinbase-excess-legacy-sigops", excess_sigops, false),
+        ("height-one-version-one", version_one, false),
+        ("height-one-coinbase-without-height", no_height, false),
         ("coinbase-inclusive-legacy-sigops", at_sigop_limit, true),
     ] {
         let before = shared_state(&mut core, &mut node)?;
@@ -348,7 +412,7 @@ fn coinbase_structure_finality_and_legacy_sigops_match_core() -> Result<()> {
     Ok(())
 }
 
-// CORE-04
+// CORE-04, FLG-02
 #[test]
 fn curated_live_acceptance() -> Result<()> {
     let mut core = spawn_isolated_core()?;
@@ -402,29 +466,24 @@ fn curated_live_acceptance() -> Result<()> {
         let spend = &mut version_max.txdata[1];
         spend.version = bitcoin::transaction::Version(-1);
         spend.input[0].sequence = Sequence::from_consensus(1000);
-        sign_p2pkh_inputs(spend, &[funding_prevout])?;
-        let root = version_max
-            .witness_root()
-            .ok_or_else(|| Error::Assertion("fixture has no witness root".into()))?;
-        let commitment = Block::compute_witness_commitment(&root, &[0; 32]);
-        let coinbase = &mut version_max.txdata[0];
-        let index = coinbase
-            .output
-            .iter()
-            .position(|output| {
-                output.script_pubkey.as_bytes().first() == Some(&0x6a)
-                    && output.script_pubkey.len() >= 38
-            })
-            .ok_or_else(|| Error::Assertion("candidate has no witness commitment".into()))?;
-        coinbase.output[index].script_pubkey = ScriptBuf::from_bytes(
-            [
-                &[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed][..],
-                commitment.as_byte_array(),
-            ]
-            .concat(),
-        );
+        sign_p2pkh_inputs(spend, std::slice::from_ref(&funding_prevout))?;
     }
+    commit_witness_root(&mut version_max)?;
     update_merkle_and_pow(&mut version_max)?;
+    let cltv_failure = script_failure_block(
+        &mut core,
+        &valid,
+        funding_prevout.clone(),
+        vec![0x51, 0xb1],
+        Vec::new(),
+    )?;
+    compare_case(
+        &mut core,
+        &mut node,
+        "cltv-script-failure",
+        Input::Block(&cltv_failure),
+        false,
+    )?;
     let reply = core.rpc(
         "getblocktemplate",
         &json!([{"mode": "proposal", "data": serialize_hex(&version_max)}]),
@@ -449,6 +508,48 @@ fn curated_live_acceptance() -> Result<()> {
         Input::Block(&spend_block),
         true,
     )?;
+    core.stop()?;
+    node.stop()
+}
+
+// FLG-02
+#[test]
+fn csv_and_dersig_apply_at_regtest_height_101() -> Result<()> {
+    let mut core = spawn_isolated_core()?;
+    let mut node = spawn_isolated_node()?;
+    let funds = mine_common_chain(&mut core, &mut node, 100)?;
+    let valid = funds.signed_spend(1_000, Sequence::MAX)?;
+    let (_, prevout) = funds.confirmed_output(0)?;
+    let mut checksig_not = vec![0x21, 0x02];
+    checksig_not.extend_from_slice(&[
+        0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
+        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8,
+        0x17, 0x98,
+    ]);
+    checksig_not.extend_from_slice(&[0xac, 0x91]);
+    for (name, lock_script, unlock_script_sig) in [
+        ("csv-script-failure", vec![0x51, 0xb2], Vec::new()),
+        ("non-der-signature", checksig_not, vec![0x01, 0x01]),
+    ] {
+        let block = script_failure_block(
+            &mut core,
+            &valid,
+            prevout.clone(),
+            lock_script,
+            unlock_script_sig,
+        )?;
+        let reply = core.rpc(
+            "getblocktemplate",
+            &json!([{"mode": "proposal", "data": serialize_hex(&block)}]),
+        )?;
+        assert!(
+            reply
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("block-script-verify-flag-failed")),
+            "Core must reject {name} on a script flag: {reply}"
+        );
+        compare_case(&mut core, &mut node, name, Input::Block(&block), false)?;
+    }
     core.stop()?;
     node.stop()
 }
