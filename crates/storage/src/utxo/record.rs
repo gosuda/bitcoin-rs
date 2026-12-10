@@ -75,7 +75,11 @@ impl V5Layout {
         if !(1..=MAX_DIR_WIDTH).contains(&vout_width) || !(1..=MAX_DIR_WIDTH).contains(&len_width) {
             return Err(UtxoError::CorruptRecord);
         }
-        Self::new(count, vout_width, len_width)
+        let layout = Self::new(count, vout_width, len_width)?;
+        if layout.payloads > bytes.len() {
+            return Err(UtxoError::CorruptRecord);
+        }
+        Ok(layout)
     }
 
     fn vout_at(&self, bytes: &[u8], index: usize) -> Result<u32, UtxoError> {
@@ -2102,6 +2106,40 @@ mod tests {
                 prop_assert_eq!(dec_out.height, exp_out.height);
             }
         }
+    }
+
+    #[test]
+    fn output_count_whose_directory_overruns_the_buffer_is_rejected() -> Result<(), UtxoError> {
+        let mut bytes = Hash256::default().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0x11);
+        bytes.extend_from_slice(&[0; 19]);
+        let header = decode_header(&bytes)?;
+        assert!(matches!(
+            V5Layout::read(&bytes, header.output_count),
+            Err(UtxoError::CorruptRecord)
+        ));
+        assert!(matches!(
+            UtxoRecord::from_encoded(bytes.into_boxed_slice()),
+            Err(UtxoError::CorruptRecord)
+        ));
+
+        for vout_width in 1..=MAX_DIR_WIDTH {
+            for len_width in 1..=MAX_DIR_WIDTH {
+                for count in 0..4 {
+                    let mut exact = vec![0_u8; V5_BODY_OFFSET + count * (vout_width + len_width)];
+                    exact[WIDTHS_OFFSET] = pack_widths(vout_width, len_width)?;
+                    let layout = V5Layout::read(&exact, count)?;
+                    assert_eq!(layout.payloads, exact.len());
+                    assert!(matches!(
+                        V5Layout::read(&exact, count + 1),
+                        Err(UtxoError::CorruptRecord)
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     const PACKED_HEIGHT_JUST_ABOVE_U32: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x20];

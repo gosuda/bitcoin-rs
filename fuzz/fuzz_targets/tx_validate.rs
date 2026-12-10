@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash as _, sha256};
-use bitcoin_rs_consensus::{
-    UtxoView, ValidationEngine, verify_transaction, verify_transaction_non_script,
-};
-use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_spend, is_standard_tx};
 use bitcoin_rs_consensus::primitives::{
     Amount, Hash256, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
     deserialize as native_deserialize,
 };
 use bitcoin_rs_consensus::script::VerifyFlags;
+use bitcoin_rs_consensus::{
+    UtxoView, ValidationEngine, verify_transaction, verify_transaction_non_script,
+};
+use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_spend, is_standard_tx};
 use libfuzzer_sys::fuzz_target;
 
 const HEIGHT: u32 = 800_001;
@@ -158,8 +158,7 @@ fn validate_tx(data: &[u8]) {
         };
         let consensus = bitcoin_rs_consensus::primitives::consensus_bytes(&tx);
         assert_eq!(
-            consensus,
-            encoded,
+            consensus, encoded,
             "native decode must re-encode to the rust-bitcoin serialization"
         );
         let re_decoded = native_deserialize::<Tx>(&consensus)
@@ -189,8 +188,7 @@ fn validate_tx(data: &[u8]) {
         lock_time: LockTime::ZERO,
     };
     let consensus = bitcoin_rs_consensus::primitives::consensus_bytes(&tx);
-    let re_decoded = native_deserialize::<Tx>(&consensus)
-        .expect("synthetic tx deserialize");
+    let re_decoded = native_deserialize::<Tx>(&consensus).expect("synthetic tx deserialize");
     assert_eq!(re_decoded, tx, "round-trip synthetic tx equality");
     validate_native(tx);
 }
