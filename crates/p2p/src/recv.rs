@@ -135,18 +135,52 @@ pub(crate) fn fill_backing<R: Read>(
     len: usize,
     memory: Option<&Arc<BlockMemory>>,
 ) -> io::Result<()> {
+    let mut full_chunk = false;
     let mut scratch = [0_u8; RECEIVE_CHUNK];
     while buffer.len() < len {
-        let step = (len - buffer.len()).min(scratch.len());
+        let step = (len - buffer.len()).min(RECEIVE_CHUNK);
         let credit = buffer.growth_credit(memory, step)?;
-        match reader.read(&mut scratch[..step]) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(read) => buffer.append(&scratch[..read], credit)?,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+        if full_chunk && buffer.bytes.len().saturating_add(step) <= buffer.bytes.capacity() {
+            // SAFETY: The spare range is live uninitialized capacity within bounds,
+            // `Read` initializes exactly the returned prefix, and `set_len`
+            // only advances over initialized bytes.
+            unsafe {
+                let spare = buffer.bytes.spare_capacity_mut();
+                let dest = std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), step);
+                match reader.read(dest) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(read) => {
+                        buffer.bytes.set_len(buffer.bytes.len() + read);
+                        full_chunk = read == step;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            full_chunk = fill_backing_grow(reader, buffer, &mut scratch, step, credit)?;
         }
     }
     Ok(())
+}
+
+#[cold]
+fn fill_backing_grow<R: Read>(
+    reader: &mut R,
+    buffer: &mut Backing,
+    scratch: &mut [u8; RECEIVE_CHUNK],
+    step: usize,
+    credit: Option<BlockMemoryCredit>,
+) -> io::Result<bool> {
+    match reader.read(&mut scratch[..step]) {
+        Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Ok(read) => {
+            buffer.append(&scratch[..read], credit)?;
+            Ok(read == step)
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn read_backing_up_to<R: Read>(
@@ -203,4 +237,144 @@ pub(crate) fn fill_growing<R: Read>(
     let result = fill_backing(reader, &mut backing, len, None);
     *buffer = backing.bytes;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct Capped<'a> {
+        cursor: Cursor<&'a [u8]>,
+        cap: usize,
+    }
+
+    impl Read for Capped<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let limit = buf.len().min(self.cap);
+            self.cursor.read(&mut buf[..limit])
+        }
+    }
+
+    struct StallOnce<'a> {
+        cursor: Cursor<&'a [u8]>,
+        cap: usize,
+        stall_on_call: usize,
+        calls: usize,
+    }
+
+    impl Read for StallOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == self.stall_on_call {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let limit = buf.len().min(self.cap);
+            self.cursor.read(&mut buf[..limit])
+        }
+    }
+
+    struct InterruptEvery<'a> {
+        cursor: Cursor<&'a [u8]>,
+        cap: usize,
+        every: usize,
+        calls: usize,
+    }
+
+    impl Read for InterruptEvery<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(self.every) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let limit = buf.len().min(self.cap);
+            self.cursor.read(&mut buf[..limit])
+        }
+    }
+
+    fn source(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| i.wrapping_mul(31).wrapping_add(7).to_le_bytes()[0])
+            .collect()
+    }
+
+    #[test]
+    fn fill_backing_matches_source_under_adversarial_chunking() -> io::Result<()> {
+        for size in [0, 1, 7, 8, 100, 16383, 16384, 16385, 32768, 100000] {
+            for cap in [1, 3, 17, 4096, 16384] {
+                for ledger_on in [false, true] {
+                    let memory: Option<Arc<BlockMemory>> =
+                        ledger_on.then(|| Arc::new(BlockMemory::default()));
+                    let data = source(size);
+                    let mut backing = Backing::default();
+                    let mut reader = Capped {
+                        cursor: Cursor::new(&data),
+                        cap,
+                    };
+                    fill_backing(&mut reader, &mut backing, size, memory.as_ref())?;
+                    assert_eq!(&backing[..], &data[..]);
+                    drop(backing);
+                    if let Some(memory) = memory.as_ref() {
+                        let _credit = memory.reserve_receive(memory.ledger().receive_capacity())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fill_backing_resumes_after_wouldblock_with_identical_bytes() -> io::Result<()> {
+        let data = source(10000);
+        let mut reader = StallOnce {
+            cursor: Cursor::new(&data),
+            cap: 64,
+            stall_on_call: 7,
+            calls: 0,
+        };
+        let mut backing = Backing::default();
+        let result = fill_backing(&mut reader, &mut backing, data.len(), None);
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        let partial = usize::try_from(reader.cursor.position()).map_err(io::Error::other)?;
+        assert!(partial > 0);
+        assert_eq!(backing.len(), partial);
+        assert_eq!(&backing[..partial], &data[..partial]);
+        fill_backing(&mut reader, &mut backing, data.len(), None)?;
+        assert_eq!(&backing[..], &data[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn fill_backing_retries_interrupted_reads() -> io::Result<()> {
+        let data = source(10000);
+        let mut reader = InterruptEvery {
+            cursor: Cursor::new(&data),
+            cap: 17,
+            every: 3,
+            calls: 0,
+        };
+        let mut backing = Backing::default();
+        fill_backing(&mut reader, &mut backing, data.len(), None)?;
+        assert_eq!(&backing[..], &data[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn fill_backing_reports_truncated_input() -> io::Result<()> {
+        let data = source(10);
+        let mut reader = Capped {
+            cursor: Cursor::new(&data),
+            cap: 3,
+        };
+        let mut backing = Backing::default();
+        let result = fill_backing(&mut reader, &mut backing, 100, None);
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        Ok(())
+    }
 }
