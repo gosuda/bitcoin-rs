@@ -28,6 +28,7 @@ pub fn spawn_tx_ingress_consumer(
         applied_tip: chainstate.applied_tip_reader(),
         block_tree: chainstate.block_tree_reader(),
         network: chainstate.network(),
+        rule_profile: chainstate.rule_profile(),
         peer_table: state.peer_table(),
         tx_policy: Arc::clone(&state.tx_policy),
         mempool_gateway: gateway,
@@ -70,6 +71,7 @@ struct TxIngressConsumer {
     applied_tip: TipReader,
     block_tree: BlockTreeReader,
     network: Network,
+    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     peer_table: Arc<bitcoin_rs_p2p::PeerTable>,
     pub(crate) tx_policy: Arc<crate::p2p::NodeTxPolicy>,
     mempool_gateway: Arc<MempoolGateway>,
@@ -84,6 +86,7 @@ impl TxIngressConsumer {
             self.applied_tip.clone(),
             self.block_tree.clone(),
             self.network,
+            self.rule_profile,
         )
     }
 
@@ -404,6 +407,7 @@ mod tests {
             applied_tip: TipReader::new(Arc::new(ArcSwapOption::empty())),
             block_tree: BlockTreeReader::new(Arc::new(RwLock::new(BlockTree::new()))),
             network: Network::Regtest,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             peer_table: Arc::clone(&table),
             tx_policy,
             mempool_gateway: Arc::clone(gateway),

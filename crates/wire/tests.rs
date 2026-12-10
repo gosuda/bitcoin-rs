@@ -4831,6 +4831,7 @@ mod policy_contract {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         let change = gateway.begin_chain_change()?;
         let committed = gateway.reconsider_disconnected(

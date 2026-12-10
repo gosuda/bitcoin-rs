@@ -226,6 +226,7 @@ fn rpc_context_handles(
             coin_stats: chainstate.coin_stats_handle(),
             block_tree: chainstate.block_tree_reader(),
             chain_network: state.config().network,
+            chain_rule_profile: chainstate.rule_profile(),
             chain_transition: state.stable_read(),
             block_body_source: Some(block_body_source),
             block_undo_source: Some(chainstate.clone()),
@@ -1002,7 +1003,7 @@ fn worker_shares_for(available: usize) -> u32 {
     u32::try_from(available.min(GLOBAL_RAYON_THREADS)).unwrap_or(1)
 }
 
-fn cap_global_thread_pool() {
+pub(crate) fn cap_global_thread_pool() {
     let threads = worker_shares();
     if let Err(error) = rayon::ThreadPoolBuilder::new()
         .num_threads(usize::try_from(threads).unwrap_or(GLOBAL_RAYON_THREADS))

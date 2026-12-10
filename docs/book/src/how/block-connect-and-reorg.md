@@ -6,7 +6,9 @@ The whole path lives in `crates/chain/src`: `window.rs` owns the apply window an
 
 ## The apply window
 
-The sync layer hands chainstate consecutive blocks in batches. `apply_window_admitted` in `crates/chain/src/window.rs` validates each block in the window and stages it in `EpochState`. It appends the body, retains the undo record, and collects the block's coin effects in the window workspace. The durable head and published applied tip do not advance during staging. At the end of the window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `stage_prefix` folds this delta into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from those records. The batch writes the final coin puts and deletes for the whole epoch with its durable head.
+The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip.
+
+At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records. The batch writes the final coin puts and deletes for the whole epoch with its durable head.
 
 Live sync can keep one epoch open across apply passes. Only builds of the chain tests with `prevout-prefetch` can compare bounded cache hints with ordered demand reads. A hint cannot replace a dirty record or suppress a required read.
 
@@ -15,26 +17,29 @@ An epoch commits when, at the end of a window, its retained block, undo, and dir
 ```
 each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
+dirty coin records  --CoinStore::dirty_delta-->  final coin delta
 dirty coin records vs committed rows read by the committing thread
   --global pool decodes and hashes each chunk (tracked store writing a new head)--> coin statistics change
-undo rows + body locator rows + attestation + dirty coin records + coin statistics row (tracked store writing a new head) + head
-  --commit_prefix--> durable batch, then clean coin-cache records and, for a batch that wrote that row, the statistics change into the listener, then receipt
+undo rows + body locator rows + block-file maximum heights + attestation + final coin delta + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then clean cache and any statistics listener update, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
 Each block in the epoch must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for an epoch commit is `durable_head: epoch commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.epoch_commits` increments per commit (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close in `crates/chain/src/lib.rs`; `PublishMode::Now` is rejected in `Publication::run`, while per-block `apply_block: profile` logging remains in `crates/chain/src/connect.rs`.
+In `crates/chain/src/window.rs`, a successful epoch commit emits the debug log `durable_head: epoch commit blocks=<count> sync_us=<microseconds> commit_us=<microseconds>` and increments `node.durable_head.epoch_commits`. Single-block applies, such as `generatetoaddress` over RPC, route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close in `crates/chain/src/lib.rs`; `PublishMode::Now` is rejected in `Publication::run`, while `apply_block: profile` logs during per-block validation in `crates/chain/src/connect.rs`.
 
 ## Per-block checks and their order
 
 `apply_block_admitted` in `crates/chain/src/connect.rs` runs the same sequence for every block regardless of intent. The order matters because the first failing check decides the error, and because later checks are more expensive.
 
+Window preparation resolves external prevouts in block order. Chain tests with the `prevout-prefetch` feature can warm the coin cache with bounded lookahead before those reads. Production does not use that test path.
+
 1. Locate the predecessor: `application_predecessor` in `crates/chain/src/connect.rs` resolves the parent tip and height, from the open epoch when one holds staged blocks.
 3. Contextual header check in `crates/chain/src/connect.rs`: median-time-past, nbits, version gates, reusing `validate_contextual_header` from the chain header-sync module (`crates/chain/src/chain/header_sync.rs`) (see the next chapter).
 4. Self proof of work in `crates/chain/src/connect.rs`.
 5. `BlockRules::check` in `crates/chain/src/connect.rs`: block rules from `verify_block_rules_precomputed` (merkle roots, size, weight, coinbase structure), signet solution, block finality (`check_block_finality`), an early BIP34 check, the optional pow-valid announce hook, and the combined BIP30/BIP34 scan (`check_bip30_and_bip34`).
-6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`. When it runs on a block with non-coinbase transactions, it also does the input and value checks of each transaction. A coinbase-only block takes the `only_coinbase` fast path without per-transaction input and value checks there; its coinbase value check stays in step 7. When script verification is skipped, step 7 does the input and value checks.
+6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`. When it runs on a block with non-coinbase transactions, it also does the input and value checks of each transaction. A coinbase-only block takes the `only_coinbase` fast path without per-transaction input and value checks there; its coinbase value check stays in step 7. When script verification is skipped, step 7 does the input and value checks of the non-coinbase transactions.
 7. Spend checks (`SpendChecks::check` in `crates/chain/src/connect.rs`): one walk over the transactions does the input and value checks of a skipped-script block, then sigop cost, coinbase maturity, and BIP68 sequence locks. Then `build_block_changes_checked` builds the UTXO changes, the undo record, and the value totals, and `check_coinbase_value` checks the coinbase amount against subsidy and fees. The checks run rule by rule over the whole block, so the first failing rule decides the error; clause `API-19` of `docs/contracts/external-api.md` owns this order.
 8. Commit (`commit_application` in `crates/chain/src/connect.rs`): persist the body with the changes and undo record from step 7, then publish via the mode picked by the caller.
 

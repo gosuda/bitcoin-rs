@@ -782,6 +782,7 @@ pub struct Chainstate {
     pub(crate) assume_valid_gate: Arc<AssumeValidGate>,
     pub(crate) validation_mode: ValidationMode,
     pub(crate) validation_engine: bitcoin_rs_consensus::ValidationEngine,
+    pub(crate) rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     pub(crate) script_cache: Option<Arc<ScriptExecutionCache>>,
     pub(crate) pow_valid_block: std::sync::Arc<std::sync::OnceLock<PowValidBlockHook>>,
     pub(crate) tip_staged: std::sync::Arc<std::sync::OnceLock<TipStagedHook>>,
@@ -822,6 +823,7 @@ pub struct ChainstateParts {
     pub assume_valid_height: u32,
     pub validation_mode: ValidationMode,
     pub validation_engine: bitcoin_rs_consensus::ValidationEngine,
+    pub rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     pub script_cache: Option<Arc<ScriptExecutionCache>>,
     pub capture_rawtx: bool,
     pub capture_block_bytes: bool,
@@ -1032,6 +1034,7 @@ impl Chainstate {
             assume_valid_gate,
             validation_mode: parts.validation_mode,
             validation_engine: parts.validation_engine,
+            rule_profile: parts.rule_profile,
             script_cache: parts.script_cache,
             pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
             tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -1153,6 +1156,11 @@ impl Chainstate {
     #[must_use]
     pub const fn network(&self) -> Network {
         self.network
+    }
+
+    #[must_use]
+    pub const fn rule_profile(&self) -> bitcoin_rs_consensus::verify_block::RuleProfile {
+        self.rule_profile
     }
 
     #[must_use]
@@ -1497,6 +1505,7 @@ impl Chainstate {
             assume_valid_gate,
             validation_mode: ValidationMode::AssumeValid,
             validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             script_cache: None,
             pow_valid_block: std::sync::Arc::new(std::sync::OnceLock::new()),
             tip_staged: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -2318,6 +2327,7 @@ mod test_fixtures {
             assume_valid_height: 0,
             validation_mode: crate::ValidationMode::AssumeValid,
             validation_engine: bitcoin_rs_consensus::ValidationEngine::Native,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             script_cache: None,
             capture_rawtx: false,
             capture_block_bytes: false,
@@ -4172,9 +4182,38 @@ mod tests {
 
         #[test]
         fn window_commit_emits_transition_and_flush_diagnostics() -> TestResult {
+            const CHILD: &str = "BITCOIN_RS_TEST_WINDOW_PROFILE_CHILD";
+            let Some(child_proof) = std::env::var_os(CHILD) else {
+                let dir = tempfile::tempdir()?;
+                let child_proof = dir.path().join("checked");
+                let (_, test_name) = concat!(
+                    module_path!(),
+                    "::window_commit_emits_transition_and_flush_diagnostics"
+                )
+                .split_once("::")
+                .ok_or(TestError::Missing("unit test module path"))?;
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", test_name])
+                    .env(CHILD, &child_proof)
+                    .output()?;
+                assert!(
+                    output.status.success() && child_proof.is_file(),
+                    "window profile child did not complete ({})\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Ok(());
+            };
+            static EPOCH_COMMITS: EpochCommitLog = EpochCommitLog(Mutex::new(Vec::new()));
+            assert!(
+                log::set_logger(&EPOCH_COMMITS).is_ok(),
+                "window profile child already has a logger"
+            );
+            log::set_max_level(log::LevelFilter::Debug);
             let genesis = Network::Regtest.genesis_block();
-            let fields = ProfileFields::default();
-            capture_profile(&fields, || -> TestResult {
+            let fields = TracingProfileFields::default();
+            capture_tracing_profile(&fields, || -> TestResult {
                 let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
                 let first = mined_child(genesis.block_hash(), 1)?;
                 let second = mined_child(first.block_hash(), 2)?;
@@ -4196,19 +4235,58 @@ mod tests {
                 transition.connect_window(&payloads)?;
                 Ok(())
             })?;
-            for field in ["transition_held_us", "commit_us"] {
-                assert!(
-                    fields.0.lock().contains(field),
-                    "missing window diagnostic: {field}"
-                );
+            assert!(
+                fields.0.lock().contains("transition_held_us"),
+                "missing transition hold timing"
+            );
+            let commits = EPOCH_COMMITS.0.lock();
+            let [commit] = commits.as_slice() else {
+                panic!("expected one epoch commit debug record, got {commits:?}");
+            };
+            let value = |field| {
+                commit
+                    .split_ascii_whitespace()
+                    .filter_map(|part| part.split_once('='))
+                    .find(|(key, _)| *key == field)
+                    .and_then(|(_, value)| value.parse::<u128>().ok())
+            };
+            assert_eq!(
+                value("blocks"),
+                Some(2),
+                "incorrect epoch block count: {commit}"
+            );
+            for field in ["sync_us", "commit_us"] {
+                assert!(value(field).is_some(), "missing numeric {field}: {commit}");
             }
+            std::fs::File::create_new(child_proof)?;
             Ok(())
         }
 
-        #[derive(Clone, Default)]
-        struct ProfileFields(Arc<Mutex<HashSet<String>>>);
+        struct EpochCommitLog(Mutex<Vec<String>>);
 
-        impl tracing::field::Visit for ProfileFields {
+        impl log::Log for EpochCommitLog {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Debug
+                    && metadata.target() == "bitcoin_rs_chain::window"
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                let message = record.args().to_string();
+                if message.starts_with("durable_head: epoch commit ") {
+                    self.0.lock().push(message);
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        #[derive(Clone, Default)]
+        struct TracingProfileFields(Arc<Mutex<HashSet<String>>>);
+
+        impl tracing::field::Visit for TracingProfileFields {
             fn record_debug(
                 &mut self,
                 _field: &tracing::field::Field,
@@ -4223,7 +4301,7 @@ mod tests {
             }
         }
 
-        impl tracing::Subscriber for ProfileFields {
+        impl tracing::Subscriber for TracingProfileFields {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.target().starts_with("bitcoin_rs_chain")
             }
@@ -4246,8 +4324,11 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
-        fn capture_profile<T>(fields: &ProfileFields, action: impl FnOnce() -> T) -> T {
-            let _registration_guard = tracing::Dispatch::new(ProfileFields::default());
+        fn capture_tracing_profile<T>(
+            fields: &TracingProfileFields,
+            action: impl FnOnce() -> T,
+        ) -> T {
+            let _registration_guard = tracing::Dispatch::new(TracingProfileFields::default());
             let dispatch = tracing::Dispatch::new(fields.clone());
             tracing::dispatcher::with_default(&dispatch, action)
         }
@@ -4257,9 +4338,9 @@ mod tests {
             let handles = handles(Network::Regtest, Arc::new(UtxoSet::new()));
             seed_genesis(&handles)?;
             let block = mined_child(Network::Regtest.genesis_block().block_hash(), 1)?;
-            let fields = ProfileFields::default();
+            let fields = TracingProfileFields::default();
             let payload = bitcoin_rs_consensus::primitives::BlockImage::from_local(block);
-            capture_profile(&fields, || handles.validate_block(&payload))?;
+            capture_tracing_profile(&fields, || handles.validate_block(&payload))?;
             for field in [
                 "contextual_header_us",
                 "script_verify_us",
@@ -4283,9 +4364,9 @@ mod tests {
             let genesis = Network::Regtest.genesis_block();
             let mut block = mined_child(genesis.block_hash(), 1)?;
             block.header.time = genesis.header.time;
-            let fields = ProfileFields::default();
+            let fields = TracingProfileFields::default();
             let payload = bitcoin_rs_consensus::primitives::BlockImage::from_local(block);
-            let result = capture_profile(&fields, || handles.validate_block(&payload));
+            let result = capture_tracing_profile(&fields, || handles.validate_block(&payload));
             assert!(matches!(
                 result,
                 Err(super::ApplyError::Chain(
@@ -4313,9 +4394,9 @@ mod tests {
                 .ok_or(TestError::Missing("test merkle root missing"))?;
             block.header.merkle_root =
                 bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&root);
-            let fields = ProfileFields::default();
+            let fields = TracingProfileFields::default();
             let payload = bitcoin_rs_consensus::primitives::BlockImage::from_local(block);
-            let result = capture_profile(&fields, || handles.validate_block(&payload));
+            let result = capture_tracing_profile(&fields, || handles.validate_block(&payload));
             assert!(matches!(
                 result,
                 Err(super::ApplyError::Consensus(
@@ -5184,7 +5265,10 @@ mod tests {
         fn corrupt_checkpoint_with_marker_selects_cold_replay() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let gen_name = format!("gen-{:020}", 1u64);
             let checkpoint_root = data_dir.join(CHECKPOINT_ROOT);
@@ -5222,7 +5306,10 @@ mod tests {
         fn valid_checkpoint_with_marker_selects_cold_replay() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let (tree, tip) = genesis_tip()?;
             let store = bitcoin_rs_storage::checkpoint::open_data_dir(data_dir)?;
@@ -5259,7 +5346,10 @@ mod tests {
         fn published_checkpoint_restores_with_engine_image() -> TestResult {
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path();
-            crate::events::initialize_data_dir(data_dir)?;
+            crate::events::initialize_data_dir(
+                data_dir,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
 
             let (tree, tip) = genesis_tip()?;
             let store = bitcoin_rs_storage::checkpoint::open_data_dir(data_dir)?;

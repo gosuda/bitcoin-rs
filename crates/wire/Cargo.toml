@@ -69,6 +69,7 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 bitcoin-rs-wire = { workspace = true, features = ["test-seam"] }
+bitcoin-rs-consensus = { workspace = true, features = ["p2mr-pqsig"] }
 bitcoin-rs-p2p = { workspace = true, features = ["test-seam"] }
 toml.workspace = true
 bitcoin-rs-e2e.workspace = true
