@@ -11,7 +11,8 @@ import math
 import os
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol, TypedDict, TypeGuard
@@ -514,7 +515,8 @@ def _link_and_fsync(descriptor: int, directory: int, name: str) -> None:
         raise
 
 
-def _publish_payload(payload: bytes, output: Path) -> None:
+@contextmanager
+def _published_payload(payload: bytes, output: Path) -> Iterator[None]:
     if not output.name or output.parent == output:
         raise ContractError("output path must name a file inside a directory")
     parent = output.parent if output.parent != Path("") else Path(".")
@@ -525,6 +527,11 @@ def _publish_payload(payload: bytes, output: Path) -> None:
             _write_result(descriptor, payload)
             _verify_parent(directory, parent)
             _link_and_fsync(descriptor, directory, output.name)
+            try:
+                yield
+            except BaseException:
+                _unlink_published(directory, output.name, os.fstat(descriptor))
+                raise
         finally:
             os.close(descriptor)
     finally:
@@ -550,7 +557,8 @@ def publish_result(result: JsonObject, output: Path) -> None:
     if sys.platform != "linux":
         raise ContractError("publication requires Linux O_TMPFILE support")
     _validate_json_depth(result, "result")
-    _publish_payload(canonical_bytes(result) + b"\n", output)
+    with _published_payload(canonical_bytes(result) + b"\n", output):
+        pass
 
 
 def publish_payload(payload: bytes, output: Path) -> None:
@@ -561,4 +569,14 @@ def publish_payload(payload: bytes, output: Path) -> None:
     """
     if sys.platform != "linux":
         raise ContractError("publication requires Linux O_TMPFILE support")
-    _publish_payload(payload, output)
+    with _published_payload(payload, output):
+        pass
+
+
+def publish_corpus(
+    archive: Path, archive_payload: bytes, manifest: Path, manifest_doc: JsonObject
+) -> None:
+    if sys.platform != "linux":
+        raise ContractError("publication requires Linux O_TMPFILE support")
+    with _published_payload(archive_payload, archive):
+        publish_result(manifest_doc, manifest)

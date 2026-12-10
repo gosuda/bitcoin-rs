@@ -10,18 +10,21 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from evidence import (
     ContractError,
     UntrustedAncestorError,
+    _link_tmpfile,
     _parse_start_time,
     canonical_bytes,
     copy_pinned,
     hash_regular_file,
     nearest_rank,
     process_start_time,
+    publish_corpus,
     publish_result,
     summarize,
 )
@@ -38,8 +41,6 @@ def skip_unless_tempdir_publishable(case: unittest.TestCase) -> None:
 
 class PublicationSkipGuardTests(unittest.TestCase):
     def test_only_the_trust_walk_refusal_skips(self) -> None:
-        from unittest.mock import patch
-
         with patch.object(sys.modules[__name__], "publish_result", side_effect=UntrustedAncestorError("untrusted")):
             with self.assertRaises(unittest.SkipTest):
                 skip_unless_tempdir_publishable(self)
@@ -248,6 +249,26 @@ class PublishResultTests(unittest.TestCase):
                 publish_result(result, output)
             self.assertEqual(output.read_bytes(), b"existing\n")
             self.assertEqual(list(root.glob(".*out.json*")), [])
+
+    def test_corpus_late_collision_keeps_competing_file_without_an_orphan(self) -> None:
+        for collision in ("archive", "manifest"):
+            with self.subTest(collision=collision), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                archive, manifest = root / "archive", root / "manifest"
+
+                def collide(
+                    descriptor: int, directory: int, name: str, *, target: str = collision
+                ) -> None:
+                    if name == target:
+                        (root / name).write_bytes(b"competing publication")
+                    _link_tmpfile(descriptor, directory, name)
+
+                with patch("evidence._link_tmpfile", side_effect=collide):
+                    with self.assertRaises(ContractError):
+                        publish_corpus(archive, b"new block bytes", manifest, {"blocks": 1})
+                self.assertEqual((root / collision).read_bytes(), b"competing publication")
+                other = manifest if collision == "archive" else archive
+                self.assertFalse(other.exists())
 
     def test_symlink_parent_is_refused(self) -> None:
         result: dict[str, object] = {"schema": "test-v1"}

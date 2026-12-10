@@ -431,6 +431,53 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         finally:
             server.stop()
 
+    def test_prepare_corpus_preserves_preexisting_outputs(self) -> None:
+        skip_unless_tempdir_publishable(self)
+        initial = bytes(80) + b"\x01"
+        replacement = b"\x01" + initial[1:]
+        for existing in (("archive",), ("manifest",), ("archive", "manifest")):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, archive, manifest = root / "source", root / "archive", root / "manifest"
+                prepare = [
+                    "prepare-corpus", "--network", "regtest", "--input", str(source),
+                    "--archive-out", str(archive), "--manifest-out", str(manifest),
+                ]
+                if len(existing) == 2:
+                    source.write_bytes(struct.pack("<I", len(initial)) + initial)
+                    self.assertEqual(ibd_main(prepare), 0)
+                else:
+                    (root / existing[0]).write_bytes(existing[0].encode())
+                before = {name: (root / name).read_bytes() for name in existing}
+                source.write_bytes(struct.pack("<I", len(replacement)) + replacement)
+                with redirect_stderr(StringIO()):
+                    self.assertEqual(ibd_main(prepare), 2)
+                for path in (archive, manifest):
+                    if path.name in before:
+                        self.assertEqual(path.read_bytes(), before[path.name])
+                    else:
+                        self.assertFalse(path.exists())
+                if len(existing) == 2:
+                    self.assertEqual(ibd_main([
+                        "verify-corpus", "--archive", str(archive), "--manifest", str(manifest),
+                    ]), 0)
+
+    def test_prepare_corpus_does_not_leave_archive_when_manifest_cannot_publish(self) -> None:
+        skip_unless_tempdir_publishable(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, archive = root / "source", root / "archive"
+            manifest = root / "missing-parent" / "manifest"
+            block = bytes(80) + b"\x01"
+            source.write_bytes(struct.pack("<I", len(block)) + block)
+            with redirect_stderr(StringIO()):
+                self.assertEqual(ibd_main([
+                    "prepare-corpus", "--network", "regtest", "--input", str(source),
+                    "--archive-out", str(archive), "--manifest-out", str(manifest),
+                ]), 2)
+            self.assertFalse(archive.exists())
+            self.assertFalse(manifest.exists())
+
     def test_run_refuses_incomplete_archive_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rc = ibd_main(

@@ -40,6 +40,7 @@ from evidence import (  # noqa: E402
     ContractError,
     canonical_sha256,
     hash_regular_file,
+    publish_corpus,
     publish_result,
     summarize,
 )
@@ -1500,8 +1501,15 @@ def _prepare_corpus_command(args: argparse.Namespace) -> int:
         raise ContractError(f"unsupported network: {network}")
     magic = NETWORK_MAGICS[network]
     src = Path(args.input).resolve()
-    archive_out = Path(args.archive_out).resolve()
-    manifest_out = Path(args.manifest_out).resolve()
+    archive_out = Path(args.archive_out)
+    manifest_out = Path(args.manifest_out)
+    archive_out = archive_out.parent.resolve() / archive_out.name
+    manifest_out = manifest_out.parent.resolve() / manifest_out.name
+    if archive_out == manifest_out:
+        raise ContractError("archive and manifest outputs must be distinct")
+    for output in (archive_out, manifest_out):
+        if os.path.lexists(output):
+            raise ContractError(f"output already exists: {output}")
     raw = src.read_bytes()
 
     blocks_meta: list[dict[str, Any]] = []
@@ -1547,7 +1555,6 @@ def _prepare_corpus_command(args: argparse.Namespace) -> int:
 
     archive_bytes_data = b"".join(out_chunks)
     archive_out.parent.mkdir(parents=True, exist_ok=True)
-    archive_out.write_bytes(archive_bytes_data)
     archive_sha256 = hashlib.sha256(archive_bytes_data).hexdigest()
 
     manifest_doc = {
@@ -1560,7 +1567,7 @@ def _prepare_corpus_command(args: argparse.Namespace) -> int:
         "archive_bytes": len(archive_bytes_data),
         "blocks": blocks_meta,
     }
-    publish_result(manifest_doc, manifest_out)
+    publish_corpus(archive_out, archive_bytes_data, manifest_out, manifest_doc)
     print(
         f"prepared {len(blocks_meta)} blocks (heights {manifest_doc['start_height']}..={manifest_doc['stop_height']})"
     )
