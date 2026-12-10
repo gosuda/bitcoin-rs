@@ -130,7 +130,7 @@ compose_stage() {
   step "compose: RPC answers on loopback only"
   [ "$(dc port bitcoin-rs "$rpc_port")" = "127.0.0.1:${rpc_port}" ] ||
     fail "RPC is published on $(dc port bitcoin-rs "$rpc_port")"
-  out="$(curl --fail --silent --show-error --user "operator:${password}" \
+  out="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" \
     --header 'content-type: application/json' --data "$(rpc_request getblockcount)" \
     "http://127.0.0.1:${rpc_port}/")"
   case "$out" in *'"result":0'*) ;; *) fail "unexpected getblockcount answer: $out" ;; esac
