@@ -840,6 +840,13 @@ impl<'a> SegmentSnapshot<'a> {
         limit: PrefixScanLimit,
     ) -> Result<TxIndexScan, IndexError> {
         let start = start_height.unwrap_or(u32::MAX);
+        if limit.max_rows == 0 {
+            return Ok(TxIndexScan {
+                rows: Vec::new(),
+                encoded_bytes: 0,
+                complete: true,
+            });
+        }
         let mut window = HistoryWindow::new(limit, scripthash);
         for &scope in self.scopes(IndexCapability::ScriptHistory).iter().rev() {
             if window.is_closed() {
