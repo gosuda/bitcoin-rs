@@ -1,3 +1,4 @@
+mod block_recode;
 mod cli;
 mod convert;
 mod error;
