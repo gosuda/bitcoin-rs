@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseOptionalLiveMainnet } from '../data/datasets';
 import { BUILTIN_DATASETS } from './fixtures';
+import regtest200 from './fixtures/regtest-200-full.json';
 import {
   aggregateByScriptType,
   buildTreemapData,
@@ -9,7 +10,7 @@ import {
   parseInitialViewState,
   sumRows,
 } from '../lib/aggregate';
-import { CensusContractError } from '../lib/contract';
+import { CensusContractError, parseCensusReport } from '../lib/contract';
 import { buildBreakdownCsv } from '../lib/export';
 import { CANONICAL_SCRIPT_TYPES } from '../types/census';
 import type { CensusRow } from '../types/census';
@@ -84,6 +85,25 @@ describe('exposure aggregation and regtest fixture reconciliation', () => {
     expect(csv).toContain(
       'TOTAL,ALL,ALL,ALL,1000,100.00%,100000000000,1000.00000000,100.00%',
     );
+  });
+
+  it.each([
+    ['equals', '=', "'"],
+    ['plus', '+', "'"],
+    ['minus', '-', "'"],
+    ['at sign', '@', "'"],
+    ['tab', '\t', "'"],
+    ['carriage return', '\r', "'"],
+    ['ordinary text', 'x', ''],
+  ])('exports a script type starting with %s as one inert CSV cell', (_name, prefix, marker) => {
+    const outputType = `${prefix}1+2,"example"`;
+    const report = parseCensusReport({
+      ...regtest200,
+      rows: [{ ...regtest200.rows[0], output_type: outputType }],
+    });
+    const [, dataRow] = buildBreakdownCsv(report).split('\n');
+    const [, csvCell] = /^(?:[^,]*,){5}"((?:[^"]|"")*)",EXPOSED_ON_SPEND,none,/.exec(dataRow) ?? [];
+    expect(csvCell?.replaceAll('""', '"')).toBe(`${marker}${outputType}`);
   });
 
   it('keeps zero-weight rows in independent branch totals across metrics', () => {
