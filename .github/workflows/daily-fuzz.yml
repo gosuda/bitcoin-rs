@@ -32,6 +32,7 @@ jobs:
   fuzz-matrix:
     name: Discover fuzz targets
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
     steps:
