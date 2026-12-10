@@ -8,6 +8,7 @@ use std::time::Instant;
 impl BlockSync {
     pub(super) fn switch_branch_if_outweighed(&self) -> Option<Hash256> {
         let target = self.outweighed_branch_target()?;
+        self.close_epoch_now("branch switch");
         let outcome = self.chain.switch_to_branch(
             target,
             &mut |hash| self.scheduler.lock().stager.staged_body(hash),
@@ -16,7 +17,7 @@ impl BlockSync {
         let mut displaced = None;
         match outcome {
             Ok(()) => {
-                let height = self.chain.applied_tip().map_or(0, |tip| tip.height);
+                let height = self.chain.connected_tip().map_or(0, |tip| tip.height);
                 tracing::info!(height, "block sync: switched to the heavier branch");
             }
             Err(ReorgError::MissingBody { height, .. }) => {
@@ -125,7 +126,7 @@ impl BlockSync {
 
     pub(super) fn outweighed_branch_target(&self) -> Option<NodeId> {
         let chain_tip = self.chain.chain_tip()?;
-        let applied = self.chain.applied_tip()?;
+        let applied = self.chain.connected_tip()?;
         if chain_tip.hash == applied.hash {
             return None;
         }
