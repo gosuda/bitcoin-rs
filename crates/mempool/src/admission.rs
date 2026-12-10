@@ -3537,6 +3537,29 @@ mod tests {
 
     #[test]
     #[expect(clippy::expect_used)]
+    fn remove_for_reorg_reports_an_unavailable_snapshot() {
+        let gateway = gateway();
+        let (parent, _child) = parent_and_child();
+        let parent_txid = parent.txid();
+        gateway
+            .insert_entry(
+                AdmissionOrigin::Rpc,
+                MempoolEntry::new(Arc::new(parent), 100, 1_000, 1, 1, 0),
+            )
+            .expect("fixture entry");
+        let change = gateway.begin_chain_change().expect("fence");
+
+        assert_eq!(
+            gateway.remove_for_reorg(&change, &Unavailable, 7),
+            Err(crate::ChainChangeError::SnapshotUnavailable)
+        );
+        assert!(gateway.read().contains_txid(&parent_txid));
+        assert_eq!(gateway.settled_at_commit(), 0);
+        change.finish().expect("finish");
+    }
+
+    #[test]
+    #[expect(clippy::expect_used)]
     fn remove_for_reorg_refuses_a_moved_generation() {
         let gateway = gateway();
         let (parent, _child) = parent_and_child();
