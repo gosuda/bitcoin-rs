@@ -66,20 +66,28 @@ pub(super) fn sync_peer_candidate(
 pub(super) fn outranks(current: SyncPeer, candidate: SyncPeer) -> bool {
     candidate.best_known_height > current.best_known_height
 }
-fn body_request_peers(candidates: &[FanoutCandidate]) -> Vec<SyncPeer> {
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BodyRequestMode {
+    Ordinary,
+    SoftBlockedFallback,
+}
+
+fn body_request_peers(candidates: &[FanoutCandidate]) -> (Vec<SyncPeer>, BodyRequestMode) {
     let healthy: Vec<SyncPeer> = candidates
         .iter()
         .filter(|candidate| candidate.serves_bodies && !candidate.soft_blocked)
         .map(|candidate| candidate.peer)
         .collect();
     if healthy.is_empty() {
-        candidates
+        let fallback: Vec<SyncPeer> = candidates
             .iter()
             .filter(|candidate| candidate.serves_bodies)
             .map(|candidate| candidate.peer)
-            .collect()
+            .collect();
+        (fallback, BodyRequestMode::SoftBlockedFallback)
     } else {
-        healthy
+        (healthy, BodyRequestMode::Ordinary)
     }
 }
 
@@ -250,6 +258,13 @@ impl BlockSync {
             let tree = self.chain.block_tree();
             let mut scheduler = self.scheduler.lock();
             let SchedulerState { window, stager, .. } = &mut *scheduler;
+            window.reconcile_warm_hedge_branch(
+                chain.chain_tip.as_deref(),
+                chain.applied_tip.as_deref(),
+                &tree,
+                None,
+                now,
+            );
             let ctx = BlockedContext {
                 next_apply_height,
                 frontier_hash,
@@ -278,7 +293,7 @@ impl BlockSync {
         if let BlockedDecision::HedgeColdFront { owner, front_hash } = decision
             && let Some(next_apply_height) = next_apply_height
         {
-            self.send_cold_front_hedge(owner, front_hash, next_apply_height, now);
+            let _ = self.send_cold_front_hedge(owner, front_hash, next_apply_height, now);
         }
     }
 
@@ -357,7 +372,7 @@ impl BlockSync {
         &self,
         frontier: &SyncFrontier,
         now: Instant,
-    ) -> SyncPeerSelection {
+    ) -> (SyncPeerSelection, BodyRequestMode) {
         let mut candidates = self.fanout_candidates(frontier);
         let (request_peer_limit, fanout_active, cold_preferred) =
             self.window_selection_limits(frontier, &mut candidates, now);
@@ -366,27 +381,33 @@ impl BlockSync {
             .filter(|candidate| candidate.fanout_eligible && !candidate.soft_blocked)
             .map(|candidate| candidate.peer)
             .collect();
-        let mut request_peers: Vec<SyncPeer> = if let Some(preferred) = cold_preferred {
-            std::vec![preferred]
+        let (mut request_peers, body_mode) = if let Some(preferred) = cold_preferred {
+            (std::vec![preferred], BodyRequestMode::Ordinary)
         } else if fanout_active {
-            candidates
-                .iter()
-                .filter(|candidate| candidate.fanout_eligible && !candidate.soft_blocked)
-                .map(|candidate| candidate.peer)
-                .collect()
+            (
+                candidates
+                    .iter()
+                    .filter(|candidate| candidate.fanout_eligible && !candidate.soft_blocked)
+                    .map(|candidate| candidate.peer)
+                    .collect(),
+                BodyRequestMode::Ordinary,
+            )
         } else if request_peer_limit > 1 {
             body_request_peers(&candidates)
         } else {
-            fallback_request_peer(&candidates, request_peer_limit)
+            (
+                fallback_request_peer(&candidates, request_peer_limit),
+                BodyRequestMode::Ordinary,
+            )
         };
-        if request_peers.len() > 1 {
-            request_peers.sort_by_key(|peer| std::cmp::Reverse(peer.best_known_height));
-        }
         request_peers.truncate(request_peer_limit);
-        SyncPeerSelection {
-            request_peers,
-            probe_peers,
-        }
+        (
+            SyncPeerSelection {
+                request_peers,
+                probe_peers,
+            },
+            body_mode,
+        )
     }
 
     fn fanout_candidates(&self, frontier: &SyncFrontier) -> Vec<FanoutCandidate> {
@@ -459,6 +480,14 @@ impl BlockSync {
                 || window.peer_in_staller_cooldown(candidate.peer.source, now)
                 || required_hash
                     .is_some_and(|hash| body_unavailable.refuses(candidate.peer.source, hash, now));
+        }
+        if candidates.len() > 1 {
+            candidates.sort_by_key(|candidate| {
+                (
+                    std::cmp::Reverse(candidate.peer.best_known_height),
+                    window.peer_priority_key(candidate.peer.source, now),
+                )
+            });
         }
         let cold_preferred = configure_request_mode(window, candidates, now);
         (
@@ -547,6 +576,7 @@ impl BlockSync {
 
 #[cfg(test)]
 mod tests {
+    use super::BodyRequestMode;
     use super::body_request_peers;
     use super::is_peer_fault;
     use crate::p2p::download_window::FanoutCandidate;
@@ -579,10 +609,11 @@ mod tests {
 
     #[test]
     fn multi_peer_body_scan_skips_soft_blocked_until_all_soft() {
-        let mixed = body_request_peers(&[
+        let (mixed, mixed_mode) = body_request_peers(&[
             healthy_body_candidate(9001, 10),
             soft_body_candidate(9002, 20),
         ]);
+        assert_eq!(mixed_mode, BodyRequestMode::Ordinary);
         assert_eq!(mixed.len(), 1);
         assert_eq!(mixed[0].best_known_height, 10);
         assert_eq!(
@@ -593,9 +624,10 @@ mod tests {
             )))),
         );
 
-        let all_soft =
+        let (all_soft, all_soft_mode) =
             body_request_peers(&[soft_body_candidate(9001, 10), soft_body_candidate(9002, 20)]);
         assert_eq!(all_soft.len(), 2);
+        assert_eq!(all_soft_mode, BodyRequestMode::SoftBlockedFallback);
     }
 
     #[test]
