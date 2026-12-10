@@ -22,6 +22,7 @@ use crate::PreparedBlock;
 use crate::index::{BuildCredit, PreparedFacts, QueuedFacts};
 use crate::segment::format;
 use bitcoin_rs_chain::chain::TipSnapshot;
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_consensus::{
     MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_WEIGHT, MAX_SCRIPT_SIZE,
     bip30::is_bip30_exception,
@@ -30,7 +31,7 @@ use bitcoin_rs_consensus::{
 use bitcoin_rs_storage::block_body::BlockBodyReader;
 use bitcoin_rs_storage::budget::BackgroundCpuPermit;
 use bitcoin_rs_storage::pruning::{HistoryLease, HistoryUnavailable};
-use bitcoin_rs_storage::utxo::contract::decode_undo_record_bounded;
+use bitcoin_rs_storage::utxo::contract::{block_image_input_outpoints, decode_undo_record_bounded};
 use bitcoin_rs_storage::{BoundedReadError, Bytes, CommittedBlock, StorageError};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -85,8 +86,9 @@ const ROW_BUILD_BYTES_PER_ELEMENT: u64 = (crate::index::PROJECTION_LAYOUT_BYTES_
     + row_write_bytes(format::SCRIPT_POST_KEY_LEN, 1 + size_of::<u32>() + 2)
     + row_write_bytes(format::SCRIPT_STATS_KEY_LEN, format::SCRIPT_STATS_VALUE_LEN)
     + 2 * LIVE_MUTATION_BYTES) as u64;
-const UNDO_PREFIX_BYTES: u64 = 37;
-const UNDO_COIN_FIXED_BYTES: u64 = 52;
+const MIN_UNDO_RECORD_BYTES: u64 = 1 + 32 + 1 + 1;
+const UNDO_PREFIX_BYTES: u64 = 1 + 32 + 2 * 10;
+const UNDO_COIN_FIXED_BYTES: u64 = 36 + 10 + 3 + 6;
 #[expect(
     clippy::as_conversions,
     reason = "MAX_SCRIPT_SIZE is a usize byte count and widens exactly to u64"
@@ -145,6 +147,15 @@ pub(super) fn facts_build_bytes(block: &CommittedBlock) -> u64 {
 
 fn row_build_bytes(elements: u64) -> u64 {
     ROW_BUILD_BYTES_PER_ELEMENT.saturating_mul(elements.saturating_add(1))
+}
+
+struct ReplayBody {
+    image: Result<BlockImage, IndexError>,
+    credit: BuildCredit,
+    raw_bytes: u64,
+    layout: u64,
+    elements: u64,
+    undo_bounds: UndoBounds,
 }
 
 struct ReplayWork {
@@ -228,25 +239,22 @@ fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> Anch
             actual,
         }));
     }
-    let anchor = match work.undo? {
-        Some(bytes) => {
-            let hash = Hash256::from_le_bytes(&identity.hash);
-            Some(
-                UndoScripts::from_undo_bytes_bounded(&bytes, hash, work.undo_bounds.max_restores)
-                    .map_err(|_| DerivedIndexWorkerError::UndoUnavailable {
-                    height: identity.height,
-                    hash,
-                })?,
-            )
-        }
-        None => None,
-    };
+    let anchor = work.undo?.map(|bytes| {
+        UndoScripts::from_undo_record(
+            bytes,
+            Hash256::from_le_bytes(&identity.hash),
+            work.undo_bounds.max_restores,
+        )
+    });
     let spent: &dyn crate::SpentCoins = match &anchor {
         Some(anchor) => anchor,
         None => &NoSpentScripts,
     };
     let prepared =
         PreparedBlock::from_image(capabilities, identity.height, identity.hash, &image, spent);
+    if let Some(anchor) = &anchor {
+        Worker::require_readable_anchor(anchor, identity.height, identity.hash)?;
+    }
     drop(anchor);
     Ok(prepared.map(|mut result| {
         work.credit.resize(work.prepared_bytes);
@@ -795,24 +803,22 @@ impl Worker {
         Ok((slots, PrefixStop::Complete))
     }
 
-    fn load_replay_work(
+    fn load_replay_body(
         &self,
         reader: &mut dyn BlockBodyReader,
-        identity: BlockIdentity,
-        needs_undo: bool,
-        retained: u64,
-    ) -> Result<ControlFlow<PrefixStop, ReplayWork>, DerivedIndexWorkerError> {
-        let ceiling = REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained);
+        height: u32,
+        hash: Hash256,
+        ceiling: u64,
+    ) -> Result<ControlFlow<PrefixStop, ReplayBody>, DerivedIndexWorkerError> {
         let Some(mut credit) =
             BuildCredit::acquire(self.build_charge.as_ref(), MAX_BLOCK_SERIALIZED_SIZE)
                 .filter(|credit| credit.bytes <= ceiling)
         else {
             return Ok(ControlFlow::Break(PrefixStop::Resource));
         };
-        let hash = Hash256::from_le_bytes(&identity.hash);
         let Some(raw) = reader
             .load_block_body_bounded(
-                identity.height,
+                height,
                 hash,
                 usize::try_from(MAX_BLOCK_SERIALIZED_SIZE).unwrap_or(usize::MAX),
             )
@@ -836,14 +842,49 @@ impl Worker {
             return Ok(ControlFlow::Break(PrefixStop::Resource));
         };
         let body = BlockImage::from_raw(Bytes::from(raw)).map_err(IndexError::BlockParse);
-        let (layout, elements, undo_limit, max_restores) =
-            replay_shape(&body, identity.height, hash)?;
+        let (layout, elements, undo_limit, max_restores) = replay_shape(&body, height, hash)?;
         drop(permit);
+        Ok(ControlFlow::Continue(ReplayBody {
+            image: body,
+            credit,
+            raw_bytes,
+            layout,
+            elements,
+            undo_bounds: UndoBounds {
+                max_bytes: undo_limit,
+                max_restores,
+            },
+        }))
+    }
+
+    fn load_replay_work(
+        &self,
+        reader: &mut dyn BlockBodyReader,
+        identity: BlockIdentity,
+        needs_undo: bool,
+        retained: u64,
+    ) -> Result<ControlFlow<PrefixStop, ReplayWork>, DerivedIndexWorkerError> {
+        let ceiling = REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained);
+        let hash = Hash256::from_le_bytes(&identity.hash);
+        let ReplayBody {
+            image: body,
+            mut credit,
+            raw_bytes,
+            layout,
+            elements,
+            mut undo_bounds,
+        } = match self.load_replay_body(reader, identity.height, hash, ceiling)? {
+            ControlFlow::Continue(body) => body,
+            ControlFlow::Break(stop) => return Ok(ControlFlow::Break(stop)),
+        };
         let base = raw_bytes
             .saturating_add(layout)
             .saturating_add(row_build_bytes(elements))
             .saturating_add(raw_bytes.saturating_mul(3));
-        let undo_limit = if needs_undo { undo_limit } else { 0 };
+        if !needs_undo {
+            undo_bounds.max_bytes = 0;
+        }
+        let undo_limit = undo_bounds.max_bytes;
         let allowance = base.saturating_add(undo_limit);
         if allowance > ceiling || !credit.resize(allowance) {
             return Ok(ControlFlow::Break(PrefixStop::Resource));
@@ -873,10 +914,7 @@ impl Worker {
             undo,
             credit,
             prepared_bytes,
-            undo_bounds: UndoBounds {
-                max_bytes: undo_limit,
-                max_restores,
-            },
+            undo_bounds,
         }))
     }
 
@@ -971,21 +1009,58 @@ impl Worker {
             Err(error) => return Err(StorageError::backend(error).into()),
         };
         let max_bytes = gap.bounds.max_bytes;
-        if !u64::try_from(size).is_ok_and(|size| (UNDO_PREFIX_BYTES..=max_bytes).contains(&size)) {
+        if !u64::try_from(size)
+            .is_ok_and(|size| (MIN_UNDO_RECORD_BYTES..=max_bytes).contains(&size))
+        {
             return Ok(ControlFlow::Continue(()));
         }
 
+        let _history = match self.history.request_history(gap.height) {
+            Ok(lease) => lease,
+            Err(HistoryUnavailable::Reserved { .. } | HistoryUnavailable::Shutdown) => {
+                return Ok(ControlFlow::Break(()));
+            }
+            Err(HistoryUnavailable::Pruned { .. } | HistoryUnavailable::Missing) => {
+                return Ok(ControlFlow::Continue(()));
+            }
+        };
+        let mut reader = store.reader()?;
+        self.check_recorded_undo(
+            gap,
+            reader.as_mut(),
+            pending.map_or(0, |state| state.batch.build_bytes()),
+        )
+    }
+
+    fn check_recorded_undo(
+        &self,
+        gap: &super::UndoGap,
+        reader: &mut dyn BlockBodyReader,
+        retained: u64,
+    ) -> Result<ControlFlow<()>, DerivedIndexWorkerError> {
+        let ceiling = REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained);
+        let ReplayBody {
+            image, mut credit, ..
+        } = match self.load_replay_body(reader, gap.height, gap.hash, ceiling)? {
+            ControlFlow::Continue(body) => body,
+            ControlFlow::Break(PrefixStop::Resource) => return Ok(ControlFlow::Break(())),
+            ControlFlow::Break(_) => return Ok(ControlFlow::Continue(())),
+        };
+        let Ok(image) = image else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if image.block_hash().0 != gap.hash {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let max_bytes = gap.bounds.max_bytes;
         let restores = u64::try_from(gap.bounds.max_restores).unwrap_or(u64::MAX);
-        let reservation = max_bytes
-            .saturating_mul(2)
+        let reservation = credit
+            .bytes
+            .saturating_add(max_bytes.saturating_mul(2))
             .saturating_add(row_build_bytes(restores));
-        let retained = pending.map_or(0, |state| state.batch.build_bytes());
-        if reservation > REPLAY_BUILD_CAPACITY_BYTES.saturating_sub(retained) {
+        if reservation > ceiling || !credit.resize(reservation) {
             return Ok(ControlFlow::Break(()));
         }
-        let Some(_credit) = BuildCredit::acquire(self.build_charge.as_ref(), reservation) else {
-            return Ok(ControlFlow::Break(()));
-        };
         let bytes = match self.load_replay_undo(gap.height, gap.hash, max_bytes) {
             Ok(Some(bytes)) => bytes,
             Ok(None) | Err(DerivedIndexWorkerError::UndoUnavailable { .. }) => {
@@ -996,7 +1071,10 @@ impl Worker {
         let Some(permit) = self.cpu_slot() else {
             return Ok(ControlFlow::Break(()));
         };
-        let valid = decode_undo_record_bounded(&bytes, gap.hash, gap.bounds.max_restores).is_ok();
+        let valid = check_image_transaction_commitment(&image).is_ok() && {
+            let inputs = block_image_input_outpoints(&image);
+            decode_undo_record_bounded(&bytes, gap.hash, &inputs, gap.bounds.max_restores).is_ok()
+        };
         drop(permit);
         if valid {
             self.runtime.clear_undo_gap(gap);

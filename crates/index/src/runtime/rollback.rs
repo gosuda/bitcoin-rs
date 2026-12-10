@@ -8,12 +8,13 @@ use crate::IndexWatermark;
 use crate::IndexWatermarks;
 use crate::IndexWriteFence;
 use crate::NoSpentScripts;
+use crate::SpentCoins;
 use crate::reconcile::ReconcileLeg;
 use bitcoin_rs_chain::chain::TipSnapshot;
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use bitcoin_rs_consensus::{MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_WEIGHT};
-use bitcoin_rs_storage::StorageError;
 use bitcoin_rs_storage::pruning::HistoryUnavailable;
+use bitcoin_rs_storage::{Bytes, StorageError};
 
 pub(super) fn index_ahead_capability_label(capabilities: IndexCapabilities) -> Option<String> {
     let names: Vec<&str> = capabilities.iter().map(IndexCapability::name).collect();
@@ -117,6 +118,11 @@ impl Worker {
         let spent: &dyn crate::SpentCoins =
             anchor.as_ref().map_or(&NoSpentScripts, |anchor| anchor);
 
+        if let Some(anchor) = &anchor
+            && watermark.height != 0
+        {
+            Self::bind_rollback_anchor(anchor, &body, watermark)?;
+        }
         let prev = watermark.height.checked_sub(1).and_then(|height| {
             let hash = body.get(4..36)?.try_into().ok()?;
             Some(IndexWatermark { height, hash })
@@ -144,7 +150,31 @@ impl Worker {
         Ok(prev)
     }
 
-    fn load_body(&self, height: u32, hash: Hash256) -> Result<Vec<u8>, DerivedIndexWorkerError> {
+    fn bind_rollback_anchor(
+        anchor: &UndoScripts,
+        body: &Bytes,
+        watermark: IndexWatermark,
+    ) -> Result<(), DerivedIndexWorkerError> {
+        let image = BlockImage::from_raw(body.clone()).map_err(crate::IndexError::BlockParse)?;
+        let actual = image.block_hash().0.to_le_bytes();
+        if actual != watermark.hash {
+            return Err(crate::IndexError::BlockIdentityMismatch {
+                height: watermark.height,
+                expected: watermark.hash,
+                actual,
+            }
+            .into());
+        }
+        anchor.bind_block(&image).map_err(|source| {
+            crate::IndexError::BlockTransactionCommitment {
+                height: watermark.height,
+                source,
+            }
+        })?;
+        Self::require_readable_anchor(anchor, watermark.height, watermark.hash)
+    }
+
+    fn load_body(&self, height: u32, hash: Hash256) -> Result<Bytes, DerivedIndexWorkerError> {
         let Some(store) = self.body_store.as_ref() else {
             return Err(DerivedIndexWorkerError::NoBodyStore);
         };
@@ -157,9 +187,10 @@ impl Worker {
             .map_err(|error| {
                 DerivedIndexWorkerError::Storage(StorageError::backend(error.to_string()))
             })?;
-        body.ok_or(DerivedIndexWorkerError::HistoryUnavailable(
-            HistoryUnavailable::Missing,
-        ))
+        body.map(Bytes::from)
+            .ok_or(DerivedIndexWorkerError::HistoryUnavailable(
+                HistoryUnavailable::Missing,
+            ))
     }
 
     fn live_anchor(
@@ -168,9 +199,7 @@ impl Worker {
         hash_bytes: [u8; 32],
     ) -> Result<UndoScripts, DerivedIndexWorkerError> {
         if height == 0 {
-            return Ok(UndoScripts {
-                coins: hashbrown::HashMap::new(),
-            });
+            return Ok(UndoScripts::empty());
         }
         let hash = Hash256::from_le_bytes(&hash_bytes);
         let limit = super::catch_up::MAX_UNDO_BYTES.saturating_add(MAX_BLOCK_SERIALIZED_SIZE);
@@ -180,7 +209,20 @@ impl Worker {
         let max_restores =
             usize::try_from(MAX_BLOCK_WEIGHT / (4 * 41) + MAX_BLOCK_WEIGHT / (4 * 9))
                 .unwrap_or(usize::MAX);
-        UndoScripts::from_undo_bytes_bounded(&bytes, hash, max_restores)
-            .map_err(|_| DerivedIndexWorkerError::UndoUnavailable { height, hash })
+        Ok(UndoScripts::from_undo_record(bytes, hash, max_restores))
+    }
+
+    pub(super) fn require_readable_anchor(
+        anchor: &UndoScripts,
+        height: u32,
+        hash_bytes: [u8; 32],
+    ) -> Result<(), DerivedIndexWorkerError> {
+        if anchor.is_unreadable() {
+            return Err(DerivedIndexWorkerError::UndoUnavailable {
+                height,
+                hash: Hash256::from_le_bytes(&hash_bytes),
+            });
+        }
+        Ok(())
     }
 }

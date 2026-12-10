@@ -36,6 +36,12 @@ pub enum IndexError {
         expected: [u8; 32],
         actual: [u8; 32],
     },
+    #[error("block transaction commitment is invalid at height {height}: {source}")]
+    BlockTransactionCommitment {
+        height: u32,
+        #[source]
+        source: bitcoin_rs_consensus::ConsensusError,
+    },
     #[error("TxIndex watermark block identity row is missing at height {height} ({hash:?})")]
     MissingWatermarkIdentity { height: u32, hash: [u8; 32] },
     #[error("prepared TxIndex mutation size overflow")]

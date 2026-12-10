@@ -301,7 +301,12 @@ mod tests {
                 CoinKey(txid.0.to_le_bytes()).as_bytes(),
                 post_connect.bytes(),
             )?;
-            let encoded = bitcoin_rs_storage::utxo::contract::encode_undo_record(&undo, block_hash);
+            let encoded = bitcoin_rs_storage::utxo::contract::encode_undo_record(
+                &undo,
+                block_hash,
+                &bitcoin_rs_storage::utxo::contract::block_input_outpoints(&block),
+            )
+            .map_err(|_| TestError::Missing("undo must encode"))?;
             let derived =
                 bitcoin_rs_storage::utxo::contract::decode_undo_record_for_block(&encoded, &block)
                     .map_err(|_| TestError::Missing("derived undo must decode"))?;
@@ -2947,10 +2952,18 @@ fn persist_payload(
     timings: &mut ApplyTimings,
 ) -> core::result::Result<PersistedPayload, ApplyError> {
     let undo_encode_started = quanta::Instant::now();
-    let undo_record = UndoRecord::new(bitcoin_rs_storage::utxo::contract::encode_undo_record(
-        input.undo,
-        input.block_hash,
-    ));
+    let undo_record = UndoRecord::new(
+        bitcoin_rs_storage::utxo::contract::encode_undo_record(
+            input.undo,
+            input.block_hash,
+            &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(input.payload),
+        )
+        .map_err(|error| {
+            ApplyError::UndoPersistence(bitcoin_rs_storage::StorageError::IncompatibleData(
+                error.to_string(),
+            ))
+        })?,
+    );
     metrics::histogram!("node.apply_block.undo_persist_seconds")
         .record(undo_encode_started.elapsed().as_secs_f64());
     let block_bytes: bytes::Bytes = {

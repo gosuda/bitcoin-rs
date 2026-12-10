@@ -518,6 +518,9 @@ impl PreparedBlock {
                 actual,
             });
         }
+        spent_scripts
+            .bind_block(image)
+            .map_err(|source| IndexError::BlockTransactionCommitment { height, source })?;
         let mut rows = pending_rows_for_image(image, height, capabilities, spent_scripts)?;
         let parent_hash = image.header().prev_blockhash.0.to_le_bytes();
         rows.sort();

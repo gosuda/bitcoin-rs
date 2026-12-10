@@ -6,6 +6,7 @@ use super::{
 use crate::{
     types::MAX_POSITION_END_BYTES, types::ScriptHash, types::U24_MAX, types::encode_height,
 };
+use bitcoin_rs_consensus::ConsensusError;
 use bitcoin_rs_consensus::primitives::{
     BlockImage, Hash256, OutPoint, TransactionView, Txid, layout::ByteSpan,
 };
@@ -22,6 +23,15 @@ pub struct SpentCoin<'a> {
 
 pub trait SpentCoins {
     fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<SpentCoin<'_>>;
+
+    /// Gives the source the parsed block whose inputs the next `spent_coin` calls name.
+    ///
+    /// The preparation calls it one time for each parse, after the block hash matches.
+    ///
+    /// A source that uses input positions must authenticate the image's transaction commitment.
+    fn bind_block(&self, _image: &BlockImage) -> Result<(), ConsensusError> {
+        Ok(())
+    }
 }
 
 pub(crate) struct NoSpentScripts;
