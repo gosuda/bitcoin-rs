@@ -50,6 +50,7 @@ In-repo seeds under fuzz/seeds/ are read-only starter sets. Copy the target dire
 | `pool_payout_codec`         | Pool payout request and receipt codec round-trip                        |
 | `compressed_tx_decompress`  | Compressed transaction bit-parser and signature recovery                |
 | `signet_solution`           | Signet coinbase solution wrapping and block solution check              |
+| `storage_framing`           | Durable head, checkpoint, block file, and kv framing                    |
 
 The snapshot target also embeds the [independent Core regtest-200 fixture](../testdata/storage/fixtures/core-v2/README.md). The fixture keeps its 51-byte pinned header. It yields at most 256 input triples as little-endian body-offset/XOR-byte mutations. Empty and no-op inputs exercise the complete positive fixture and reach coin decoding with no foreign-format seed. The fixture is compiled in. That arm needs no companion-corpus import.
 
