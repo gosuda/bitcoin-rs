@@ -202,7 +202,7 @@ impl NodeState {
             }
         })?;
         let data_dir_guard: bitcoin_rs_storage::StoreGuard = Arc::new(
-            super::data_dir_lock::DataDirLock::acquire(&config.data_dir)?,
+            bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(&config.data_dir)?,
         );
         let epoch = initialize_data_dir(&config.data_dir, rule_profile)?;
 

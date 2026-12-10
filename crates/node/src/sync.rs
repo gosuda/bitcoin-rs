@@ -2688,6 +2688,7 @@ mod tests {
                 assume_valid_height: 0,
                 validation_mode: ValidationMode::AssumeValid,
                 validation_engine: ValidationEngine::Native,
+                rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
                 script_cache: None,
                 capture_rawtx: false,
                 capture_block_bytes: false,
