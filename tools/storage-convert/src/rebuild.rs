@@ -16,6 +16,7 @@ use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::pruning::ExecutedFrontier;
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, StorageBackend, block_undo_key};
 use bytes::Bytes;
@@ -211,8 +212,12 @@ pub(crate) fn run_rebuild_index(
         None
     };
     let head = load_durable_head(chainstate_store.as_deref())?;
+    let floor = match chainstate_store.as_deref() {
+        Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
+        None => 0,
+    };
     let archive = scan_archive(&datadir.join("blocks"))?;
-    let canonical = canonical_chain(&archive, head)?;
+    let canonical = canonical_chain(&archive, head, floor)?;
     for hash in &canonical {
         let _block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
     }
@@ -489,6 +494,7 @@ fn index_record(
 fn canonical_chain(
     archive: &BlockArchive,
     head: Option<DurableHead>,
+    floor: u32,
 ) -> Result<Vec<[u8; 32]>, ConvertError> {
     let Some(head) = head else {
         if archive.records.is_empty() {
@@ -496,6 +502,12 @@ fn canonical_chain(
         }
         return Err(ConvertError::MissingDurableHead);
     };
+    if floor > head.height {
+        return Err(ConvertError::PruneFrontierAboveHead {
+            frontier: floor,
+            height: head.height,
+        });
+    }
     if head.height == 0 {
         return Ok(Vec::new());
     }
@@ -504,20 +516,11 @@ fn canonical_chain(
     let mut height = head.height;
     loop {
         let Some(record) = archive.records.get(&cursor) else {
-            if chain.is_empty() {
-                return Err(ConvertError::MissingTipRecord {
-                    height,
-                    hash: hex(&cursor),
-                });
-            }
-            if archive.records.values().any(|other| other.height <= height) {
-                return Err(ConvertError::CanonicalChainBroken {
-                    height,
-                    hash: hex(&cursor),
-                    reason: "the archived parent is missing while earlier blocks remain",
-                });
-            }
-            break;
+            return Err(ConvertError::MissingCanonicalBlock {
+                height,
+                hash: hex(&cursor),
+                frontier: floor,
+            });
         };
         if record.height != height {
             return Err(ConvertError::BlockHeightMismatch {
@@ -543,6 +546,9 @@ fn canonical_chain(
                 hash: hex(&cursor),
                 reason: "the record claims a parent below height zero",
             });
+        }
+        if height == floor {
+            break;
         }
         height -= 1;
         cursor = record.parent;
@@ -776,5 +782,67 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    // IDX-05
+    #[test]
+    fn missing_canonical_block_names_its_height_and_the_frontier() {
+        let chain: [([u8; 32], [u8; 32], u32); 4] = [
+            ([1; 32], ZERO_HASH, 0),
+            ([2; 32], [1; 32], 1),
+            ([3; 32], [2; 32], 2),
+            ([4; 32], [3; 32], 3),
+        ];
+        let archive_without = |missing: Option<u32>| BlockArchive {
+            files: Vec::new(),
+            records: chain
+                .iter()
+                .filter(|(_, _, height)| Some(*height) != missing)
+                .map(|&(hash, parent, height)| {
+                    (
+                        hash,
+                        RecordRef {
+                            parent,
+                            height,
+                            file: 0,
+                            offset: 0,
+                            len: 0,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let head = DurableHead {
+            commit_id: 1,
+            height: 3,
+            tip: Hash256::from_le_bytes(&chain[3].0),
+            chain_tx_count: 4,
+            body_extent: None,
+            undo_extent: None,
+        };
+        for (missing, floor) in [(1u32, 0u32), (2, 2), (3, 0)] {
+            let refused = canonical_chain(&archive_without(Some(missing)), Some(head), floor);
+            let missing_hash = chain
+                .iter()
+                .find(|(_, _, height)| *height == missing)
+                .map(|(hash, _, _)| hex(hash));
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConvertError::MissingCanonicalBlock { height, ref hash, frontier })
+                        if height == missing && Some(hash) == missing_hash.as_ref() && frontier == floor
+                ),
+                "block {missing} missing with frontier {floor}: {refused:?}"
+            );
+            let expected = chain
+                .iter()
+                .filter(|(_, _, height)| *height >= floor)
+                .map(|(hash, _, _)| *hash)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                canonical_chain(&archive_without(None), Some(head), floor).ok(),
+                Some(expected)
+            );
+        }
     }
 }
