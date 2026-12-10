@@ -48,6 +48,7 @@ struct Context<'a> {
     artifacts: &'a Artifacts,
     salt: Salt,
     network: Network,
+    bip34_height: u32,
 }
 
 struct Tally {
@@ -121,6 +122,31 @@ pub(crate) fn validate(
     salt: Salt,
     network: Network,
 ) -> Result<Validated, BootstrapError> {
+    validate_at_bip34_height(
+        chain,
+        artifacts,
+        salt,
+        network,
+        network.bip34_activation_height(),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn validate_pre_bip34_regtest(
+    chain: &ChainView<'_>,
+    artifacts: &Artifacts,
+    salt: Salt,
+) -> Result<Validated, BootstrapError> {
+    validate_at_bip34_height(chain, artifacts, salt, Network::Regtest, 500)
+}
+
+fn validate_at_bip34_height(
+    chain: &ChainView<'_>,
+    artifacts: &Artifacts,
+    salt: Salt,
+    network: Network,
+    bip34_height: u32,
+) -> Result<Validated, BootstrapError> {
     let blocks = chain.bodies.len();
     let manifest = artifacts.manifest();
     if usize::try_from(manifest.blocks).ok() != Some(blocks)
@@ -137,6 +163,7 @@ pub(crate) fn validate(
         artifacts,
         salt,
         network,
+        bip34_height,
     };
     let chunks = artifacts.chunk_count();
     let count = u64::try_from(blocks).unwrap_or(u64::MAX);
@@ -210,6 +237,7 @@ pub(crate) fn script_flags(
 
 pub(crate) fn check_block_rules(
     network: Network,
+    bip34_height: u32,
     height: u32,
     block: &Block,
     facts: &BlockFacts,
@@ -223,7 +251,7 @@ pub(crate) fn check_block_rules(
         facts,
     )
     .map_err(consensus)?;
-    if network.is_bip34_active(height) {
+    if height >= bip34_height {
         let script_sig = block
             .txs
             .first()
@@ -323,7 +351,13 @@ fn check_block(
     })?;
     let facts = BlockFacts::from_parsed(&parsed);
     let block = parsed.materialize();
-    check_block_rules(context.network, block_number, &block, &facts)?;
+    check_block_rules(
+        context.network,
+        context.bip34_height,
+        block_number,
+        &block,
+        &facts,
+    )?;
     let (header, hash) = context.chain.headers[height];
     let softforks = softfork_state(context.network, block_number);
     let previous_mtp = height
