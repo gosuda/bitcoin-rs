@@ -197,7 +197,7 @@ serde      = { version = ">=1.0.225, <2",  default-features = false, features = 
 # they serialize in sorted key order, as serde_json's BTreeMap-backed `Map` did.
 # Parsed trees keep document order. Without it, mutated objects serialize in
 # ahash order, which varies per process and breaks deterministic output.
-sonic-rs   = { version = ">=0.5, <0.6", default-features = false, features = ["sort_keys"] }
+sonic-rs   = { version = ">=0.5.11, <0.6", default-features = false, features = ["sort_keys"] }
 # toml: the `serde` feature only exists in 1.x (0.8 uses serde unconditionally, so the
 # feature name is absent there). Floor must stay >=1 or publish picks 0.8 and fails.
 toml       = { version = ">=1, <2", default-features = false, features = ["parse", "display", "serde"] }

@@ -64,6 +64,9 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if !enabled {
         return not_found();
     }
+    if ctx.chain.consensus_quarantine.is_quarantined() {
+        return consensus_quarantine_refusal();
+    }
     if let Some(suffix) = path.strip_prefix("/rest/tx/") {
         return route_tx(ctx, suffix);
     }
@@ -109,6 +112,9 @@ pub(crate) fn getutxos_suffix(path: &str) -> Option<&str> {
 pub fn route_post(ctx: &Arc<Context>, path: &str, body: &[u8], enabled: bool) -> Response {
     if !enabled {
         return not_found();
+    }
+    if ctx.chain.consensus_quarantine.is_quarantined() {
+        return consensus_quarantine_refusal();
     }
     let Some(suffix) = getutxos_suffix(path) else {
         return not_found();
@@ -954,6 +960,15 @@ fn binary_response(content_type: &'static str, body: &[u8]) -> Response {
     text_response(content_type, body.to_vec())
 }
 
+pub(crate) fn consensus_quarantine_refusal() -> Response {
+    Response {
+        status: 503,
+        reason: "Service Unavailable",
+        content_type: "application/json",
+        body: br#"{"error":"consensus-quarantine","message":"this node is in consensus quarantine; chain-dependent data is withheld until an operator clears it"}"#.to_vec(),
+    }
+}
+
 pub(crate) fn service_unavailable(message: impl Into<String>) -> Response {
     Response {
         status: 503,
@@ -1033,6 +1048,63 @@ mod tests {
         ctx.chain.applied_tip.store(Some(Arc::new(tip.clone())));
         ctx.chain.chain_tip.store(Some(Arc::new(tip)));
         hashes
+    }
+
+    // API-03, API-39
+    #[test]
+    fn consensus_quarantine_withholds_every_rest_read_and_keeps_a_disabled_gateway_absent() {
+        fn is_refusal(response: &Response) -> bool {
+            response.status == 503
+                && sonic_rs::from_slice::<sonic_rs::Value>(&response.body)
+                    .ok()
+                    .and_then(|body| {
+                        body.get("error")
+                            .and_then(|error| error.as_str().map(str::to_owned))
+                    })
+                    .as_deref()
+                    == Some("consensus-quarantine")
+        }
+        let owner = bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+        );
+        let mut ctx = Context::new();
+        ctx.chain.consensus_quarantine = owner.reader();
+        let ctx = Arc::new(ctx);
+        let reads = |ctx: &Arc<Context>| {
+            [
+                route(ctx, "/rest/chaininfo.json", "", true),
+                route(ctx, "/rest/mempool/info.json", "", true),
+                route(ctx, "/rest/blockhashbyheight/0.json", "", true),
+                route(
+                    ctx,
+                    "/rest/getutxos/checkmempool/0000000000000000000000000000000000000000000000000000000000000000-0.json",
+                    "",
+                    true,
+                ),
+                route_post(ctx, "/rest/getutxos.json", &[0, 0], true),
+            ]
+        };
+        assert!(reads(&ctx).iter().all(|response| !is_refusal(response)));
+
+        owner
+            .set(
+                bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                },
+                1,
+            )
+            .expect("set");
+        for response in reads(&ctx) {
+            assert!(is_refusal(&response), "status {}", response.status);
+        }
+        assert_eq!(route(&ctx, "/rest/chaininfo.json", "", false).status, 404);
+
+        owner.clear("verified").expect("clear");
+        assert!(!is_refusal(&route(&ctx, "/rest/chaininfo.json", "", true)));
     }
 
     struct PanicBlockSource;
