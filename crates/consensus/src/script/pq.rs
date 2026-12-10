@@ -1,7 +1,7 @@
 use crate::script::eval::MAX_SCRIPT_ELEMENT_SIZE;
 use crate::script::interpreter::ScriptError;
 
-pub(crate) const MAX_PQ_SCRIPT_ELEMENT_SIZE: usize = 8_000;
+pub const MAX_PQ_SCRIPT_ELEMENT_SIZE: usize = 8_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PqScheme {

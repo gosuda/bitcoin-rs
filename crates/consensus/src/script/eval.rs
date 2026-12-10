@@ -199,6 +199,21 @@ pub(crate) fn scan_tapscript(
     }
 }
 
+#[must_use]
+pub fn p2mr_pq_signature_opcodes(script: &[u8], flags: VerifyFlags) -> usize {
+    if !matches!(
+        scan_tapscript(script, flags, flags.contains(VerifyFlags::P2MR_PQSIG)),
+        Ok(TapscriptLeaf::Execute(PqLeaf::Enabled(_)))
+    ) {
+        return 0;
+    }
+    instructions(script)
+        .filter(
+            |parsed| matches!(parsed, Ok(Instruction::Op(op)) if PqScheme::decode(*op).is_some()),
+        )
+        .count()
+}
+
 pub(crate) fn eval_script<'a>(
     stack: &mut Stack<'a>,
     script: &[u8],
@@ -1377,6 +1392,43 @@ mod consensus_tests {
             assert!(
                 result.is_err(),
                 "malformed script must fail with typed error, not panic"
+            );
+        }
+    }
+
+    // SCR-07, POL-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn p2mr_pq_signature_opcode_count_is_a_static_upper_bound() {
+        use crate::script::opcode::{OP_0, OP_ENDIF, OP_IF, OP_PUSHNUM_1};
+        use crate::script::p2mr_pq_signature_opcodes;
+        const P2MR: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+        const PROFILE: VerifyFlags = P2MR.union(VerifyFlags::P2MR_PQSIG);
+        let draft_opcodes = [0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8];
+        for op in draft_opcodes {
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], PROFILE), 1, "{op:#04x}");
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], P2MR), 0, "{op:#04x}");
+        }
+        assert_eq!(p2mr_pq_signature_opcodes(&draft_opcodes, PROFILE), 9);
+        for (label, script, expected) in [
+            ("signature opcode byte inside a push", &[0x01, 0xd0][..], 0),
+            (
+                "one opcode after a push of its byte",
+                &[0x01, 0xd0, 0xd1],
+                1,
+            ),
+            (
+                "signature opcode in a branch that does not run",
+                &[OP_0, OP_IF, 0xd0, OP_ENDIF, OP_PUSHNUM_1],
+                1,
+            ),
+            ("OP_SUCCESS in the leaf", &[0xd0, 0x50], 0),
+            ("truncated push", &[0xd0, 0x02, 0xd1], 0),
+        ] {
+            assert_eq!(
+                p2mr_pq_signature_opcodes(script, PROFILE),
+                expected,
+                "{label}"
             );
         }
     }
