@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use sonic_rs::{JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value, json};
+use thiserror::Error;
 
 use crate::rpc::{Bounded, Endpoint, MAX_TEXT_BYTES, RpcError, clamp, describe};
 
@@ -434,6 +435,7 @@ struct ActiveHeader {
     confirmations: u64,
     height: u64,
     parent: Option<String>,
+    chainwork: String,
 }
 
 fn block_header(node: &Bounded<'_>, requested: &str) -> Result<Value, RpcError> {
@@ -461,14 +463,18 @@ fn active_header(node: &Bounded<'_>, hash: &str) -> Result<Option<ActiveHeader>,
         _ => None,
     };
     let height = height(&header, "height")?;
-    Ok(u64::try_from(confirmations)
+    let Some(confirmations) = u64::try_from(confirmations)
         .ok()
         .filter(|confirmations| *confirmations >= 1)
-        .map(|confirmations| ActiveHeader {
-            confirmations,
-            height,
-            parent,
-        }))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ActiveHeader {
+        confirmations,
+        height,
+        parent,
+        chainwork: work(&header, "chainwork")?,
+    }))
 }
 
 fn observe(node: &Bounded<'_>) -> Result<NodeView, RpcError> {
@@ -516,9 +522,12 @@ fn observe_local(node: &Bounded<'_>) -> Result<LocalView, RpcError> {
         .iter()
         .take(MAX_REJECTIONS)
     {
-        let verdict = match entry.get("category").and_then(|category| category.as_str()) {
-            Some("consensus-invalid") => LocalVerdict::ConsensusInvalid,
-            Some("operator-invalidated") => LocalVerdict::OperatorInvalidated,
+        let verdict = match field(entry, "category")?
+            .as_str()
+            .ok_or(RpcError::Protocol("a reply field is not a string"))?
+        {
+            "consensus-invalid" => LocalVerdict::ConsensusInvalid,
+            "operator-invalidated" => LocalVerdict::OperatorInvalidated,
             _ => continue,
         };
         rejections.push(Rejection {
@@ -561,29 +570,45 @@ fn last_common_height(
     Ok((agree, block_hash(local, agree)?))
 }
 
-fn first_with_more_work(
+#[derive(Debug, Error)]
+enum ComparisonError {
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("the local chain changed during a branch probe")]
+    LocalChainChanged,
+}
+
+fn rejected_branch_block(
     node: &Bounded<'_>,
-    low: u64,
-    high: u64,
+    mut hash: String,
+    mut header: ActiveHeader,
+    branch_start: u64,
     reference_work: &str,
-) -> Result<Option<u64>, RpcError> {
-    let more = |height: u64| -> Result<bool, RpcError> {
-        let header = block_header(node, &block_hash(node, height)?)?;
-        Ok(more_work(&work(&header, "chainwork")?, reference_work))
-    };
-    if low > high || !more(high)? {
-        return Ok(None);
-    }
-    let (mut low, mut high) = (low, high);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if more(middle)? {
-            high = middle;
-        } else {
-            low = middle + 1;
+) -> Result<BlockId, ComparisonError> {
+    if more_work(&header.chainwork, reference_work) {
+        while header.height > branch_start {
+            let parent = header
+                .parent
+                .take()
+                .ok_or(RpcError::Protocol("a branch block has no parent"))?;
+            let previous =
+                active_header(node, &parent)?.ok_or(ComparisonError::LocalChainChanged)?;
+            if previous.height + 1 != header.height {
+                return Err(RpcError::Protocol("a branch parent has the wrong height").into());
+            }
+            if !more_work(&previous.chainwork, reference_work) {
+                header.parent = Some(parent);
+                break;
+            }
+            hash = parent;
+            header = previous;
         }
     }
-    Ok(Some(low))
+    Ok(BlockId {
+        hash,
+        height: header.height,
+        parent: header.parent,
+    })
 }
 
 pub(crate) fn stalled(window: &[(u64, u64)], polls: usize) -> bool {
@@ -603,10 +628,10 @@ fn compare(
     local_rpc: &Bounded<'_>,
     reference: &Bounded<'_>,
     view: &NodeView,
-) -> Result<Vec<Graded>, RpcError> {
+) -> Result<Vec<Graded>, ComparisonError> {
     let local_node = &local.node;
     if view.chain != local_node.chain || view.genesis != local_node.genesis {
-        return Err(RpcError::Protocol("the reference serves another network"));
+        return Err(RpcError::Protocol("the reference serves another network").into());
     }
     let mut findings = Vec::new();
     let mut probes: Vec<(String, LocalVerdict)> = local
@@ -625,6 +650,7 @@ fn compare(
             confirmations,
             height,
             parent,
+            ..
         }) = active_header(reference, &hash)?
         else {
             continue;
@@ -666,35 +692,31 @@ fn compare(
         let Some(tip_header) = active_header(local_rpc, &tip.hash)? else {
             continue;
         };
-        let Some(branch_start) = (tip_header.height + 1)
+        if tip_header.height != tip.height {
+            return Err(RpcError::Protocol("the rejected tip has inconsistent heights").into());
+        }
+        let Some(branch_start) = (tip.height + 1)
             .checked_sub(tip.branch_length)
             .filter(|start| *start >= 1)
         else {
             continue;
         };
-        let named = match first_with_more_work(
+        let block = rejected_branch_block(
             local_rpc,
+            tip.hash.clone(),
+            tip_header,
             branch_start,
-            tip_header.height,
             &view.chainwork,
-        )? {
-            Some(height) => {
-                let hash = block_hash(local_rpc, height)?;
-                active_header(local_rpc, &hash)?.map(|header| (hash, header))
-            }
-            None => Some((tip.hash.clone(), tip_header)),
-        };
-        let Some((
-            hash,
-            ActiveHeader {
-                confirmations,
-                height,
-                parent,
-            },
-        )) = named
-        else {
-            continue;
-        };
+        )?;
+        if block_hash(local_rpc, local_node.height)? != local_node.best {
+            return Err(ComparisonError::LocalChainChanged);
+        }
+        let tip_header =
+            active_header(local_rpc, &tip.hash)?.ok_or(ComparisonError::LocalChainChanged)?;
+        if tip_header.height != tip.height {
+            return Err(RpcError::Protocol("the rejected tip has inconsistent heights").into());
+        }
+        let confirmations = tip_header.confirmations + (tip.height - block.height);
         let confirmed = confirmations >= depth && more_work(&local_node.chainwork, &view.chainwork);
         findings.push(Graded {
             status: if confirmed {
@@ -703,11 +725,7 @@ fn compare(
                 Status::Suspected
             },
             finding: Finding::LocalAcceptsReferenceRejects {
-                block: BlockId {
-                    hash,
-                    height,
-                    parent,
-                },
+                block,
                 branch_start,
                 rejected_tip: tip.hash.clone(),
                 confirmations,
@@ -1020,6 +1038,7 @@ mod tests {
         network: &'static str,
         version: String,
         active: Vec<String>,
+        chain_after_header: Option<(String, Vec<String>)>,
         headers: Vec<String>,
         invalid_tips: Vec<(String, u64, u64)>,
         side_tips: Vec<(String, u64, u64, &'static str)>,
@@ -1071,6 +1090,13 @@ mod tests {
                         object.insert(key, value.clone());
                     }
                 }
+            }
+            if let Some((_, replacement)) = self.chain_after_header.take_if(|(hash, _)| {
+                method == "getblockheader"
+                    && reply.get("hash").and_then(|hash| hash.as_str()) == Some(hash.as_str())
+            }) {
+                self.headers
+                    .extend(std::mem::replace(&mut self.active, replacement));
             }
             Ok(reply)
         }
@@ -1634,6 +1660,41 @@ mod tests {
 
     // CORE-08, CORE-09
     #[test]
+    fn a_rejection_without_a_string_category_makes_the_local_observation_inconclusive()
+    -> Result<(), TestError> {
+        let local = FakeNode::start(Model::new(chain(11, 0, 10)))?;
+        let reference = FakeNode::start(Model::new(chain(11, 0, 10)))?;
+        for entry in [json!({}), json!({"category": null}), json!({"category": 1})] {
+            local.with(|model| {
+                model.overrides = vec![("getconsensusquarantine", "rejections", json!([entry]))];
+            });
+            let report = poll_once(&local, &[&reference], SETTINGS)?;
+            assert_eq!(report.status, Status::Inconclusive);
+            assert_eq!(report.status.exit_code(), 3);
+            assert!(report.local_error.is_some());
+            assert!(report.local.is_none());
+            assert!(report.references.first().is_some_and(|row| {
+                row.status == Status::Inconclusive && row.findings.is_empty()
+            }));
+        }
+        assert_eq!(quarantine_calls(&local), 0);
+
+        local.with(|model| {
+            model.overrides.clear();
+            model.rejections = vec![
+                (hash(0, 10), 10, "operational-failure"),
+                (hash(0, 9), 9, "future-category"),
+            ];
+        });
+        assert_eq!(
+            poll_once(&local, &[&reference], SETTINGS)?.status,
+            Status::Clear
+        );
+        Ok(())
+    }
+
+    // CORE-08, CORE-09
+    #[test]
     fn a_buried_block_the_reference_accepts_and_local_finds_consensus_invalid_is_confirmed()
     -> Result<(), TestError> {
         let (local, reference) = local_rejects(Some("consensus-invalid"))?;
@@ -1741,6 +1802,46 @@ mod tests {
         let report = poll_once(&local, &[&reference], SETTINGS)?;
         assert_eq!(report.status, Status::Suspected);
         assert_eq!(quarantine_calls(&local), 0);
+        Ok(())
+    }
+
+    // CORE-08, CORE-09
+    #[test]
+    fn a_reorg_during_a_rejected_branch_probe_is_inconclusive_and_never_quarantines()
+    -> Result<(), TestError> {
+        for (observed_tip, local_tip, fork) in [(7, 7, 5), (7, 7, 7), (10, 10, 8), (4, 7, 7)] {
+            let mut local = Model::new(chain(11, 0, local_tip));
+            local.chain_after_header = Some((hash(0, 7), chain(fork, 1, 15)));
+            if observed_tip < local_tip {
+                local.overrides = vec![
+                    ("getblockchaininfo", "blocks", json!(observed_tip)),
+                    (
+                        "getblockchaininfo",
+                        "bestblockhash",
+                        json!(hash(0, observed_tip)),
+                    ),
+                    (
+                        "getblockchaininfo",
+                        "chainwork",
+                        json!(work(observed_tip, 0)),
+                    ),
+                ];
+            }
+            let local = FakeNode::start(local)?;
+            let mut reference = Model::new(chain(4, 0, 3));
+            reference.invalid_tips = vec![(hash(0, 7), 7, 4)];
+            let reference = FakeNode::start(reference)?;
+            let report = poll_once(&local, &[&reference], SETTINGS)?;
+            assert_eq!(
+                report.status,
+                Status::Inconclusive,
+                "observed tip {observed_tip}, local tip {local_tip}, replacement fork {fork}"
+            );
+            assert!(report.references.first().is_some_and(|row| {
+                row.status == Status::Inconclusive && row.findings.is_empty() && row.error.is_some()
+            }));
+            assert_eq!(quarantine_calls(&local), 0);
+        }
         Ok(())
     }
 

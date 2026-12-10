@@ -63,12 +63,16 @@ These are normal and stay `clear`:
 
 - Different tip hashes, for example two miners finding a block at the same height.
 - A reference that is a few blocks ahead for a short time, or your node being fewer than `--confirm-depth` blocks ahead of the reference.
-- An ordinary reorg.
+- An ordinary reorg that does not interrupt a verdict comparison.
 - A competing block that is not yet buried by `--confirm-depth` blocks.
 
 A failed RPC call, a timeout, or a reference that is still syncing is `inconclusive`. A reference that is `--confirm-depth` blocks or more below your node is also `inconclusive`, unless it has a finding about a block that it holds. None of these counts as a verdict, and none shows as `clear`.
 
+Each rejection entry the monitor reads must have a string category. If the category is missing or has another type, the local read fails and the poll is `inconclusive`. The monitor skips categories that it does not use.
+
 If a call fails, a reply is malformed, or the poll time budget ends while the monitor compares a reference, that reference is `inconclusive` and shows no finding. This holds even when the monitor had already graded a finding for it. The next poll starts the comparison again.
+
+The monitor follows parent hashes from the rejected branch tip when it checks a conflict of the form `local-accepts-reference-rejects`. If either the rejected tip or the local tip from the start of the poll is no longer active when the monitor checks it, the comparison is `inconclusive` and cannot trigger quarantine. A long branch can take more time than the poll budget allows.
 
 ### Suspected findings
 
