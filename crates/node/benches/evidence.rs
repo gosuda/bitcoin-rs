@@ -109,9 +109,11 @@ fn combine(
 
 impl Sample {
     pub fn check(&self) -> Result<(), EvidenceError> {
-        if self.identity.corpus.is_none() {
-            return Err(EvidenceError::MissingCorpus);
-        }
+        let corpus = self
+            .identity
+            .corpus
+            .as_ref()
+            .ok_or(EvidenceError::MissingCorpus)?;
         for (name, value) in [
             ("source_commit", self.source_commit.as_str()),
             ("features", self.features.as_str()),
@@ -123,11 +125,21 @@ impl Sample {
             ("profile", self.profile.as_str()),
             ("os", self.os.as_str()),
             ("mount_fstype", self.mount_fstype.as_str()),
+            ("version", self.identity.version.as_str()),
+            ("corpus.id", corpus.id.as_str()),
+            ("backend", self.identity.backend.as_str()),
+            ("durability", self.identity.durability.as_str()),
+            ("hardware", self.identity.hardware.as_str()),
         ] {
             let value = value.trim();
-            if value.is_empty() || (name == "rustc_version" && value == "unknown") {
+            if value.is_empty() || value == "unknown" {
                 return Err(EvidenceError::MissingIdentityField(name));
             }
+        }
+        if self.stop_hash.parse::<bitcoin::BlockHash>().is_err()
+            || self.stop_hash.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err(EvidenceError::MalformedDigest(self.stop_hash.clone()));
         }
         if self.stop_height < self.start_height {
             return Err(EvidenceError::InvalidRange {
@@ -474,6 +486,62 @@ samples = []
             ledger.record(CELL, bad_range),
             Err(EvidenceError::InvalidRange { .. })
         ));
+    }
+
+    // IBD-02
+    #[test]
+    fn evidence_refuses_an_unknown_source_commit() {
+        let mut ledger = Ledger::parse(LEDGER_TOML).expect("ledger fixture");
+        assert_eq!(
+            ledger.record(
+                CELL,
+                Sample {
+                    source_commit: "unknown".into(),
+                    ..sample(0, 10)
+                },
+            ),
+            Err(EvidenceError::MissingIdentityField("source_commit"))
+        );
+    }
+
+    // IBD-02
+    #[test]
+    fn evidence_refuses_an_unknown_mount_fstype() {
+        let mut ledger = Ledger::parse(LEDGER_TOML).expect("ledger fixture");
+        assert_eq!(
+            ledger.record(
+                CELL,
+                Sample {
+                    mount_fstype: " unknown ".into(),
+                    ..sample(0, 10)
+                },
+            ),
+            Err(EvidenceError::MissingIdentityField("mount_fstype"))
+        );
+    }
+
+    // IBD-02
+    #[test]
+    fn evidence_refuses_malformed_stop_block_hashes() {
+        let mut ledger = Ledger::parse(LEDGER_TOML).expect("ledger fixture");
+        for malformed in [
+            "not-a-block-hash".to_owned(),
+            "a".repeat(63),
+            "+0".repeat(32),
+            "AB".repeat(32),
+            format!(" {}", "ab".repeat(32)),
+        ] {
+            assert_eq!(
+                ledger.record(
+                    CELL,
+                    Sample {
+                        stop_hash: malformed.clone(),
+                        ..sample(0, 10)
+                    },
+                ),
+                Err(EvidenceError::MalformedDigest(malformed))
+            );
+        }
     }
 
     #[test]
