@@ -405,6 +405,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitcoin-rs-divergence-monitor"
+version = "0.15.0"
+dependencies = [
+ "base64 0.23.1",
+ "bitcoin-rs-e2e",
+ "clap",
+ "log",
+ "sonic-rs",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "bitcoin-rs-e2e"
 version = "0.15.0"
 dependencies = [
