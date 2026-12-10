@@ -90,8 +90,8 @@ The apply owner collects fully verified windows into one epoch:
 1. Hold the chain transition reservation; close admission and mixed reads with the generation fence. The epoch holds this reservation and the fence until it commits. A live epoch holds both across apply passes, so mempool admission does not read the dirty coin records of the open epoch.
 2. Verify each window. Build exact forward transitions and undo facts without mutating the public stable view. Merge the coin changes of the valid prefix into the dirty coin records of the coin store. Append the block-body frames. Keep the undo records in the epoch.
 3. Close the epoch when one of these occurs:
-   - The retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
-   - The `StagedImages` charge for the undo and dirty coin records is refused (`BUD-06`).
+   - At the end of a window, the retained block and undo bytes plus the dirty coin bytes reach the epoch byte limit.
+   - At the end of a window, the budget refuses the `StagedImages` charge for retained undo and dirty coin records (`BUD-06`).
    - The age of the epoch reaches the epoch age limit.
    - A non-fatal block failure commits the valid prefix (`WIN-08`).
    - The epoch owner ends the epoch. `ChainTransition::connect_window` commits one window as one epoch. The live sync owner keeps one epoch open across apply passes: each pass gives the blocks that it takes from the block stager to `SyncChain::connect_window`, and `SyncChain::close_epoch` ends the epoch under the triggers of `SYNC-03`. An offline import gives each import buffer to `SyncChain::connect_window` and then `SyncChain::close_epoch`. The epoch limits can close an epoch inside a call, so one pass or one buffer can commit more than one epoch.
@@ -154,7 +154,9 @@ Commit details:
 - The returned `ConnectOutcome.commit_id` is the receipt id.
 - An epoch holds a bounded verified prefix.
 - Only committed epochs are published.
-- The epoch limits are the stated ceilings and the `StagedImages` charge (`BUD-06`); a non-fatal failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
+- The epoch byte limit is a close threshold at the end of a window. The `StagedImages` charge remains a separate refusal boundary (`BUD-06`).
+- If the budget refuses a window reservation while an epoch is open, the transition commits the verified prefix and retries the unapplied blocks once.
+- A permanent validation failure at block j commits the epoch through block j-1 before the node marks block j (`WIN-08`).
 - A fatal storage or state failure abandons the epoch, discards speculative and dirty state, closes mutation admission until recovery, and commits no prefix.
 - An ambiguous storage failure closes mutation admission until recovery resolves the durable outcome (`CMT-04`).
 - Proof: `crates/chain/src/lib.rs` (epoch staging and epoch commit failure).
