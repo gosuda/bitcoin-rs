@@ -267,7 +267,7 @@ A stage that is parallel in shape but serial in effect because each dispatch is 
 ### Parallel granularity (per-item cost rule)
 Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 32, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
 
-### Global rayon pool cap
+### CPU permits and the Rayon pool
 The node does not set a process-wide Rayon cap. The node sizes CPU permits from the existing Rayon pool. Chain validation and live index preparation use these permits; index preparation starts no work without a background permit. These permits bound the named work, not all process CPU use. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
 
 ### Chain generation

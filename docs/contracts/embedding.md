@@ -89,7 +89,7 @@ Sync telemetry cadence is elapsed monotonic time, not wake count. `scripts/watch
 
 `Node::start` returns after storage open, recovery, and thread spawn. `Node::snapshot()` and `Node::sync_progress()` report the resumed applied tip. They do not report readiness. `Node::is_ready()` and the `node.ready` gauge report the readiness predicate in [SYNC-01](synchronization.md#sync-01-independent-progress-authorities).
 
-`Node::block_header(hash)` reads the header, height, and cumulative work without a block body. `Node::broadcast_package` uses the same package admission owner as RPC `submitpackage` under [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy). Neither implements package replacement. Followers that need a settled tip use `Node::settled_snapshot()` or `Node::pin_chain()`. [EVT-06](chain-events.md) defines the replay and gap bounds.
+`Node::block_header(hash)` reads the header, height, and cumulative work without a block body. `Node::broadcast_package` routes bounded native child-with-independent-parents CPFP through `MempoolGateway::submit_local_package` with the ordinary fee cap. RPC `submitpackage` uses the same package admission owner under [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy). Neither implements package replacement. Followers that need a settled tip use `Node::settled_snapshot()` or `Node::pin_chain()`. [EVT-06](chain-events.md) defines the replay and gap bounds.
 
 ## Historical prefix reads
 

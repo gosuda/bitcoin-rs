@@ -33,7 +33,7 @@ Owners:
   3. Append required body and undo frames. Sync files and required directory entries.
   4. Apply one atomic storage batch containing coins, metadata, and the new durable head. Wait for durable completion.
   5. Publish the committed chain and coin view.
-  6. Chainstate delivers the committed outcome to the observer. The observer removes confirmed transactions. It keeps valid children of confirmed parents. It removes mined conflicts and descendants and updates the graph, fee state, and fee estimator.
+  6. Chainstate delivers the committed outcome to `ChainFollowers`. `ChainFollowers` is the node's `ConnectObserver`. It settles the mempool synchronously through `MempoolGateway::settle_block_facts`. It removes confirmed transactions. It keeps valid children of confirmed parents. It removes mined conflicts and descendants and updates the graph, fee state, and fee estimator.
   7. The observer dispatches node-owned effects in commit order while chainstate holds the reservation. During reorg it also reconsiders disconnected transactions before it settles the mempool generation.
   8. Chainstate calls the observer to publish the stable mempool generation after alignment and reconsideration.
   9. Release the chainstate transition. Disconnect checkpoint debt is published only after both the mempool generation and chain transition are stable, so checkpoint I/O does not extend the mutation fence.
@@ -42,7 +42,7 @@ Owners:
 - The commit path MAY enqueue an observer record while the transition is held to preserve ordering.
 - A slow consumer drains on its own thread.
 - It MUST NOT hold the mempool writer, chain transition reservation, or a storage lock while doing slow downstream work.
-- Canonical estimator accounting is part of the mempool lifecycle in step 6. It is not an observer and is never dropped.
+- The settlement in step 6, including estimator accounting, is part of the canonical mempool lifecycle. `ChainFollowers` runs it synchronously. It is not a `MempoolObserver` delivery and it is never dropped.
 
 ### `EVT-03`: Consumer cursor and positional reconciliation
 
