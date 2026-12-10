@@ -128,3 +128,11 @@ path = "fuzz_targets/stratum_sv1.rs"
 [[bin]]
 name = "stratum_sv2"
 path = "fuzz_targets/stratum_sv2.rs"
+
+[[bin]]
+name = "pool_ledger_tx"
+path = "fuzz_targets/pool_ledger_tx.rs"
+
+[[bin]]
+name = "pool_payout_codec"
+path = "fuzz_targets/pool_payout_codec.rs"
