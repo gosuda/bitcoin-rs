@@ -1,4 +1,4 @@
-use bitcoin_rs_storage::checkpoint::fs::DATA_DIR_LOCK_FILE;
+use crate::checkpoint::fs::DATA_DIR_LOCK_FILE;
 use cap_fs_ext::FollowSymlinks;
 use cap_fs_ext::MetadataExt as _;
 use cap_fs_ext::OpenOptionsFollowExt as _;
@@ -39,7 +39,7 @@ fn held_data_dirs() -> &'static Mutex<HashSet<(u64, u64)>> {
 }
 
 #[derive(Debug)]
-pub(crate) struct DataDirLock {
+pub struct DataDirLock {
     _file: Option<std::fs::File>,
     dir_key: (u64, u64),
 }
@@ -56,7 +56,7 @@ fn try_exclusive_lock(file: &std::fs::File) -> io::Result<()> {
 }
 
 impl DataDirLock {
-    pub(crate) fn acquire(data_dir: &Path) -> Result<Self, DataDirLockError> {
+    pub fn acquire(data_dir: &Path) -> Result<Self, DataDirLockError> {
         let io_error = |source| DataDirLockError::Io {
             path: data_dir.to_path_buf(),
             source,

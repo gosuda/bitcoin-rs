@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use bytes::Bytes;
 use sha2::Digest as _;
 
@@ -407,6 +407,7 @@ pub fn run_offline_import(
     let expected_magic = config.network.magic();
     let node = crate::state::NodeState::open(config, None)?;
     let (skip, starting_parent) = determine_resume(&manifest_doc, &node.chainstate(), &data_dir)?;
+    let sync = node.sync();
     import_corpus_archive(
         CorpusImportTask {
             corpus,
@@ -416,6 +417,7 @@ pub fn run_offline_import(
             starting_parent,
         },
         &node,
+        |batch| connect_batch(sync.chain.as_ref(), batch),
     )?;
     verify_and_certify(&node, &data_dir, &manifest_doc, state)?;
     Ok(())
@@ -498,17 +500,24 @@ struct CorpusImportTask<'a> {
 fn import_corpus_archive(
     task: CorpusImportTask<'_>,
     node: &crate::state::NodeState,
+    mut apply_batch: impl FnMut(&mut Vec<BlockImage>) -> Result<(), OfflineImportError>,
 ) -> Result<(), OfflineImportError> {
-    let sync = node.sync();
-    let epoch_bytes = usize::try_from(node.staged_image_headroom())
-        .unwrap_or(usize::MAX)
-        .min(bitcoin_rs_chain::EpochLimits::ceilings().max_bytes);
+    let ceiling = bitcoin_rs_chain::EpochLimits::ceilings().max_bytes;
     let mut stream = open_corpus(task.corpus)?;
     let mut hasher = sha2::Sha256::new();
     let mut total: u64 = 0;
-    let mut payloads: Vec<bitcoin_rs_consensus::primitives::BlockImage> = Vec::new();
+    let mut payloads = Vec::new();
     let mut buffered = 0_usize;
     for (index, entry) in task.manifest.blocks.iter().enumerate() {
+        if !payloads.is_empty() {
+            let room = usize::try_from(node.staged_image_headroom())
+                .unwrap_or(usize::MAX)
+                .min(ceiling);
+            if buffered.saturating_add(entry.payload_length) > room {
+                apply_batch(&mut payloads)?;
+                buffered = 0;
+            }
+        }
         let record = read_record(&mut stream, task.expected_magic, entry)?;
         check_payload_against_entry(entry, &record.payload)?;
         hasher.update(record.header);
@@ -519,11 +528,12 @@ fn import_corpus_archive(
             continue;
         }
         let payload =
-            bitcoin_rs_consensus::primitives::BlockImage::from_raw(Bytes::from(record.payload))
-                .map_err(|decode_error| OfflineImportError::BlockDecode {
+            BlockImage::from_raw(Bytes::from(record.payload)).map_err(|decode_error| {
+                OfflineImportError::BlockDecode {
                     height: entry.height,
                     decode_error,
-                })?;
+                }
+            })?;
         if index == 0
             && let Some(parent) = task.starting_parent
             && Hash256::from(payload.header().prev_blockhash) != parent
@@ -534,13 +544,13 @@ fn import_corpus_archive(
         }
         buffered = buffered.saturating_add(payload.bytes().len());
         payloads.push(payload);
-        if buffered >= epoch_bytes {
-            connect_batch(sync.chain.as_ref(), &mut payloads)?;
+        if buffered >= ceiling {
+            apply_batch(&mut payloads)?;
             buffered = 0;
         }
     }
     if !payloads.is_empty() {
-        connect_batch(sync.chain.as_ref(), &mut payloads)?;
+        apply_batch(&mut payloads)?;
     }
     let trailing = {
         let mut one = [0u8; 1];
@@ -632,9 +642,9 @@ fn read_record(
 
 fn connect_batch(
     chain: &dyn crate::p2p::sync::chain::SyncChain,
-    batch: &mut Vec<bitcoin_rs_consensus::primitives::BlockImage>,
+    batch: &mut Vec<BlockImage>,
 ) -> Result<(), OfflineImportError> {
-    let epoch: Vec<&bitcoin_rs_consensus::primitives::BlockImage> = batch.iter().collect();
+    let epoch: Vec<&BlockImage> = batch.iter().collect();
     if let Err(error) = crate::sync::connect_and_close_epoch(chain, &epoch) {
         let source = Box::new(error.source);
         if error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal {
@@ -1863,6 +1873,68 @@ mod tests {
                 .chainstate()
                 .applied_tip_snapshot()
                 .map(|tip| (tip.height, tip.hash)),
+        );
+    }
+
+    // BUD-06
+    #[test]
+    fn offline_import_buffer_stays_within_live_free_budget() {
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+
+        let archive = archive_fixture(regtest_chain(7, None), 0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (corpus, manifest) = write_archive_fixture(dir.path(), &archive);
+        let manifest_doc = read_manifest(&manifest).expect("parse manifest");
+        let [first, second, third, ..] = manifest_doc.blocks.as_slice() else {
+            panic!("fixture needs at least three blocks");
+        };
+        let kept =
+            u64::try_from(first.payload_length + second.payload_length + third.payload_length - 1)
+                .expect("fixture lengths fit");
+        let node =
+            crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
+                .expect("open node");
+        let held = ChargeHandle::new(node.budget(), BudgetOwner::StagedImages);
+        held.charge(node.staged_image_headroom().saturating_sub(kept))
+            .expect("reserve all but the kept headroom");
+        let sync = node.sync();
+        let mut first_batch = true;
+        import_corpus_archive(
+            CorpusImportTask {
+                corpus: &corpus,
+                manifest: &manifest_doc,
+                expected_magic: Network::Regtest.magic(),
+                skip: 0,
+                starting_parent: None,
+            },
+            &node,
+            |batch| {
+                let count = batch.len();
+                let bytes: u64 = batch
+                    .iter()
+                    .map(|image| u64::try_from(image.bytes().len()).expect("fixture payload fits"))
+                    .sum();
+                assert!(count == 1 || bytes <= node.staged_image_headroom());
+                assert_eq!(count, if first_batch { 2 } else { 1 });
+                connect_batch(sync.chain.as_ref(), batch)?;
+                if first_batch {
+                    held.charge(node.staged_image_headroom())
+                        .expect("reserve the remaining headroom");
+                    first_batch = false;
+                }
+                Ok(())
+            },
+        )
+        .expect("import succeeds");
+        assert_eq!(
+            node.chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| (tip.height, tip.hash)),
+            archive
+                .blocks
+                .last()
+                .map(|block| (manifest_doc.stop_height, block.block_hash().0))
         );
     }
 
