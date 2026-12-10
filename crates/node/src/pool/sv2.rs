@@ -449,6 +449,10 @@ fn serve_connection(
             ) {
                 last_progress = Instant::now();
             }
+            if close_for_consensus_quarantine(&mut connection, &services.core) {
+                let _ = flush_transmit(&mut transmit, &mut connection, &mut stream);
+                break;
+            }
             announce_current_job(&mut connection, &services.core)?;
             if flush_transmit(&mut transmit, &mut connection, &mut stream)? {
                 last_progress = Instant::now();
@@ -501,6 +505,17 @@ fn serve_connection(
     );
     services.core.with_job_book(|book| connection.release(book));
     result
+}
+
+fn close_for_consensus_quarantine(connection: &mut Connection, core: &PoolCore) -> bool {
+    if !core.is_quarantined() {
+        return false;
+    }
+    if let Some(group) = connection.session().group_channel_id() {
+        let _ = core
+            .with_job_book(|book| connection.close_channel(book, group, "consensus-quarantine"));
+    }
+    true
 }
 
 fn announce_current_job(connection: &mut Connection, core: &PoolCore) -> Result<(), RunError> {
@@ -834,7 +849,10 @@ mod tests {
     use noise_sv2::{INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE, Initiator};
     use zeroize::Zeroizing;
 
-    use super::{BlockPipeline, DeferredBlock, LedgerHost, announce_current_job, handle_events};
+    use super::{
+        BlockPipeline, DeferredBlock, LedgerHost, announce_current_job,
+        close_for_consensus_quarantine, handle_events,
+    };
 
     type TestResult = Result<(), FixtureError>;
 
@@ -1303,6 +1321,31 @@ mod tests {
         fn credited_shares(&self) -> Result<u64, FixtureError> {
             Ok(self.ledger.ledger().share_count()?)
         }
+    }
+
+    // POOL-10
+    #[test]
+    fn a_consensus_quarantine_closes_the_channel_group_and_ends_the_connection() -> TestResult {
+        let mut host = Host::new()?;
+        let _channel = host.open_channel()?;
+        assert!(!close_for_consensus_quarantine(
+            &mut host.connection,
+            &host.core
+        ));
+        *host.control.fail.lock() = Some(bitcoin_rs_wire::mining::MiningControlError::Quarantined);
+        assert!(host.core.refresh(None, Vec::new()).is_err());
+        assert!(
+            close_for_consensus_quarantine(&mut host.connection, &host.core),
+            "the connection loop must end"
+        );
+        let sent = host.connection.take_transmit();
+        let mut frames = host.miner.open(&sent)?;
+        let mut frame = take(&mut frames, mining_sv2::MESSAGE_TYPE_CLOSE_CHANNEL)?;
+        let close: mining_sv2::CloseChannel =
+            binary_sv2::from_bytes(&mut frame.payload).map_err(sv2("close decode"))?;
+        assert_eq!(close.reason_code.as_utf8_or_hex(), "consensus-quarantine");
+        assert_eq!(host.connection.session().channel_count(), 0);
+        Ok(())
     }
 
     fn new_parent_work_is_accepted(host: &mut Host, channel: &Channel) -> TestResult {

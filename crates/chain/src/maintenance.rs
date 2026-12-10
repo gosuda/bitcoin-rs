@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::checkpoint::publisher::CheckpointPublisher;
 use crate::checkpoint::{CheckpointError, CheckpointWrite};
+use crate::quarantine::ConsensusQuarantine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MaintenanceError {
@@ -26,15 +27,17 @@ fn should_publish_checkpoint(
 
 fn spawn_chainstate_maintenance_worker(
     publisher: Arc<CheckpointPublisher>,
+    quarantine: Arc<ConsensusQuarantine>,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("bitcoin-rs-chain-maintenance".into())
-        .spawn(move || maintenance_loop(&publisher, &shutdown))
+        .spawn(move || maintenance_loop(&publisher, &quarantine, &shutdown))
 }
 
 fn maintenance_loop(
     publisher: &CheckpointPublisher,
+    quarantine: &ConsensusQuarantine,
     shutdown: &bitcoin_rs_consensus::latch::LatchReader,
 ) {
     let ticker = crossbeam_channel::tick(Duration::from_secs(1));
@@ -46,6 +49,7 @@ fn maintenance_loop(
                 if shutdown.is_triggered() {
                     break;
                 }
+                quarantine.retry_unsaved();
                 let elapsed = last_attempt.map_or(Duration::MAX, |attempt| attempt.elapsed());
                 if maintenance_step(publisher, elapsed) {
                     last_attempt = Some(Instant::now());
@@ -117,6 +121,7 @@ impl crate::Chainstate {
             .ok_or(MaintenanceError::MissingCheckpointConfiguration)?;
         Ok(spawn_chainstate_maintenance_worker(
             publisher,
+            Arc::clone(&self.consensus_quarantine),
             self.shutdown_reader(),
         )?)
     }
@@ -138,6 +143,12 @@ mod tests {
     use crate::checkpoint::publisher::CheckpointPublisher;
     use crate::test_fixtures::{TestError, TestResult};
     use bitcoin_rs_consensus::latch::LatchWriter;
+
+    use bitcoin_rs_storage::recovery_evidence::{
+        ConsensusQuarantineEvidence, ConsensusQuarantineRead, read_consensus_quarantine,
+    };
+
+    use crate::quarantine::{ConsensusQuarantine, QuarantineState};
 
     use super::{CHECKPOINT_PUBLICATION_CADENCE, maintenance_loop, should_publish_checkpoint};
 
@@ -192,11 +203,12 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let publisher = test_publisher(dir.path())?;
+        let quarantine = ConsensusQuarantine::detached(Network::Regtest);
         let writer = LatchWriter::new();
         let reader = writer.reader();
         let (join_tx, join_rx) = crossbeam_channel::bounded(1);
         let worker = std::thread::spawn(move || {
-            maintenance_loop(&publisher, &reader);
+            maintenance_loop(&publisher, &quarantine, &reader);
             let _ = join_tx.send(());
         });
         let started = Instant::now();
@@ -212,6 +224,68 @@ mod tests {
             started.elapsed()
         );
         let _ = worker.join();
+        Ok(())
+    }
+
+    // ARCH-09, RCV-16
+    #[test]
+    fn maintenance_writes_an_unsaved_quarantine_record_once_the_fault_clears() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let publisher = test_publisher(dir.path())?;
+        let quarantine = Arc::new(ConsensusQuarantine::open(dir.path(), Network::Regtest));
+        let staging = dir.path().join("consensus-quarantine.json.tmp");
+        std::fs::create_dir(&staging)?;
+        let unsaved = quarantine.set(
+            ConsensusQuarantineEvidence {
+                source: "monitor".to_owned(),
+                reason: "reference rejects a local block".to_owned(),
+                block_hash: None,
+                block_height: Some(9),
+                detail: String::new(),
+            },
+            5,
+        );
+        assert!(unsaved.is_err(), "the blocked staging path fails the write");
+        std::fs::remove_dir(&staging)?;
+        let writer = LatchWriter::new();
+        let reader = writer.reader();
+        let worker = {
+            let quarantine = Arc::clone(&quarantine);
+            std::thread::spawn(move || maintenance_loop(&publisher, &quarantine, &reader))
+        };
+
+        let genesis = Network::Regtest.genesis_block_hash().to_string_be();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let record = loop {
+            if let ConsensusQuarantineRead::Set(record) =
+                read_consensus_quarantine(dir.path(), &genesis)
+            {
+                break Some(record);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        writer.trigger();
+        worker
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("maintenance loop"))?;
+        let record = record.ok_or(TestError::Exhausted("the retry never wrote the record"))?;
+
+        assert_eq!(
+            (
+                record.source.as_str(),
+                record.reason.as_str(),
+                record.block_height,
+                record.set_at
+            ),
+            ("monitor", "reference rejects a local block", Some(9), 5)
+        );
+        assert!(matches!(
+            *quarantine.reader().state(),
+            QuarantineState::Set(_)
+        ));
         Ok(())
     }
 
