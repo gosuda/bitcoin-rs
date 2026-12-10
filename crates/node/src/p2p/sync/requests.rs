@@ -424,27 +424,35 @@ impl BlockSync {
         let candidates: SmallVec<[PeerSource; 8]> = {
             let scheduler = self.scheduler.lock();
             let window = &scheduler.window;
-            eligible
+            let mut filtered: SmallVec<[PeerSource; 8]> = eligible
                 .into_iter()
                 .filter(|source| {
                     !window.peer_has_expired_pending(*source, now)
                         && !window.peer_in_staller_cooldown(*source, now)
                         && !scheduler.body_unavailable.refuses(*source, front_hash, now)
                 })
-                .collect()
+                .collect();
+            filtered.sort_by_key(|source| window.peer_priority_key(*source, now));
+            filtered
         };
         let mut message = Message::GetData(vec![Inventory::WitnessBlock(
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
         )]);
         for source in candidates {
-            match self.peer_table.send(source, message) {
+            let sent = self.peer_table.send_then(source, message, || {
+                self.scheduler
+                    .lock()
+                    .window
+                    .confirm_cold_front_hedge(owner, source, front_hash);
+            });
+            match sent {
                 Ok(()) => {
                     tracing::info!(
                         owner = ?owner.endpoint,
                         hedge_peer = ?source.endpoint,
                         %front_hash,
                         front_height,
-                        "block sync: hedged cold-start stalled front"
+                        "block sync: hedged stalled front"
                     );
                     return Some(source);
                 }
