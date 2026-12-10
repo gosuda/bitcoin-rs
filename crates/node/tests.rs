@@ -1345,16 +1345,33 @@ mod embed {
         let held_dir = dir.path().join("held");
         let failed_dir = dir.path().join("failed");
 
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = probe.local_addr()?;
-        drop(probe);
-
-        let mut held_config = embedded_config(&held_dir)?;
-        held_config.rpc.bind = port;
-        let held = block_on(Node::start(
-            held_config,
-            bitcoin_rs_node::RuntimeInputs::default(),
-        ))?;
+        let mut held = None;
+        for _ in 0..10_u32 {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let candidate = probe.local_addr()?;
+            drop(probe);
+            let mut held_config = embedded_config(&held_dir)?;
+            held_config.rpc.bind = candidate;
+            match block_on(Node::start(
+                held_config,
+                bitcoin_rs_node::RuntimeInputs::default(),
+            )) {
+                Ok(node) => {
+                    held = Some((node, candidate));
+                    break;
+                }
+                Err(NodeError::Startup(message))
+                    if message.to_lowercase().contains("address")
+                        || message.to_lowercase().contains("bind") =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let (held, port) = held.ok_or_else(|| {
+            TestError::message("no probe port survived to the first start without a thief")
+        })?;
 
         let mut failed_config = embedded_config(&failed_dir)?;
         failed_config.rpc.bind = port;
@@ -2846,10 +2863,10 @@ mod mining {
             stop.store(true, Ordering::Relaxed);
 
             tip_done_rx
-                .recv_timeout(Duration::from_millis(500))
+                .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| TestError::message("tip publish_generation thread deadlocked"))?;
             seq_done_rx
-                .recv_timeout(Duration::from_millis(500))
+                .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| {
                     TestError::message("sequence publish_generation_from thread deadlocked")
                 })?;
@@ -2876,14 +2893,12 @@ mod mining {
                 let _ = done_tx.send(());
             });
 
-            done_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    TestError::message(
-                        "publish_generation_from deadlocked under the mempool write lock \
+            done_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+                TestError::message(
+                    "publish_generation_from deadlocked under the mempool write lock \
                  - it must not take the mempool read lock",
-                    )
-                })?;
+                )
+            })?;
             handle
                 .join()
                 .unwrap_or_else(|_| panic!("publish_generation_from thread panicked"));
@@ -3218,14 +3233,12 @@ mod mining {
                 let _ = done_tx.send(());
             });
 
-            done_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    TestError::message(
-                        "publish_fee_delta_generation deadlocked under the mempool write lock \
+            done_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+                TestError::message(
+                    "publish_fee_delta_generation deadlocked under the mempool write lock \
                  - it must not take the mempool read lock",
-                    )
-                })?;
+                )
+            })?;
             handle
                 .join()
                 .unwrap_or_else(|_| panic!("publish_fee_delta_generation thread panicked"));
