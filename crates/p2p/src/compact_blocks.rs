@@ -1,9 +1,11 @@
 use crate::inv::{native_block_hash, wire_block_hash};
+use crate::peer::DroppedBlock;
 
 use hashbrown::HashMap;
 use std::time::{Duration, Instant};
 
 use bitcoin::bip152::{BlockTransactionsRequest, HeaderAndShortIds, ShortId};
+use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock, GetBlockTxn};
 use bitcoin_rs_consensus::primitives::deserialize;
 use bitcoin_rs_consensus::primitives::{Block, BlockHash, BlockImage, Header, Tx, Txid, Wtxid};
@@ -37,8 +39,15 @@ pub enum Outcome {
 #[derive(Debug, Default)]
 pub struct Reconstruction {
     pending: HashMap<BlockHash, Pending>,
-    recent: Vec<(BlockHash, Instant)>,
+    recent: Vec<RecentCompact>,
     pub(crate) memory_credit: Option<crate::inbound::block_memory::BlockMemoryCredit>,
+}
+
+#[derive(Debug)]
+struct RecentCompact {
+    hash: BlockHash,
+    received: Instant,
+    awaiting_full_block: bool,
 }
 
 #[derive(Debug)]
@@ -73,13 +82,17 @@ impl Reconstruction {
             return Outcome::Fallback(native_block_hash(compact.header.block_hash()));
         };
         let hash = header.compute_hash();
-        if self.recent.iter().any(|(seen, _)| *seen == hash) {
+        if self.recent.iter().any(|entry| entry.hash == hash) {
             return Outcome::Idle;
         }
         if self.recent.len() == MAX_RECENT_COMPACT_BLOCKS {
             self.recent.remove(0);
         }
-        self.recent.push((hash, now));
+        self.recent.push(RecentCompact {
+            hash,
+            received: now,
+            awaiting_full_block: false,
+        });
         let Some(total) = compact
             .short_ids
             .len()
@@ -214,21 +227,52 @@ impl Reconstruction {
         Outcome::Complete(block)
     }
 
-    pub(crate) fn discard_pending(&mut self, hash: BlockHash, now: Instant) -> bool {
-        let pending = self.pending.remove(&hash);
+    pub(crate) fn note_full_block_requested(&mut self, hash: BlockHash) {
+        if !self.pending.contains_key(&hash)
+            && let Some(entry) = self.recent.iter_mut().find(|entry| entry.hash == hash)
+        {
+            entry.awaiting_full_block = true;
+        }
+    }
+
+    pub(crate) fn note_full_block_received(&mut self, hash: BlockHash) {
+        if let Some(entry) = self.recent.iter_mut().find(|entry| entry.hash == hash) {
+            entry.awaiting_full_block = false;
+        }
+    }
+
+    pub(crate) fn discard_response(
+        &mut self,
+        block: DroppedBlock,
+        now: Instant,
+    ) -> Option<Inventory> {
+        let hash = match block {
+            DroppedBlock::Body(item @ Inventory::WitnessBlock(hash)) => {
+                let hash = native_block_hash(hash);
+                self.recent
+                    .retain(|entry| entry.hash != hash || !entry.awaiting_full_block);
+                return Some(item);
+            }
+            DroppedBlock::Body(item) => return Some(item),
+            DroppedBlock::Transactions(hash) => hash,
+        };
+        let native_hash = native_block_hash(hash);
+        let pending = self.pending.remove(&native_hash);
         if pending.is_some() {
-            self.recent.retain(|(seen, _)| *seen != hash);
+            self.recent.retain(|entry| entry.hash != native_hash);
         }
         if self.pending.is_empty() {
             self.memory_credit = None;
         }
-        pending.is_some_and(|pending| now < pending.deadline)
+        pending
+            .is_some_and(|pending| now < pending.deadline)
+            .then_some(Inventory::WitnessBlock(hash))
     }
 
     pub fn prune(&mut self, now: Instant) {
         self.pending.retain(|_, entry| now < entry.deadline);
         self.recent
-            .retain(|(_, received)| now.saturating_duration_since(*received) < PENDING_DEADLINE);
+            .retain(|entry| now.saturating_duration_since(entry.received) < PENDING_DEADLINE);
     }
 
     #[must_use]
@@ -720,6 +764,9 @@ mod tests {
         let (native, cmpct) = sample_cmpct(vec![test_tx(1), test_tx(2)], 2, 0x77);
         let hints = SetHints { txs: Vec::new() };
         let hash = native.block_hash();
+        let wire_hash = wire_block_hash(hash);
+        let response = DroppedBlock::Transactions(wire_hash);
+        let body = Inventory::WitnessBlock(wire_hash);
         let start = now();
         let memory = std::sync::Arc::new(crate::inbound::block_memory::BlockMemory::default());
         let capacity = memory.ledger().capacity();
@@ -734,13 +781,33 @@ mod tests {
                 Outcome::Idle
             ));
             reconstruction.memory_credit = Some(memory.try_reserve(capacity)?);
-            assert!(!reconstruction.discard_pending(BlockHash::default(), discarded_at));
+            assert_eq!(
+                reconstruction.discard_response(DroppedBlock::Body(body), start),
+                Some(body)
+            );
+            assert!(matches!(
+                reconstruction.receive_cmpctblock(&cmpct, COMPACT_BLOCK_VERSION, &hints, start),
+                Outcome::Idle
+            ));
+            assert_eq!(
+                reconstruction.discard_response(
+                    DroppedBlock::Transactions(bitcoin::BlockHash::all_zeros()),
+                    discarded_at,
+                ),
+                None
+            );
             assert_eq!(reconstruction.pending_len(), 1);
             assert!(reconstruction.memory_credit.is_some());
-            assert_eq!(reconstruction.discard_pending(hash, discarded_at), live);
+            assert_eq!(
+                reconstruction.discard_response(response, discarded_at),
+                live.then_some(body)
+            );
             assert_eq!(reconstruction.pending_len(), 0);
             drop(memory.try_reserve(capacity)?);
-            assert!(!reconstruction.discard_pending(hash, discarded_at));
+            assert_eq!(
+                reconstruction.discard_response(response, discarded_at),
+                None
+            );
 
             let outcome = reconstruction.receive_cmpctblock(
                 &cmpct,
@@ -766,7 +833,14 @@ mod tests {
             let block = image.materialize();
             assert_eq!(block.txs, native.txs);
             assert_eq!(block.block_hash(), hash);
-            assert!(!reconstruction.discard_pending(hash, discarded_at));
+            assert_eq!(
+                reconstruction.discard_response(response, discarded_at),
+                None
+            );
+            assert_eq!(
+                reconstruction.discard_response(DroppedBlock::Body(body), discarded_at),
+                Some(body)
+            );
             assert!(matches!(
                 reconstruction.receive_cmpctblock(
                     &cmpct,
@@ -869,6 +943,31 @@ mod tests {
             panic!("expected a missing-list request at the bound, got {outcome:?}");
         };
         assert_eq!(request.txs_request.indexes.len(), MAX_REQUESTED_MISSING);
+    }
+
+    #[test]
+    fn dropped_duplicate_full_body_does_not_reopen_a_delivered_fallback() {
+        let (native, compact) = sample_cmpct((0_u8..130).map(test_tx).collect(), 2, 0x1234);
+        let hash = native.block_hash();
+        let inventory = Inventory::WitnessBlock(wire_block_hash(hash));
+        let hints = SetHints { txs: Vec::new() };
+        let mut reconstruction = Reconstruction::new();
+        let received = now();
+
+        assert!(matches!(
+            reconstruction.receive_cmpctblock(&compact, 2, &hints, received),
+            Outcome::Fallback(fallback) if fallback == hash
+        ));
+        reconstruction.note_full_block_requested(hash);
+        reconstruction.note_full_block_received(hash);
+        assert_eq!(
+            reconstruction.discard_response(DroppedBlock::Body(inventory), received),
+            Some(inventory)
+        );
+        assert!(matches!(
+            reconstruction.receive_cmpctblock(&compact, 2, &hints, received),
+            Outcome::Idle
+        ));
     }
 
     fn colliding_tx_bytes(branch: u8, payload: u32) -> Vec<u8> {

@@ -457,16 +457,8 @@ impl ConnectionShared {
         block: crate::peer::DroppedBlock,
         reconstruction: &mut crate::compact_blocks::Reconstruction,
     ) {
-        let item = match block {
-            crate::peer::DroppedBlock::Body(item) => item,
-            crate::peer::DroppedBlock::Transactions(hash) => {
-                if !reconstruction
-                    .discard_pending(crate::inv::native_block_hash(hash), Instant::now())
-                {
-                    return;
-                }
-                bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(hash)
-            }
+        let Some(item) = reconstruction.discard_response(block, Instant::now()) else {
+            return;
         };
         let Some(sync) = self.block_sync.as_ref() else {
             return;
@@ -2818,6 +2810,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 }
             }
             crate::Message::Block(payload) => {
+                compact_reconstruction.note_full_block_received(payload.block_hash());
                 shared.send_block(lease, peer_addr, payload, memory_credit);
             }
             crate::Message::Tx(tx) => {
@@ -3224,8 +3217,11 @@ pub fn process_compact_wire_message(
     if let Some((hash, follow_up)) =
         handle_compact_outcome(outcome, sink, peer_addr, shared, produced_credit)
         && let Some(sync) = shared.block_sync.as_ref()
+        && sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok())
+        && matches!(follow_up, crate::Message::GetData(_))
     {
-        sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok());
+        compact_reconstruction
+            .note_full_block_requested(bitcoin_rs_consensus::primitives::BlockHash::from(hash));
     }
     if let Some(header) = announced_header {
         shared.send_embedded_headers(lease, source, vec![header]);
@@ -9554,6 +9550,87 @@ mod aggregate_budget_tests {
         ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
             None
         }
+    }
+
+    // BUD-07, P2P-01, SYNC-04
+    #[test]
+    fn compact_retry_after_dropped_full_fallback_uses_same_peer() -> CompactTestResult {
+        let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let coinbase = block
+            .txdata
+            .first()
+            .cloned()
+            .ok_or(CompactIngressTestError::Missing("genesis coinbase"))?;
+        block.txdata.extend((0..129).map(|vout| {
+            let mut tx = coinbase.clone();
+            tx.input[0].previous_output =
+                bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), vout);
+            tx
+        }));
+        block.header.merkle_root = block
+            .compute_merkle_root()
+            .ok_or(CompactIngressTestError::Missing("fixture merkle root"))?;
+        let message = Message::CmpctBlock(CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&block, 7, 2, &[0])?,
+        });
+        let item = Inventory::WitnessBlock(block.block_hash());
+        let expected = Message::GetData(vec![item]);
+        let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+        shared.block_sync = Some(Arc::new(CompactAdmissionObserver { forwarding: None }));
+        let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
+        shared.headers_tx = headers_tx;
+        let (queue, receiver) = crate::test_support::message_channel();
+        let lease = PeerLease::new(queue);
+        let endpoint = bitcoin_rs_consensus::primitives::PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        let mut reconstruction = crate::compact_blocks::Reconstruction::new();
+        let process =
+            |reconstruction: &mut crate::compact_blocks::Reconstruction| -> CompactTestResult {
+                let bound = super::reply_bound(&message, false)
+                    .ok_or(CompactIngressTestError::Missing("compact reply bound"))?;
+                let credit = lease
+                    .try_reserve_reply(bound)
+                    .map_err(|_| CompactIngressTestError::Missing("compact reply credit"))?;
+                super::process_compact_wire_message(
+                    &message,
+                    reconstruction,
+                    Some(2),
+                    Some(&NoCompactTransactions),
+                    &ProductionSink::new(&lease, Some(credit)),
+                    endpoint,
+                    &shared,
+                );
+                Ok(())
+            };
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected.clone()));
+        assert_eq!(reconstruction.pending_len(), 0);
+        process(&mut reconstruction)?;
+        assert_eq!(
+            receiver.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+        let full = Message::BlockBytes(bytes::Bytes::from(bitcoin::consensus::serialize(&block)));
+        let mut frame = Vec::new();
+        crate::wire::write_message(&mut frame, MAGIC, &full)?;
+        let mut peer = crate::Peer::new(std::io::Cursor::new(frame), MAGIC);
+        peer.state = crate::PeerState::Ready;
+        let hold = shared
+            .block_memory
+            .try_reserve(shared.block_memory.ledger().capacity())?;
+        assert!(
+            peer.read_message_bounded(&shared.block_memory, || false)?
+                .is_none()
+        );
+        let dropped = peer
+            .dropped_block
+            .take()
+            .ok_or(CompactIngressTestError::Missing("dropped fallback body"))?;
+        assert_eq!(dropped, crate::peer::DroppedBlock::Body(item));
+        shared.block_dropped_locally(lease.source(Some(endpoint)), dropped, &mut reconstruction);
+        drop(hold);
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected));
+        Ok(())
     }
 
     // BUD-03, BUD-07, P2P-06, SYNC-03
