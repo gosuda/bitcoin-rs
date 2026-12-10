@@ -52,6 +52,7 @@ pub enum SessionEnd {
     TooManyRejects,
     PoolRefused,
     PoolFault(&'static str),
+    ConsensusQuarantine,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -911,6 +912,9 @@ impl SessionState {
             self.difficulty_pending = false;
         }
         let latest = self.shared.pool.latest();
+        if latest.quarantined {
+            return Flow::Close(SessionEnd::ConsensusQuarantine);
+        }
         if latest.seq > self.seq
             && let Some(job) = latest.job
         {
