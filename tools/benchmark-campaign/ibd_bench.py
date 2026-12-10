@@ -1397,10 +1397,16 @@ def compare_reports(
         ):
             bv = base_corpus.get(ckey) if isinstance(base_corpus, dict) else None
             cv = cand_corpus.get(ckey) if isinstance(cand_corpus, dict) else None
-            if bv != cv:
-                _record_mismatch(
-                    f"unmatched corpus.{ckey} for {mode}: {bv!r} vs {cv!r}"
-                )
+            label = f"corpus.{ckey} for {mode}"
+            if ckey in ("manifest_sha256", "stop_hash"):
+                bv = bv if isinstance(bv, str) and re.fullmatch(r"[0-9a-f]{64}", bv) else None
+                cv = cv if isinstance(cv, str) and re.fullmatch(r"[0-9a-f]{64}", cv) else None
+            if ckey in ("start_height", "stop_height") and any(
+                type(value) is not int or value < 0 for value in (bv, cv)
+            ):
+                _record_mismatch(f"missing or invalid {label}: baseline={bv!r} vs candidate={cv!r}")
+                continue
+            _match(label, bv, cv, required=ckey in ("id", "manifest_sha256", "stop_hash"))
 
         base_cfg = base_w.get("config") if isinstance(base_w.get("config"), dict) else {}
         cand_cfg = cand_w.get("config") if isinstance(cand_w.get("config"), dict) else {}

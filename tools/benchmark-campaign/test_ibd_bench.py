@@ -101,7 +101,13 @@ def _sample_report(
                     "identity": {
                         "config_sha256": "12" * 32, "hardware": "CPU x8", "durability": "atomic-batch",
                     },
-                    "corpus": {"id": corpus_id},
+                    "corpus": {
+                        "id": corpus_id,
+                        "manifest_sha256": "34" * 32,
+                        "start_height": 0,
+                        "stop_height": 64,
+                        "stop_hash": "56" * 32,
+                    },
                     "summary": {
                         "tip_wall_ns": {"n": 3, "p50": tip_p50, "p95": tip_p50, "p99": tip_p50, "max": tip_p50},
                         "index_ready_wall_ns": {"n": 3, "p50": idx_p50, "p95": idx_p50, "p99": idx_p50, "max": idx_p50},
@@ -207,6 +213,27 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             compare_reports(old, old)
         result, _ = compare_reports(old, old, allow_unmatched=True)
         self.assertTrue(result["diagnostic_unmatched"])
+
+    def test_comparison_requires_each_corpus_identity_on_both_sides(self) -> None:
+        for field in (None, "id", "manifest_sha256", "start_height", "stop_height", "stop_hash"):
+            with self.subTest(field=field):
+                report = _sample_report()
+                workload = report["harness_result"]["workloads"][0]
+                if field is None:
+                    del workload["corpus"]
+                else:
+                    del workload["corpus"][field]
+                for baseline in (report, _sample_report()):
+                    with self.assertRaises(ContractError):
+                        compare_reports(baseline, report)
+                    result, _ = compare_reports(baseline, report, allow_unmatched=True)
+                    self.assertTrue(result["diagnostic_unmatched"])
+                    self.assertTrue(
+                        any(
+                            f"corpus.{field or 'id'}" in mismatch
+                            for mismatch in result["mismatches"]
+                        )
+                    )
 
     def test_duplicate_workload_is_rejected_even_for_diagnostic_comparison(self) -> None:
         candidate = _sample_report()
