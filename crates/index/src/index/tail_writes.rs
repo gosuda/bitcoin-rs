@@ -25,9 +25,9 @@ const TAIL_RECOVERY_SCAN_LIMIT: PrefixScanLimit = PrefixScanLimit {
 pub(super) enum RollbackTail {
     /// `current` still lives in the undo-logged tail; replay its log.
     Unwind { newest: Option<SealedGen> },
-    /// `current` lies inside the newest sealed generation; retire it.
+    /// `current` lies inside sealed generations; retire every one that reaches it.
     Retire {
-        newest: SealedGen,
+        retired: Vec<SealedGen>,
         older: Option<SealedGen>,
     },
 }
@@ -58,18 +58,25 @@ impl RollbackTail {
         &self,
         prev: Option<IndexWatermark>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
-        let Self::Retire { newest, older } = self else {
+        let Self::Retire { retired, older } = self else {
             return Ok(prev);
         };
-        if newest.coverage.first_height == 0 {
+        let Some(first_height) = retired
+            .iter()
+            .map(|sealed| sealed.coverage.first_height)
+            .min()
+        else {
+            return Ok(prev);
+        };
+        if first_height == 0 {
             return Ok(None);
         }
         let Some(older) = older else {
             return Ok(None);
         };
-        if older.coverage.last_height.checked_add(1) != Some(newest.coverage.first_height) {
+        if older.coverage.last_height.checked_add(1) != Some(first_height) {
             return Err(IndexError::CorruptTailLog {
-                height: newest.coverage.first_height,
+                height: first_height,
             });
         }
         Ok(Some(IndexWatermark {
@@ -148,21 +155,15 @@ impl<S: KvStore> IndexWriter<S> {
         capabilities: IndexCapabilities,
         current: IndexWatermark,
     ) -> Result<RollbackTail, IndexError> {
-        let sealed = group_sealed_generations(snapshot, capabilities)?;
-        let Some(newest) = sealed.last().copied() else {
-            return Ok(RollbackTail::Unwind { newest: None });
-        };
-        if newest.coverage.last_height < current.height {
-            return Ok(RollbackTail::Unwind {
-                newest: Some(newest),
-            });
+        let (retired, kept): (Vec<SealedGen>, Vec<SealedGen>) =
+            group_sealed_generations(snapshot, capabilities)?
+                .into_iter()
+                .partition(|sealed| sealed.coverage.last_height >= current.height);
+        let older = kept.into_iter().max_by_key(|sealed| sealed.gen_id);
+        if retired.is_empty() {
+            return Ok(RollbackTail::Unwind { newest: older });
         }
-        let older = sealed
-            .iter()
-            .copied()
-            .filter(|sealed| sealed.gen_id < newest.gen_id)
-            .max_by_key(|sealed| sealed.gen_id);
-        Ok(RollbackTail::Retire { newest, older })
+        Ok(RollbackTail::Retire { retired, older })
     }
 
     pub(super) fn apply_rollback_tail(
@@ -200,14 +201,18 @@ impl<S: KvStore> IndexWriter<S> {
                 state.pop_newest_block();
                 state.first_height()
             }
-            RollbackTail::Retire { newest, .. } => {
-                state.sealed.retain(|sealed| sealed.gen_id != newest.gen_id);
-                segment::stage_retirement(
-                    self.indexer.store.as_ref(),
-                    batch,
-                    segment_capabilities(capabilities).collect(),
-                    newest.gen_id,
-                )?;
+            RollbackTail::Retire { retired, .. } => {
+                for retiring in retired {
+                    state
+                        .sealed
+                        .retain(|sealed| sealed.gen_id != retiring.gen_id);
+                    segment::stage_retirement(
+                        self.indexer.store.as_ref(),
+                        batch,
+                        segment_capabilities(capabilities).collect(),
+                        retiring.gen_id,
+                    )?;
+                }
                 None
             }
         };
@@ -796,6 +801,110 @@ mod rollback_retire_tests {
                 .rows
                 .is_empty(),
             "the retired generation answers no funding rows"
+        );
+        Ok(())
+    }
+
+    // REO-04, REO-05, IDX-13
+    #[test]
+    fn rollback_retires_every_generation_that_covers_the_disconnected_block()
+    -> Result<(), crate::portable::TestError> {
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let first = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xa1; 32])), 0),
+                vec![0x51],
+            )],
+            BlockHash::default(),
+            1,
+        );
+        let first_body = consensus_bytes(&first);
+        let second = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xb2; 32])), 0),
+                vec![0x52],
+            )],
+            first.block_hash(),
+            2,
+        );
+        let second_body = consensus_bytes(&second);
+        let base = commit_block(&mut writer, 0, &first_body)?;
+        let tip = commit_block(&mut writer, 1, &second_body)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(&state, tip.height, IndexCapabilities::HISTORICAL)?;
+        writer.tail = None;
+
+        let joint = crate::segment::sealed_generations(
+            store.snapshot()?.as_ref(),
+            IndexCapability::ScriptHistory,
+        )?;
+        let [joint] = joint.as_slice() else {
+            return Err("one joint generation".into());
+        };
+        let separate = crate::segment::SealedGen {
+            gen_id: joint.gen_id + 1,
+            ..*joint
+        };
+        let mut batch = store.new_batch();
+        batch.delete(
+            ColumnFamily::IdxMeta,
+            &crate::segment::sealed_gen_key(IndexCapability::ScriptHistory, joint.gen_id),
+        );
+        crate::segment::import::put_streamed_segment(
+            &mut batch,
+            separate.gen_id,
+            &crate::segment::import::StreamedSeal {
+                coverage: separate.coverage,
+                next_ordinal: separate.next_ordinal,
+                records: 0,
+            },
+            IndexCapabilities::SCRIPT_HISTORY,
+        );
+        store.write_durable(batch)?;
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 1);
+        assert_eq!(sealed_count(&store, IndexCapability::ScriptHistory)?, 1);
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::HISTORICAL,
+            Some(base),
+            &second_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+        let watermarks = writer.watermarks()?;
+        assert_eq!(watermarks.tx_lookup, None);
+        assert_eq!(watermarks.script_history, None);
+        assert_eq!(
+            sealed_count(&store, IndexCapability::TxLookup)?,
+            0,
+            "a generation that covers the disconnected block cannot stay published"
+        );
+        assert_eq!(sealed_count(&store, IndexCapability::ScriptHistory)?, 0);
+        for capability in [IndexCapability::TxLookup, IndexCapability::ScriptHistory] {
+            let desc = generation(&store, capability)?.ok_or("descriptor")?;
+            assert_eq!(desc.gen_id, 0, "{capability:?} names no retired generation");
+        }
+
+        assert_eq!(commit_block(&mut writer, 0, &first_body)?, base);
+        assert_eq!(commit_block(&mut writer, 1, &second_body)?, tip);
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::HISTORICAL,
+            Some(base),
+            &second_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+        assert_eq!(
+            writer.watermarks()?.tx_lookup,
+            Some(base),
+            "the reindexed block unwinds from the tail"
         );
         Ok(())
     }
