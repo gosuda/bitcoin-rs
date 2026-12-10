@@ -115,7 +115,11 @@ environment, and the daily fuzz campaign, which publishes to the separate
 corpus repository with `FUZZ_CORPUS_TOKEN`. It also owns the container image
 and Helm chart publication in [`image.yml`](.github/workflows/image.yml) and
 [`chart.yml`](.github/workflows/chart.yml), which push to GHCR with
-`GITHUB_TOKEN`. All of them use Depot runners. Keep these publication
+`GITHUB_TOKEN`, and the IBD performance check in
+[`ibd-performance.yml`](.github/workflows/ibd-performance.yml), whose manual
+`measure` stage downloads its baseline artifact by GitHub run ID. All of
+them use Depot runners; the IBD check uses `depot-ubuntu-24.04-4` so its
+measurements keep one host size. Keep these publication
 permissions separate from read-only validation: only the publish job of each
 workflow gets write permissions.
 
