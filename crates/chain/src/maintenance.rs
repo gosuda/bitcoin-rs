@@ -199,29 +199,25 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_loop_cancels_within_500ms_on_latch_trigger() -> crate::test_fixtures::TestResult
-    {
+    fn maintenance_loop_exits_after_entry_on_latch_trigger() -> crate::test_fixtures::TestResult {
         let dir = tempfile::tempdir()?;
         let publisher = test_publisher(dir.path())?;
         let quarantine = ConsensusQuarantine::detached(Network::Regtest);
         let writer = LatchWriter::new();
         let reader = writer.reader();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(0);
         let (join_tx, join_rx) = crossbeam_channel::bounded(1);
         let worker = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
             maintenance_loop(&publisher, &quarantine, &reader);
             let _ = join_tx.send(());
         });
-        let started = Instant::now();
+        let _ = entered_rx.recv();
         writer.trigger();
-        let joined = join_rx.recv_timeout(Duration::from_secs(5));
+        let joined = join_rx.recv_timeout(Duration::from_millis(500));
         assert!(
             joined.is_ok(),
-            "maintenance loop did not exit within 5s deadline"
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "maintenance loop did not cancel promptly within deadline, elapsed: {:?}",
-            started.elapsed()
+            "maintenance loop did not exit promptly on latch trigger"
         );
         let _ = worker.join();
         Ok(())
