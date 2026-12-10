@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub use crate::segment::spill::{RESTORE_SPILL_BUDGET_BYTES, SpillBudget};
 pub use compact_filters::{CompactFilterArtifact, write_compact_filter_artifact};
+pub use export::{TxLookupArtifactBuilder, TxLookupArtifactSummary, TxLookupEntry};
 pub(crate) use restore::reset_interrupted_import;
 pub use restore::{
     attach_compact_filter_artifact, attach_script_history_artifact, attach_tx_lookup_artifact,

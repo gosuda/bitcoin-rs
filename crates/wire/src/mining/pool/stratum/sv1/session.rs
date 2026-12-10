@@ -107,6 +107,8 @@ fn require(ok: bool, field: &'static str, reason: &'static str) -> Result<(), Co
     }
 }
 
+const CONNECTION_STACK_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub max_connections: usize,
@@ -145,7 +147,7 @@ impl ServerConfig {
             max_consecutive_violations: 16,
             max_consecutive_share_rejects: 512,
             retarget_grace: Duration::from_secs(10),
-            thread_stack_bytes: 512 * 1024,
+            thread_stack_bytes: CONNECTION_STACK_BYTES,
             difficulty,
         }
     }
@@ -231,9 +233,9 @@ impl ServerConfig {
             "must be at most one hour",
         )?;
         require(
-            self.thread_stack_bytes >= 256 * 1024,
+            self.thread_stack_bytes >= CONNECTION_STACK_BYTES,
             "thread_stack_bytes",
-            "must be at least 256 KiB",
+            "must be at least 2 MiB",
         )
     }
 }
@@ -1134,10 +1136,13 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream, peer: &SocketAddr, ordinal: u6
         });
     match spawned {
         Ok(handle) => locked(&shared.children).push(handle),
-        Err(_) => shared.emit(&ServerEvent::Refused {
-            peer: peer_value,
-            reason: RefusalReason::SpawnFailed,
-        }),
+        Err(_) => {
+            metrics::counter!("pool.sv1.connection_spawn_failures_total").increment(1);
+            shared.emit(&ServerEvent::Refused {
+                peer: peer_value,
+                reason: RefusalReason::SpawnFailed,
+            });
+        }
     }
 }
 
