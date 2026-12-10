@@ -182,9 +182,10 @@ pub struct CpuShares {
 impl CpuShares {
     #[must_use]
     pub fn new(total_workers: u32, foreground_reserve: u32) -> Self {
+        let total_workers = total_workers.max(1);
         Self {
-            total_workers: total_workers.max(1),
-            foreground_reserve: foreground_reserve.min(total_workers.max(1)),
+            total_workers,
+            foreground_reserve: foreground_reserve.min(total_workers),
             ledger: Mutex::new(CpuLedger {
                 background_in_flight: 0,
                 foreground_active: 0,
@@ -200,13 +201,10 @@ impl CpuShares {
     #[must_use]
     pub fn try_acquire_background(self: &Arc<Self>) -> Option<BackgroundCpuPermit> {
         let mut ledger = self.ledger.lock();
-        let ceiling = self
-            .total_workers
-            .saturating_sub(self.foreground_reserve)
-            .max(1);
-        if ledger.background_in_flight >= ceiling
+        let ceiling = self.total_workers - self.foreground_reserve;
+        if (self.total_workers > 1 && ledger.background_in_flight >= ceiling)
             || ledger.background_in_flight + ledger.foreground_active >= self.total_workers
-            || self.total_workers == 1 && ledger.foreground_waiting != 0
+            || (self.total_workers == 1 && ledger.foreground_waiting != 0)
         {
             return None;
         }
@@ -218,7 +216,7 @@ impl CpuShares {
 
     #[must_use]
     pub fn acquire_foreground(self: &Arc<Self>) -> ForegroundCpuPermit {
-        let foreground_ceiling = self.total_workers.saturating_sub(1).max(1);
+        let foreground_ceiling = (self.total_workers - 1).max(self.foreground_reserve).max(1);
         let unavailable = |ledger: &CpuLedger| {
             ledger.foreground_active >= foreground_ceiling
                 || ledger.foreground_active + ledger.background_in_flight >= self.total_workers
@@ -320,6 +318,21 @@ mod tests {
         assert_eq!(shares.background_in_flight(), 1);
         drop(first);
         assert_eq!(shares.background_in_flight(), 0);
+    }
+
+    // BUD-04, BUD-05
+    #[test]
+    fn cpu_shares_refuse_background_when_all_workers_are_reserved() {
+        for (workers, reserve) in [(2, 2), (3, 9)] {
+            let shares = Arc::new(CpuShares::new(workers, reserve));
+            assert_eq!(shares.foreground_reserve(), workers);
+            assert!(shares.try_acquire_background().is_none());
+            let foreground = shares.acquire_foreground();
+            assert_eq!(shares.foreground_active(), 1);
+            assert_eq!(shares.background_in_flight(), 0);
+            drop(foreground);
+            assert!(shares.try_acquire_background().is_none());
+        }
     }
 
     // BUD-04
