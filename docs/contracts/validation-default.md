@@ -92,7 +92,9 @@
 - The cache does not store post-quantum signature results.
 - Under the `bip360-p2mr-pqsig` rule profile, admission thus verifies each post-quantum signature again when the second pass runs.
 - A standard transaction has a weight of at most 400,000.
-- Such a transaction holds at most about 107 ML-DSA-44, 51 SLH-DSA-SHA2-128s, or 255 Falcon-512 checks.
+- At this limit, the estimated upper bounds are 107 ML-DSA-44, 50 SLH-DSA-SHA2-128s, or 255 round-3 Falcon-512 checks.
+- This estimate counts one public key and one signature as witness bytes for each check.
+- It excludes all other transaction weight.
 - [The feasibility study](../pqc-feasibility.md#measured-script-validation-of-full-blocks-on-one-host) records the script validation time of full blocks of these checks on one host.
 - That record is not a measurement of admission, and this contract makes no performance claim from it.
 - `PreparedTransaction::verify_input` accepts an optional `&SignatureCache` argument.
