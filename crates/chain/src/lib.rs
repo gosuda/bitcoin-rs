@@ -2197,13 +2197,14 @@ mod test_fixtures {
 
     #[cfg(feature = "prevout-prefetch")]
     #[derive(Clone, Default)]
-    pub(crate) struct PrefetchMeasurements([Arc<std::sync::atomic::AtomicU64>; 5]);
+    pub(crate) struct PrefetchMeasurements([Arc<std::sync::atomic::AtomicU64>; 6]);
 
     #[cfg(feature = "prevout-prefetch")]
     impl PrefetchMeasurements {
-        const NAMES: [&str; 5] = [
-            "storage.coins.backend_batches",
-            "storage.coins.backend_keys",
+        const NAMES: [&str; 6] = [
+            "storage.coins.backend_read_groups",
+            "storage.coins.rocksdb_group_read_calls",
+            "storage.coins.backend_requested_keys",
             "storage.coins.batch_cache_hits",
             "storage.coins.backend_value_bytes",
             "node.window.external_prevout_nanoseconds",
@@ -2215,7 +2216,7 @@ mod test_fixtures {
             recorder
         }
 
-        pub(crate) fn sample(&self) -> [u64; 5] {
+        pub(crate) fn sample(&self) -> [u64; 6] {
             self.0
                 .each_ref()
                 .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed))
@@ -7069,6 +7070,7 @@ mod tests {
             }
         }
 
+        // SYNC-03, WIN-01
         #[cfg(feature = "prevout-prefetch")]
         #[test]
         #[ignore = "matched RocksDB window timings"]
@@ -7167,18 +7169,24 @@ mod tests {
                         let after = measurements.sample();
                         assert_eq!(*budget.current.lock(), 0);
                         let staged_peak = *budget.peak.lock();
-                        let counts: [u64; 5] = std::array::from_fn(|i| after[i] - before[i]);
-                        let [batches, backend_keys, hits, bytes, wait_ns] = counts;
+                        let [
+                            read_groups,
+                            read_calls,
+                            requested_keys,
+                            hits,
+                            bytes,
+                            wait_ns,
+                        ] = std::array::from_fn(|i| after[i] - before[i]);
+                        assert!(read_calls >= read_groups);
                         if !warm {
-                            assert!(batches > 0 && bytes > 0);
+                            assert!(read_groups > 0 && bytes > 0);
+                            let read_counts =
+                                (read_groups, read_calls, requested_keys, hits, bytes);
                             if lanes == 0 {
-                                baseline_cold_reads = Some((batches, backend_keys, hits, bytes));
+                                baseline_cold_reads = Some(read_counts);
                             }
                             if budget_mib == 16 {
-                                assert_eq!(
-                                    Some((batches, backend_keys, hits, bytes)),
-                                    baseline_cold_reads
-                                );
+                                assert_eq!(Some(read_counts), baseline_cold_reads);
                             }
                         }
                         assert_eq!(
@@ -7197,7 +7205,7 @@ mod tests {
                         );
                         assert_eq!(expected_coins.get_or_insert_with(|| coins.clone()), &coins);
                         eprintln!(
-                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} batches={batches} backend_keys={backend_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
+                            "blocks={BLOCKS} external={} warm={warm} lanes={lanes} budget_mib={budget_mib} repeat={repetition} apply_us={} backend_read_groups={read_groups} rocksdb_read_calls={read_calls} backend_requested_keys={requested_keys} hits={hits} bytes={bytes} wait_ns={wait_ns} staged_peak={staged_peak}",
                             keys.len(),
                             elapsed.as_micros()
                         );
@@ -7244,6 +7252,7 @@ mod tests {
             Ok(chain)
         }
 
+        // SYNC-03, SYNC-04, WIN-08
         #[cfg(feature = "prevout-prefetch")]
         #[test]
         fn prevout_hints_and_budget_refusal_preserve_the_bip30_failure_prefix() -> TestResult {
@@ -7269,6 +7278,8 @@ mod tests {
                     *error.source,
                     ApplyError::Consensus(ConsensusError::Bip { .. })
                 ));
+                assert_eq!(error.disposition, crate::WindowApplyDisposition::Permanent);
+                assert!(error.invalidated.contains(&b2.block_hash().0));
                 let head = chain
                     .durable_head
                     .load()?

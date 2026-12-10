@@ -161,9 +161,9 @@ impl DirtyCoins {
 }
 
 #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
-fn measure_read_batch(keys: usize, records: &[Option<Bytes>]) {
-    metrics::counter!("storage.coins.backend_batches").increment(1);
-    metrics::counter!("storage.coins.backend_keys")
+fn measure_read_group(keys: usize, records: &[Option<Bytes>]) {
+    metrics::counter!("storage.coins.backend_read_groups").increment(1);
+    metrics::counter!("storage.coins.backend_requested_keys")
         .increment(u64::try_from(keys).unwrap_or(u64::MAX));
     let bytes = records
         .iter()
@@ -413,9 +413,10 @@ impl CoinStore {
         #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
         metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
         if !missed_keys.is_empty() {
-            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys)?;
+            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys);
             #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
-            measure_read_batch(missed_keys.len(), &resolved);
+            measure_read_group(missed_keys.len(), resolved.as_deref().unwrap_or_default());
+            let resolved = resolved?;
             for ((position, expected_epoch), value) in missed.into_iter().zip(resolved) {
                 if let Some(value) = value {
                     self.cache.fill_after_read_guarded(
@@ -459,7 +460,7 @@ impl CoinStore {
         let records = self
             .store
             .prefetch_values(ColumnFamily::Coins, &raw_keys, max_bytes);
-        measure_read_batch(misses.len(), &records);
+        measure_read_group(misses.len(), &records);
         for ((key, epoch), value) in misses.into_iter().zip(records) {
             if let Some(value) = value {
                 self.cache.fill_after_read_guarded(key, value, epoch);

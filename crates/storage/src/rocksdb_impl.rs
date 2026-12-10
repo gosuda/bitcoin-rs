@@ -351,6 +351,11 @@ impl KvStore for RocksDbStore {
         let read_options = ReadOptions::default();
         let is_sorted = keys.windows(2).all(|w| w[0] <= w[1]);
 
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        if cf == ColumnFamily::Coins {
+            metrics::counter!("storage.coins.rocksdb_group_read_calls").increment(1);
+        }
+
         if is_sorted {
             let results =
                 self.db
@@ -399,7 +404,9 @@ impl KvStore for RocksDbStore {
         let mut options = ReadOptions::default();
         options.fill_cache(false);
         let mut records = Vec::with_capacity(keys.len());
-        for &key in keys {
+        let mut read_calls = 0;
+        for (index, &key) in keys.iter().enumerate() {
+            read_calls = index + 1;
             let Ok(value) = self.db.get_pinned_cf_opt(handle, key, &options) else {
                 break;
             };
@@ -411,6 +418,10 @@ impl KvStore for RocksDbStore {
             if remaining == 0 {
                 break;
             }
+        }
+        if cf == ColumnFamily::Coins {
+            metrics::counter!("storage.coins.rocksdb_group_read_calls")
+                .increment(u64::try_from(read_calls).unwrap_or(u64::MAX));
         }
         records
     }
