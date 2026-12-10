@@ -10,19 +10,25 @@ use parking_lot::Mutex;
 
 use crate::{BodyExtent, StorageError};
 
-pub(crate) const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSB";
+pub(crate) const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
 pub(crate) const BLOCK_FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) const BLOCK_FILE_DIRECTORY: &str = "blocks";
 const BLOCK_FILE_PREFIX: &str = "blk";
 const BLOCK_FILE_SUFFIX: &str = ".dat";
 const FILE_MAX_HEIGHT_PREFIX: &[u8; 7] = b"blkfile";
-const RECORD_HEADER_LEN: usize = 44;
+const RECORD_HEADER_LEN: usize = 48;
 #[expect(
     clippy::as_conversions,
-    reason = "the fixed 44-byte record header fits in u64"
+    reason = "the fixed 48-byte record header fits in u64"
 )]
 const RECORD_HEADER_LEN_U64: u64 = RECORD_HEADER_LEN as u64;
+const STORED_LEN_OFFSET: usize = 44;
+const CHUNK_BYTES: u32 = 64 * 1024;
+const CHUNK_ENTRY_LEN: u64 = 4;
+const RAW_CHUNK_FLAG: u32 = 1 << 31;
+const ZSTD_LEVEL: i32 = 3;
+const MIN_COMPRESSED_CHUNK_BYTES: usize = 1024;
 const BLOCK_READER_BUFFER_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -171,7 +177,9 @@ impl FlatFileBlockStore {
         body: &[u8],
     ) -> Result<BlockFilePosition, StorageError> {
         let len = body_len(body)?;
-        let record_len = record_len(len)?;
+        let record = encode_block_record(height, hash, body)?;
+        let record_len = u64::try_from(record.len())
+            .map_err(|_| StorageError::InvalidOperation("block record length overflow"))?;
         let mut writer = self.writer.lock();
         self.recover_failed_append(&mut writer)?;
 
@@ -201,18 +209,14 @@ impl FlatFileBlockStore {
             offset: writer.append_offset,
             len,
         };
-        let mut header = [0_u8; RECORD_HEADER_LEN];
-        header[..4].copy_from_slice(&BLOCK_FILE_MAGIC);
-        header[4..8].copy_from_slice(&len.to_le_bytes());
-        header[8..12].copy_from_slice(&height.to_le_bytes());
-        header[12..].copy_from_slice(&hash);
+        let (header, payload) = record.split_at(RECORD_HEADER_LEN);
 
         let next_offset = position
             .offset
             .checked_add(record_len)
             .ok_or(StorageError::InvalidOperation("block file offset overflow"))?;
         let append_result =
-            write_record(&mut writer.file, &header, body).and_then(|()| writer.file.flush());
+            write_record(&mut writer.file, header, payload).and_then(|()| writer.file.flush());
         if let Err(append_error) = append_result {
             writer.rollback_offset = Some(position.offset);
             self.usage_dirty.store(true, Ordering::Release);
@@ -537,13 +541,14 @@ impl FlatFileBlockReader {
         let Some(state) = self.state.as_mut() else {
             unreachable!("selected file has reader state");
         };
-        let Some(record_end) = record_end(position) else {
-            return Err(StorageError::CorruptBlockFrame("record end overflow"));
-        };
-        if record_end > state.file_len {
+        let payload_offset = position
+            .offset
+            .checked_add(RECORD_HEADER_LEN_U64)
+            .ok_or(StorageError::CorruptBlockFrame("record end overflow"))?;
+        if payload_offset > state.file_len {
             state.file_len = state.reader.get_ref().metadata()?.len();
-            if record_end > state.file_len {
-                return Err(StorageError::CorruptBlockFrame("truncated record"));
+            if payload_offset > state.file_len {
+                return Err(StorageError::CorruptBlockFrame("truncated header"));
             }
         }
         if state.cursor != Some(position.offset) {
@@ -551,32 +556,29 @@ impl FlatFileBlockReader {
                 state.cursor = None;
                 return Err(error.into());
             }
-            state.cursor = Some(position.offset);
         }
+        state.cursor = None;
 
-        let Some(body_offset) = body_offset(position.offset) else {
-            return Err(StorageError::CorruptBlockFrame("body offset overflow"));
-        };
         let mut header = [0_u8; RECORD_HEADER_LEN];
-        let header_complete = match read_exact_or_none(&mut state.reader, &mut header) {
-            Ok(complete) => complete,
-            Err(error) => {
-                state.cursor = None;
-                return Err(error);
-            }
-        };
-        if !header_complete {
-            state.cursor = None;
+        if !read_exact_or_none(&mut state.reader, &mut header)? {
             return Err(StorageError::CorruptBlockFrame("truncated header"));
         }
-        state.cursor = Some(body_offset);
         if header[..4] != BLOCK_FILE_MAGIC
             || header[4..8] != position.len.to_le_bytes()
             || header[8..12] != height.to_le_bytes()
-            || header[12..] != hash
+            || header[12..STORED_LEN_OFFSET] != hash
         {
-            state.cursor = None;
             return Err(StorageError::CorruptBlockFrame("frame header mismatch"));
+        }
+        let stored_len = u64::from(read_u32(&header[STORED_LEN_OFFSET..])?);
+        let record_end = payload_offset
+            .checked_add(stored_len)
+            .ok_or(StorageError::CorruptBlockFrame("record end overflow"))?;
+        if record_end > state.file_len {
+            state.file_len = state.reader.get_ref().metadata()?.len();
+            if record_end > state.file_len {
+                return Err(StorageError::CorruptBlockFrame("truncated record"));
+            }
         }
 
         let body_len = u64::from(position.len);
@@ -586,46 +588,82 @@ impl FlatFileBlockReader {
         let max_len = body_len - skip;
         let read_len = take.map_or(max_len, |take| take.min(max_len));
 
-        let target = if skip == 0 {
-            body_offset
-        } else {
-            let Some(target) = body_offset.checked_add(skip) else {
-                return Ok(None);
-            };
-            target
-        };
-
-        if state.cursor != Some(target) {
-            if let Err(error) = state.reader.seek(SeekFrom::Start(target)) {
-                state.cursor = None;
-                return Err(error.into());
-            }
-            state.cursor = Some(target);
-        }
-
+        let entries = read_chunk_table(&mut state.reader, position.len, stored_len)?;
+        let table_len = u64::try_from(entries.len())
+            .map_err(|_| StorageError::InvalidOperation("chunk table does not fit u64"))?
+            * CHUNK_ENTRY_LEN;
         if read_len == 0 {
             return Ok(Some(Vec::new()));
         }
 
+        let chunk_bytes = u64::from(CHUNK_BYTES);
+        let first = skip / chunk_bytes;
+        let last = (skip + read_len - 1) / chunk_bytes;
+        let first_index = usize::try_from(first)
+            .map_err(|_| StorageError::InvalidOperation("chunk index does not fit usize"))?;
+        let last_index = usize::try_from(last)
+            .map_err(|_| StorageError::InvalidOperation("chunk index does not fit usize"))?;
+        let skipped: u64 = entries
+            .iter()
+            .take(first_index)
+            .map(|entry| u64::from(entry & !RAW_CHUNK_FLAG))
+            .sum();
+        if skipped > 0 {
+            let relative = i64::try_from(skipped)
+                .map_err(|_| StorageError::InvalidOperation("chunk offset does not fit i64"))?;
+            state.reader.seek_relative(relative)?;
+        }
+
         let read_len_usize = usize::try_from(read_len)
             .map_err(|_| StorageError::InvalidOperation("block read length does not fit usize"))?;
-        let mut bytes = vec![0_u8; read_len_usize];
-        let body_complete = match read_exact_or_none(&mut state.reader, &mut bytes) {
-            Ok(complete) => complete,
-            Err(error) => {
-                state.cursor = None;
-                return Err(error);
+        let mut bytes = Vec::with_capacity(read_len_usize);
+        let mut stored = Vec::new();
+        let mut consumed = payload_offset + table_len + skipped;
+        for (index, entry) in entries
+            .iter()
+            .enumerate()
+            .take(last_index + 1)
+            .skip(first_index)
+        {
+            let chunk_start = u64::try_from(index)
+                .map_err(|_| StorageError::InvalidOperation("chunk index does not fit u64"))?
+                * chunk_bytes;
+            let plain_len = chunk_bytes.min(body_len - chunk_start);
+            let plain_len_usize = usize::try_from(plain_len)
+                .map_err(|_| StorageError::InvalidOperation("chunk length does not fit usize"))?;
+            let stored_chunk = entry & !RAW_CHUNK_FLAG;
+            stored.resize(
+                usize::try_from(stored_chunk).map_err(|_| {
+                    StorageError::InvalidOperation("stored chunk length does not fit usize")
+                })?,
+                0,
+            );
+            if !read_exact_or_none(&mut state.reader, &mut stored)? {
+                return Err(StorageError::CorruptBlockFrame("truncated body"));
             }
-        };
-        if !body_complete {
-            state.cursor = None;
-            return Err(StorageError::CorruptBlockFrame("truncated body"));
+            consumed += u64::from(stored_chunk);
+            let decoded;
+            let plain: &[u8] = if entry & RAW_CHUNK_FLAG == 0 {
+                decoded = zstd::bulk::decompress(&stored, plain_len_usize)
+                    .map_err(|_| StorageError::CorruptBlockFrame("chunk does not decompress"))?;
+                &decoded
+            } else {
+                &stored
+            };
+            if plain.len() != plain_len_usize {
+                return Err(StorageError::CorruptBlockFrame("chunk length mismatch"));
+            }
+            let from = usize::try_from(skip.saturating_sub(chunk_start))
+                .map_err(|_| StorageError::InvalidOperation("chunk offset does not fit usize"))?;
+            let until = usize::try_from((skip + read_len - chunk_start).min(plain_len))
+                .map_err(|_| StorageError::InvalidOperation("chunk end does not fit usize"))?;
+            bytes.extend_from_slice(
+                plain
+                    .get(from..until)
+                    .ok_or(StorageError::CorruptBlockFrame("chunk range mismatch"))?,
+            );
         }
-        state.cursor = Some(
-            target
-                .checked_add(read_len)
-                .ok_or(StorageError::InvalidOperation("block read end overflow"))?,
-        );
+        state.cursor = Some(consumed);
         Ok(Some(bytes))
     }
 
@@ -658,6 +696,42 @@ impl FlatFileBlockReader {
     }
 }
 
+/// Reads up to `limit` body bytes of the record at `offset` in the block file `path`.
+///
+/// The call opens the file read-only and changes no file. A missing file returns
+/// `Ok(None)`; a frame that is damaged or names another block is an error.
+pub fn read_block_record(
+    path: &Path,
+    offset: u64,
+    len: u32,
+    height: u32,
+    hash: [u8; 32],
+    limit: Option<u64>,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let file_no = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_block_file_name);
+    let (Some(blocks_dir), Some(file_no)) = (path.parent(), file_no) else {
+        return Ok(None);
+    };
+    FlatFileBlockReader {
+        blocks_dir: blocks_dir.to_path_buf(),
+        state: None,
+    }
+    .load_frame_bytes(
+        BlockFilePosition {
+            file_no,
+            offset,
+            len,
+        },
+        height,
+        hash,
+        0,
+        limit,
+    )
+}
+
 #[cfg(unix)]
 fn sync_blocks_dir(blocks_dir: &Path) -> Result<(), StorageError> {
     File::open(blocks_dir)?.sync_all()?;
@@ -687,20 +761,105 @@ fn body_len(body: &[u8]) -> Result<u32, StorageError> {
         .map_err(|_| StorageError::InvalidOperation("block body exceeds u32 length"))
 }
 
-fn record_len(len: u32) -> Result<u64, StorageError> {
-    RECORD_HEADER_LEN_U64
-        .checked_add(u64::from(len))
-        .ok_or(StorageError::InvalidOperation(
-            "block record length overflow",
-        ))
+const fn chunk_count(body_len: u32) -> u32 {
+    body_len.div_ceil(CHUNK_BYTES)
 }
 
-fn body_offset(offset: u64) -> Option<u64> {
-    offset.checked_add(RECORD_HEADER_LEN_U64)
+/// Reads the chunk table of a record and returns its entries.
+///
+/// The table is valid when it has one entry for each 64 KiB of the body, a raw entry
+/// stores exactly its plain bytes, a compressed entry stores fewer bytes than its
+/// plain bytes, and the table and the chunks together fill the stored length.
+fn read_chunk_table(
+    reader: &mut impl io::Read,
+    body_len: u32,
+    stored_len: u64,
+) -> Result<Vec<u32>, StorageError> {
+    let chunks = chunk_count(body_len);
+    let table_len = u64::from(chunks) * CHUNK_ENTRY_LEN;
+    if table_len > stored_len || stored_len > table_len + u64::from(body_len) {
+        return Err(StorageError::CorruptBlockFrame(
+            "stored length disagrees with body length",
+        ));
+    }
+    let table_len_usize = usize::try_from(table_len)
+        .map_err(|_| StorageError::InvalidOperation("chunk table does not fit usize"))?;
+    let mut table = vec![0_u8; table_len_usize];
+    if !read_exact_or_none(reader, &mut table)? {
+        return Err(StorageError::CorruptBlockFrame("truncated chunk table"));
+    }
+    let mut entries = Vec::with_capacity(table.len() / 4);
+    let mut stored_total = table_len;
+    let mut plain_left = body_len;
+    for entry in table.as_chunks::<4>().0 {
+        let entry = u32::from_le_bytes(*entry);
+        let stored = entry & !RAW_CHUNK_FLAG;
+        let plain = plain_left.min(CHUNK_BYTES);
+        plain_left -= plain;
+        let raw = entry & RAW_CHUNK_FLAG != 0;
+        if (raw && stored != plain) || (!raw && (stored == 0 || stored >= plain)) {
+            return Err(StorageError::CorruptBlockFrame(
+                "chunk entry disagrees with chunk length",
+            ));
+        }
+        stored_total += u64::from(stored);
+        entries.push(entry);
+    }
+    if stored_total != stored_len {
+        return Err(StorageError::CorruptBlockFrame(
+            "chunk table disagrees with record length",
+        ));
+    }
+    Ok(entries)
 }
 
-fn record_end(position: BlockFilePosition) -> Option<u64> {
-    body_offset(position.offset)?.checked_add(u64::from(position.len))
+fn read_u32(bytes: &[u8]) -> Result<u32, StorageError> {
+    Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
+        StorageError::InvalidOperation("block file length field is malformed")
+    })?))
+}
+
+/// Encodes one complete block-file record: the 48-byte header, the chunk table, and
+/// the chunks. This function is the only writer of the record format.
+///
+/// A chunk holds 64 KiB of the body. It is stored as one zstd frame, or raw when it is
+/// shorter than 1 KiB or when zstd does not make it smaller.
+pub fn encode_block_record(
+    height: u32,
+    hash: [u8; 32],
+    body: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let len = body_len(body)?;
+    let chunk_bytes = usize::try_from(CHUNK_BYTES)
+        .map_err(|_| StorageError::InvalidOperation("chunk size does not fit usize"))?;
+    let table_start = RECORD_HEADER_LEN;
+    let table_len = body.len().div_ceil(chunk_bytes) * 4;
+    let mut payload = vec![0_u8; table_start + table_len];
+    payload.reserve(body.len() / 2);
+    payload[..4].copy_from_slice(&BLOCK_FILE_MAGIC);
+    payload[4..8].copy_from_slice(&len.to_le_bytes());
+    payload[8..12].copy_from_slice(&height.to_le_bytes());
+    payload[12..STORED_LEN_OFFSET].copy_from_slice(&hash);
+    let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+    for (index, chunk) in body.chunks(chunk_bytes).enumerate() {
+        let compressed = if chunk.len() < MIN_COMPRESSED_CHUNK_BYTES {
+            Vec::new()
+        } else {
+            compressor.compress(chunk)?
+        };
+        let (stored, flag) = if !compressed.is_empty() && compressed.len() < chunk.len() {
+            (compressed.as_slice(), 0)
+        } else {
+            (chunk, RAW_CHUNK_FLAG)
+        };
+        let entry = body_len(stored)? | flag;
+        let at = table_start + index * 4;
+        payload[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+        payload.extend_from_slice(stored);
+    }
+    let stored_len = body_len(&payload[RECORD_HEADER_LEN..])?;
+    payload[STORED_LEN_OFFSET..RECORD_HEADER_LEN].copy_from_slice(&stored_len.to_le_bytes());
+    Ok(payload)
 }
 
 fn write_record(writer: &mut impl io::Write, header: &[u8], body: &[u8]) -> io::Result<()> {
@@ -764,13 +923,17 @@ fn framed_stats_between(
         if !read_exact_or_none(file, &mut header)? || header[..4] != BLOCK_FILE_MAGIC {
             break;
         }
-        let len = u32::from_le_bytes(header[4..8].try_into().map_err(|_| {
-            StorageError::InvalidOperation("block file header length is malformed")
-        })?);
-        let next = match offset.checked_add(RECORD_HEADER_LEN_U64 + u64::from(len)) {
+        let body_len = read_u32(&header[4..8])?;
+        let stored_len = read_u32(&header[STORED_LEN_OFFSET..])?;
+        let next = match offset.checked_add(RECORD_HEADER_LEN_U64 + u64::from(stored_len)) {
             Some(next) if next <= file_len => next,
             _ => break,
         };
+        match read_chunk_table(file, body_len, u64::from(stored_len)) {
+            Ok(_) => {}
+            Err(StorageError::CorruptBlockFrame(_)) => break,
+            Err(error) => return Err(error),
+        }
         offset = next;
         rows = rows.saturating_add(1);
     }
@@ -923,7 +1086,7 @@ mod tests {
     fn disk_usage_follows_the_files_through_appends_and_deletion() -> Result<(), crate::StorageError>
     {
         let data_dir = tempdir()?;
-        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
         let blocks_dir = data_dir.path().join(super::BLOCK_FILE_DIRECTORY);
         assert_eq!(store.disk_usage(), 0, "a fresh store occupies nothing");
 
@@ -1008,7 +1171,7 @@ mod tests {
         let data_dir = tempdir()?;
         let blocks_dir = data_dir.path().join(super::BLOCK_FILE_DIRECTORY);
         let expected = {
-            let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+            let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
             let _ = store.persist(None, 1, hash(1), b"first")?;
             store.disk_usage()
         };
@@ -1021,7 +1184,7 @@ mod tests {
             expected,
             "the walk must ignore files that are not block files"
         );
-        let reopened = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+        let reopened = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
         assert_eq!(
             reopened.disk_usage(),
             expected,
@@ -1034,14 +1197,14 @@ mod tests {
     fn disk_usage_is_seeded_from_an_existing_directory() -> Result<(), crate::StorageError> {
         let data_dir = tempdir()?;
         let expected = {
-            let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+            let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
             let _ = store.persist(None, 1, hash(1), b"first")?;
             let _ = store.persist(None, 2, hash(2), b"second")?;
             store.disk_usage()
         };
         assert!(expected > 0, "the fixture must write something");
 
-        let reopened = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+        let reopened = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
         assert_eq!(
             reopened.disk_usage(),
             expected,
@@ -1053,7 +1216,7 @@ mod tests {
     #[test]
     fn round_trips_and_rolls_over_without_large_allocations() -> Result<(), crate::StorageError> {
         let data_dir = tempdir()?;
-        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
         let first = store.persist(None, 1, hash(1), b"first")?;
         let second = store.persist(None, 2, hash(2), b"a longer second body")?;
         let third = store.persist(None, 3, hash(3), b"third")?;
@@ -1106,6 +1269,113 @@ mod tests {
         Ok(())
     }
 
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[7]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_range_agrees_with_slicing_a_body_of_several_chunks() -> Result<(), crate::StorageError>
+    {
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let mut body = vec![7_u8; 100_000];
+        body.extend(noise(100_000));
+        let position = store.persist(None, 9, hash(9), &body)?;
+
+        assert_eq!(
+            store.load(position, 9, hash(9))?.as_deref(),
+            Some(&body[..])
+        );
+        for (offset, len) in [
+            (0_u32, 65_536_u32),
+            (65_535, 2),
+            (65_536, 1),
+            (60_000, 80_000),
+            (131_071, 68_929),
+            (199_999, 1),
+            (200_000, 0),
+        ] {
+            let start = usize::try_from(offset).unwrap_or_default();
+            let stop = start + usize::try_from(len).unwrap_or_default();
+            assert_eq!(
+                store
+                    .load_range(position, 9, hash(9), offset, len)?
+                    .as_deref(),
+                Some(&body[start..stop]),
+                "load_range({offset}, {len}) diverged from slicing the body"
+            );
+        }
+        assert_eq!(store.load_range(position, 9, hash(9), 199_999, 2)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repetitive_body_occupies_less_than_half_its_length() -> Result<(), crate::StorageError> {
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let body = vec![0x51_u8; 300_000];
+        let position = store.append(1, hash(1), &body)?;
+
+        assert!(store.disk_usage() * 2 < 300_000);
+        assert_eq!(store.load(position, 1, hash(1))?, Some(body));
+        Ok(())
+    }
+
+    #[test]
+    fn an_incompressible_body_is_stored_raw_behind_its_chunk_table()
+    -> Result<(), crate::StorageError> {
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let body = noise(70_000);
+        let position = store.append(1, hash(1), &body)?;
+
+        assert_eq!(store.disk_usage(), 48 + 2 * 4 + 70_000);
+        assert_eq!(store.load(position, 1, hash(1))?, Some(body));
+        Ok(())
+    }
+
+    #[test]
+    fn a_chunk_below_one_kibibyte_is_stored_raw() -> Result<(), crate::StorageError> {
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let body = vec![0x51_u8; 1023];
+        let position = store.append(1, hash(1), &body)?;
+
+        assert_eq!(store.disk_usage(), 48 + 4 + 1023);
+        assert_eq!(store.load(position, 1, hash(1))?, Some(body));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_chunk_is_a_corrupt_frame_and_never_foreign_bytes()
+    -> Result<(), crate::StorageError> {
+        let data_dir = tempdir()?;
+        let store = FlatFileBlockStore::open(data_dir.path())?;
+        let position = store.append(1, hash(1), &vec![0x51_u8; 100_000])?;
+        let path = store.file_path(position.file_no);
+        let mut damaged = std::fs::read(&path)?;
+        let first_chunk = 48 + 2 * 4;
+        for byte in &mut damaged[first_chunk..first_chunk + 4] {
+            *byte ^= 0xff;
+        }
+        std::fs::write(&path, &damaged)?;
+
+        assert_eq!(store.load(position, 1, hash(1))?, None);
+        assert!(matches!(
+            store.load_for_verification(position, 1, hash(1)),
+            Err(crate::StorageError::CorruptBlockFrame(_))
+        ));
+        Ok(())
+    }
+
     #[test]
     fn load_range_refuses_a_frame_that_is_not_the_requested_block()
     -> Result<(), crate::StorageError> {
@@ -1147,7 +1417,7 @@ mod tests {
     #[test]
     fn reader_matches_one_shot_across_order_and_rollover() -> Result<(), crate::StorageError> {
         let data_dir = tempdir()?;
-        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 120, None)?;
+        let store = FlatFileBlockStore::open_with_max_file_bytes(data_dir.path(), 132, None)?;
         let first = store.persist(None, 1, hash(1), b"first")?;
         let second = store.persist(None, 2, hash(2), b"a longer second body")?;
         let third = store.persist(None, 3, hash(3), b"third")?;
@@ -1190,15 +1460,11 @@ mod tests {
         let data_dir = tempdir()?;
         let store = FlatFileBlockStore::open(data_dir.path())?;
         let position = store.append(11, hash(1), b"expected")?;
-        let record_end = position
-            .offset
-            .checked_add(RECORD_HEADER_LEN_U64 + u64::from(position.len))
-            .ok_or(crate::StorageError::InvalidOperation(
-                "test record end overflow",
-            ))?;
+        let path = store.file_path(position.file_no);
+        let record_end = std::fs::metadata(&path)?.len();
         OpenOptions::new()
             .write(true)
-            .open(store.file_path(position.file_no))?
+            .open(path)?
             .set_len(record_end - 1)?;
 
         assert_eq!(store.load(position, 11, hash(1))?, None);
@@ -1248,7 +1514,10 @@ mod tests {
         assert_eq!(replacement.offset, complete_end);
         assert_eq!(
             std::fs::metadata(path)?.len(),
-            complete_end + RECORD_HEADER_LEN_U64 + u64::from(replacement.len)
+            complete_end
+                + RECORD_HEADER_LEN_U64
+                + super::CHUNK_ENTRY_LEN
+                + u64::from(replacement.len)
         );
         Ok(())
     }
@@ -1257,7 +1526,7 @@ mod tests {
     #[test]
     fn committed_extent_refuses_corruption_without_changing_any_file()
     -> Result<(), crate::StorageError> {
-        for corrupt_length in [false, true] {
+        for damage in ["magic", "stored length", "chunk table"] {
             for newer_orphan in [false, true] {
                 let dir = tempdir()?;
                 let store = FlatFileBlockStore::open(dir.path())?;
@@ -1274,10 +1543,12 @@ mod tests {
                 let offset = usize::try_from(middle.offset).map_err(|_| {
                     crate::StorageError::InvalidOperation("test offset exceeds usize")
                 })?;
-                if corrupt_length {
-                    damaged[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
-                } else {
-                    damaged[offset] ^= 0xff;
+                match damage {
+                    "magic" => damaged[offset] ^= 0xff,
+                    "stored length" => damaged
+                        [offset + super::STORED_LEN_OFFSET..offset + super::RECORD_HEADER_LEN]
+                        .copy_from_slice(&u32::MAX.to_le_bytes()),
+                    _ => damaged[offset + super::RECORD_HEADER_LEN + 3] ^= 0x80,
                 }
                 std::fs::write(&path, &damaged)?;
                 let orphan = dir.path().join("blocks/blk00001.dat");
