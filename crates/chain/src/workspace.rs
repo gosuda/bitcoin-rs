@@ -10,11 +10,11 @@ use std::collections::BTreeMap;
 use bitcoin_rs_consensus::primitives::{
     Amount, BlockImage, Hash256, OutPoint, TransactionView, TxOut, Txid,
 };
+#[cfg(test)]
+use bitcoin_rs_storage::WindowDelta;
 use bitcoin_rs_storage::utxo::contract::OutputSource;
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::utxo::{UtxoCoin, UtxoError};
-#[cfg(test)]
-use bitcoin_rs_storage::WindowDelta;
 use bitcoin_rs_storage::{CoinKey, CoinStore, PriorCoin, StorageError};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
@@ -146,6 +146,7 @@ impl WindowWorkspace {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn unflushed(&self, count: usize) -> &[BlockTransition] {
         let start = self.flushed_transitions;
@@ -181,7 +182,10 @@ impl WindowWorkspace {
                 None => match self.resolved_engine_presence(txid) {
                     Some(true) => PriorCoin::Present,
                     Some(false) => PriorCoin::Absent,
-                    None => created_priors.get(&txid).copied().unwrap_or(PriorCoin::Present),
+                    None => created_priors
+                        .get(&txid)
+                        .copied()
+                        .unwrap_or(PriorCoin::Present),
                 },
             };
             rows.push((

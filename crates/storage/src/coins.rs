@@ -167,6 +167,19 @@ impl DirtyCoins {
     }
 }
 
+#[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+fn measure_read_group(keys: usize, records: &[Option<Bytes>]) {
+    metrics::counter!("storage.coins.backend_read_groups").increment(1);
+    metrics::counter!("storage.coins.backend_requested_keys")
+        .increment(u64::try_from(keys).unwrap_or(u64::MAX));
+    let bytes = records
+        .iter()
+        .flatten()
+        .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
+        .sum();
+    metrics::counter!("storage.coins.backend_value_bytes").increment(bytes);
+}
+
 fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
@@ -327,7 +340,13 @@ impl CoinStore {
             .lock()
             .entries
             .iter()
-            .map(|(key, entry)| (*key, entry.record.clone(), entry.prior != PriorCoin::Present))
+            .map(|(key, entry)| {
+                (
+                    *key,
+                    entry.record.clone(),
+                    entry.prior != PriorCoin::Present,
+                )
+            })
             .collect();
         self.rows_stats_change(&rows)
     }
@@ -395,6 +414,8 @@ impl CoinStore {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut missed_keys: Vec<&[u8]> = Vec::new();
         let mut missed: Vec<(usize, u64)> = Vec::new();
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        let mut cache_hits = 0_u64;
         {
             let dirty = self.dirty.lock();
             for (position, key) in keys.iter().enumerate() {
@@ -403,7 +424,13 @@ impl CoinStore {
                     continue;
                 }
                 match self.cache.lookup(key) {
-                    Some(value) => results[position] = Some(value),
+                    Some(value) => {
+                        results[position] = Some(value);
+                        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+                        {
+                            cache_hits += 1;
+                        }
+                    }
                     None => {
                         missed_keys.push(key.as_bytes());
                         missed.push((position, self.cache.epoch(key.shard())));
@@ -411,8 +438,13 @@ impl CoinStore {
                 }
             }
         }
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
         if !missed_keys.is_empty() {
-            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys)?;
+            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys);
+            #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+            measure_read_group(missed_keys.len(), resolved.as_deref().unwrap_or_default());
+            let resolved = resolved?;
             for ((position, expected_epoch), value) in missed.into_iter().zip(resolved) {
                 if let Some(value) = value {
                     self.cache.fill_after_read_guarded(
@@ -425,6 +457,43 @@ impl CoinStore {
             }
         }
         Ok(results)
+    }
+
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    pub fn prefetch_bounded(&self, keys: &[CoinKey], max_bytes: usize) {
+        let mut cache_hits = 0_u64;
+        let misses: Vec<_> = {
+            let dirty = self.dirty.lock();
+            keys.iter()
+                .filter_map(|key| {
+                    if dirty.entries.contains_key(key) {
+                        return None;
+                    }
+                    if self.cache.lookup(key).is_some() {
+                        cache_hits += 1;
+                        return None;
+                    }
+                    Some((key, self.cache.epoch(key.shard())))
+                })
+                .collect()
+        };
+        metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
+        if misses.is_empty() {
+            return;
+        }
+        let raw_keys: Vec<&[u8]> = misses
+            .iter()
+            .map(|(key, _)| key.as_bytes().as_slice())
+            .collect();
+        let records = self
+            .store
+            .prefetch_values(ColumnFamily::Coins, &raw_keys, max_bytes);
+        measure_read_group(misses.len(), &records);
+        for ((key, epoch), value) in misses.into_iter().zip(records) {
+            if let Some(value) = value {
+                self.cache.fill_after_read_guarded(key, value, epoch);
+            }
+        }
     }
 
     /// Emits the window's final coin images into `batch` so they commit in the
@@ -662,13 +731,18 @@ mod commitment_tests {
             assert!(
                 coins
                     .store()
-                    .get(ColumnFamily::UtxoMeta, crate::durable_head::DURABLE_HEAD_KEY)
+                    .get(
+                        ColumnFamily::UtxoMeta,
+                        crate::durable_head::DURABLE_HEAD_KEY
+                    )
                     .expect("durable head read")
                     .is_none()
             );
             coins.discard_dirty();
             coins.stage(key, None, PriorCoin::Present);
-            let receipt = authority.commit_prefix(prefix).expect("valid epoch commits");
+            let receipt = authority
+                .commit_prefix(prefix)
+                .expect("valid epoch commits");
             assert_eq!((receipt.commit_id(), receipt.height()), (1, 5));
             assert!(
                 coins
@@ -803,5 +877,49 @@ mod commitment_tests {
             coin_store.commitment(10, None),
             Err(UtxoError::CorruptRecord)
         ));
+    }
+}
+
+#[cfg(all(test, feature = "prevout-prefetch", feature = "test-seam"))]
+mod prefetch_tests {
+    use super::{CoinKey, CoinStore, ColumnFamily, KvStore, PriorCoin, StorageError};
+    use crate::MemoryKvStore;
+    use std::sync::Arc;
+
+    #[test]
+    fn dirty_tombstone_does_not_displace_a_clean_prefetch_hint() -> Result<(), StorageError> {
+        let db = Arc::new(MemoryKvStore::new());
+        let keys = [CoinKey([1; 32]), CoinKey([2; 32])];
+        db.put(ColumnFamily::Coins, keys[0].as_bytes(), b"stale")?;
+        db.put(ColumnFamily::Coins, keys[1].as_bytes(), b"clean")?;
+        let coins = CoinStore::open(db, 1 << 20);
+        coins.stage(keys[0], None, PriorCoin::Present);
+        coins.prefetch_bounded(&keys, b"clean".len());
+        assert!(coins.get(&keys[0])?.is_none());
+        assert_eq!(
+            coins.cache().lookup(&keys[1]).as_deref(),
+            Some(b"clean".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_prefetch_retains_earlier_hints_and_defers_the_large_value_to_demand()
+    -> Result<(), StorageError> {
+        let directory = tempfile::tempdir()?;
+        let db = Arc::new(crate::rocksdb_impl::RocksDbStore::open(directory.path())?);
+        let keys = [CoinKey([1; 32]), CoinKey([2; 32])];
+        let oversized = vec![0xab; 128 * 1024];
+        db.put(ColumnFamily::Coins, keys[0].as_bytes(), b"small")?;
+        db.put(ColumnFamily::Coins, keys[1].as_bytes(), &oversized)?;
+        let coins = CoinStore::open(db, 1024 * 1024);
+        coins.prefetch_bounded(&keys, 64);
+        assert_eq!(
+            coins.cache().lookup(&keys[0]).as_deref(),
+            Some(b"small".as_slice())
+        );
+        assert!(coins.cache().lookup(&keys[1]).is_none());
+        assert_eq!(coins.get(&keys[1])?.as_deref(), Some(oversized.as_slice()));
+        Ok(())
     }
 }

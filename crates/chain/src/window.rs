@@ -835,6 +835,12 @@ fn prepare_window<'a>(
     workspace
         .resolve_engine_presence(handles.coins.as_ref(), &window_txids)
         .map_err(ApplyError::CoinStoreRead)?;
+    #[cfg(all(test, feature = "prevout-prefetch"))]
+    {
+        let started = quanta::Instant::now();
+        prefetch_coins(handles, &payloads[..contexts.len()], &window_txids);
+        measure_prevout_time(started);
+    }
     let mut prepared = Vec::with_capacity(payloads.len());
     for (index, (((&payload, parsed), context), scan_required)) in payloads
         .iter()
@@ -887,21 +893,22 @@ fn prepare_window<'a>(
                 }
             }
         }
-        let resolved_records =
-            if bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash) {
-                workspace.resolve_overwritten_records(handles.coins.as_ref(), view.txids())
-            } else {
-                Ok(())
-            }
-            .and_then(|()| workspace.resolve_external_batch(handles.coins.as_ref(), &external));
-        if let Err(source) = resolved_records {
-            return Err(match source {
-                super::workspace::WindowReadError::Storage(source) => {
-                    ApplyError::CoinStoreRead(source)
-                }
-                super::workspace::WindowReadError::Record(source) => ApplyError::UtxoCommit(source),
-            });
+        let map_read_error = |source| match source {
+            super::workspace::WindowReadError::Storage(source) => ApplyError::CoinStoreRead(source),
+            super::workspace::WindowReadError::Record(source) => ApplyError::UtxoCommit(source),
+        };
+        if bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash) {
+            workspace
+                .resolve_overwritten_records(handles.coins.as_ref(), view.txids())
+                .map_err(map_read_error)?;
         }
+        #[cfg(all(test, feature = "prevout-prefetch"))]
+        let started = quanta::Instant::now();
+        workspace
+            .resolve_external_batch(handles.coins.as_ref(), &external)
+            .map_err(map_read_error)?;
+        #[cfg(all(test, feature = "prevout-prefetch"))]
+        measure_prevout_time(started);
         let resolved = Arc::new(ResolvedUtxoView::resolve_charged(
             &workspace,
             payload,
@@ -934,6 +941,73 @@ fn prepare_window<'a>(
     metrics::histogram!("node.window.prepare_seconds")
         .record(prepare_started.elapsed().as_secs_f64());
     Ok(Some((prepared, workspace)))
+}
+
+#[cfg(all(test, feature = "prevout-prefetch"))]
+fn measure_prevout_time(started: quanta::Instant) {
+    metrics::counter!("node.window.external_prevout_nanoseconds")
+        .increment(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+}
+
+#[cfg(all(test, feature = "prevout-prefetch"))]
+fn prefetch_coins(handles: &Chainstate, payloads: &[&BlockImage], window_txids: &[Txid]) {
+    use bitcoin_rs_storage::CoinKey;
+
+    const MAX_KEYS: usize = 4096;
+    const COPY_BYTES: usize = 1024 * 1024;
+    const MAX_IN_FLIGHT_KEYS: usize = 128;
+    const ADMISSION_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
+    const ADMISSION_BYTES: usize = COPY_BYTES
+        + MAX_KEYS * size_of::<CoinKey>()
+        + MAX_IN_FLIGHT_KEYS * 256
+        + ADMISSION_HEADROOM_BYTES;
+
+    let lanes = handles.prevout_prefetch_lanes.min(4);
+    if payloads.len() < 2 || lanes == 0 || handles.coins.cache().budget_bytes() == 0 {
+        return;
+    }
+    let admission_bytes = u64::try_from(ADMISSION_BYTES).unwrap_or(u64::MAX);
+    if handles
+        .prevout_charge
+        .as_ref()
+        .is_some_and(|charge| charge.available() < admission_bytes.saturating_mul(2))
+    {
+        return;
+    }
+    let mut scratch = WindowPrevouts::new(handles.prevout_charge.clone());
+    if !scratch.admit(admission_bytes) {
+        return;
+    }
+    let mut keys = Vec::with_capacity(MAX_KEYS);
+    let per_block = MAX_KEYS / payloads.len();
+    for payload in payloads.iter().take(MAX_KEYS) {
+        let mut remaining = per_block;
+        for index in 1..payload.tx_count() {
+            let tx = payload.tx(index);
+            let examined = remaining.min(tx.input_count());
+            for input in 0..examined {
+                let txid = tx.input_outpoint(input).txid;
+                if window_txids.binary_search(&txid).is_err() {
+                    keys.push(CoinKey(txid.0.to_le_bytes()));
+                }
+            }
+            remaining -= examined;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    if !keys.is_empty() {
+        let groups = lanes.min(keys.len());
+        let group_len = keys.len().div_ceil(groups);
+        keys.par_chunks(group_len).for_each(|group| {
+            for batch in group.chunks(MAX_IN_FLIGHT_KEYS / groups) {
+                handles.coins.prefetch_bounded(batch, COPY_BYTES / groups);
+            }
+        });
+    }
 }
 
 fn window_commitments_match(
