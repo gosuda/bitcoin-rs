@@ -26,6 +26,8 @@ Existing authoritative owners remain unchanged:
   3. **Controlled P2P IBD**: end-to-end wire download, decode, window scheduling, validation, and commit against a deterministic serving peer profile over TCP loopback (`p2p-loopback` in `tools/benchmark-campaign/ibd_bench.py`), alongside in-process scheduler/stager replay (`scheduler-replay` in `crates/node/benches/sync_pipeline.rs`).
 - Early-chain coinbase-only fixtures alone MUST NOT be used to close a modern block, UTXO, script, or commit-window claim; hot-path measurements MUST include signed spend-heavy blocks or a pinned modern mainnet interval with a prepared starting state.
 - Runs MUST build or clone fresh per-run data directories rather than mutating operator chainstate.
+- For a genesis-rooted public-network corpus, `run-binary` MUST check the final header chain work before it starts either arm. The check MUST use the minimum chain work from the binary's identity probe. The runner MUST refuse a missing minimum or a corpus below that minimum. The node still checks headers during replay. For a seeded corpus, the node adds the new header work to the chain work of the restored tip.
+- `prepare-corpus` MUST refuse an existing archive or manifest path. It MUST NOT replace either output.
 - Proof: `crates/node/benches/evidence.rs::ledger_declares_all_three_matched_ibd_workload_domains` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
 
 ### `IBD-02`: Six-identity sample custody and comparability
@@ -37,9 +39,9 @@ Existing authoritative owners remain unchanged:
   4. Storage backend, durability mode, and cache budget (`dbcache_mb`).
   5. Toolchain and build profile (`debug` vs `release`).
   6. Hardware, OS, and mount identity.
-- Samples missing a corpus or required identity field MUST be refused. The Rust ledger requires the fields declared by `crates/node/benches/evidence.rs::Sample`. `Sample::check` rejects a missing corpus, blank sample identity strings, and an unknown compiler version. It does not validate every nested identity value.
+- Samples missing a corpus or required identity field MUST be refused. The Rust ledger requires the fields declared by `crates/node/benches/evidence.rs::Sample`. `Sample::check` rejects a missing corpus, blank identity strings, and the `unknown` identity value. It also rejects stop hashes that are not 64 lowercase hexadecimal characters.
 - The in-process harness obtains its compiler version from `rustc --version` at run time. This value does not prove the compiler used to build the executable. The binary campaign uses a separate build-identity probe.
-- Revision-to-revision comparisons MUST refuse duplicate workload modes. They MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. An explicit diagnostic-unmatched comparison MAY report identity differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
+- Revision-to-revision comparisons MUST refuse duplicate workload modes. They MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. For each workload, both reports MUST identify the corpus ID, manifest digest, start and stop heights, and stop hash. An explicit diagnostic-unmatched comparison MAY report identity differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 - Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
 
@@ -47,7 +49,7 @@ Existing authoritative owners remain unchanged:
 
 - Benchmark harnesses MUST reuse existing `metrics::` counters, gauges, and histograms (`OBS-01`, `OBS-04`) and existing `tracing::` window/flush events (`transition_held_us`, `flush_wait_us`) rather than adding duplicate production instrumentation.
 - Nested and concurrent intervals MUST NOT be summed (`crates/node/benches/evidence.rs`). Parallel worker spans and inclusive stage histograms sit beside wall time, never added to it.
-- Benchmark tooling MUST stay outside production runtime ownership. The binary provides the identity probe only with the `ibd-bench` feature (`bin/bitcoin-rs/src/benchmark_identity.rs::print`). After configuration resolution, the probe exits without starting the node or offline import (`bin/bitcoin-rs/src/main.rs::main`).
+- Benchmark tooling MUST stay outside production runtime ownership. The binary provides the identity probe only with the `ibd-bench` feature (`bin/bitcoin-rs/src/benchmark_identity.rs::print`). After configuration resolution, the probe exits without starting the node or offline import (`bin/bitcoin-rs/src/main.rs::main`). The probe reports the configured network's minimum chain work as a 64-digit hexadecimal string.
 - When `run-binary` uses the identity probe, it MUST wait for the probe to finish before it starts the timer for that run.
 - Proof: `crates/node/benches/evidence.rs::nested_and_concurrent_intervals_are_not_addends` (`scripts/ci-ibd.sh check`). For probe timing, see `tools/benchmark-campaign/ibd_bench.py::_run_binary_command` and `tools/benchmark-campaign/ibd_bench.py::_run_binary_p2p_arm`. Both wait for the probe before they read the start time.
 
@@ -67,7 +69,7 @@ Existing authoritative owners remain unchanged:
 
 ### `IBD-06`: Statistical repeatability and regression accountability
 
-- Reports MUST retain raw per-run samples beside their summaries. Each summary MUST give the sample count `n`, nearest-rank quantiles `p50`, `p95`, and `p99`, and the maximum `max`. For `n > 0`, sort the samples in ascending order. The quantile for fraction `p` is the value at one-based rank `ceil(p * n)`, where `0 < p <= 1`. Use `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py`.
+- Reports MUST retain raw per-run samples beside their summaries. Each summary MUST give the sample count `n`, nearest-rank quantiles `p50`, `p95`, and `p99`, and the maximum `max`. If `n >= 100`, the summary MUST set `p99_supported` to true. If `n < 100`, the summary MUST set `p99_supported` to false and retain the observed `p99` value. For `n > 0`, sort the samples in ascending order. The quantile for fraction `p` is the value at one-based rank `ceil(p * n)`, where `0 < p <= 1`. Use `tools/benchmark-support/percentiles.rs` or `tools/benchmark-campaign/evidence.py`.
 - Repeated runs MUST stay attached to their cells; samples MUST NOT be collapsed or silently dropped (`crates/node/benches/evidence.rs`).
 - Establish measured baselines and host noise ranges before choosing numerical regression thresholds. Do not fabricate throughput targets or absolute wall-clock guarantees.
 - Material hot-path regressions or deliberate resource/performance trade-offs require matched baseline-vs-candidate measurements and an explicit explanation in review evidence.
