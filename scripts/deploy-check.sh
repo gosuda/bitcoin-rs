@@ -10,6 +10,8 @@ usage() {
 
 chart=deploy/helm/bitcoin-rs
 ci_values="$chart/ci/regtest-values.yaml"
+kubeconform_schemas="$PWD/deploy/kubeconform-schemas"
+kubeconform_version=1.33.0
 clean_exit='bitcoin-rs node exited cleanly'
 booting='bitcoin-rs node booting'
 helper_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
@@ -61,14 +63,14 @@ lint_stage() {
     step "helm lint and kubeconform: $values"
     helm lint "$chart" --values "$values"
     helm template check "$chart" --values "$values" |
-      kubeconform -strict -summary -skip ServiceMonitor
+      kubeconform -strict -summary -skip ServiceMonitor -schema-location "$kubeconform_schemas" -kubernetes-version "$kubeconform_version"
   done
   step "helm template and kubeconform: optional listeners"
   helm template check "$chart" --values "$ci_values" \
     --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true \
     --set publicApi.enabled=true --set 'publicApi.allowedHosts={node.example}' \
     --set ingress.enabled=true --set 'ingress.hosts={node.example}' |
-    kubeconform -strict -summary -skip ServiceMonitor
+    kubeconform -strict -summary -skip ServiceMonitor -schema-location "$kubeconform_schemas" -kubernetes-version "$kubeconform_version"
 
   step "helm template: object names for a release name of 53 characters"
   out="$(helm template "$(printf 'r%.0s' $(seq 1 53))" "$chart" --values "$ci_values" \
