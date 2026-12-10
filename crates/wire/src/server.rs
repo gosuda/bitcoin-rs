@@ -24,6 +24,41 @@ const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
 
+pub(crate) const MAX_BROADCAST_BODY_BYTES: usize = 800_000;
+
+const MAX_INFLIGHT_BODY_BYTES: usize = 16 * 1_024 * 1_024;
+
+#[derive(Debug, Default)]
+pub(crate) struct HttpBodyBudget {
+    used: Mutex<usize>,
+}
+
+impl HttpBodyBudget {
+    pub(crate) fn try_acquire(&self, bytes: usize) -> Option<BodyPermit<'_>> {
+        let mut used = self.used.lock();
+        if bytes > MAX_INFLIGHT_BODY_BYTES.saturating_sub(*used) {
+            return None;
+        }
+        *used += bytes;
+        Some(BodyPermit {
+            budget: self,
+            bytes,
+        })
+    }
+}
+
+pub(crate) struct BodyPermit<'a> {
+    budget: &'a HttpBodyBudget,
+    bytes: usize,
+}
+
+impl Drop for BodyPermit<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock();
+        *used -= self.bytes;
+    }
+}
+
 const WRONG_CREDENTIALS_DELAY: Duration = Duration::from_millis(250);
 
 const MAX_DRAIN_BYTES: usize = 64 * 1_024;
@@ -758,17 +793,65 @@ fn serve_connection_with_policy(
         if authenticate_json_rpc_head(auth, &mut reader, &head)? {
             return Ok(());
         }
+        if matches!(route, HttpRoute::Rest { .. } | HttpRoute::RestPost { .. }) && !rest_enabled {
+            write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
+            return Ok(());
+        }
+        let body_limit = route_body_limit(&route);
+        if body_limit > 0 && head.content_length > body_limit {
+            refuse_over_body_limit(
+                reader.get_mut().socket_mut(),
+                &route,
+                &policy,
+                head.origin.as_deref(),
+            )?;
+            discard_request_body(reader.get_mut(), head.content_length);
+            return Ok(());
+        }
+        let skip_body = body_limit == 0 && head.content_length > 0;
+        let _body_permit = if skip_body || head.content_length == 0 {
+            None
+        } else {
+            match handler
+                .context()
+                .http_body_budget
+                .try_acquire(head.content_length)
+            {
+                Some(permit) => Some(permit),
+                None => {
+                    write_status(
+                        reader.get_mut().socket_mut(),
+                        503,
+                        "Service Unavailable",
+                        b"busy",
+                        false,
+                    )?;
+                    return Ok(());
+                }
+            }
+        };
         reader.get_mut().reset_deadline(REQUEST_BODY_TIMEOUT);
-        let request = match read_request_body(&mut reader, head) {
-            Ok(request) => request,
-            Err(error) => {
-                return handle_read_error(
-                    reader.get_mut().socket_mut(),
-                    error,
-                    rest_enabled,
-                    surface,
-                    "malformed http request",
-                );
+        let request = if skip_body {
+            HttpRequest {
+                method: head.method,
+                path: head.path,
+                keep_alive: false,
+                body: Vec::new(),
+                host: head.host,
+                origin: head.origin,
+            }
+        } else {
+            match read_request_body(&mut reader, head) {
+                Ok(request) => request,
+                Err(error) => {
+                    return handle_read_error(
+                        reader.get_mut().socket_mut(),
+                        error,
+                        rest_enabled,
+                        surface,
+                        "malformed http request",
+                    );
+                }
             }
         };
         if handler.is_stopping() {
@@ -1825,6 +1908,71 @@ fn is_broadcast_route(route: &HttpRoute<'_>) -> bool {
     matches!(route, HttpRoute::EsploraPost { path: "/tx", .. })
 }
 
+fn route_body_limit(route: &HttpRoute<'_>) -> usize {
+    match route {
+        HttpRoute::JsonRpc => MAX_BODY_BYTES,
+        HttpRoute::RestPost { .. } => crate::rest::MAX_GETUTXOS_BODY_BYTES,
+        HttpRoute::EsploraPost { surface, path } => {
+            if *path == "/tx" {
+                MAX_BROADCAST_BODY_BYTES
+            } else if *surface == HttpSurface::EsploraBackend
+                && crate::esplora::admission::is_backend_bulk_post(path)
+            {
+                MAX_BODY_BYTES
+            } else {
+                0
+            }
+        }
+        HttpRoute::Rest { .. }
+        | HttpRoute::EsploraGet { .. }
+        | HttpRoute::Preflight { .. }
+        | HttpRoute::NotFound => 0,
+    }
+}
+
+fn refuse_over_body_limit(
+    stream: &mut TcpStream,
+    route: &HttpRoute<'_>,
+    policy: &PublicPolicy,
+    origin: Option<&str>,
+) -> io::Result<()> {
+    if let HttpRoute::EsploraPost { surface, path } = route {
+        if *path == "/tx" {
+            let allow_origin = if *surface == HttpSurface::EsploraPublic {
+                policy.cors_allow_origin(origin)
+            } else {
+                Some("*".to_owned())
+            };
+            return write_response(
+                stream,
+                &crate::rest::Response {
+                    status: 400,
+                    reason: "Bad Request",
+                    content_type: "text/plain",
+                    body: crate::handlers::tx::BROADCAST_HEX_LIMIT_ERROR
+                        .as_bytes()
+                        .to_vec(),
+                },
+                false,
+                surface.cors_policy(allow_origin),
+            );
+        }
+    }
+    write_status(stream, 400, "Bad Request", b"body too large", false)
+}
+
+fn discard_request_body(stream: &mut RequestDeadlineStream, declared: usize) {
+    stream.reset_deadline(DRAIN_BUDGET);
+    let mut remaining = declared;
+    let mut chunk = [0_u8; BODY_READ_CHUNK];
+    while remaining > 0 {
+        match stream.read(&mut chunk[..remaining.min(BODY_READ_CHUNK)]) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => remaining = remaining.saturating_sub(read),
+        }
+    }
+}
+
 fn write_response(
     stream: &mut TcpStream,
     response: &crate::rest::Response,
@@ -2425,6 +2573,64 @@ mod tests {
                 b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             )?;
             assert!(!read.starts_with("HTTP/1.1 404 Not Found"), "{read}");
+            Ok(())
+        }
+
+        #[test]
+        fn broadcast_head_over_limit_refuses_without_reading_body() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let mut stream = public.connect()?;
+            stream.write_all(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+            )?;
+            let response = read_response(&mut stream)?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                response.contains("transaction hex exceeds the broadcast size limit"),
+                "{response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(stream.read(&mut drained)?, 0);
+            Ok(())
+        }
+
+        #[test]
+        fn broadcast_body_at_limit_reaches_handler() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let hex = "00".repeat(400_000);
+            let head = format!(
+                "POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                hex.len()
+            );
+            let mut request = head.into_bytes();
+            request.extend_from_slice(hex.as_bytes());
+            let response = public.request(&request)?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                !response.contains("transaction hex exceeds the broadcast size limit"),
+                "{response}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn exhausted_body_budget_refuses_without_reading() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let _held = public
+                .handler
+                .context()
+                .http_body_budget
+                .try_acquire(MAX_INFLIGHT_BODY_BYTES)
+                .expect("full budget");
+            let mut stream = public.connect()?;
+            stream.write_all(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            )?;
+            let response = read_response(&mut stream)?;
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
             Ok(())
         }
 
