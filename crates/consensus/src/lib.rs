@@ -102,7 +102,8 @@ pub use signet::check_signet_block_solution;
 pub use sigops::{transaction_sigop_cost, transaction_sigop_cost_view};
 pub use verify_block::{
     BlockRuleContext, MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_WEIGHT, WITNESS_SCALE_FACTOR,
-    block_image_witness_commitment_matches, check_block_body_binding, check_image_body_binding,
+    block_image_witness_commitment_matches, block_image_witness_commitment_matches_root,
+    check_block_body_binding, check_image_body_binding,
     compute_merkle_root, is_sixty_four_byte_mutation, verify_block_image_rules, verify_block_rules,
     verify_block_rules_precomputed, verify_flags, verify_merkle_root_with_txids,
 };

@@ -1038,9 +1038,14 @@ fn window_commitments_match(payloads: &[&BlockImage], prepared: &mut [PreparedAp
             return false;
         }
         if unit.view.facts().has_witness() {
-            let commitment_matches = {
-                let wtxids = unit.view.witness_ids();
-                bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
+            let commitment_matches = match unit.view.facts().witness_merkle_root() {
+                Some(root) => {
+                    bitcoin_rs_consensus::block_image_witness_commitment_matches_root(payload, &root)
+                }
+                None => {
+                    let wtxids = unit.view.witness_ids();
+                    bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
+                }
             };
             if !commitment_matches {
                 return false;

@@ -1,12 +1,12 @@
 use crate::primitives::{
-    BlockImage, Header, Tx, TxOut, TxView, Txid, Wtxid,
+    BlockImage, Hash256, Header, Tx, TxOut, TxView, Txid, Wtxid,
     encode::{double_sha256, finalize_double_sha256},
     layout::{ParsedBlock, ParsedTransaction},
     varint,
 };
 use sha2::{Digest, Sha256};
 
-use crate::verify_block::merkle_root_and_mutation_borrowed;
+use crate::verify_block::{compute_merkle_root, merkle_root_and_mutation_borrowed};
 
 #[expect(
     clippy::as_conversions,
@@ -21,6 +21,7 @@ pub struct BlockFacts {
     has_witness: bool,
     weight: u64,
     merkle_root: Option<Txid>,
+    witness_merkle_root: Option<Txid>,
     merkle_mutated: bool,
 }
 
@@ -56,6 +57,10 @@ impl BlockFacts {
         let total = len_u64(parsed.consumed_len());
         let weight = stripped.saturating_mul(3).saturating_add(total);
         let (merkle_root, merkle_mutated) = merkle_root_and_mutation(&txids);
+        let witness_merkle_root = has_witness
+            .then_some(wtxids.as_deref())
+            .flatten()
+            .and_then(witness_merkle_root_of);
 
         Self {
             txids,
@@ -63,6 +68,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root,
             merkle_mutated,
         }
     }
@@ -98,6 +104,10 @@ impl BlockFacts {
         let total = len_u64(image.bytes().len());
         let weight = stripped.saturating_mul(3).saturating_add(total);
         let (merkle_root, merkle_mutated) = merkle_root_and_mutation(&txids);
+        let witness_merkle_root = has_witness
+            .then_some(wtxids.as_deref())
+            .flatten()
+            .and_then(witness_merkle_root_of);
 
         Self {
             txids,
@@ -105,6 +115,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root,
             merkle_mutated,
         }
     }
@@ -126,6 +137,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -163,6 +175,11 @@ impl BlockFacts {
     #[must_use]
     pub const fn merkle_root(&self) -> Option<Txid> {
         self.merkle_root
+    }
+
+    #[must_use]
+    pub const fn witness_merkle_root(&self) -> Option<Txid> {
+        self.witness_merkle_root
     }
 
     #[must_use]
@@ -313,6 +330,16 @@ fn decoded_block_weight(txs: &[Tx]) -> u64 {
 fn merkle_root_and_mutation(txids: &[Txid]) -> (Option<Txid>, bool) {
     merkle_root_and_mutation_borrowed(txids)
         .map_or((None, false), |(root, mutated)| (Some(root), mutated))
+}
+
+fn witness_merkle_root_of(wtxids: &[Wtxid]) -> Option<Txid> {
+    if wtxids.is_empty() {
+        return None;
+    }
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
+    leaves.push([0_u8; 32]);
+    leaves.extend(wtxids.iter().skip(1).map(|wtxid| *wtxid.as_bytes()));
+    compute_merkle_root(&mut leaves).map(|root| Txid(Hash256::from_le_bytes(&root)))
 }
 
 fn txid_and_base_size(tx: &ParsedTransaction<'_>) -> (Txid, u64) {

@@ -685,11 +685,13 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
     .is_ok()
 }
 
-#[must_use]
-pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
-    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
-        return false;
-    }
+enum ImageWitnessBinding<'a> {
+    Absent,
+    Malformed,
+    Present { commitment: &'a [u8], nonce: &'a [u8] },
+}
+
+fn image_witness_binding(image: &BlockImage) -> ImageWitnessBinding<'_> {
     let coinbase = image.tx(0);
     let mut commitment = None;
     for i in (0..coinbase.output_count()).rev() {
@@ -701,31 +703,71 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
             break;
         }
     }
-    if let Some(commitment) = commitment {
-        if coinbase.input_count() == 0 {
-            return false;
-        }
-        if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
-            return false;
-        }
-        let nonce = coinbase.witness_item(0, 0);
-        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
-        for (index, wtxid) in wtxids.iter().enumerate() {
-            leaves.push(if index == 0 {
-                [0_u8; 32]
-            } else {
-                *wtxid.as_bytes()
-            });
-        }
-        let Some(root) = compute_merkle_root(&mut leaves) else {
-            return false;
-        };
-        let mut buffer = [0_u8; 64];
-        buffer[..32].copy_from_slice(&root);
-        buffer[32..].copy_from_slice(nonce);
-        return &double_sha256(&buffer).to_le_bytes()[..] == commitment;
+    let Some(commitment) = commitment else {
+        return ImageWitnessBinding::Absent;
+    };
+    if coinbase.input_count() == 0 {
+        return ImageWitnessBinding::Malformed;
     }
-    !image.has_witness()
+    if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
+        return ImageWitnessBinding::Malformed;
+    }
+    ImageWitnessBinding::Present {
+        commitment,
+        nonce: coinbase.witness_item(0, 0),
+    }
+}
+
+fn commitment_matches_root(commitment: &[u8], root: &[u8; 32], nonce: &[u8]) -> bool {
+    let mut buffer = [0_u8; 64];
+    buffer[..32].copy_from_slice(root);
+    buffer[32..].copy_from_slice(nonce);
+    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+}
+
+pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
+    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present {
+            commitment,
+            nonce,
+        } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
+    for (index, wtxid) in wtxids.iter().enumerate() {
+        leaves.push(if index == 0 {
+            [0_u8; 32]
+        } else {
+            *wtxid.as_bytes()
+        });
+    }
+    let Some(root) = compute_merkle_root(&mut leaves) else {
+        return false;
+    };
+    commitment_matches_root(commitment, &root, nonce)
+}
+
+#[must_use]
+pub fn block_image_witness_commitment_matches_root(
+    image: &BlockImage,
+    root: &Txid,
+) -> bool {
+    if image.tx_count() == 0 {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present {
+            commitment,
+            nonce,
+        } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    commitment_matches_root(commitment, root.as_bytes(), nonce)
 }
 pub fn check_block_body_binding(
     block: &Block,
