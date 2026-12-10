@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bitcoin-rs.fullname" . }}
+  labels:
+    {{- include "bitcoin-rs.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "bitcoin-rs.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: p2p
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "bitcoin-rs.rpcClientLabel" . | nindent 14 }}
+      ports:
+        - port: rpc
+    {{- if .Values.metrics.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "bitcoin-rs.rpcClientLabel" . | nindent 14 }}
+        {{- with .Values.networkPolicy.metricsFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - port: metrics
+    {{- end }}
+    {{- if .Values.publicApi.enabled }}
+    - ports:
+        - port: public
+    {{- end }}
+{{- end }}

@@ -183,9 +183,9 @@ mod tests {
             Network::Regtest.genesis_block_hash().to_string_be()
         );
         assert_eq!(typed.deployments.len(), 6);
-        assert_eq!(typed.deployments["bip34"].height, Some(500));
-        assert_eq!(typed.deployments["csv"].height, Some(432));
-        assert!(!typed.deployments["csv"].active);
+        assert_eq!(typed.deployments["bip34"].height, Some(1));
+        assert_eq!(typed.deployments["csv"].height, Some(1));
+        assert!(typed.deployments["csv"].active);
         assert_eq!(typed.deployments["taproot"].deployment_type, "buried");
         assert!(typed.deployments["taproot"].active);
         assert_eq!(

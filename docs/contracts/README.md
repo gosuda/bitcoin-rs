@@ -13,6 +13,7 @@
 - [embedding.md](embedding.md): `EMB-01`–`EMB-10`.
 - [external-api.md](external-api.md): `API-01`–`API-40`.
 - [formal-verification.md](formal-verification.md): no clause IDs.
+- [ibd-performance.md](ibd-performance.md): `IBD-01`–`IBD-06`.
 - [indexing.md](indexing.md): `IDX-01`–`IDX-13`.
 - [mempool-mutations.md](mempool-mutations.md): `MPL-01`–`MPL-04`.
 - [mempool-policy.md](mempool-policy.md): `POL-01`–`POL-07`.
@@ -24,7 +25,7 @@
 - [storage-footprint.md](storage-footprint.md): `FP-01`–`FP-04`.
 - [synchronization.md](synchronization.md): `CONV-1`, `SYNC-01`–`SYNC-07`.
 - [test-evidence.md](test-evidence.md): no clause IDs.
-- [validation-default.md](validation-default.md): `VAL-01`–`VAL-03`, `DAA-01`.
+- [validation-default.md](validation-default.md): `VAL-01`–`VAL-03`, `DAA-01`, `FLG-01`–`FLG-02`.
 - [wallet-facing.md](wallet-facing.md): `WF-01`–`WF-03`.
 <!-- contract-index:end -->
 Tests map to contracts, not tasks; see [test-evidence.md](test-evidence.md).
