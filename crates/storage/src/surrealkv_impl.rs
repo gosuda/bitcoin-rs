@@ -52,29 +52,52 @@ enum BridgeRequest {
     },
 }
 
+struct WorkerDoneGuard {
+    queue: Arc<BridgeQueue>,
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.queue.done.store(true, Ordering::SeqCst);
+        self.queue.closed.store(true, Ordering::SeqCst);
+        {
+            let mut guard = self.queue.queue.lock();
+            guard.clear();
+            self.queue.not_full.notify_all();
+        }
+        self.queue.notify.notify_one();
+    }
+}
+
 struct BridgeQueue {
     queue: parking_lot::Mutex<VecDeque<BridgeRequest>>,
     not_full: parking_lot::Condvar,
     notify: Arc<tokio::sync::Notify>,
     capacity: usize,
     closed: AtomicBool,
+    done: AtomicBool,
+    #[cfg(any(test, feature = "test-seam"))]
+    panic_on_commit: AtomicBool,
 }
 
 impl BridgeQueue {
     fn send(&self, req: BridgeRequest) -> Result<(), StorageError> {
         let mut guard = self.queue.lock();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(StorageError::Backend(
-                "surrealkv bridge is closed".to_string(),
-            ));
-        }
-        while guard.len() >= self.capacity {
-            self.not_full.wait(&mut guard);
+        loop {
+            if self.done.load(Ordering::Acquire) {
+                return Err(StorageError::Backend(
+                    "surrealkv runtime worker hung up".to_string(),
+                ));
+            }
             if self.closed.load(Ordering::Acquire) {
                 return Err(StorageError::Backend(
                     "surrealkv bridge is closed".to_string(),
                 ));
             }
+            if guard.len() < self.capacity {
+                break;
+            }
+            self.not_full.wait(&mut guard);
         }
         guard.push_back(req);
         drop(guard);
@@ -113,6 +136,9 @@ impl BridgeHandle {
             notify: Arc::clone(&notify),
             capacity: 1024,
             closed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-seam"))]
+            panic_on_commit: AtomicBool::new(false),
         });
 
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
@@ -123,6 +149,9 @@ impl BridgeHandle {
         let thread_handle = std::thread::Builder::new()
             .name("surrealkv-rt".to_string())
             .spawn(move || {
+                let _worker_done = WorkerDoneGuard {
+                    queue: Arc::clone(&worker_queue),
+                };
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .build()
@@ -170,6 +199,10 @@ impl BridgeHandle {
 
                         match req {
                             Some(BridgeRequest::Commit { mut txn, reply }) => {
+                                #[cfg(any(test, feature = "test-seam"))]
+                                if worker_queue.panic_on_commit.swap(false, Ordering::SeqCst) {
+                                    panic!("injected surrealkv worker commit panic");
+                                }
                                 let res = txn.commit().await.map_err(|e| match e {
                                     surrealkv::Error::TransactionWriteConflict => {
                                         StorageError::Backend(
@@ -219,7 +252,17 @@ impl BridgeHandle {
         Ok((handle, tree))
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_commit_panic(&self) {
+        self.queue.panic_on_commit.store(true, Ordering::SeqCst);
+    }
+
     fn commit(&self, txn: surrealkv::Transaction) -> Result<(), StorageError> {
+        if self.queue.done.load(Ordering::Acquire) {
+            return Err(StorageError::Backend(
+                "surrealkv runtime worker hung up".to_string(),
+            ));
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.queue.send(BridgeRequest::Commit {
             txn,
@@ -267,6 +310,20 @@ impl BridgeHandle {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         {
             let mut guard = self.queue.queue.lock();
+            if self.queue.done.load(Ordering::Acquire) {
+                drop(guard);
+                let handle = self.worker_thread.lock().take();
+                if let Some(h) = handle {
+                    if h.join().is_err() {
+                        return Err(StorageError::Backend(
+                            "surrealkv runtime worker panicked during shutdown".to_string(),
+                        ));
+                    }
+                }
+                return Err(StorageError::Backend(
+                    "surrealkv runtime worker hung up".to_string(),
+                ));
+            }
             guard.push_back(BridgeRequest::Close { reply: reply_tx });
             self.queue.not_full.notify_all();
         }
@@ -508,6 +565,11 @@ impl SurrealKvStore {
 
     pub fn close(&self) -> Result<(), StorageError> {
         self.bridge.close()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_worker_commit_panic(&self) {
+        self.bridge.arm_commit_panic();
     }
 
     fn check_open(&self) -> Result<(), StorageError> {
@@ -1283,6 +1345,8 @@ fn count_write(durability: &'static str, encoded_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::{SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES, SurrealKvStore};
+    use crate::ColumnFamily;
+    use crate::KvStore;
     use crate::test_support::TestResult;
 
     #[test]
@@ -1292,6 +1356,50 @@ mod tests {
         let store = SurrealKvStore::open_with_cache(dir.path(), cache_bytes)?;
         let memtable_bytes = u64::try_from(SURREALKV_DEFAULT_MAX_MEMTABLE_BYTES)? * 3;
         assert_eq!(store.engine_cache_bytes(), cache_bytes + memtable_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_panic_returns_errors_instead_of_hanging() -> TestResult {
+        use std::sync::Arc;
+        use std::time::Duration;
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SurrealKvStore::open_with_cache(
+            dir.path(),
+            8 * 1024 * 1024,
+        )?);
+        store.put(ColumnFamily::Coins, b"bridge-latch-k0", b"v0")?;
+        store.arm_worker_commit_panic();
+        assert!(
+            store
+                .put(ColumnFamily::Coins, b"bridge-latch-k1", b"v1")
+                .is_err()
+        );
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = write_tx.send(writer.put(ColumnFamily::Coins, b"bridge-latch-k2", b"v2"));
+        });
+        match write_rx.recv_timeout(HANG_GUARD) {
+            Ok(result) => assert!(result.is_err()),
+            Err(_) => {
+                std::mem::forget(store);
+                panic!("write after worker panic hung");
+            }
+        }
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let closer = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = close_tx.send(closer.close());
+        });
+        match close_rx.recv_timeout(HANG_GUARD) {
+            Ok(result) => assert!(result.is_err()),
+            Err(_) => {
+                std::mem::forget(store);
+                panic!("close after worker panic hung");
+            }
+        }
         Ok(())
     }
 }
