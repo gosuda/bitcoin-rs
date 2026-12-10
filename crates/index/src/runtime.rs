@@ -8985,6 +8985,54 @@ mod recovery_tests {
         assert_eq!(h.watermarks().script_live, committed);
     }
 
+    // IDX-06, IDX-07
+    #[test]
+    fn corrupt_body_with_missing_undo_surfaces_the_body_failure_not_an_undo_gap() {
+        for mismatched in [false, true] {
+            let f = ForkFixture::new(6);
+            f.persist_undo();
+            let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::SCRIPT_LIVE);
+            h.set_tip(&f.tip(f.a[1]));
+            h.settle(&mut None);
+            let before = h.watermarks();
+
+            let key = f.a_key(3);
+            let body = if mismatched {
+                let branch_key = f.branch_key(&f.b, 3);
+                f.bodies.bodies.lock()[&branch_key].clone()
+            } else {
+                vec![0; 10]
+            };
+            f.bodies.bodies.lock().insert(key, body);
+            f.bodies.undo.lock().remove(&key);
+            h.set_tip(&f.tip(f.a[5]));
+
+            let error = match h.worker.reconcile_once(&mut None) {
+                Err(DerivedIndexWorkerError::Index(error)) => error,
+                other => panic!("a corrupt body must surface its body failure: {other:?}"),
+            };
+            if mismatched {
+                let IndexError::BlockIdentityMismatch {
+                    height,
+                    expected,
+                    actual,
+                } = &error
+                else {
+                    panic!("a mismatched body must fail its identity: {error:?}");
+                };
+                assert_eq!(
+                    (*height, *expected, *actual),
+                    (3, key.1, f.b[2].1.to_le_bytes())
+                );
+            } else {
+                assert!(matches!(error, IndexError::BlockParse(_)), "{error:?}");
+            }
+            assert!(h.runtime.undo_gap().is_none());
+            assert_eq!(h.runtime.script_live_failure(), None);
+            assert_eq!(h.watermarks(), before);
+        }
+    }
+
     // IDX-07
     #[test]
     fn undo_read_failure_is_not_a_missing_undo() {
@@ -10043,6 +10091,97 @@ mod recovery_tests {
             }),
             "every facts block must reach the watermark despite the one-row batch limit"
         );
+    }
+
+    // IDX-06, BUD-06
+    #[test]
+    fn uncharged_facts_owner_bytes_are_charged_once_per_batch() {
+        use super::catch_up::facts_build_bytes;
+        use bitcoin_rs_storage::CommittedFacts;
+
+        struct PeakLedger {
+            outstanding: StdMutex<u64>,
+            capacity: u64,
+            peak: StdMutex<u64>,
+            refusals: StdMutex<u32>,
+        }
+
+        impl BudgetCharge for PeakLedger {
+            fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+                let mut outstanding = self.outstanding.lock().expect("ledger lock");
+                let next = outstanding.saturating_add(bytes);
+                if next > self.capacity {
+                    *self.refusals.lock().expect("ledger lock") += 1;
+                    return Err(BudgetError::BudgetExhausted);
+                }
+                *outstanding = next;
+                let mut peak = self.peak.lock().expect("ledger lock");
+                if next > *peak {
+                    *peak = next;
+                }
+                Ok(())
+            }
+
+            fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
+                Ok(())
+            }
+
+            fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
+                let mut outstanding = self.outstanding.lock().expect("ledger lock");
+                *outstanding = outstanding.saturating_sub(bytes);
+            }
+
+            fn available_bytes(&self, _: BudgetOwner) -> u64 {
+                self.capacity
+                    .saturating_sub(*self.outstanding.lock().expect("ledger lock"))
+            }
+        }
+
+        let f = ForkFixture::new(4);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        let tip = f.tip(f.a[3]);
+        let blocks = committed_chain(&f, &f.a, 0, 4);
+        f.bodies.bodies.lock().clear();
+        h.set_tip(&tip);
+
+        let facts = Arc::new(CommittedFacts {
+            commit_id: 1,
+            blocks,
+        });
+        let owner_bytes = facts.size_bytes();
+        assert!(owner_bytes > 0, "the facts owner must retain bytes");
+        let projection_bytes: u64 = facts.blocks.iter().map(facts_build_bytes).sum();
+        let capacity = owner_bytes.saturating_add(projection_bytes);
+        let ledger = Arc::new(PeakLedger {
+            outstanding: StdMutex::new(0),
+            capacity,
+            peak: StdMutex::new(0),
+            refusals: StdMutex::new(0),
+        });
+        let budget: Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = ledger.clone();
+        let charge = ChargeHandle::new(budget, BudgetOwner::IndexBuilder);
+        h.worker.build_charge = Some(charge.clone());
+        let (facts_tx, facts_rx) = crossbeam_channel::bounded(1);
+        h.worker.facts_rx = Some(facts_rx);
+        facts_tx.send(facts).expect("facts send");
+
+        let mut pending = None;
+        let mut caught_up = false;
+        for _ in 0..8 {
+            match h.worker.reconcile_once(&mut pending).expect("reconcile") {
+                ReconcileAction::CaughtUp => {
+                    caught_up = true;
+                    break;
+                }
+                ReconcileAction::Stalled => panic!("worker stalled before the facts tip"),
+                ReconcileAction::Progressed | ReconcileAction::Buffered => {}
+            }
+        }
+        assert!(caught_up, "the facts batch must drive the index to the tip");
+        assert_eq!(*ledger.peak.lock().expect("ledger lock"), capacity);
+        assert_eq!(*ledger.refusals.lock().expect("ledger lock"), 0);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        assert_eq!(charge.available(), capacity);
     }
 
     use bitcoin_rs_storage::{ColumnFamily, KvStore};

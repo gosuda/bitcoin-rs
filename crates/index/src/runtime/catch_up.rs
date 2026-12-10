@@ -122,7 +122,7 @@ pub const REPLAY_BUILD_CAPACITY_BYTES: u64 = decode_reservation(MAX_BLOCK_SERIAL
     + 3 * UNDO_PREFIX_BYTES
     + ROW_BUILD_BYTES_PER_ELEMENT;
 
-fn facts_build_bytes(block: &CommittedBlock) -> u64 {
+pub(super) fn facts_build_bytes(block: &CommittedBlock) -> u64 {
     let mut elements = u64::try_from(block.txs.len()).unwrap_or(u64::MAX);
     let mut scripts = 0_u64;
     for tx in &block.txs {
@@ -214,6 +214,18 @@ fn replay_shape(
 
 fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> AnchoredPreparation {
     let identity = work.identity;
+    let image = match work.body {
+        Ok(image) => image,
+        Err(error) => return Ok(Err(error)),
+    };
+    let actual = image.block_hash().0.to_le_bytes();
+    if actual != identity.hash {
+        return Ok(Err(IndexError::BlockIdentityMismatch {
+            height: identity.height,
+            expected: identity.hash,
+            actual,
+        }));
+    }
     let anchor = match work.undo? {
         Some(bytes) => {
             let hash = Hash256::from_le_bytes(&identity.hash);
@@ -227,13 +239,12 @@ fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> Anch
         }
         None => None,
     };
-    let prepared = work.body.and_then(|image| {
-        let spent: &dyn crate::SpentCoins = match &anchor {
-            Some(anchor) => anchor,
-            None => &NoSpentScripts,
-        };
-        PreparedBlock::from_image(capabilities, identity.height, identity.hash, &image, spent)
-    });
+    let spent: &dyn crate::SpentCoins = match &anchor {
+        Some(anchor) => anchor,
+        None => &NoSpentScripts,
+    };
+    let prepared =
+        PreparedBlock::from_image(capabilities, identity.height, identity.hash, &image, spent);
     drop(anchor);
     Ok(prepared.map(|mut result| {
         work.credit.resize(work.prepared_bytes);
@@ -696,7 +707,8 @@ impl Worker {
             let Some(permit) = self.cpu_slot() else {
                 return self.stop_for_build_credit(state, history).map(Some);
             };
-            let bytes = facts_build_bytes(&facts).saturating_add(facts.uncharged_owner_bytes());
+            let owner_bytes = state.batch.uncharged_owner_bytes(&facts);
+            let bytes = facts_build_bytes(&facts).saturating_add(owner_bytes);
             let Some(credit) = self.admit_build_credit(state, bytes) else {
                 drop(permit);
                 return self.stop_for_build_credit(state, history).map(Some);

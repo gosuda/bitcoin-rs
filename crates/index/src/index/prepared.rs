@@ -45,10 +45,10 @@ pub(crate) enum PreparedFacts {
 }
 
 impl PreparedFacts {
-    pub(crate) fn uncharged_owner_bytes(&self) -> u64 {
+    fn uncharged_owner(&self) -> Option<&Arc<QueuedFacts>> {
         match self {
-            Self::Queued { owner, .. } if owner._charge.is_none() => owner.bytes(),
-            _ => 0,
+            Self::Queued { owner, .. } if owner._charge.is_none() => Some(owner),
+            _ => None,
         }
     }
 }
@@ -133,6 +133,7 @@ pub struct PreparedBatch {
     build_bytes: u64,
     family_bytes: IndexRowBytes,
     capabilities: Option<IndexCapabilities>,
+    charged_owners: Vec<usize>,
 }
 
 impl PreparedBatch {
@@ -145,6 +146,7 @@ impl PreparedBatch {
             build_bytes: 0,
             family_bytes: IndexRowBytes::ZERO,
             capabilities: None,
+            charged_owners: Vec::new(),
         }
     }
 
@@ -182,6 +184,11 @@ impl PreparedBatch {
         self.build_bytes = self
             .build_bytes
             .saturating_add(block.build_credit.as_ref().map_or(0, |credit| credit.bytes));
+        if let Some(owner) = block.committed.uncharged_owner()
+            && !self.owner_is_charged(owner)
+        {
+            self.charged_owners.push(Arc::as_ptr(owner).addr());
+        }
         self.blocks.push(block);
         self.capabilities.get_or_insert(capabilities);
         Ok(())
@@ -205,6 +212,17 @@ impl PreparedBatch {
 
     pub(crate) const fn build_bytes(&self) -> u64 {
         self.build_bytes
+    }
+
+    pub(crate) fn uncharged_owner_bytes(&self, facts: &PreparedFacts) -> u64 {
+        facts
+            .uncharged_owner()
+            .filter(|owner| !self.owner_is_charged(owner))
+            .map_or(0, |owner| owner.bytes())
+    }
+
+    fn owner_is_charged(&self, owner: &Arc<QueuedFacts>) -> bool {
+        self.charged_owners.contains(&Arc::as_ptr(owner).addr())
     }
 
     pub(crate) const fn family_bytes(&self) -> IndexRowBytes {
