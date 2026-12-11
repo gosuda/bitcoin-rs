@@ -900,7 +900,6 @@ fn serve_connection_with_policy(
                 &policy,
                 head.origin.as_deref(),
             )?;
-            discard_request_body(reader.get_mut(), head.content_length);
             return Ok(());
         }
         let skip_body = body_limit == 0 && head.content_length > 0;
@@ -914,12 +913,27 @@ fn serve_connection_with_policy(
             {
                 Some(permit) => Some(permit),
                 None => {
-                    write_status(
+                    let cors = match &route {
+                        HttpRoute::EsploraPost { surface, path } if *path == "/tx" => {
+                            let allow_origin = if *surface == HttpSurface::EsploraPublic {
+                                policy.cors_allow_origin(head.origin.as_deref())
+                            } else {
+                                Some("*".to_owned())
+                            };
+                            surface.cors_policy(allow_origin)
+                        }
+                        _ => CorsPolicy::Disabled,
+                    };
+                    write_response(
                         reader.get_mut().socket_mut(),
-                        503,
-                        "Service Unavailable",
-                        b"busy",
+                        &crate::rest::Response {
+                            status: 503,
+                            reason: "Service Unavailable",
+                            content_type: "application/json",
+                            body: b"busy".to_vec(),
+                        },
                         false,
+                        cors,
                     )?;
                     return Ok(());
                 }
@@ -2086,18 +2100,6 @@ fn refuse_over_body_limit(
     write_status(stream, 400, "Bad Request", b"body too large", false)
 }
 
-fn discard_request_body(stream: &mut RequestDeadlineStream, declared: usize) {
-    stream.reset_deadline(DRAIN_BUDGET);
-    let mut remaining = declared;
-    let mut chunk = [0_u8; BODY_READ_CHUNK];
-    while remaining > 0 {
-        match stream.read(&mut chunk[..remaining.min(BODY_READ_CHUNK)]) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => remaining = remaining.saturating_sub(read),
-        }
-    }
-}
-
 fn write_response(
     stream: &mut TcpStream,
     response: &crate::rest::Response,
@@ -2784,6 +2786,10 @@ mod tests {
             )?;
             let response = read_response(&mut stream)?;
             assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            assert!(
+                response.contains("Access-Control-Allow-Origin:"),
+                "{response}"
+            );
             Ok(())
         }
 
