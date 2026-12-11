@@ -24,6 +24,21 @@ import check_models
 MODULES = (("PeerLeases", "Session", 128), ("ChainAdmission", "Commit", 16))
 
 
+def wait_for_exit_state(pid: int, deadline_seconds: float = 5.0) -> str | None:
+    deadline = time.monotonic() + deadline_seconds
+    state = None
+    while time.monotonic() < deadline:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except (ProcessLookupError, FileNotFoundError):
+            return None
+        state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
+        if state == "Z":
+            return state
+        time.sleep(0.01)
+    return state
+
+
 class ModelEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -365,12 +380,8 @@ class ModelEvidenceTests(unittest.TestCase):
                     "evidence_rc": 14,
                 },
             )
-            try:
-                stat = Path(f"/proc/{descendant}/stat").read_text(encoding="ascii")
-            except (ProcessLookupError, FileNotFoundError):
-                stat = None
-            if stat is not None:
-                state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
+            state = wait_for_exit_state(descendant)
+            if state is not None:
                 self.assertEqual(state, "Z")
 
     def test_parallel_execution_preserves_summary_order_and_worst_code_selection(self) -> None:
@@ -723,20 +734,8 @@ class ModelEvidenceTests(unittest.TestCase):
             raise outcome["error"]
         records = outcome["records"]
         self.assertEqual(records["safety"]["evidence_rc"], 14)
-        deadline = time.monotonic() + 5.0
-        state = None
-        reaped = False
-        while time.monotonic() < deadline:
-            try:
-                stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="ascii")
-                state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
-            except (ProcessLookupError, FileNotFoundError):
-                reaped = True
-                break
-            if state == "Z":
-                break
-            time.sleep(0.01)
-        if not reaped:
+        state = wait_for_exit_state(child_pid)
+        if state is not None:
             self.assertEqual(state, "Z")
         check_models.register_session(999999)
         self.assertIn(999999, check_models.LIVE_SESSIONS)
