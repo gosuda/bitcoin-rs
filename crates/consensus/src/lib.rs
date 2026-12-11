@@ -20,6 +20,8 @@ pub mod script_cache;
 mod sha256d64;
 pub mod signet;
 mod sigops;
+#[cfg(any(test, feature = "test-seam"))]
+pub mod test_gate;
 #[cfg(test)]
 pub(crate) mod test_error {
     #[derive(Debug, thiserror::Error)]
