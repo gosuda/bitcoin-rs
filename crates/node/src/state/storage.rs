@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::open::NodeOpenError;
 
 mod prune_target;
+mod prune_worker;
 mod snapshot_admission;
+pub(super) use prune_worker::AutomaticPruneTrigger;
 
 pub(super) struct NodeStorage {
     backend: StorageBackend,
@@ -400,9 +402,9 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             Some(target_bytes) if target_bytes > 0 => target_bytes,
             _ => return Ok(None),
         };
-        let Some(body_store) = self.authority.block_body_store() else {
+        if self.authority.block_body_store().is_none() {
             return Ok(None);
-        };
+        }
         let applied_tip_height = self
             .authority
             .applied_tip_snapshot()
@@ -411,7 +413,6 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
         let selected_height = prune_target::select_target_height(
             &*self.store,
-            body_store,
             applied_tip_height,
             durable_tip_height,
             target_bytes,

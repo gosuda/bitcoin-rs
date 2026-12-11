@@ -7,6 +7,7 @@ use super::PACKAGE_INGRESS_MAX_BYTES;
 use super::TxIndexSpawn;
 use super::build_derived_index_open_spec;
 use super::derived_index_capabilities;
+use super::storage::AutomaticPruneTrigger;
 use super::storage::NodeStorage;
 use super::storage::StoredBlockBodySource;
 use crate::NodeConfig;
@@ -64,6 +65,8 @@ pub enum NodeOpenError {
     ZmqBind(#[from] bitcoin_rs_wire::zmq::ZmqBindError),
     #[error(transparent)]
     Apply(Box<bitcoin_rs_chain::ApplyError>),
+    #[error("start automatic prune worker")]
+    PruneWorker(#[source] std::io::Error),
     #[error("create data_dir {path}")]
     CreateDataDir {
         path: PathBuf,
@@ -791,14 +794,10 @@ impl NodeState {
             None
         };
         if let Some(prune_service) = &prune_service {
-            let prune_service = Arc::downgrade(prune_service);
-            chainstate.set_checkpoint_published_hook(move || {
-                if let Some(prune_service) = prune_service.upgrade() {
-                    if let Err(error) = prune_service.prune_to_target() {
-                        log::warn!("prune to target failed after checkpoint publication: {error}");
-                    }
-                }
-            });
+            let trigger = AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
+                .map_err(NodeOpenError::PruneWorker)?;
+            trigger.request();
+            chainstate.set_checkpoint_published_hook(move || trigger.request());
         }
         tracing::info!(
             backend = storage.kind(),

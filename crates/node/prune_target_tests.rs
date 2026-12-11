@@ -5,6 +5,7 @@ use bitcoin_rs_consensus::primitives::{
 use bitcoin_rs_node::state::NodeState;
 use bitcoin_rs_node::test_support::{TestError, TestResult};
 use bitcoin_rs_node::{Network as NodeNetwork, NodeConfig};
+use bitcoin_rs_wire::context::PruneService;
 
 const TARGET_MB: u64 = 1;
 const TARGET_BYTES: u64 = 1024 * 1024;
@@ -70,16 +71,11 @@ fn automatic_prune_converges_to_target_after_checkpoint() -> TestResult {
             "fixture total {total} must exceed target {TARGET_BYTES}"
         )));
     }
-    let max_body = applied
-        .iter()
-        .map(|(_, _, len)| {
-            u64::try_from(*len).map_err(|error| TestError::message(error.to_string()))
-        })
-        .collect::<Result<Vec<u64>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+    let Some(service) = state.prune_service() else {
+        return Err(TestError::Missing("prune service with target"));
+    };
     state.publish_checkpoint()?;
+    wait_for_pruneheight(service.as_ref())?;
     let chainstate = state.chainstate();
     let Some(store) = chainstate.block_body_store() else {
         return Err(TestError::Missing("running node has no body store"));
@@ -111,18 +107,25 @@ fn automatic_prune_converges_to_target_after_checkpoint() -> TestResult {
     if store.load_block_body(tip.0, tip.1)?.is_none() {
         return Err(TestError::message("tip body missing after automatic prune"));
     }
-    if retained > TARGET_BYTES.saturating_add(max_body) {
+    if retained > TARGET_BYTES {
         return Err(TestError::message(format!(
-            "retained {retained} exceeds target {TARGET_BYTES} plus one block {max_body}"
+            "retained {retained} exceeds target {TARGET_BYTES}"
         )));
     }
-    let Some(service) = state.prune_service() else {
-        return Err(TestError::Missing("prune service with target"));
-    };
-    if service.status().pruneheight.is_none() {
-        return Err(TestError::message(
-            "automatic prune advanced no pruneheight without an RPC call",
-        ));
-    }
     Ok(())
+}
+
+fn wait_for_pruneheight(service: &dyn PruneService) -> TestResult {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if service.status().pruneheight.is_some() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(TestError::message(
+                "automatic prune advanced no pruneheight after checkpoint publication",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

@@ -7,10 +7,17 @@ mod lease;
 
 pub use crate::undo::block_undo_key;
 pub use block_pruner::{BLOCK_DATA_CF, block_body_key};
+
 pub use lease::{
     HistoryAccess, HistoryLease, HistoryUnavailable, MandatoryRetention, PruneReservation,
     RetentionBudget, RetentionError, RetentionLease, RetentionRegistry,
 };
+
+#[must_use]
+pub fn block_body_row_len(row: &[u8]) -> Option<u64> {
+    crate::BlockFilePosition::decode(row).map(|position| u64::from(position.len))
+}
+
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
