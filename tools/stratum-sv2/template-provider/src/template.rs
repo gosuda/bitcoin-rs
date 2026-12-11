@@ -80,7 +80,7 @@ impl TemplateState {
         SetNewPrevHashOwned {
             template_id: self.id,
             prev_hash: U256Owned::from(*self.candidate.previous_block_hash.as_byte_array()),
-            header_timestamp: self.candidate.current_time,
+            ntime_start: self.candidate.current_time,
             n_bits: bits,
             target: U256Owned::from(
                 Target::from(CompactTarget::from_consensus(bits)).to_le_bytes(),
@@ -116,9 +116,9 @@ impl TemplateState {
                 version: solution.version as i32,
                 prev_blockhash: BlockHash::from(self.candidate.previous_block_hash),
                 merkle_root: Hash256::from_le_bytes(&root),
-                time: solution.header_timestamp,
+                time: solution.ntime,
                 bits: self.candidate.bits,
-                nonce: solution.header_nonce,
+                nonce: solution.nonce,
             },
             txs: std::iter::once(coinbase)
                 .chain(

@@ -84,6 +84,12 @@ pub enum NodeOpenError {
         #[source]
         source: bitcoin_rs_storage::recovery_evidence::EvidenceError,
     },
+    #[error("read applied-tip witness {path}")]
+    WitnessRead {
+        path: PathBuf,
+        #[source]
+        source: bitcoin_rs_storage::recovery_evidence::EvidenceError,
+    },
     #[error("inbound headers receiver already taken")]
     InboundHeadersReceiverTaken,
     #[error("inbound blocks receiver already taken")]
@@ -344,9 +350,13 @@ impl NodeState {
             .as_ref()
             .map_or_else(|| config.network.genesis_block_hash(), |tip| tip.hash)
             .to_string_be();
-        if let Some(witness) =
+        let witness =
             bitcoin_rs_storage::recovery_evidence::read_witness(&config.data_dir, &genesis_hex)
-        {
+                .map_err(|source| NodeOpenError::WitnessRead {
+                    path: bitcoin_rs_storage::recovery_evidence::witness_path(&config.data_dir),
+                    source,
+                })?;
+        if let Some(witness) = witness {
             if bitcoin_rs_storage::recovery_evidence::checkpoint_fallback(
                 &witness,
                 epoch,

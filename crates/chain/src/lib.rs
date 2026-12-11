@@ -1000,7 +1000,11 @@ impl Chainstate {
     }
 
     pub fn request_shutdown(&self) {
-        self.shutdown.trigger();
+        let wake = {
+            let _publication = self.admission.publication.lock();
+            self.shutdown.trigger_deferred()
+        };
+        wake();
         crate::chain::ActiveTipWait::wake_waiters(self);
     }
 
@@ -1526,7 +1530,7 @@ impl Chainstate {
 
     pub fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
         match &self.checkpoint_publisher {
-            Some(publisher) => publisher.settle_disconnect_debt(),
+            Some(publisher) => publisher.settle_disconnect_debt(&self.shutdown_reader()),
             None => Ok(false),
         }
     }
@@ -1808,6 +1812,8 @@ struct PreparedApply<'b> {
     view: bitcoin_rs_consensus::BlockView<'b>,
     tx_plan: BlockTxPlan,
     resolved: Arc<ResolvedUtxoView>,
+    legacy_sigop_cost: Option<u32>,
+    bip30_duplicate_visible: Option<bool>,
 }
 
 struct ByteEquality<'a> {
@@ -4664,7 +4670,6 @@ mod tests {
     }
     mod persistence_tests {
         use std::sync::{Arc, mpsc};
-        use std::time::{Duration, Instant};
 
         use crate::chain::ActiveTipWait as _;
 
@@ -4708,6 +4713,8 @@ mod tests {
         // ARCH-09, RCV-04
         #[test]
         fn undo_persist_failure_leaves_utxo_tip_and_tree_untouched() -> TestResult {
+            use std::time::Duration;
+
             let genesis = Network::Regtest.genesis_block();
             let utxo = Arc::new(UtxoSet::new());
             let handles = handles(Network::Regtest, Arc::clone(&utxo));
@@ -4727,37 +4734,106 @@ mod tests {
             let observer = handles.clone();
             let stop = bitcoin_rs_consensus::latch::LatchWriter::new();
             let cancellation = stop.reader();
-            let (answer_tx, answer_rx) = mpsc::channel();
+            let (events_tx, events_rx) = mpsc::channel();
+            let park_events = events_tx.clone();
+            enum WaiterEvent {
+                Parked,
+                Finished(Option<Arc<crate::chain::TipSnapshot>>),
+            }
+            let teardown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let park_teardown = Arc::clone(&teardown);
             let waiter = std::thread::spawn(move || {
-                answer_tx.send(observer.wait_for_tip(
+                crate::tip_wait::install_park_probe(move || {
+                    if park_teardown.load(std::sync::atomic::Ordering::SeqCst) {
+                        false
+                    } else {
+                        let _ = park_events.send(WaiterEvent::Parked);
+                        true
+                    }
+                });
+                let answer = observer.wait_for_tip(
                     crate::chain::TipWaitCondition::Changed(Some(applied_hash)),
                     None,
                     &cancellation,
-                ))
+                );
+                let _ = events_tx.send(WaiterEvent::Finished(answer));
             });
-            let registration_deadline = Instant::now() + Duration::from_secs(2);
-            while handles.tip_notification.changed.notify_all() == 0 {
-                assert!(Instant::now() < registration_deadline, "waiter must park");
-                std::thread::yield_now();
+            struct ObserverGuard<'a> {
+                teardown: &'a std::sync::atomic::AtomicBool,
+                stop: &'a bitcoin_rs_consensus::latch::LatchWriter,
+                handles: &'a crate::Chainstate,
+                waiter: Option<std::thread::JoinHandle<()>>,
             }
-            let outcome = handles.apply_block(&BlockImage::from_local(next.clone()));
-            let pending = answer_rx.recv_timeout(Duration::from_millis(30));
-            let remained_pending = matches!(pending, Err(mpsc::RecvTimeoutError::Timeout));
-            stop.trigger();
-            handles.wake_waiters();
-            let observed = match pending {
-                Ok(answer) => answer,
-                Err(_) => answer_rx.recv_timeout(Duration::from_secs(2))?,
+            impl Drop for ObserverGuard<'_> {
+                fn drop(&mut self) {
+                    self.teardown
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.stop.trigger();
+                    {
+                        let _gate = self.handles.tip_notification.gate.lock();
+                        self.handles.tip_notification.changed.notify_all();
+                    }
+                    if let Some(waiter) = self.waiter.take() {
+                        let _ = waiter.join();
+                    }
+                }
+            }
+            let mut guard = ObserverGuard {
+                teardown: &teardown,
+                stop: &stop,
+                handles: &handles,
+                waiter: Some(waiter),
             };
-            waiter
-                .join()
-                .map_err(|_| TestError::WorkerPanicked("tip observer"))?
-                .map_err(|_| TestError::Exhausted("waiter send"))?;
-            assert!(matches!(outcome, Err(ApplyError::DurableHeadCommit(_))));
+            let parked = events_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| TestError::Exhausted("the waiter must park before the failure"))?;
             assert!(
-                !remained_pending,
-                "an unrecoverable undo failure closes admission and the shutdown wake releases the waiter"
+                matches!(parked, WaiterEvent::Parked),
+                "the waiter must park before the failure"
             );
+            let wakeups_before_failure = handles
+                .tip_notification
+                .wakeups
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let unlatched_before_failure = handles
+                .tip_notification
+                .unlatched_wakeups
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let outcome = handles.apply_block(&BlockImage::from_local(next.clone()));
+            assert_eq!(
+                handles
+                    .tip_notification
+                    .wakeups
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                wakeups_before_failure + 1,
+                "the failure path must notify exactly the one parked waiter"
+            );
+            assert_eq!(
+                handles
+                    .tip_notification
+                    .unlatched_wakeups
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                unlatched_before_failure,
+                "the failure wake must follow the shutdown latch"
+            );
+            let observed = match events_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| TestError::Exhausted("the failure wake must release the waiter"))?
+            {
+                WaiterEvent::Finished(observed) => observed,
+                WaiterEvent::Parked => {
+                    return Err(TestError::Exhausted(
+                        "the failure wake must release the waiter",
+                    ));
+                }
+            };
+            guard
+                .waiter
+                .take()
+                .ok_or(TestError::Exhausted("waiter handle"))?
+                .join()
+                .map_err(|_| TestError::WorkerPanicked("tip observer"))?;
+            assert!(matches!(outcome, Err(ApplyError::DurableHeadCommit(_))));
             assert_eq!(observed.map(|tip| tip.hash), Some(applied_hash));
             assert!(
                 handles.is_closed_for_recovery(),
