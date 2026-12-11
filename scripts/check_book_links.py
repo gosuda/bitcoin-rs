@@ -18,6 +18,7 @@ Also run the repo doc lints: book pages must not hard-code contract clause count
 """
 
 import argparse
+import bisect
 import posixpath
 import re
 import subprocess
@@ -72,34 +73,74 @@ def parse_evidence_counts(text: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
+def prose_paragraphs(visible: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    """Group visible lines into prose paragraphs; headings stand alone."""
+    paragraphs: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    previous = 0
+    for line_no, line in visible:
+        if HEADING.match(line):
+            if current:
+                paragraphs.append(current)
+                current = []
+            paragraphs.append([(line_no, line)])
+        elif line.strip():
+            if current and line_no != previous + 1:
+                paragraphs.append(current)
+                current = []
+            current.append((line_no, line))
+        else:
+            if current:
+                paragraphs.append(current)
+                current = []
+        previous = line_no
+    if current:
+        paragraphs.append(current)
+    return paragraphs
+
+
 def stale_count_findings(
     visible: list[tuple[int, str]], expected: tuple[int, int, int]
 ) -> list[tuple[int, str]]:
     """Flag hard-coded clause/proof/gap counts that differ from the index."""
     findings: list[tuple[int, str]] = []
-    for line_no, line in visible:
-        clean = CODE_SPAN.sub("", line)
-        triple = TRIPLE_COUNT.search(clean)
-        if triple is not None:
+    for paragraph in prose_paragraphs(visible):
+        text = "\n".join(line for _, line in paragraph)
+        clean = CODE_SPAN.sub(lambda match: " " * len(match.group(0)), text)
+        starts: list[int] = []
+        offset = 0
+        for _, line in paragraph:
+            starts.append(offset)
+            offset += len(line) + 1
+
+        claimed: list[tuple[int, int]] = []
+        for triple in TRIPLE_COUNT.finditer(clean):
+            claimed.append(triple.span())
             got = (int(triple.group(1)), int(triple.group(2)), int(triple.group(3)))
             if got != expected:
                 findings.append(
                     (
-                        line_no,
-                        f"stale contract counts {got[0]}/{got[1]}/{got[2]}; "
-                        f"evidence index records {expected[0]}/{expected[1]}/{expected[2]}",
+                        paragraph[bisect.bisect_right(starts, triple.start()) - 1][0],
+                        (
+                            f"stale contract counts {got[0]}/{got[1]}/{got[2]}; "
+                            f"evidence index records {expected[0]}/{expected[1]}/{expected[2]}"
+                        ),
                     )
                 )
-            continue
-        lone = LONE_GAP_COUNT.search(clean)
-        if lone is not None and int(lone.group(1)) != expected[2]:
-            findings.append(
-                (
-                    line_no,
-                    f"stale gap count {lone.group(1)}; "
-                    f"evidence index records {expected[2]} gaps",
+        for lone in LONE_GAP_COUNT.finditer(clean):
+            if any(start <= lone.start() < stop for start, stop in claimed):
+                continue
+            if int(lone.group(1)) != expected[2]:
+                findings.append(
+                    (
+                        paragraph[bisect.bisect_right(starts, lone.start()) - 1][0],
+                        (
+                            f"stale gap count {lone.group(1)}; "
+                            f"evidence index records {expected[2]} gaps"
+                        ),
+                    )
                 )
-            )
+    findings.sort()
     return findings
 
 

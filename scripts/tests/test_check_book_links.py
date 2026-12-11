@@ -366,6 +366,15 @@ class EvidenceCountTests(unittest.TestCase):
         page = "# Chapter\n\n`204 clauses, 157 with proof artifacts, 47 gap clauses`\n"
         self.assertEqual(checker.stale_count_findings(self.visible(page), (271, 230, 41)), [])
 
+    def test_count_wrapped_across_a_soft_break_is_checked(self) -> None:
+        page = "# Chapter\n\nThe index records 204 clauses, 157 with proof artifacts,\nand 41 gap clauses.\n"
+        findings = checker.stale_count_findings(checker.visible_lines(page)[1], (271, 230, 41))
+        self.assertEqual(findings, [(3, "stale contract counts 204/157/41; evidence index records 271/230/41")])
+
+    def test_matching_count_wrapped_across_a_soft_break_is_clean(self) -> None:
+        page = "# Chapter\n\nThe index records 271 clauses, 230 with proof artifacts,\nand 41 gap clauses.\n"
+        self.assertEqual(checker.stale_count_findings(checker.visible_lines(page)[1], (271, 230, 41)), [])
+
 
 class ClippyLaneTests(unittest.TestCase):
     def test_old_block_fails_on_unknown_and_misplaced_names(self) -> None:
