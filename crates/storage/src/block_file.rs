@@ -1835,8 +1835,7 @@ mod tests {
         Ok(())
     }
 
-    // A damaged orphan swept into a later committed extent must not refuse the
-    // next open when no committed locator row references it (`RCV-03`).
+    // RCV-03
     #[test]
     fn a_damaged_orphan_swept_into_a_later_extent_still_opens() -> Result<(), crate::StorageError> {
         let dir = tempdir()?;
