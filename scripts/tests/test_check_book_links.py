@@ -95,6 +95,9 @@ class FixtureBook:
             "  cargo clippy --locked -p foo --all-targets -- -D warnings\n"
             "}\n",
         )
+        self.repo_write("CONTRIBUTING.md", "# Contributing\n")
+        self.repo_write(".github/workflows/ci.yml", "name: ci\n")
+        self.repo_write(".depot/workflows/ci.yml", "name: ci\n")
 
     def repo_write(self, rel: str, text: str) -> Path:
         path = self.root / rel
@@ -543,52 +546,62 @@ class FailOpenTests(unittest.TestCase):
                 any("no clause counts" in finding.message for finding in findings)
             )
 
+    def test_missing_depot_workflow_does_not_disable_credit_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            (root / "CONTRIBUTING.md").write_text(
+                "# Contributing\n\nUses `.github/actions/test-deps` for lanes.\n",
+                encoding="utf-8",
+            )
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertEqual(
+                sorted(
+                    (finding.path, finding.line)
+                    for finding in findings
+                    if finding.path
+                    in (
+                        checker.CONTRIBUTING_REL,
+                        checker.GITHUB_CI_REL,
+                        checker.DEPOT_CI_REL,
+                    )
+                ),
+                sorted([(checker.DEPOT_CI_REL, 1), (checker.CONTRIBUTING_REL, 3)]),
+            )
 
-class LiveDocLintTests(unittest.TestCase):
-    """The committed book and contributor guide satisfy the repo doc lints."""
-
-    ROOT = Path(__file__).resolve().parents[2]
-
-    def test_live_book_counts_match_evidence_index(self) -> None:
-        index = (self.ROOT / "docs/contracts/evidence-index.md").read_text(encoding="utf-8")
-        expected = checker.parse_evidence_counts(index)
-        self.assertIsNotNone(expected)
-        assert expected is not None
-        mismatches = []
-        for page in sorted((self.ROOT / "docs/book/src").rglob("*.md")):
-            visible = checker.visible_lines(page.read_text(encoding="utf-8"))[1]
-            mismatches.extend(checker.stale_count_findings(visible, expected))
-        self.assertEqual(mismatches, [])
-
-    def test_live_clippy_lanes_match_script(self) -> None:
-        full_names = checker.workspace_full_names(self.ROOT)
-        self.assertTrue(full_names)
-        assert full_names is not None
-        script = (self.ROOT / "scripts/ci-pr.sh").read_text(encoding="utf-8")
-        services_body = checker.shell_func_body(script, "clippy_lane_services")
-        node_body = checker.shell_func_body(script, "clippy_lane_node_runtime")
-        self.assertTrue(services_body)
-        self.assertTrue(node_body)
-        lane = (self.ROOT / "docs/book/src/contribute/build-and-test.md").read_text(
-            encoding="utf-8"
-        )
-        block = checker.find_lane_block(lane)
-        self.assertIsNotNone(block)
-        assert block is not None
-        self.assertEqual(
-            checker.clippy_lane_findings(
-                block, full_names, checker.clippy_features(services_body, node_body),
-                services_body, node_body,
-            ),
-            [],
-        )
-
-    def test_live_contributing_credits_main_lanes(self) -> None:
-        contributing = (self.ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        github_ci = (self.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        depot_ci = (self.ROOT / ".depot/workflows/ci.yml").read_text(encoding="utf-8")
-        visible = checker.visible_lines(contributing)[1]
-        self.assertEqual(checker.uncredited_action_findings(visible, (github_ci, depot_ci)), [])
+    def test_missing_contributing_guide_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            github_workflows = root / ".github" / "workflows"
+            github_workflows.mkdir(parents=True)
+            (github_workflows / "ci.yml").write_text(
+                "uses: .github/actions/test-deps\n", encoding="utf-8"
+            )
+            depot_workflows = root / ".depot" / "workflows"
+            depot_workflows.mkdir(parents=True)
+            (depot_workflows / "ci.yml").write_text(
+                "uses: .github/actions/test-deps\n", encoding="utf-8"
+            )
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertEqual(
+                sorted(
+                    (finding.path, finding.line)
+                    for finding in findings
+                    if finding.path
+                    in (
+                        checker.CONTRIBUTING_REL,
+                        checker.GITHUB_CI_REL,
+                        checker.DEPOT_CI_REL,
+                    )
+                ),
+                [(checker.CONTRIBUTING_REL, 1)],
+            )
 
 
 if __name__ == "__main__":

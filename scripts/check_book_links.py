@@ -329,6 +329,15 @@ def uncredited_action_findings(
     return findings
 
 
+def read_optional_text(path: Path) -> str | None:
+    """Return a file's text, or None when it is unreadable or empty."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return text or None
+
+
 class BookError(Exception):
     """The book directory is missing or unusable."""
 
@@ -710,15 +719,27 @@ def check_repo_doc_lints(book: Book, root: Path, findings: list[Finding]) -> Non
                     f"clippy lane drift is unverifiable: {reason}",
                 )
             )
-    try:
-        contributing = (root / CONTRIBUTING_REL).read_text(encoding="utf-8")
-        github_ci = (root / GITHUB_CI_REL).read_text(encoding="utf-8")
-        depot_ci = (root / DEPOT_CI_REL).read_text(encoding="utf-8")
-    except OSError:
-        contributing, github_ci, depot_ci = "", "", ""
-    if contributing and github_ci and depot_ci:
+    contributing = read_optional_text(root / CONTRIBUTING_REL)
+    github_ci = read_optional_text(root / GITHUB_CI_REL)
+    depot_ci = read_optional_text(root / DEPOT_CI_REL)
+    for rel, text in (
+        (CONTRIBUTING_REL, contributing),
+        (GITHUB_CI_REL, github_ci),
+        (DEPOT_CI_REL, depot_ci),
+    ):
+        if text is None:
+            findings.append(
+                Finding(
+                    rel,
+                    1,
+                    "action credit input is missing, unreadable, or empty; "
+                    "action credits are unverifiable",
+                )
+            )
+    lane_texts = tuple(text for text in (github_ci, depot_ci) if text is not None)
+    if contributing is not None and lane_texts:
         visible = visible_lines(contributing)[1]
-        for line_no, action in uncredited_action_findings(visible, (github_ci, depot_ci)):
+        for line_no, action in uncredited_action_findings(visible, lane_texts):
             findings.append(
                 Finding(
                     CONTRIBUTING_REL,
