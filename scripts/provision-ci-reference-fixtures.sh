@@ -121,7 +121,7 @@ else
   fi
 fi
 
-retry curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$download" "$url"
+retry curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 4 --retry-delay 4 --retry-max-time 600 --max-time 600 --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$download" "$url"
 sha256_check "$archive_hash" "$download"
 # Only the named, ignored fixture install is replaced, after archive custody.
 rm -rf -- "$install"

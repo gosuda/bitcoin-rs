@@ -25,7 +25,7 @@ retry() {
 # Flags for every CI download: retry transient failures with backoff, bound
 # the whole transfer, and abort stalled connections. Same retry shape as
 # scripts/install-bitcoind.sh plus timeouts.
-CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 300 --connect-timeout 10 --max-time 120 --speed-limit 1024 --speed-time 30)
+CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 600 --connect-timeout 10 --max-time 600 --speed-limit 1024 --speed-time 30)
 
 if [ "$1" = changed ]; then
   [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || exit 0
