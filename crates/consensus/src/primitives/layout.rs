@@ -27,6 +27,13 @@ const OUTPUT_DECODE_BYTES: usize =
 const WITNESS_ITEM_DECODE_BYTES: usize =
     core::mem::size_of::<WitnessItemLayout>() + core::mem::size_of::<u32>();
 const SCRIPT_BYTE_DECODE_BYTES: usize = 1;
+const TX_LAYOUT_BYTES: usize =
+    core::mem::size_of::<TxLayout>() + core::mem::size_of::<TxIdentity>();
+const TX_TREE_BYTES: usize = core::mem::size_of::<Tx>();
+const INPUT_TREE_BYTES: usize = core::mem::size_of::<TxIn>();
+const OUTPUT_TREE_BYTES: usize = core::mem::size_of::<TxOut>();
+const WITNESS_ITEM_TREE_BYTES: usize = core::mem::size_of::<u32>();
+const SCRIPT_BYTE_TREE_BYTES: usize = 1;
 const TX_LAYOUT_BYTES_PER_WIRE_BYTE: usize = larger(
     core::mem::size_of::<InputLayout>().div_ceil(MIN_INPUT_LEN),
     core::mem::size_of::<OutputLayout>().div_ceil(MIN_OUTPUT_LEN),
@@ -51,6 +58,32 @@ const DECODE_EXPANSION: usize = larger(
     ),
 );
 
+/// Upper bound on image layout heap, in multiples of the wire length, over every
+/// element kind but the transaction itself: inputs, outputs and witness items spend
+/// at least their exclusive minimum of wire bytes, and those bytes are disjoint.
+const BODY_EXPANSION: usize = larger(
+    core::mem::size_of::<InputLayout>().div_ceil(MIN_INPUT_LEN),
+    larger(
+        core::mem::size_of::<OutputLayout>().div_ceil(MIN_OUTPUT_LEN),
+        core::mem::size_of::<WitnessItemLayout>().div_ceil(MIN_WITNESS_ITEM_LEN),
+    ),
+);
+
+/// Upper bound on native transaction tree heap, in multiples of the wire length.
+const TREE_EXPANSION: usize = larger(
+    larger(
+        TX_TREE_BYTES.div_ceil(MIN_TX_LEN),
+        INPUT_TREE_BYTES.div_ceil(MIN_INPUT_LEN),
+    ),
+    larger(
+        larger(
+            OUTPUT_TREE_BYTES.div_ceil(MIN_OUTPUT_LEN),
+            WITNESS_ITEM_TREE_BYTES.div_ceil(MIN_WITNESS_ITEM_LEN),
+        ),
+        SCRIPT_BYTE_TREE_BYTES.div_ceil(MIN_SCRIPT_BYTE_LEN),
+    ),
+);
+
 /// Bytes a decoder may hold live for `wire_len` wire bytes.
 ///
 /// The bound covers the wire image, the parse scratch and the materialized block. Each element
@@ -59,6 +92,26 @@ const DECODE_EXPANSION: usize = larger(
 #[must_use]
 pub const fn decode_reservation(wire_len: usize) -> usize {
     wire_len.saturating_mul(1 + DECODE_EXPANSION)
+}
+
+/// Bytes the serialized image plus its per-input, per-output and per-witness-item layout
+/// holds for `wire_len` wire bytes. Transaction layouts and identities are per
+/// transaction, so they have their own count-based bound.
+#[must_use]
+pub const fn image_body_reservation(wire_len: usize) -> usize {
+    wire_len.saturating_mul(1 + BODY_EXPANSION)
+}
+
+/// Bytes `tx_count` transactions hold as image layouts and identities.
+#[must_use]
+pub const fn block_tx_reservation(tx_count: usize) -> usize {
+    tx_count.saturating_mul(TX_LAYOUT_BYTES)
+}
+
+/// Bytes `wire_len` wire bytes of native transactions hold: the wire bytes and the trees.
+#[must_use]
+pub const fn transaction_tree_reservation(wire_len: usize) -> usize {
+    wire_len.saturating_mul(1 + TREE_EXPANSION)
 }
 /// Fixed serialized input outpoint length: 32-byte txid plus 4-byte vout.
 const OUTPOINT_LEN: u64 = 36;
@@ -100,6 +153,9 @@ mod tests {
             assert_eq!(crate::primitives::consensus_bytes(&decoded), raw);
         }
         assert_eq!(decode_reservation(usize::MAX), usize::MAX);
+        assert_eq!(image_body_reservation(usize::MAX), usize::MAX);
+        assert_eq!(block_tx_reservation(usize::MAX), usize::MAX);
+        assert_eq!(transaction_tree_reservation(usize::MAX), usize::MAX);
         Ok(())
     }
 }

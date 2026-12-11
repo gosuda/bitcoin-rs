@@ -20,6 +20,42 @@ pub const PENDING_DEADLINE: Duration = Duration::from_mins(1);
 pub const MAX_REQUESTED_MISSING: usize = 128;
 pub const MAX_RECENT_COMPACT_BLOCKS: usize = 256;
 
+/// Peak bytes a reconstruction allocates for a message that carries `incoming_bytes` of transaction
+/// wire bytes. The staged transactions and their `filled` slots stay inside
+/// `MAX_PENDING_RETAINED_BYTES`, which the caller reserves separately. The fill scratch
+/// below is dead before the completion twin below is collected, and the single-body
+/// transient of the fill rides inside the twin allowance.
+#[must_use]
+pub const fn materialization_reservation(incoming_bytes: usize) -> usize {
+    use bitcoin_rs_consensus::primitives::layout::{
+        block_tx_reservation, image_body_reservation, transaction_tree_reservation,
+    };
+
+    let staged_wire = MAX_PENDING_RETAINED_BYTES.saturating_add(MAX_PENDING_RETAINED_BYTES / 4);
+    let wire_bytes = 80_usize
+        .saturating_add(9)
+        .saturating_add(staged_wire)
+        .saturating_add(incoming_bytes);
+    transaction_tree_reservation(incoming_bytes)
+        .saturating_add(core::mem::size_of::<Tx>().saturating_mul(MAX_BLOCK_TX_COUNT))
+        .saturating_add(core::mem::size_of::<Txid>().saturating_mul(MAX_BLOCK_TX_COUNT) * 2)
+        .saturating_add(slot_scratch_bytes())
+        .saturating_add(image_body_reservation(wire_bytes))
+        .saturating_add(block_tx_reservation(MAX_BLOCK_TX_COUNT))
+}
+
+/// `fill_from_hints` scratch: a short id index, a claim and a retired mark for every slot.
+/// Each slot count stays below `MAX_BLOCK_TX_COUNT`. The index holds two live tables
+/// at 7/8 load while it grows, with control bytes beside each entry.
+const fn slot_scratch_bytes() -> usize {
+    let per_slot = 8 * core::mem::size_of::<(ShortId, usize)>()
+        + core::mem::size_of::<Option<(Txid, Wtxid)>>()
+        + core::mem::size_of::<u64>();
+    MAX_BLOCK_TX_COUNT
+        .saturating_mul(per_slot)
+        .saturating_add(1024)
+}
+
 pub trait CompactBlockHints: Send + Sync {
     fn for_each_identity(&self, f: &mut dyn FnMut(Txid, Wtxid));
 

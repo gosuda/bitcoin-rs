@@ -3092,9 +3092,7 @@ fn reserve_compact_materialization(
             .sum::<usize>(),
         _ => 0,
     };
-    let peak_bytes = bitcoin_rs_consensus::primitives::layout::decode_reservation(
-        crate::compact_blocks::MAX_PENDING_RETAINED_BYTES.saturating_add(incoming_bytes),
-    );
+    let peak_bytes = crate::compact_blocks::materialization_reservation(incoming_bytes);
     let credit = shared.block_memory.try_reserve(peak_bytes);
     if credit.is_err() && reconstruction.pending_len() == 0 {
         reconstruction.memory_credit = None;
