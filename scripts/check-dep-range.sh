@@ -3,8 +3,8 @@
 # committed lockfile, and prove it still compiles.
 #
 #   scripts/check-dep-range.sh minimal
-#     cargo +nightly update -Zdirect-minimal-versions
-#     then cargo +nightly check --workspace --all-targets --all-features
+#     cargo +nightly-2026-12-10 update -Zdirect-minimal-versions
+#     then cargo +nightly-2026-12-10 check --workspace --all-targets --all-features
 #     then cargo deny check bans (cargo-deny must be installed)
 #
 #   scripts/check-dep-range.sh maximum
@@ -68,7 +68,7 @@ fi
 log() { printf '[dep-range %s] %s\n' "${RANGE}" "$*"; }
 
 if [[ "${RANGE}" == "minimal" ]]; then
-  CARGO=(cargo +nightly)
+  CARGO=(cargo +nightly-2026-12-10)
 else
   CARGO=(cargo)
 fi

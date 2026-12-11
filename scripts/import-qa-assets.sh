@@ -30,9 +30,9 @@ readonly RESERVE_MB=1024           # free-space reserve on top of the footprint
 # cargo env hygiene for this repo: fuzzing needs nightly
 # for -Zsanitizer, and an explicit host triple because cargo-fuzz 0.13
 # defaults to the musl target.
-HOST_TRIPLE="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+HOST_TRIPLE="$(rustc +nightly-2026-12-10 -vV | sed -n 's/^host: //p')"
 readonly HOST_TRIPLE
-CARGO_ENV=(env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR RUSTUP_TOOLCHAIN=nightly)
+CARGO_ENV=(env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR RUSTUP_TOOLCHAIN=nightly-2026-12-10)
 
 log() { printf '[import-qa-assets] %s\n' "$*"; }
 

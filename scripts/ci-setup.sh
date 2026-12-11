@@ -35,7 +35,7 @@ for t in "$@"; do
     kind) binary kind "$gh/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64" aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d ;;
     kubeconform) tool kubeconform "$gh/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
     corpus) git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" /tmp/fuzz-corpus ;;
-    nightly) rustup toolchain install nightly --profile minimal ;;
+    nightly) rustup toolchain install nightly-2026-12-10 --profile minimal ;;
     msrv) rustup toolchain install 1.99.0 --profile minimal --component clippy ;;
     *) echo "unknown tool: $t" >&2; exit 2 ;;
   esac
