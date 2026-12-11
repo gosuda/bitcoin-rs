@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck disable=SC2329
 cleanup() {
     trap - EXIT INT TERM
 }
@@ -11,8 +12,10 @@ REPO_ROOT="$(pwd)"
 readonly REPO_ROOT
 # shellcheck source=scripts/fuzz-policy.sh
 source "${REPO_ROOT}/scripts/fuzz-policy.sh"
+NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash "${REPO_ROOT}/scripts/ci-setup.sh" nightly-pin)}"
+readonly NIGHTLY_TOOLCHAIN
 
-HOST_TARGET="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+HOST_TARGET="$(rustc +"${NIGHTLY_TOOLCHAIN}" -vV | sed -n 's/^host: //p')"
 readonly HOST_TARGET
 [[ -n "${HOST_TARGET}" ]] || {
     printf '%s\n' "could not determine the nightly host target" >&2
@@ -104,7 +107,7 @@ else
     CORPUS_BASE="${CORPUS_ARG}"
 fi
 
-LLVM_COV="$(rustc +nightly --print sysroot)/lib/rustlib/${HOST_TARGET}/bin/llvm-cov"
+LLVM_COV="$(rustc +"${NIGHTLY_TOOLCHAIN}" --print sysroot)/lib/rustlib/${HOST_TARGET}/bin/llvm-cov"
 HAVE_LLVM_COV=false
 if [[ -x "${LLVM_COV}" ]]; then
     HAVE_LLVM_COV=true
@@ -154,7 +157,7 @@ run_target_coverage() {
     rm -rf -- "${coverage_path:?missing coverage path}" "${saved_path:?missing saved path}"
 
     env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL=0 \
-        cargo +nightly fuzz coverage \
+        cargo +"${NIGHTLY_TOOLCHAIN}" fuzz coverage \
         --sanitizer none \
         --target "${HOST_TARGET}" \
         --target-dir "${REPO_ROOT}/fuzz/target" \
@@ -247,20 +250,20 @@ run_single_campaign() {
     fi
 
     local fuzz_status=0
-    printf '%s\n' "Running cargo +nightly fuzz run for ${target}..."
+    printf '%s\n' "Running cargo +${NIGHTLY_TOOLCHAIN} fuzz run for ${target}..."
     run_with_tee "${report_dir}/fuzz.log" fuzz_status \
         env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL=0 \
-        cargo +nightly fuzz run \
+        cargo +"${NIGHTLY_TOOLCHAIN}" fuzz run \
             --target "${HOST_TARGET}" \
             --target-dir "${REPO_ROOT}/fuzz/target" \
             "${target}" "${target_corpus}" -- \
             "${fuzz_args[@]}" || true
 
     local cmin_status=0
-    printf '%s\n' "Minimizing corpus with cargo +nightly fuzz cmin for ${target}..."
+    printf '%s\n' "Minimizing corpus with cargo +${NIGHTLY_TOOLCHAIN} fuzz cmin for ${target}..."
     run_with_tee "${report_dir}/cmin.log" cmin_status \
         env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL=0 \
-        cargo +nightly fuzz cmin \
+        cargo +"${NIGHTLY_TOOLCHAIN}" fuzz cmin \
             --target "${HOST_TARGET}" \
             --target-dir "${REPO_ROOT}/fuzz/target" \
             "${target}" "${target_corpus}" -- \
@@ -396,7 +399,7 @@ if [[ "${MODE}" == "full" || "${MODE}" == "all" ]]; then
     fi
 else
     TARGETS=("${MODE}")
-    if ! cargo +nightly fuzz list | grep -Fxq -- "${MODE}"; then
+    if ! cargo +"${NIGHTLY_TOOLCHAIN}" fuzz list | grep -Fxq -- "${MODE}"; then
         printf '%s\n' "unknown fuzz target: ${MODE}" >&2
         exit 2
     fi
