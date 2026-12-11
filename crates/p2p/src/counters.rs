@@ -422,26 +422,6 @@ impl CountingStream<std::net::TcpStream> {
         Ok(Self::new(stream, counters))
     }
 
-    /// # Errors
-    /// Returns the error `clone` returned.
-    pub(crate) fn with_cancel(
-        mut self,
-        cancel: &bitcoin_rs_consensus::latch::LatchReader,
-        clone: &dyn Fn(&std::net::TcpStream) -> IoResult<std::net::TcpStream>,
-    ) -> IoResult<Self> {
-        let shutdown_stream = std::sync::Arc::new(clone(&self.inner)?);
-        self.cancel_guard = Some(cancel.on_cancel(move || {
-            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
-        }));
-        #[cfg(windows)]
-        {
-            self.cancel = Some(cancel.clone());
-            self.read_timeout.set(self.inner.read_timeout()?);
-            self.inner.set_read_timeout(Some(CANCEL_POLL))?;
-        }
-        Ok(self)
-    }
-
     pub fn nodelay(&self) -> IoResult<bool> {
         self.inner.nodelay()
     }
@@ -467,6 +447,29 @@ impl CountingStream<std::net::TcpStream> {
 
     pub fn shutdown(&self, how: std::net::Shutdown) -> IoResult<()> {
         self.inner.shutdown(how)
+    }
+}
+
+impl<S: std::borrow::Borrow<std::net::TcpStream>> CountingStream<S> {
+    /// # Errors
+    /// Returns the error `clone` returned.
+    pub(crate) fn with_cancel(
+        mut self,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        clone: &dyn Fn(&std::net::TcpStream) -> IoResult<std::net::TcpStream>,
+    ) -> IoResult<Self> {
+        let socket = self.inner.borrow();
+        let shutdown_stream = std::sync::Arc::new(clone(socket)?);
+        #[cfg(windows)]
+        {
+            self.cancel = Some(cancel.clone());
+            self.read_timeout.set(socket.read_timeout()?);
+            socket.set_read_timeout(Some(CANCEL_POLL))?;
+        }
+        self.cancel_guard = Some(cancel.on_cancel(move || {
+            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+        }));
+        Ok(self)
     }
 }
 
@@ -1010,23 +1013,44 @@ mod tests {
 
     #[test]
     fn an_idle_read_unblocks_on_the_cancel_latch() -> IoResult<()> {
+        struct SignalingStream {
+            inner: std::net::TcpStream,
+            entered: crossbeam_channel::Sender<()>,
+        }
+
+        impl Read for SignalingStream {
+            fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
+                let _ = self.entered.send(());
+                self.inner.read(buffer)
+            }
+        }
+
+        impl std::borrow::Borrow<std::net::TcpStream> for SignalingStream {
+            fn borrow(&self) -> &std::net::TcpStream {
+                &self.inner
+            }
+        }
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let client = std::net::TcpStream::connect(listener.local_addr()?)?;
         let (server, _) = listener.accept()?;
         let latch = bitcoin_rs_consensus::latch::LatchWriter::new();
-        let mut stream = CountingStream::from_connected(server, Arc::new(PeerCounters::default()))?
+        let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+        let transport = SignalingStream {
+            inner: server,
+            entered: entered_tx,
+        };
+        let mut stream = CountingStream::new(transport, Arc::new(PeerCounters::default()))
             .with_cancel(&latch.reader(), &std::net::TcpStream::try_clone)?;
-        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let reader = std::thread::spawn(move || {
-            let _ = ready_tx.send(());
             let mut buffer = [0_u8; 64];
             let result = stream.read(&mut buffer);
             let _ = done_tx.send(result.map_err(|error| error.kind()));
         });
-        ready_rx
+        entered_rx
             .recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| std::io::Error::other("reader did not reach blocking read"))?;
+            .map_err(|_| std::io::Error::other("the reader never entered the transport read"))?;
         latch.trigger();
         let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         drop(client);
