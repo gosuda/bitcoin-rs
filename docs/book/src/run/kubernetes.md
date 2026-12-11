@@ -2,7 +2,7 @@
 
 The Helm chart in [`deploy/helm/bitcoin-rs`](https://github.com/gosuda/bitcoin-rs/tree/main/deploy/helm/bitcoin-rs) runs one node as a `StatefulSet` with one replica and one `ReadWriteOnce` volume. The node allows only one process per data directory, so the chart has no replica count. This chapter installs a regtest node, then covers configuration, access, probes, stops, upgrades, backups, and removal.
 
-`scripts/deploy-check.sh kind IMAGE` runs the commands of this chapter on a kind cluster: install, `helm test`, pod replacement, a configuration change, uninstall, and the schema read. CI runs it with Helm 4.3.2 and kind 0.33.0 for changes to the chart.
+`scripts/deploy-check.sh kind IMAGE` runs the commands of this chapter on a kind cluster: install, `helm test`, pod replacement, a configuration change, uninstall, and the schema read. CI runs it with Helm 4.3.3 and kind 0.33.0 for changes to the chart.
 
 ## What you need
 
