@@ -195,7 +195,7 @@ impl BlockSync {
         );
         let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
         match self.chain.close_epoch(&payloads) {
-            Ok(()) => {
+            Ok(_) => {
                 open.blocks.clear();
                 true
             }
