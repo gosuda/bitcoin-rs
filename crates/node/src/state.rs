@@ -3272,19 +3272,27 @@ mod tests {
             let mut state = NodeState::open(config, None)?;
             let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
             let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
-            let stalled: Arc<dyn PruneService> = Arc::new(StalledPruneService {
-                chainstate: state.chainstate(),
+            let chainstate = state.chainstate();
+            let stalled = Arc::new(StalledPruneService {
+                chainstate,
                 entered_tx,
                 release_rx,
             });
+            let stalled_erase: Arc<dyn PruneService> = stalled.clone();
             let trigger = Arc::new(super::super::storage::AutomaticPruneTrigger::spawn(
-                Arc::downgrade(&stalled),
+                Arc::downgrade(&stalled_erase),
             )?);
+            drop(stalled_erase);
             trigger.request();
-            state.prune_trigger = Some(trigger);
-            entered_rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| TestError::message("stalled prune pass did not enter prune fence"))?;
+            state.prune_trigger = Some(Arc::clone(&trigger));
+            if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = release_tx.send(());
+                drop(state);
+                drop(stalled);
+                return Err(TestError::message(
+                    "stalled prune pass did not enter prune fence",
+                ));
+            }
 
             let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
             let drop_thread = std::thread::spawn(move || {
@@ -3293,10 +3301,24 @@ mod tests {
             });
             let completed = matches!(dropped_rx.recv_timeout(Duration::from_secs(9)), Ok(()));
             let _ = release_tx.send(());
-            drop(stalled);
-            drop_thread
-                .join()
-                .map_err(|_| TestError::message("node state drop thread panicked"))?;
+            let drop_joined = drop_thread.join();
+            drop_joined.map_err(|_| TestError::message("node state drop thread panicked"))?;
+            let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if Arc::strong_count(&stalled) == 1 {
+                    let _ = Arc::try_unwrap(stalled).map_err(|_| {
+                        TestError::message("automatic prune worker did not release its reference")
+                    })?;
+                    break;
+                }
+                if std::time::Instant::now() >= release_deadline {
+                    drop(stalled);
+                    return Err(TestError::message(
+                        "automatic prune worker did not release its reference",
+                    ));
+                }
+                std::thread::yield_now();
+            }
             if !completed {
                 return Err(TestError::message(
                     "NodeState::drop waited past the shutdown deadline on a stalled prune pass",
