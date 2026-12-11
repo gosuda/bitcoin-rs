@@ -43,7 +43,7 @@ pub fn reconstruct(chain: &Chain, snapshot: Option<&Path>) -> Result<Reconstruct
     {
         let (_key, val) = pair.map_err(|e| Error::from(UtxoError::Storage(e)))?;
         let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
-            val.to_vec().into_boxed_slice(),
+            val.into_boxed_slice(),
         )
         .map_err(Error::from)?;
         set.insert_parsed_record(record);
