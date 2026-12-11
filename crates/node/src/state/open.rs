@@ -219,18 +219,18 @@ impl NodeState {
     }
 
     #[cfg(any(test, feature = "test-seam"))]
-    pub fn open_with_prune_target_bytes(
+    pub fn open_with_prune_target_bytes<W>(
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
         target_bytes: u64,
-    ) -> Result<Self, NodeOpenError> {
-        Self::open_inner(
-            config,
-            mempool_observer,
-            |store| store,
-            None,
-            Some(target_bytes),
-        )
+        wrap: W,
+    ) -> Result<Self, NodeOpenError>
+    where
+        W: FnOnce(
+            Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
+        ) -> Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
+    {
+        Self::open_inner(config, mempool_observer, wrap, None, Some(target_bytes))
     }
 
     fn open_inner<W>(
