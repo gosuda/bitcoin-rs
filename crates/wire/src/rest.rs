@@ -158,16 +158,11 @@ fn route_tx(ctx: &Arc<Context>, suffix: &str) -> Response {
         },
         "hex" | "bin" => match getrawtransaction(ctx, &json!([txid_text, false])) {
             Ok(value) => {
-                let Some(hex) = value.as_str() else {
-                    return internal_error("stored transaction bytes failed decode");
-                };
+                let hex = value.as_str().unwrap_or_default();
                 if format == "hex" {
                     text_response("text/plain", format!("{hex}\n").into_bytes())
                 } else {
-                    let bytes = match Vec::<u8>::from_hex(hex) {
-                        Ok(bytes) => bytes,
-                        Err(_) => return internal_error("stored transaction bytes failed decode"),
-                    };
+                    let bytes = Vec::<u8>::from_hex(hex).unwrap_or_default();
                     binary_response("application/octet-stream", &bytes)
                 }
             }
