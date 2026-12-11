@@ -158,6 +158,12 @@ fn load_block(ctx: &Context, record: &BlockRecord) -> Result<NativeBlock, RpcErr
     let bytes = ctx
         .chain
         .block_body_bytes(record)
+        .map_err(|_| {
+            RpcError::CoreInternal(
+                "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                    .to_owned(),
+            )
+        })?
         .ok_or(RpcError::NotFound("block data pruned"))?;
     native_deserialize(&bytes)
         .map_err(|_| RpcError::Internal("stored block bytes failed decode".to_owned()))
@@ -434,8 +440,14 @@ fn proof_from_single_record(
     if cancellation.is_triggered() {
         return Err(proof_interrupted());
     }
-    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
-        return Err(RpcError::Misc(block_unavailable_error(ctx)));
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(RpcError::Misc(block_unavailable_error(ctx))),
+        Err(_) => {
+            return Err(RpcError::CoreInternal(
+                "Can't read block from disk".to_owned(),
+            ));
+        }
     };
     proof_from_body(&bytes, wanted)
 }

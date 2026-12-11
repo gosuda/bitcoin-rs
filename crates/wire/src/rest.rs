@@ -246,11 +246,15 @@ fn bounded_block_body(ctx: &Context, record: &BlockRecord) -> Result<Vec<u8>, Re
             "stored block exceeds the REST response limit",
         ));
     }
-    let Some(body) = ctx.chain.block_body_bytes(record) else {
-        return Err(not_found_with(format!(
-            "{} not available (pruned data)",
-            record.hash
-        )));
+    let body = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return Err(not_found_with(format!(
+                "{} not available (pruned data)",
+                record.hash
+            )));
+        }
+        Err(_) => return Err(internal_error("stored block body could not be read")),
     };
     if body.len() > MAX_REST_BLOCK_BODY_BYTES {
         return Err(internal_error(
@@ -1206,6 +1210,61 @@ mod tests {
             true,
         );
         assert_eq!(response.status, 200);
+    }
+
+    struct UnreadableBlockSource;
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                "injected storage read failure".to_owned(),
+            ))
+        }
+    }
+
+    struct PrunedBlockSource;
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for PrunedBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn read_failure_is_internal_error_and_only_absent_body_is_not_found() {
+        fn check(
+            genesis: &Block,
+            source: impl bitcoin_rs_storage::block_body::BlockBodySource + 'static,
+            expected: u16,
+        ) {
+            let mut ctx = Context::new();
+            ctx.chain.add_block(BlockRecord::from_block(0, genesis));
+            ctx.chain.block_body_source = Some(Arc::new(source));
+            publish_active_chain(&ctx, &[genesis.header]);
+            let ctx = Arc::new(ctx);
+
+            for path in [
+                format!("/rest/block/{}.json", genesis.block_hash()),
+                format!("/rest/block/{}.hex", genesis.block_hash()),
+                format!("/rest/block/{}.bin", genesis.block_hash()),
+                format!("/rest/blockpart/{}.hex", genesis.block_hash()),
+            ] {
+                let response = route(&ctx, &path, "", true);
+                assert_eq!(response.status, expected, "{path}");
+            }
+        }
+
+        let genesis = regtest_genesis();
+        check(&genesis, UnreadableBlockSource, 500);
+        check(&genesis, PrunedBlockSource, 404);
     }
 
     #[test]

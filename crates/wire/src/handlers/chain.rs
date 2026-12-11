@@ -481,8 +481,10 @@ pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
     }
     .ok_or(RpcError::NotFound("block not found"))?;
     if verbosity == 0 {
-        let Some(block_payload_hex) = ctx.chain.block_body_hex(&record) else {
-            return Err(RpcError::NotFound("block data pruned"));
+        let block_payload_hex = match ctx.chain.block_body_hex(&record) {
+            Ok(Some(hex)) => hex,
+            Ok(None) => return Err(RpcError::NotFound("block data pruned")),
+            Err(_) => return Err(RpcError::Misc("Block not found on disk".to_owned())),
         };
         return typed_to_sonic(&v31::GetBlockVerboseZero(block_payload_hex));
     }
@@ -1942,8 +1944,10 @@ fn decode_header(record: &BlockRecord) -> Result<Header, RpcError> {
 }
 
 fn decode_block(ctx: &Context, record: &BlockRecord) -> Result<(Vec<u8>, Block), RpcError> {
-    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
-        return Err(RpcError::NotFound("block data pruned"));
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(RpcError::NotFound("block data pruned")),
+        Err(_) => return Err(RpcError::Misc("Block not found on disk".to_owned())),
     };
     deserialize(bytes.as_slice())
         .map(|block| (bytes, block))
@@ -2346,6 +2350,39 @@ mod tests {
             getblock(&ctx, &json!([hash.as_str(), 1])),
             Err(RpcError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn getblock_reports_unreadable_stored_body_as_misc_not_found() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let record = BlockRecord::from_block(0, &genesis);
+        let hash = record.hash.to_string();
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        let ctx = Arc::new(ctx);
+        seed_block(&ctx, &genesis, record);
+
+        for verbosity in [0, 1] {
+            assert!(matches!(
+                getblock(&ctx, &json!([hash.as_str(), verbosity])),
+                Err(RpcError::Misc(message)) if message == "Block not found on disk"
+            ));
+        }
     }
 
     #[test]

@@ -82,10 +82,18 @@ impl Node {
         let Some(record) = self.context.chain.block_by_hash(hash) else {
             return Ok(None);
         };
-        let Some(bytes) = self.context.chain.block_body_bytes(&record) else {
-            return Err(NodeError::Unavailable(format!(
-                "block body pruned for {hash}"
-            )));
+        let bytes = match self.context.chain.block_body_bytes(&record) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(NodeError::Unavailable(format!(
+                    "block body pruned for {hash}"
+                )));
+            }
+            Err(_) => {
+                return Err(NodeError::Unavailable(format!(
+                    "block body unreadable for {hash}"
+                )));
+            }
         };
         let block = deserialize::<Block>(&bytes).map_err(|error| {
             NodeError::Unavailable(format!("block body decode failed: {error}"))
