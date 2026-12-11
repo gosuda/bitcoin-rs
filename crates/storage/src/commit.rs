@@ -69,14 +69,16 @@ fn stage_unreferenced_operator_header_deletes(
         return Ok(());
     }
     let cleared_set: HashSet<Hash256> = cleared.iter().copied().collect();
-    let mut surviving_roots = HashMap::new();
-    for (hash, bytes) in existing_roots {
-        if !cleared_set.contains(hash) {
-            surviving_roots.insert(*hash, decode_operator_header(bytes)?);
+    let uncleared = existing_roots
+        .iter()
+        .filter(|(hash, _)| !cleared_set.contains(hash));
+    let mut keep = HashSet::new();
+    let mut surviving_roots = Vec::new();
+    for (hash, bytes) in retained.iter().rev().chain(uncleared) {
+        let parent = decode_operator_header(bytes)?.prev_blockhash.0;
+        if keep.insert(*hash) {
+            surviving_roots.push((*hash, parent));
         }
-    }
-    for (hash, bytes) in retained {
-        surviving_roots.insert(*hash, decode_operator_header(bytes)?);
     }
     if surviving_roots.is_empty() {
         for (hash, _) in saved_headers {
@@ -95,11 +97,8 @@ fn stage_unreferenced_operator_header_deletes(
         saved_parents.insert(*hash, parent);
         children.entry(parent).or_default().push(*hash);
     }
-    let mut keep = HashSet::new();
     let mut stack = Vec::new();
-    for (&root, header) in &surviving_roots {
-        keep.insert(root);
-        let mut parent = header.prev_blockhash.0;
+    for (root, mut parent) in surviving_roots {
         while let Some(&grandparent) = saved_parents.get(&parent) {
             if !keep.insert(parent) {
                 break;
@@ -108,12 +107,12 @@ fn stage_unreferenced_operator_header_deletes(
         }
         stack.push(root);
         while let Some(current) = stack.pop() {
-            if let Some(kids) = children.get(&current) {
-                for &kid in kids {
-                    if keep.insert(kid) {
-                        stack.push(kid);
-                    }
-                }
+            let Some(kids) = children.remove(&current) else {
+                continue;
+            };
+            for kid in kids {
+                keep.insert(kid);
+                stack.push(kid);
             }
         }
     }
@@ -795,6 +794,53 @@ mod tests {
             .operator_headers()
             .unwrap_or_else(|e| panic!("operator headers: {e}"));
         assert!(saved_headers.is_empty());
+    }
+
+    #[test]
+    fn reconsider_blocks_preserves_nested_subtrees_in_both_root_orders() -> Result<(), CommitError>
+    {
+        let shared = header_with_parent(Hash256::from_le_bytes(&[0; 32]), 30);
+        let outer = header_with_parent(shared.0, 31);
+        let fork = header_with_parent(outer.0, 32);
+        let sibling = header_with_parent(fork.0, 35);
+        let discarded = header_with_parent(shared.0, 36);
+        let discarded_child = header_with_parent(discarded.0, 37);
+        let open = |store: Arc<dyn KvStore>| {
+            let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+            CommitAuthority::new(store, coins)
+        };
+
+        let earlier = header_with_parent(fork.0, 33);
+        let later = header_with_parent(fork.0, 34);
+        assert!(earlier.0.as_byte_array() < outer.0.as_byte_array());
+        assert!(outer.0.as_byte_array() < later.0.as_byte_array());
+        for nested in [earlier, later] {
+            let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+            let authority = open(Arc::clone(&store));
+            let expected = [shared, outer, fork, nested, sibling];
+            authority.invalidate_side_branch(outer.0, &outer.1, &expected)?;
+            authority.invalidate_side_branch(nested.0, &nested.1, &[nested])?;
+            authority.invalidate_side_branch(
+                discarded.0,
+                &discarded.1,
+                &[discarded, discarded_child],
+            )?;
+            authority.reconsider_blocks(&[discarded.0], &[])?;
+
+            let checkpoint = tempfile::tempdir().map_err(StorageError::Io)?;
+            store.checkpoint(checkpoint.path())?;
+            let image = crate::MemoryKvStore::open_checkpoint(checkpoint.path())?;
+            let reopened = open(Arc::new(image));
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_invalid_roots()?),
+                HashSet::from([outer, nested])
+            );
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_headers()?),
+                HashSet::from(expected)
+            );
+        }
+        Ok(())
     }
 
     #[test]
