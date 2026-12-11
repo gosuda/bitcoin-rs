@@ -478,6 +478,7 @@ impl<'a> Projection<'a> {
             .ctx
             .chain
             .block_body_bytes(record)
+            .map_err(|_| internal_error("stored block body could not be read"))?
             .ok_or_else(|| service_unavailable("block body unavailable"))?;
         let block = deserialize::<Block>(&bytes)
             .map_err(|_| internal_error("stored block body is corrupt"))?;
@@ -511,6 +512,7 @@ impl<'a> Projection<'a> {
             .ctx
             .chain
             .block_body_bytes(&record)
+            .map_err(|_| internal_error("stored block body could not be read"))?
             .ok_or_else(|| service_unavailable("block body unavailable"))?;
         let block = deserialize::<Block>(&bytes)
             .map_err(|_| internal_error("stored block body is corrupt"))?;

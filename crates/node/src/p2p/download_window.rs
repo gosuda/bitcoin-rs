@@ -2,12 +2,24 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bitcoin_rs_chain::chain::{BlockTree, TipSnapshot};
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
 
 use crate::p2p::BlockStager;
+use crate::p2p::block_stager::StagedBlock;
 use bitcoin_rs_p2p::connection::PeerSource;
+use bitcoin_rs_p2p::inbound::block_memory::BlockMemoryCredit;
+
+pub(crate) trait Clock {
+    fn now(&self) -> Instant;
+}
+
+impl Clock for Instant {
+    fn now(&self) -> Instant {
+        *self
+    }
+}
 
 pub(crate) mod policy;
 
@@ -69,6 +81,15 @@ impl PeerRequest {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+pub(crate) struct StagedDelivery {
+    pub(crate) hash: Hash256,
+    pub(crate) next_expected_hash: Option<Hash256>,
+    pub(crate) payload: BlockImage,
+    pub(crate) source: Option<PeerSource>,
+    pub(crate) now: Instant,
+    pub(crate) credit: Option<BlockMemoryCredit>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -539,8 +560,9 @@ impl DownloadWindow {
         ctx: BlockedContext,
         stager: &BlockStager,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
     ) -> BlockedDecision {
+        let now = clock.now();
         let evicted = if let Some(next_apply_height) = ctx.next_apply_height {
             self.observe_intervals(ctx.apply_side_busy, now);
             self.advance_apply_side_stuck(
@@ -1304,9 +1326,10 @@ impl DownloadWindow {
         peer_best_height: u32,
         servable_floor: u32,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
         refusals: &mut RefusalFilter,
     ) -> Option<PeerRequest> {
+        let now = clock.now();
         if self.peer_has_expired_pending(source, now) || self.peer_in_staller_cooldown(source, now)
         {
             return None;
@@ -1333,9 +1356,10 @@ impl DownloadWindow {
         peer_best_height: u32,
         servable_floor: u32,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
         refusals: &mut RefusalFilter,
     ) -> Option<PeerRequest> {
+        let now = clock.now();
         self.retarget_request_branch(stager, chain_tip, request_start_height, tree, now);
         if self.staged_bytes_exhausted(stager) {
             return None;
@@ -1907,6 +1931,155 @@ impl DownloadWindow {
         self.has_request_capacity(stager)
     }
 
+    pub(crate) fn stage_delivery(
+        &mut self,
+        stager: &mut BlockStager,
+        delivery: StagedDelivery,
+    ) -> StagedBlock {
+        if stager.contains(&delivery.hash) {
+            return StagedBlock::AlreadyStaged;
+        }
+        let bytes = delivery.payload.bytes().len();
+        let is_frontier = Some(delivery.hash) == delivery.next_expected_hash;
+        let own_pending = self.pending.get(&delivery.hash).copied();
+        let own_estimated = own_pending.map_or(0, |pending| pending.estimated_bytes);
+        if !is_frontier {
+            let exceeds_bytes = bytes > own_estimated
+                && self.non_frontier_exceeds_byte_budget(stager, delivery.hash, own_pending, bytes);
+            let exceeds_count =
+                own_pending.is_none() && self.non_frontier_exceeds_count_budget(stager);
+            if exceeds_bytes || exceeds_count {
+                if exceeds_bytes && bytes <= self.budget.max_received_bytes {
+                    self.record_block_size_sample(bytes);
+                }
+                return StagedBlock::DroppedForRetry {
+                    hash: delivery.hash,
+                };
+            }
+        }
+        let staged = stager.insert_with_credit(
+            delivery.hash,
+            delivery.next_expected_hash,
+            delivery.payload,
+            delivery.source,
+            delivery.now,
+            delivery.credit,
+        );
+        if let StagedBlock::Memory { bytes, .. } = &staged {
+            let answered =
+                self.mark_received_from(delivery.hash, *bytes, delivery.source, delivery.now);
+            if *bytes > own_estimated || own_pending.is_none() {
+                if is_frontier {
+                    self.trim_overcommitted_pending(stager, None, delivery.now);
+                } else if let Some(answered) = answered {
+                    self.trim_overcommitted_pending(stager, Some(answered.height), delivery.now);
+                }
+            }
+        }
+        staged
+    }
+
+    fn protected_pending_bytes(&self, hash: Hash256, own_pending: Option<PendingBlock>) -> usize {
+        let Some(own) = own_pending else {
+            return self.pending_bytes;
+        };
+        self.pending
+            .iter()
+            .filter(|(pending_hash, pending)| {
+                **pending_hash != hash && pending.height <= own.height
+            })
+            .fold(0_usize, |total, (_, pending)| {
+                total.saturating_add(pending.estimated_bytes)
+            })
+    }
+
+    fn non_frontier_exceeds_byte_budget(
+        &self,
+        stager: &BlockStager,
+        hash: Hash256,
+        own_pending: Option<PendingBlock>,
+        bytes: usize,
+    ) -> bool {
+        stager
+            .received_bytes()
+            .saturating_add(bytes)
+            .saturating_add(self.protected_pending_bytes(hash, own_pending))
+            > self.budget.max_received_bytes
+    }
+
+    fn non_frontier_exceeds_count_budget(&self, stager: &BlockStager) -> bool {
+        self.budget.max_received_blocks == 0
+            || stager
+                .received_len()
+                .saturating_add(1)
+                .min(self.budget.max_received_blocks)
+                .saturating_add(self.pending.len())
+                > self.budget.max_received_blocks
+    }
+
+    fn trim_overcommitted_pending(
+        &mut self,
+        stager: &BlockStager,
+        protected_through_height: Option<u32>,
+        now: Instant,
+    ) {
+        let allowed_pending_bytes = self
+            .budget
+            .max_received_bytes
+            .saturating_sub(stager.received_bytes());
+        let allowed_pending_blocks = self
+            .budget
+            .max_received_blocks
+            .saturating_sub(stager.received_len());
+        if self.pending_bytes <= allowed_pending_bytes
+            && self.pending.len() <= allowed_pending_blocks
+        {
+            return;
+        }
+        let mut victims: Vec<(u32, u64, Hash256)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                protected_through_height.is_none_or(|floor| pending.height > floor)
+            })
+            .map(|(hash, pending)| (pending.height, pending.request_order, *hash))
+            .collect();
+        victims.sort_by(|left, right| right.cmp(left));
+        for (height, _, hash) in victims {
+            if self.pending_bytes <= allowed_pending_bytes
+                && self.pending.len() <= allowed_pending_blocks
+            {
+                break;
+            }
+            self.release_overcommitted_pending(hash, height, now);
+        }
+    }
+
+    fn release_overcommitted_pending(&mut self, hash: Hash256, height: u32, now: Instant) {
+        if self
+            .pending_timeout_observation
+            .is_some_and(|observation| observation.hash == hash)
+        {
+            self.pending_timeout_observation = None;
+        }
+        if self.stall.is_some_and(|episode| episode.front_hash == hash) {
+            self.stall = None;
+            count_stall_episode_cleared("budget_trim");
+        }
+        if self.remove_pending(&hash, now).is_some() {
+            self.next_request_height = self.next_request_height.min(height);
+        }
+    }
+
+    fn record_block_size_sample(&mut self, bytes: usize) {
+        self.ewma_block_bytes = self
+            .ewma_block_bytes
+            .saturating_mul(7)
+            .saturating_add(bytes)
+            / 8;
+        self.ewma_block_bytes = self.ewma_block_bytes.max(80);
+    }
+
     pub(crate) fn mark_received_from(
         &mut self,
         hash: Hash256,
@@ -1920,12 +2093,7 @@ impl DownloadWindow {
         } else if self.stalled_front_hedge.is_some() {
             let _ = self.finish_front_hedge(hash, None);
         }
-        self.ewma_block_bytes = self
-            .ewma_block_bytes
-            .saturating_mul(7)
-            .saturating_add(bytes)
-            / 8;
-        self.ewma_block_bytes = self.ewma_block_bytes.max(80);
+        self.record_block_size_sample(bytes);
         answered
     }
 
@@ -7151,5 +7319,787 @@ mod tests {
             cap,
             "a fresh stall episode must not inherit the previous episode's attempts"
         );
+    }
+
+    mod scripted {
+        use super::{healthy_addr, staller_addr, test_budget, test_source};
+        use crate::p2p::block_stager::StagedBlock;
+        use crate::p2p::download_window::{
+            BlockStager, BlockedContext, BlockedDecision, Clock, DownloadWindow, RefusalFilter,
+            StagedDelivery, SyncBudget,
+        };
+        use bitcoin_rs_chain::chain::{
+            BlockTree, NodeId, NodeStatus, TipSnapshot, regtest_fixture, validate_pow,
+        };
+        use bitcoin_rs_consensus::primitives::{
+            Block, BlockImage, Hash256, Header, Network, Script,
+        };
+        use bitcoin_rs_consensus::{BlockRuleContext, check_image_body_binding};
+        use bitcoin_rs_p2p::connection::PeerSource;
+        use std::time::{Duration, Instant};
+
+        const OWNER: usize = 0;
+        const ALTERNATE: usize = 1;
+        const TICK: Duration = Duration::from_secs(1);
+
+        #[derive(Clone, Copy)]
+        struct ManualClock(Instant);
+
+        impl Clock for ManualClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        struct FakePeer {
+            source: PeerSource,
+            connected: bool,
+            requests: Vec<Hash256>,
+        }
+
+        struct DownloadScript {
+            clock: ManualClock,
+            window: DownloadWindow,
+            stager: BlockStager,
+            tree: BlockTree,
+            peers: [FakePeer; 2],
+        }
+
+        impl DownloadScript {
+            fn new(budget: SyncBudget) -> Self {
+                Self {
+                    clock: ManualClock(Instant::now()),
+                    window: DownloadWindow::new(budget),
+                    stager: BlockStager::new(budget),
+                    tree: BlockTree::new(),
+                    peers: [staller_addr(), healthy_addr()].map(|addr| FakePeer {
+                        source: test_source(addr),
+                        connected: true,
+                        requests: Vec::new(),
+                    }),
+                }
+            }
+
+            fn record_header(&mut self, parent: Option<NodeId>, header: Header) -> TipSnapshot {
+                let hash = Hash256::from(header.compute_hash());
+                validate_pow(&header, hash, Network::Regtest)
+                    .unwrap_or_else(|err| panic!("fixture header pow: {err}"));
+                let tip_id = self
+                    .tree
+                    .insert_node(parent, header, NodeStatus::HeaderValid)
+                    .unwrap_or_else(|err| panic!("fixture header: {err}"));
+                let node = self
+                    .tree
+                    .node(tip_id)
+                    .unwrap_or_else(|err| panic!("fixture node: {err}"));
+                TipSnapshot {
+                    tip_id,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    hash: node.hash,
+                    chain_tx_count: node.chain_tx_count,
+                }
+            }
+
+            fn append(&mut self, parent: &TipSnapshot, time_offset: u32) -> (TipSnapshot, Block) {
+                let height = parent.height + 1;
+                let block = regtest_fixture::mined_regtest_child_at_time(
+                    parent.hash.into(),
+                    regtest_fixture::genesis_time() + height + time_offset,
+                    height,
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                (self.record_header(Some(parent.tip_id), block.header), block)
+            }
+
+            fn append_padded(
+                &mut self,
+                parent: &TipSnapshot,
+                pad_bytes: usize,
+            ) -> (TipSnapshot, Block) {
+                let height = parent.height + 1;
+                let mut coinbase = regtest_fixture::coinbase(height);
+                if pad_bytes > 0 {
+                    coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; pad_bytes]);
+                }
+                let block = regtest_fixture::mined_block_with_prev_hash(
+                    parent.hash.into(),
+                    height,
+                    vec![coinbase],
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                (self.record_header(Some(parent.tip_id), block.header), block)
+            }
+
+            fn request(&mut self, peer: usize, tip: &TipSnapshot, frontier: u32, peer_height: u32) {
+                let peer = &mut self.peers[peer];
+                assert!(peer.connected);
+                let source = peer.source;
+                if let Some(request) = self.window.next_peer_request(
+                    &mut self.stager,
+                    source,
+                    tip,
+                    frontier,
+                    peer_height,
+                    frontier,
+                    &self.tree,
+                    self.clock,
+                    &mut RefusalFilter::new(&|_| false),
+                ) {
+                    self.window
+                        .mark_requested(&self.stager, &request, source, self.clock.now());
+                    peer.requests
+                        .extend(request.entries().map(|(_, hash)| hash));
+                }
+            }
+
+            fn answer(&mut self, peer: usize, hash: Hash256) -> PeerSource {
+                let peer = &self.peers[peer];
+                assert!(peer.connected);
+                assert!(peer.requests.contains(&hash), "no request for {hash}");
+                self.window
+                    .note_request_answered(peer.source, hash, self.clock.now());
+                peer.source
+            }
+
+            fn deliver(&mut self, peer: usize, block: Block, frontier: Hash256) {
+                match self.try_deliver(peer, block, frontier) {
+                    StagedBlock::Memory { dropped, .. } => {
+                        assert!(dropped.is_empty());
+                    }
+                    other => panic!("fixture delivery could not stage: {other:?}"),
+                }
+            }
+
+            fn try_deliver(&mut self, peer: usize, block: Block, frontier: Hash256) -> StagedBlock {
+                let hash = Hash256::from(block.block_hash());
+                let source = self.answer(peer, hash);
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_deferred(
+                &mut self,
+                peer: usize,
+                block: Block,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let peer = &self.peers[peer];
+                assert!(peer.connected);
+                let source = peer.source;
+                let hash = Hash256::from(block.block_hash());
+                self.window
+                    .note_request_answered(source, hash, self.clock.now());
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_image(
+                &mut self,
+                block: Block,
+                source: Option<PeerSource>,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let hash = Hash256::from(block.block_hash());
+                let payload = BlockImage::from_local(block);
+                check_image_body_binding(
+                    &payload,
+                    BlockRuleContext {
+                        segwit_active: true,
+                    },
+                )
+                .unwrap_or_else(|err| panic!("fixture body binding: {err}"));
+                let now = self.clock.now();
+                let staged = self.window.stage_delivery(
+                    &mut self.stager,
+                    StagedDelivery {
+                        hash,
+                        next_expected_hash: Some(frontier),
+                        payload,
+                        source,
+                        now,
+                        credit: None,
+                    },
+                );
+                if let StagedBlock::DroppedForRetry { hash } = staged {
+                    let height = self
+                        .tree
+                        .lookup(hash)
+                        .and_then(|node_id| self.tree.node(node_id).ok())
+                        .map(|node| node.height);
+                    self.window.requeue_for_retry(&hash, height, now);
+                }
+                staged
+            }
+
+            fn local_drop(&mut self, peer: usize, hash: Hash256) -> bool {
+                let peer = &self.peers[peer];
+                assert!(peer.connected && peer.requests.contains(&hash));
+                self.window
+                    .release_locally_dropped_body(peer.source, hash, self.clock.now())
+            }
+
+            fn disconnect(&mut self, peer: usize) {
+                self.peers[peer].connected = false;
+                self.window.retain_owned_by(|source| {
+                    self.peers
+                        .iter()
+                        .any(|peer| peer.connected && peer.source == *source)
+                });
+            }
+
+            fn tick(&mut self, frontier: Option<&TipSnapshot>) {
+                self.clock.0 += TICK;
+                let ctx = BlockedContext {
+                    next_apply_height: frontier.map(|tip| tip.height),
+                    frontier_hash: frontier.map(|tip| tip.hash),
+                    apply_side_busy: frontier.is_some_and(|tip| self.stager.contains(&tip.hash)),
+                };
+                match self
+                    .window
+                    .observe_blocked(ctx, &self.stager, &self.tree, self.clock)
+                {
+                    BlockedDecision::None => {}
+                    BlockedDecision::HedgeColdFront { owner, front_hash } => {
+                        if let Some(peer) = self
+                            .peers
+                            .iter_mut()
+                            .find(|peer| peer.connected && peer.source != owner)
+                        {
+                            self.window
+                                .confirm_cold_front_hedge(owner, peer.source, front_hash);
+                            peer.requests.push(front_hash);
+                        }
+                    }
+                    BlockedDecision::Blame { owner, .. } => {
+                        let peer = self
+                            .peers
+                            .iter()
+                            .position(|peer| peer.source == owner)
+                            .unwrap_or_else(|| panic!("blamed unregistered source: {owner:?}"));
+                        self.disconnect(peer);
+                    }
+                    other => panic!("unexpected recovery action: {other:?}"),
+                }
+            }
+        }
+
+        // P2P-05
+        #[test]
+        fn frontier_reaches_a_servable_peer_after_silence_expiry_or_disconnect() {
+            #[derive(Clone, Copy, Debug)]
+            enum MissingOwner {
+                Silent,
+                Expired,
+                Disconnected,
+            }
+
+            for case in [
+                MissingOwner::Silent,
+                MissingOwner::Expired,
+                MissingOwner::Disconnected,
+            ] {
+                let (budget, tick_limit) = if matches!(case, MissingOwner::Expired) {
+                    (test_budget().with_pending_timeout_override(2 * TICK), 2)
+                } else {
+                    (test_budget(), 4)
+                };
+                let mut script = DownloadScript::new(budget);
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let (front, block) = script.append(&genesis, 0);
+                script.request(OWNER, &front, 1, 1);
+                assert!(script.peers[OWNER].requests.contains(&front.hash));
+                if matches!(case, MissingOwner::Disconnected) {
+                    script.disconnect(OWNER);
+                }
+                for _ in 0..tick_limit {
+                    script.tick(Some(&front));
+                    if !script.peers[ALTERNATE].requests.contains(&front.hash) {
+                        script.request(ALTERNATE, &front, 1, 1);
+                    }
+                    if script.peers[ALTERNATE].requests.contains(&front.hash) {
+                        break;
+                    }
+                }
+                assert!(
+                    script.peers[ALTERNATE].requests.contains(&front.hash),
+                    "{case:?} owner stranded the frontier for {tick_limit} ticks"
+                );
+                script.deliver(ALTERNATE, block, front.hash);
+                assert_eq!(
+                    script.stager.staged_source(&front.hash),
+                    Some(script.peers[ALTERNATE].source)
+                );
+            }
+        }
+
+        // P2P-05, SYNC-04
+        #[test]
+        fn local_drop_releases_an_owned_frontier_without_penalizing_the_peer() {
+            let mut script = DownloadScript::new(test_budget());
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (front, block) = script.append(&genesis, 0);
+            script.request(OWNER, &front, 1, 1);
+            let owner = script.peers[OWNER].source;
+            assert!(script.local_drop(OWNER, front.hash));
+            script.request(ALTERNATE, &front, 1, 1);
+            assert_eq!(
+                script.window.pending_owner(&front.hash),
+                Some(script.peers[ALTERNATE].source),
+                "node-local drop must make the body requestable again"
+            );
+            script.deliver(ALTERNATE, block, front.hash);
+            for _ in 0..35 {
+                script.tick(None);
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "node-local drop must not disconnect the source"
+            );
+            assert_eq!(
+                script.window.peer_priority_key(owner, script.clock.now()).0,
+                0
+            );
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(owner, front.hash)
+                    .is_none()
+            );
+        }
+
+        struct WarmRace {
+            script: DownloadScript,
+            front: TipSnapshot,
+            front_body: Block,
+        }
+
+        fn warm_race() -> WarmRace {
+            let mut script = DownloadScript::new(SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            });
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (prefix, second_body) = script.append(&first, 0);
+            let (front, front_body) = script.append(&prefix, 0);
+            let (tip, tail_body) = script.append(&front, 0);
+            for (tip, body) in [(&first, first_body), (&prefix, second_body)] {
+                script.request(OWNER, tip, tip.height, tip.height);
+                script.deliver(OWNER, body, tip.hash);
+                assert!(script.stager.retire_applied(&tip.hash));
+                script.clock.0 += 3 * TICK;
+            }
+            script.request(OWNER, &tip, front.height, front.height);
+            script.request(ALTERNATE, &tip, front.height, tip.height);
+            script.deliver(ALTERNATE, tail_body, front.hash);
+            for _ in 0..3 {
+                script.tick(Some(&front));
+            }
+            assert!(script.peers[ALTERNATE].requests.contains(&front.hash));
+            WarmRace {
+                script,
+                front,
+                front_body,
+            }
+        }
+
+        // SYNC-04
+        #[test]
+        fn late_frontier_delivery_is_not_convicted_after_the_hedge_completes() {
+            let WarmRace {
+                mut script,
+                front,
+                front_body,
+            } = warm_race();
+            script.deliver(ALTERNATE, front_body, front.hash);
+            assert!(script.stager.retire_applied(&front.hash));
+            let source = script.peers[OWNER].source;
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(source, front.hash)
+                    .is_some()
+            );
+            script.tick(None);
+            script.answer(OWNER, front.hash);
+            script
+                .window
+                .retire_applied_delivery(front.hash, Some(source), script.clock.now());
+            for _ in 0..12 {
+                script.tick(None);
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "valid late delivery was convicted"
+            );
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(source, front.hash)
+                    .is_none()
+            );
+        }
+
+        // SYNC-03
+        #[test]
+        fn a_large_valid_delivery_does_not_overcommit_bytes_pinned_for_other_peers() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let mut coinbase = regtest_fixture::coinbase(1);
+            coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; 384 * 1024]);
+            let first_body =
+                regtest_fixture::mined_block_with_prev_hash(genesis.hash.into(), 1, vec![coinbase])
+                    .unwrap_or_else(|err| panic!("fixture block: {err}"));
+            let first = script.record_header(Some(genesis.tip_id), first_body.header);
+            let (second, _) = script.append(&first, 0);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_frontier_sheds_tail_request_without_blaming_its_peer() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append_padded(&genesis, 384 * 1024);
+            let (second, second_body) = script.append_padded(&first, 0);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            let alternate = script.peers[ALTERNATE].source;
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            assert_eq!(script.window.pending_owner(&second.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            assert_eq!(
+                script
+                    .window
+                    .peer_priority_key(alternate, script.clock.now())
+                    .0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(alternate, script.clock.now())
+            );
+            for _ in 0..12 {
+                script.tick(Some(&first));
+            }
+            assert!(
+                script.peers[ALTERNATE].connected,
+                "a shed request must not convict its peer"
+            );
+            assert!(script.stager.retire_applied(&first.hash));
+            script.window.note_stored_bodies([(first.hash, None)]);
+            assert!(script.window.has_request_capacity(&script.stager));
+            script.request(ALTERNATE, &second, second.height, second.height);
+            assert_eq!(script.window.pending_owner(&second.hash), Some(alternate));
+            script.deliver(ALTERNATE, second_body, second.hash);
+            assert!(script.stager.contains(&second.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_non_frontier_refuses_staging_and_keeps_pinned_frontier() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append_padded(&genesis, 0);
+            let (second, second_body) = script.append_padded(&first, 384 * 1024);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            let blocked = script.try_deliver(ALTERNATE, second_body.clone(), first.hash);
+            assert!(matches!(blocked, StagedBlock::DroppedForRetry { .. }));
+            assert!(!script.stager.contains(&second.hash));
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(script.window.pending_owner(&second.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            let alternate = script.peers[ALTERNATE].source;
+            assert_eq!(
+                script
+                    .window
+                    .peer_priority_key(alternate, script.clock.now())
+                    .0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(alternate, script.clock.now())
+            );
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            assert!(script.stager.retire_applied(&first.hash));
+            script.request(ALTERNATE, &second, second.height, second.height);
+            assert_eq!(script.window.pending_owner(&second.hash), Some(alternate));
+            script.deliver(ALTERNATE, second_body, second.hash);
+            assert!(script.stager.contains(&second.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_middle_delivery_sheds_only_higher_pending_and_keeps_frontier() {
+            let budget = SyncBudget {
+                max_pending_blocks: 3,
+                max_received_blocks: 3,
+                max_pending_bytes: 768 * 1024,
+                max_received_bytes: 768 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, _) = script.append_padded(&genesis, 0);
+            let (second, second_body) = script.append_padded(&first, 384 * 1024);
+            let (third, _) = script.append_padded(&second, 0);
+            script.request(OWNER, &third, first.height, first.height);
+            script.request(ALTERNATE, &third, first.height, second.height);
+            script.request(ALTERNATE, &third, first.height, third.height);
+            script.deliver(ALTERNATE, second_body, first.hash);
+            assert!(script.stager.contains(&second.hash));
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            assert!(script.window.request_cursor() <= third.height);
+        }
+
+        // SYNC-03
+        #[test]
+        fn staged_bodies_and_pinned_requests_fit_count_and_byte_budgets() {
+            for (count, bytes) in [(3, 2 * 1024 * 1024), (6, 512 * 1024)] {
+                let budget = SyncBudget {
+                    max_pending_blocks: count,
+                    max_received_blocks: count,
+                    max_pending_bytes: bytes,
+                    max_received_bytes: bytes,
+                    ..test_budget()
+                };
+                let mut script = DownloadScript::new(budget);
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let mut coinbase = regtest_fixture::coinbase(1);
+                coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; 96 * 1024]);
+                let first_body = regtest_fixture::mined_block_with_prev_hash(
+                    genesis.hash.into(),
+                    1,
+                    vec![coinbase],
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                let first = script.record_header(Some(genesis.tip_id), first_body.header);
+                let mut tip = first.clone();
+                for _ in 0..6 {
+                    (tip, _) = script.append(&tip, 0);
+                }
+                script.request(OWNER, &tip, 1, 1);
+                script.deliver(OWNER, first_body, first.hash);
+                for peer in [ALTERNATE, OWNER] {
+                    script.request(peer, &tip, 1, tip.height);
+                    let bodies = script.stager.received_len() + script.window.pending_len();
+                    let bytes_used = script.stager.received_bytes() + script.window.pending_bytes();
+                    assert!(
+                        bodies <= count,
+                        "{bodies} staged and pinned bodies exceed {count}"
+                    );
+                    assert!(
+                        bytes_used <= bytes,
+                        "{bytes_used} staged and pinned bytes exceed {bytes}"
+                    );
+                }
+                assert!(script.stager.contains(&first.hash));
+                assert!(
+                    script.peers[ALTERNATE]
+                        .requests
+                        .iter()
+                        .any(|hash| script.window.pending_owner(hash)
+                            == Some(script.peers[ALTERNATE].source))
+                );
+            }
+        }
+
+        // SYNC-03
+        #[test]
+        fn deferred_non_frontier_without_pending_respects_combined_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, second_body) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(OWNER, &third, first.height, first.height);
+            script.request(ALTERNATE, &third, first.height, second.height);
+            assert_eq!(script.window.pending_len(), 2);
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+
+            let blocked_all_pending =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_all_pending,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+
+            script.deliver(ALTERNATE, second_body, first.hash);
+            assert_eq!(script.stager.received_len(), 1);
+            assert_eq!(script.window.pending_len(), 1);
+
+            let blocked_mixed =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_mixed,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.retire_applied(&first.hash));
+            assert!(script.stager.retire_applied(&second.hash));
+            script.request(ALTERNATE, &third, third.height, third.height);
+            assert_eq!(
+                script.window.pending_owner(&third.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.deliver(ALTERNATE, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn deferred_frontier_without_pending_sheds_tail_pending_for_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, _) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(ALTERNATE, &third, second.height, second.height);
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&first.hash), None);
+            assert_eq!(script.window.pending_len(), 2);
+
+            let owner = script.peers[OWNER].source;
+            let staged = script.try_deliver_deferred(OWNER, first_body, first.hash);
+            assert!(matches!(staged, StagedBlock::Memory { dropped, .. } if dropped.is_empty()));
+            assert!(script.stager.contains(&first.hash));
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+            assert!(
+                script.stager.received_len() + script.window.pending_len()
+                    <= budget.max_received_blocks
+            );
+            assert_eq!(
+                script.window.peer_priority_key(owner, script.clock.now()).0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(owner, script.clock.now())
+            );
+            for _ in 0..12 {
+                script.tick(Some(&first));
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "shedding a tail request for a deferred frontier must not convict its peer"
+            );
+            assert!(script.stager.retire_applied(&first.hash));
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&third.hash), Some(owner));
+            script.deliver(OWNER, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
+        }
     }
 }

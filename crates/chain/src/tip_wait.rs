@@ -34,24 +34,8 @@ impl TipNotification {
     fn note_wakeup(&self, _woken: usize, _shutdown_latched: impl FnOnce() -> bool) {}
 }
 
-#[cfg(test)]
-thread_local! {
-    static PARK_PROBE: std::cell::RefCell<Option<Box<dyn FnMut() -> bool + Send>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn install_park_probe(probe: impl FnMut() -> bool + Send + 'static) {
-    PARK_PROBE.with(|cell| *cell.borrow_mut() = Some(Box::new(probe)));
-}
-
-#[cfg(test)]
-fn announce_parked() -> bool {
-    PARK_PROBE.with(|cell| match cell.borrow_mut().as_mut() {
-        Some(probe) => probe(),
-        None => true,
-    })
-}
+#[cfg(feature = "test-seam")]
+pub(crate) const PARK_POINT: &str = "chain::tip_wait::park";
 
 impl ActiveTipWait for Chainstate {
     fn wait_for_tip(
@@ -108,10 +92,8 @@ impl ActiveTipWait for Chainstate {
                 }
                 drop(transition);
             }
-            #[cfg(test)]
-            if !announce_parked() {
-                return Some(tip);
-            }
+            #[cfg(feature = "test-seam")]
+            bitcoin_rs_consensus::test_gate::point(PARK_POINT);
             if let Some(end) = deadline {
                 self.tip_notification.changed.wait_until(&mut gate, end);
             } else {
