@@ -6,7 +6,7 @@ Pruning deletes block-body locator rows and undo rows below a requested height, 
 
 ## What a prune deletes
 
-`prune_to_height` is the only pruning entry (`crates/storage/src/pruning.rs:141`). It stages two families and a file list:
+`prune_to_height` is the only pruning entry (`crates/storage/src/pruning.rs:149`). It stages two families and a file list:
 
 - body locator rows in `BLOCK_DATA_CF`, keyed by `(height, block_hash)`, 37 bytes per key;
 - undo rows under the `UndoData` prefix, keyed by the same pair;
@@ -34,7 +34,7 @@ retention_depth = max(keep_below_tip, 288)
 
 That clamp is visible in the live trace and is the reason two height keys exist. On a cold datadir with 300 blocks and no checkpoint yet, `pruneblockchain 5` returned 5 and stored `node:pruneheight = 5`, but every block was still served because `durable_tip_height` was 0 and the policy line was 0. After a clean stop published checkpoint generation 1 at height 300, a restart made the same call delete heights 0 through 4.
 
-`retention.reserve(policy_line)` further lowers the line to the lowest active lease floor (`crates/storage/src/pruning/lease.rs:171-181`). Pruning takes the chain transition before it reads the applied tip, so a connect cannot move the tip under an in-flight prune. `NodePruneService` (`crates/node/src/state/storage.rs`) calls `Chainstate::prune_at_applied_tip` (`crates/chain/src/lib.rs:1401`), which holds the transition lock and passes the applied height to the storage prune. `Chainstate` exposes no `PruneAuthority`, `PruneGuard`, or public transition lock. The history path used by block-spend reads carries a 288-block retention budget (`crates/node/src/state/storage.rs:185-190`); a request below the registry's refusal line returns `HistoryUnavailable::Pruned { below }` or `HistoryUnavailable::Reserved { below }`, never an empty success (`crates/storage/src/pruning/lease.rs:210-238`).
+`retention.reserve(policy_line)` further lowers the line to the lowest active lease floor (`crates/storage/src/pruning/lease.rs:171-181`). Pruning takes the chain transition before it reads the applied tip, so a connect cannot move the tip under an in-flight prune. `NodePruneService` (`crates/node/src/state/storage.rs`) calls `Chainstate::prune_at_applied_tip` (`crates/chain/src/lib.rs:1401`), which holds the transition lock and passes the applied height to the storage prune. `Chainstate` exposes no `PruneAuthority`, `PruneGuard`, or public transition lock. The history path used by block-spend reads carries a 288-block retention budget (`crates/node/src/state/storage.rs:191-197`); a request below the registry's refusal line returns `HistoryUnavailable::Pruned { below }` or `HistoryUnavailable::Reserved { below }`, never an empty success (`crates/storage/src/pruning/lease.rs:210-238`).
 
 ## The three metadata keys
 
@@ -44,11 +44,11 @@ node:prune_executed first retained height, big-endian u32, authoritative
 node:prune_batch    pass receipt, big-endian u64, monotonic per pass
 ```
 
-`NodePruneService` loads `node:pruneheight` at open, returns it from `pruneblockchain`, and reports it as `pruneheight` in `getblockchaininfo` (`crates/node/src/state/storage.rs:317`, `crates/wire/src/handlers/chain.rs`). It is the request, not proof of deletion.
+`NodePruneService` loads `node:pruneheight` at open, returns it from `pruneblockchain`, and reports it as `pruneheight` in `getblockchaininfo` (`crates/node/src/state/storage.rs:346`, `crates/wire/src/handlers/chain.rs`). It is the request, not proof of deletion.
 
-`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs:120-132`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs:75-76`).
+`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs:120-132`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs:79-80`).
 
-`node:prune_batch` exists for one narrow case: proving whether *this* pass applied when `write_durable` returns an error after the batch may or may not have landed. The receipt is the previous value plus one, wrapping at `u64` (`crates/storage/src/pruning.rs:181`).
+`node:prune_batch` exists for one narrow case: proving whether *this* pass applied when `write_durable` returns an error after the batch may or may not have landed. The receipt is the previous value plus one, wrapping at `u64` (`crates/storage/src/pruning.rs:191`).
 
 A wrong row length is corruption, not absence: `invalid persisted pruneheight length {len}`, `invalid persisted prune frontier length {len}`, or `invalid persisted prune batch length {len}`. None of these degrades to an empty frontier.
 
@@ -79,7 +79,7 @@ The node refuses reads that need a deleted body with distinct messages:
 - The embedding API returns `block body pruned for {hash}` (`crates/node/src/embed.rs:80-89`).
 - Historical reads return `HistoryUnavailable::Pruned { below }`, displayed as `history below height {below} is pruned`.
 
-Pruning is incompatible with the transaction, script, and compact-filter indexes, because each needs the history a prune deletes. Two checks enforce it: config validation and the derived-index open path (`crates/node/src/config.rs:814`, `crates/node/src/state.rs:498-499`). The startup refusal is one line:
+Pruning is incompatible with the transaction, script, and compact-filter indexes, because each needs the history a prune deletes. Two checks enforce it: config validation and the derived-index open path (`crates/node/src/config.rs:828-834`, `crates/node/src/state.rs:515-516`). The startup refusal is one line:
 
 ```text
 Error: transaction, script and compact-filter indexing are not compatible with -prune
