@@ -380,16 +380,56 @@ fn peer_info_wire(
 }
 
 pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    params_array(params)?;
-    let added = ctx.network.p2p.added_nodes();
-    let entries = added
-        .into_iter()
-        .map(|addr| v31::AddedNode {
-            added_node: addr.to_string(),
-            connected: false,
-            addresses: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+    super::ensure_at_most_params(params, 1)?;
+    let array = params_array(params)?;
+    let node = array
+        .first()
+        .filter(|value| !value.is_null())
+        .map(|_| required_str(params, 0, "node is required"))
+        .transpose()?;
+    let wanted = node.map(|node| {
+        node.parse::<bitcoin_rs_p2p::PeerEndpoint>()
+            .ok()
+            .map(bitcoin_rs_p2p::PeerEndpoint::to_canonical)
+    });
+    let sessions = ctx.network.peer_table.sessions();
+    let mut entries = Vec::new();
+    for record in ctx.network.p2p.added_nodes() {
+        let canonical = record.endpoint.to_canonical();
+        let name_matches = node.is_some_and(|node| node == record.name.as_str());
+        if !name_matches && wanted.is_some_and(|wanted| wanted != Some(canonical)) {
+            continue;
+        }
+        let addresses = sessions
+            .iter()
+            .filter(|session| {
+                !session.lease.is_cancelled()
+                    && session
+                        .endpoint
+                        .map(bitcoin_rs_p2p::PeerEndpoint::to_canonical)
+                        == Some(canonical)
+            })
+            .map(|session| v31::AddedNodeAddress {
+                address: record.endpoint.to_string(),
+                connected: if session.lease.is_inbound() {
+                    "inbound"
+                } else {
+                    "outbound"
+                }
+                .to_owned(),
+            })
+            .collect::<Vec<_>>();
+        entries.push(v31::AddedNode {
+            added_node: record.name.clone(),
+            connected: !addresses.is_empty(),
+            addresses,
+        });
+    }
+    if node.is_some() && entries.is_empty() {
+        return Err(RpcError::ClientNodeNotAdded(
+            "Error: Node has not been added.",
+        ));
+    }
     typed_to_sonic(&v31::GetAddedNodeInfo(entries))
 }
 
@@ -517,13 +557,13 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
         "add" => {
             ctx.network
                 .p2p
-                .add_node(addr)
+                .add_node(addr, node)
                 .map_err(control_error_to_rpc_error)?;
         }
         "onetry" => {
             ctx.network
                 .p2p
-                .add_node_onetry(addr)
+                .add_node_onetry(addr, node)
                 .map_err(control_error_to_rpc_error)?;
         }
         "remove" => {
@@ -651,7 +691,8 @@ pub(crate) fn getnodeaddresses(ctx: &Arc<Context>, params: &Value) -> Result<Val
         });
     }
 
-    for addr in ctx.network.p2p.added_nodes() {
+    for record in ctx.network.p2p.added_nodes() {
+        let addr = record.endpoint;
         if !seen.insert(addr) {
             continue;
         }
@@ -1271,7 +1312,13 @@ mod addnode_validation_tests {
         let persisted = bitcoin_rs_p2p::PeerEndpoint::Ip(SocketAddr::from(([127, 0, 0, 1], 8333)));
         let result = addnode(&ctx, &json!(["127.0.0.1:8333", "add"]));
         assert!(result.is_ok());
-        assert_eq!(ctx.network.p2p.added_nodes().as_slice(), &[persisted]);
+        assert_eq!(
+            ctx.network.p2p.added_nodes().as_slice(),
+            &[bitcoin_rs_p2p::AddedNodeRecord {
+                endpoint: persisted,
+                name: "127.0.0.1:8333".to_owned()
+            }]
+        );
 
         ctx.network.p2p.set_network_active(true);
         let result = addnode(&ctx, &json!(["127.0.0.2:8333", "onetry"]));
@@ -1287,7 +1334,10 @@ mod addnode_validation_tests {
         assert!(result.is_null());
         assert_eq!(
             ctx.network.p2p.added_nodes().as_slice(),
-            &[bitcoin_rs_p2p::PeerEndpoint::from(([127, 0, 0, 1], 8333))]
+            &[bitcoin_rs_p2p::AddedNodeRecord {
+                endpoint: bitcoin_rs_p2p::PeerEndpoint::from(([127, 0, 0, 1], 8333)),
+                name: "127.0.0.1:8333".to_owned()
+            }]
         );
     }
 
@@ -1300,8 +1350,11 @@ mod addnode_validation_tests {
             },
             bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
         ));
-        p2p.add_node_onetry(SocketAddr::from(([127, 0, 0, 1], 8333)).into())
-            .unwrap_or_else(|err| panic!("failed to fill outbound queue: {err}"));
+        p2p.add_node_onetry(
+            SocketAddr::from(([127, 0, 0, 1], 8333)).into(),
+            "127.0.0.1:8333",
+        )
+        .unwrap_or_else(|err| panic!("failed to fill outbound queue: {err}"));
         let mut ctx = Context::new();
         ctx.network.p2p = Arc::clone(&p2p);
         let ctx = Arc::new(ctx);
@@ -1320,8 +1373,11 @@ mod addnode_validation_tests {
             },
             bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
         ));
-        p2p.add_node_onetry(SocketAddr::from(([127, 0, 0, 1], 8333)).into())
-            .unwrap_or_else(|err| panic!("failed to fill outbound queue: {err}"));
+        p2p.add_node_onetry(
+            SocketAddr::from(([127, 0, 0, 1], 8333)).into(),
+            "127.0.0.1:8333",
+        )
+        .unwrap_or_else(|err| panic!("failed to fill outbound queue: {err}"));
         let mut ctx = Context::new();
         ctx.network.p2p = Arc::clone(&p2p);
         let ctx = Arc::new(ctx);
@@ -1333,7 +1389,10 @@ mod addnode_validation_tests {
         let added = ctx.network.p2p.added_nodes();
         assert_eq!(
             added.as_slice(),
-            [bitcoin_rs_p2p::PeerEndpoint::from(([127, 0, 0, 2], 8333))]
+            [bitcoin_rs_p2p::AddedNodeRecord {
+                endpoint: bitcoin_rs_p2p::PeerEndpoint::from(([127, 0, 0, 2], 8333)),
+                name: "127.0.0.2:8333".to_owned()
+            }]
         );
     }
 
@@ -2171,6 +2230,128 @@ mod ban_state_tests {
             Some(false)
         );
     }
+
+    #[test]
+    fn getaddednodeinfo_matches_equivalent_endpoint_spellings() {
+        let ctx = Arc::new(Context::new());
+        let _ = addnode(&ctx, &json!(["[::1]:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let result = getaddednodeinfo(&ctx, &json!(["[0:0:0:0:0:0:0:1]:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(arr) = result.as_array() else {
+            panic!("expected array: {result:?}");
+        };
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("addednode").and_then(JsonValueTrait::as_str),
+            Some("[::1]:8333")
+        );
+        let err = getaddednodeinfo(&ctx, &json!(["127.0.0.1:8334"]))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for unknown node"));
+        assert_eq!(err.code(), -24);
+    }
+
+    #[test]
+    fn getaddednodeinfo_reports_mapped_ipv4_session_connected() {
+        use bitcoin_rs_p2p::PeerLease;
+        use crossbeam_channel::unbounded;
+
+        let ctx = Context::new();
+        let addr: SocketAddr = "127.0.0.1:8333"
+            .parse()
+            .unwrap_or_else(|error| panic!("canonical addr: {error}"));
+        let (tx, _rx) = unbounded();
+        let lease = PeerLease::new(tx);
+        ctx.network
+            .peer_table
+            .register(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), lease.clone());
+        let ctx = Arc::new(ctx);
+        let _ = addnode(&ctx, &json!(["[::ffff:127.0.0.1]:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+
+        let result = getaddednodeinfo(&ctx, &json!(["[::ffff:127.0.0.1]:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(arr) = result.as_array() else {
+            panic!("expected array: {result:?}");
+        };
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("addednode").and_then(JsonValueTrait::as_str),
+            Some("[::ffff:127.0.0.1]:8333")
+        );
+        assert_eq!(
+            arr[0].get("connected").and_then(JsonValueTrait::as_bool),
+            Some(true)
+        );
+        let Some(addresses) = arr[0].get("addresses").and_then(|value| value.as_array()) else {
+            panic!("expected addresses: {result:?}");
+        };
+        assert_eq!(addresses.len(), 1);
+
+        let canonical = getaddednodeinfo(&ctx, &json!(["127.0.0.1:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(canonical_arr) = canonical.as_array() else {
+            panic!("expected array: {canonical:?}");
+        };
+        assert_eq!(canonical_arr.len(), 1);
+        assert_eq!(
+            canonical_arr[0]
+                .get("addednode")
+                .and_then(JsonValueTrait::as_str),
+            Some("[::ffff:127.0.0.1]:8333")
+        );
+        assert_eq!(canonical_arr[0], arr[0]);
+    }
+
+    #[test]
+    fn getaddednodeinfo_matches_the_accepted_name_beside_the_endpoint() {
+        let i2p_sam: SocketAddr = "127.0.0.1:7656"
+            .parse()
+            .unwrap_or_else(|error| panic!("SAM addr: {error}"));
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
+                    i2p_sam: Some(i2p_sam),
+                    ..bitcoin_rs_p2p::overlay::OverlayConfig::default()
+                },
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let endpoint =
+            bitcoin_rs_p2p::PeerEndpoint::new(bitcoin_rs_p2p::PeerAddress::I2p([7; 32]), 8333);
+        p2p.add_node(endpoint, "peername.i2p:8333")
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let mut ctx = Context::new();
+        ctx.network.p2p = Arc::clone(&p2p);
+        let ctx = Arc::new(ctx);
+
+        let result = getaddednodeinfo(&ctx, &json!(["peername.i2p:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(arr) = result.as_array() else {
+            panic!("expected array: {result:?}");
+        };
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("addednode").and_then(JsonValueTrait::as_str),
+            Some("peername.i2p:8333")
+        );
+
+        let spelled = getaddednodeinfo(&ctx, &json!([endpoint.to_string()]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(spelled_arr) = spelled.as_array() else {
+            panic!("expected array: {spelled:?}");
+        };
+        assert_eq!(spelled_arr.len(), 1);
+        assert_eq!(spelled_arr[0], arr[0]);
+
+        let unknown = getaddednodeinfo(&ctx, &json!(["other.i2p:8333"]));
+        let error = unknown
+            .err()
+            .unwrap_or_else(|| panic!("expected error for unknown name"));
+        assert_eq!(error.code(), -24);
+    }
 }
 
 #[cfg(test)]
@@ -2717,7 +2898,10 @@ mod getnodeaddresses_tests {
         add_peer(&ctx, peer("127.0.0.1:8333", 9));
         ctx.network
             .p2p
-            .add_node(bitcoin_rs_p2p::parse_endpoint("127.0.0.1:8333").expect("addr"))
+            .add_node(
+                bitcoin_rs_p2p::parse_endpoint("127.0.0.1:8333").expect("addr"),
+                "127.0.0.1:8333",
+            )
             .expect("add_node");
         let ctx = Arc::new(ctx);
         let result = getnodeaddresses(&ctx, &json!([0]))
@@ -2762,7 +2946,10 @@ mod getnodeaddresses_tests {
         let ctx = Context::new();
         ctx.network
             .p2p
-            .add_node(bitcoin_rs_p2p::parse_endpoint("10.0.0.1:8333").expect("addr"))
+            .add_node(
+                bitcoin_rs_p2p::parse_endpoint("10.0.0.1:8333").expect("addr"),
+                "10.0.0.1:8333",
+            )
             .expect("add_node");
         let ctx = Arc::new(ctx);
         let result = getnodeaddresses(&ctx, &json!([0]))

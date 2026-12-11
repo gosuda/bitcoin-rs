@@ -445,6 +445,7 @@ pub(crate) fn getblockcount(ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let height = required_i64(params, 0, "height is required")?;
     let height = u32::try_from(height)
         .map_err(|_| RpcError::InvalidParameter("Block height out of range".to_owned()))?;
@@ -463,6 +464,7 @@ pub(crate) fn getbestblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Val
 }
 
 pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let verbosity = getblock_verbosity(params)?;
     let _render = if verbosity >= 2 {
@@ -1180,6 +1182,16 @@ pub(crate) fn gettxoutsetinfo(
     format_txoutsetinfo_response(ctx, &view, scan)
 }
 
+fn block_filter_index_message(error: TxQueryError) -> String {
+    match error {
+        TxQueryError::Retry(_) | TxQueryError::ExpiredView => {
+            "Block filter index is still catching up; retry later".to_owned()
+        }
+        TxQueryError::Unavailable(cause) => format!("Block filter index unavailable: {cause}"),
+        TxQueryError::Storage(reason) => format!("Block filter index unavailable: {reason}"),
+    }
+}
+
 pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
@@ -1210,16 +1222,7 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
         .compact_filters
         .as_ref()
         .ok_or_else(|| RpcError::Misc("Index is not enabled for filtertype basic".into()))?;
-    let filter = index.block_filter(hash).map_err(|error| {
-        use bitcoin_rs_index::TxQueryError;
-        match error {
-            TxQueryError::Retry(_) | TxQueryError::ExpiredView => RpcError::Misc("Block filter index is still catching up; retry later".into()),
-            TxQueryError::Unavailable(cause) =>
-                RpcError::Misc(format!("Block filter index unavailable: {cause}")),
-            TxQueryError::Storage(reason) =>
-                RpcError::Misc(format!("Block filter index unavailable: {reason}")),
-        }
-    })?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
+    let filter = index.block_filter(hash).map_err(|error| RpcError::Misc(block_filter_index_message(error)))?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
     Ok(json!({
         "filter": filter.filter.to_lower_hex_string(),
         "header": Hash256::from_le_bytes(&filter.header).to_string_be(),
@@ -1262,19 +1265,25 @@ pub(crate) fn getindexinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
     if let Some(entry) = txindex_entry {
         indexes.insert("txindex".to_owned(), entry);
     }
-    if let Some(filters) = &ctx.indexes.compact_filters
-        && index_name
-            .as_deref()
-            .is_none_or(|name| name == "basic block filter index")
-        && let Ok(info) = filters.filter_index_info()
+    if index_name
+        .as_deref()
+        .is_none_or(|name| name == "basic block filter index")
+        && let Some(entry) = ctx
+            .indexes
+            .compact_filters
+            .as_ref()
+            .map(|filters| {
+                filters
+                    .filter_index_info()
+                    .map(|info| v31::GetIndexInfoName {
+                        synced: info.synced,
+                        best_block_height: info.best_block_height,
+                    })
+                    .map_err(|error| RpcError::Internal(block_filter_index_message(error)))
+            })
+            .transpose()?
     {
-        indexes.insert(
-            "basic block filter index".to_owned(),
-            v31::GetIndexInfoName {
-                synced: info.synced,
-                best_block_height: info.best_block_height,
-            },
-        );
+        indexes.insert("basic block filter index".to_owned(), entry);
     }
     let selected = match index_name {
         None => indexes,

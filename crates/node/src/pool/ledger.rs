@@ -658,8 +658,15 @@ impl LedgerHost {
             .map(|_| miner)
     }
 
-    pub(crate) fn reconcile(&self, chain: &NodeChainView) -> Result<(), pool_ledger::LedgerError> {
+    pub(crate) fn reconcile(
+        &self,
+        chain: &NodeChainView,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<(), pool_ledger::LedgerError> {
         let queue_error = loop {
+            if interrupted() {
+                break None;
+            }
             match self.drain_one_block_record() {
                 Ok(true) => {}
                 Ok(false) => break None,
@@ -671,6 +678,9 @@ impl LedgerHost {
         let mut attempts = 0;
         let quarantine = chain.chainstate.consensus_quarantine_reader();
         let reconcile_result = loop {
+            if interrupted() {
+                break Ok(());
+            }
             let Some(_clear) = quarantine.clear_guard() else {
                 break Ok(());
             };
@@ -679,6 +689,7 @@ impl LedgerHost {
             let aborted = || {
                 quarantine.is_quarantined()
                     || !tip_unchanged(before.as_ref(), chain.tip_generation().as_ref())
+                    || interrupted()
             };
             let result: Result<(bool, bool, Option<u64>, Option<u64>), pool_ledger::LedgerError> =
                 (|| {
