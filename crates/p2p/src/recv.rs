@@ -141,27 +141,37 @@ pub(crate) fn fill_backing<R: Read>(
         let step = (len - buffer.len()).min(RECEIVE_CHUNK);
         let credit = buffer.growth_credit(memory, step)?;
         if full_chunk && buffer.bytes.len().saturating_add(step) <= buffer.bytes.capacity() {
-            // SAFETY: The spare range is live uninitialized capacity within bounds,
-            // `Read` initializes exactly the returned prefix, and `set_len`
-            // only advances over initialized bytes.
-            unsafe {
-                let spare = buffer.bytes.spare_capacity_mut();
-                let dest = std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), step);
-                match reader.read(dest) {
-                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                    Ok(read) => {
-                        buffer.bytes.set_len(buffer.bytes.len() + read);
-                        full_chunk = read == step;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
+            match read_into_spare(reader, buffer, step) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => full_chunk = read == step,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
-        } else {
-            full_chunk = fill_backing_grow(reader, buffer, &mut scratch, step, credit)?;
+            continue;
         }
+        full_chunk = fill_backing_grow(reader, buffer, &mut scratch, step, credit)?;
     }
     Ok(())
+}
+
+fn read_into_spare<R: Read>(
+    reader: &mut R,
+    buffer: &mut Backing,
+    step: usize,
+) -> io::Result<usize> {
+    let filled = buffer.bytes.len();
+    buffer.bytes.resize(filled + step, 0);
+    match reader.read(&mut buffer.bytes[filled..]) {
+        Ok(read) => {
+            let read = read.min(step);
+            buffer.bytes.truncate(filled + read);
+            Ok(read)
+        }
+        Err(error) => {
+            buffer.bytes.truncate(filled);
+            Err(error)
+        }
+    }
 }
 
 #[cold]
@@ -292,6 +302,39 @@ mod tests {
         }
     }
 
+    struct ZeroChecked<'a> {
+        cursor: Cursor<&'a [u8]>,
+    }
+
+    impl Read for ZeroChecked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.iter().any(|&byte| byte != 0) {
+                return Err(io::Error::other(
+                    "fill_backing handed uninitialized bytes to read",
+                ));
+            }
+            self.cursor.read(buf)
+        }
+    }
+
+    struct OverreportOnce<'a> {
+        cursor: Cursor<&'a [u8]>,
+        overreport_on_call: usize,
+        calls: usize,
+    }
+
+    impl Read for OverreportOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            let read = self.cursor.read(buf)?;
+            if self.calls == self.overreport_on_call {
+                Ok(read + 1)
+            } else {
+                Ok(read)
+            }
+        }
+    }
+
     fn source(n: usize) -> Vec<u8> {
         (0..n)
             .map(|i| i.wrapping_mul(31).wrapping_add(7).to_le_bytes()[0])
@@ -375,6 +418,35 @@ mod tests {
             result,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn fill_backing_hands_initialized_bytes_to_read() -> io::Result<()> {
+        let data = source(2 * RECEIVE_CHUNK);
+        let mut backing = Backing::from_vec(vec![0xAB; 2 * RECEIVE_CHUNK]);
+        backing.truncate(0);
+        let mut reader = ZeroChecked {
+            cursor: Cursor::new(&data),
+        };
+        fill_backing(&mut reader, &mut backing, data.len(), None)?;
+        assert_eq!(&backing[..], &data[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn fill_backing_clamps_an_overreported_read() -> io::Result<()> {
+        let data = source(2 * RECEIVE_CHUNK);
+        let mut backing = Backing::from_vec(vec![0_u8; 2 * RECEIVE_CHUNK]);
+        backing.truncate(0);
+        let mut reader = OverreportOnce {
+            cursor: Cursor::new(&data),
+            overreport_on_call: 2,
+            calls: 0,
+        };
+        fill_backing(&mut reader, &mut backing, data.len(), None)?;
+        assert_eq!(backing.len(), data.len());
+        assert_eq!(&backing[..], &data[..]);
         Ok(())
     }
 }
