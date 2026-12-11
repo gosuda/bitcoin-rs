@@ -47,7 +47,7 @@ mod shutdown {
 
 pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 
-const RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RpcChainControl {

@@ -37,8 +37,7 @@ finish() {
   fi
 }
 
-# CI test lanes install cargo-nextest (.github/workflows/ci.yml,
-# .github/actions/test-deps): its pooled scheduler runs test binaries
+# CI test lanes install cargo-nextest via `bash scripts/ci-setup.sh apt nextest`: its pooled scheduler runs test binaries
 # concurrently instead of serially, which removes the long tail of
 # process-harness binaries on the 4-vCPU runners. There are no doctests in
 # the tree, so the two runners execute the same tests. Environments without
@@ -135,6 +134,12 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib incompatible_populated_index_reopens_without_writing_obsolete_rows
   profile "test: bitcoin-rs-index (worker failure isolation)" \
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib unusable_worker_makes_queries_unavailable
+  profile "test: bitcoin-rs-index (integration suite)" \
+    cargo_test -p bitcoin-rs-index --test suite
+  profile "test: bitcoin-rs-index (parse-once)" \
+    cargo_test -p bitcoin-rs-index --test parse_once
+  profile "test: bitcoin-rs-index (bulk script allocation)" \
+    cargo test --locked -p bitcoin-rs-index --test bulk_script_allocation
 }
 
 test_crates_consensus_chain() {
@@ -484,6 +489,10 @@ case "$1" in
     cargo deny \
       --workspace --features "kernel" \
       check
+    # template-provider and compact-filter-interop keep their own lockfiles outside the root graph, so a
+    # yanked or advisory-hit crate there would go unchecked. Each of those two
+    # carries a scoped config: advisories is enforced, and its
+    # bans/sources sections document the forced-external splits only.
     cargo deny \
       --locked \
       --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \

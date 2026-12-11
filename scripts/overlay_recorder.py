@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Literal, TypedDict, TypeVar
 
@@ -529,17 +530,29 @@ async def amain(args: argparse.Namespace) -> int:
     return 0
 
 
+def _atomic_write(path: str, payload: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp = tempfile.NamedTemporaryFile(mode="wb", dir=parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
+
+
 def write_snapshot(
     output: str, done: str, socks_records: list[SocksRecord], sam_record: SamRecord
 ) -> None:
     snapshot = {"socks": socks_records, "sam": sam_record}
     raw = json.dumps(snapshot, indent=2).encode("utf-8")
-    tmp_output = f"{output}.tmp"
-    with open(tmp_output, "wb") as handle:
-        handle.write(raw)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_output, output)
+    _atomic_write(output, raw)
     marker = {
         "schema": "bitcoin-rs-overlay-observations-v1",
         "complete": True,
@@ -547,12 +560,7 @@ def write_snapshot(
         "observations_sha256": hashlib.sha256(raw).hexdigest(),
     }
     marker_raw = json.dumps(marker, indent=2).encode("utf-8")
-    tmp_done = f"{done}.tmp"
-    with open(tmp_done, "wb") as handle:
-        handle.write(marker_raw)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_done, done)
+    _atomic_write(done, marker_raw)
 
 
 def main() -> int:

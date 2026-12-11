@@ -267,15 +267,16 @@ impl SyncEndpoint {
         payloads: &[&BlockImage],
     ) -> Result<usize, WindowStop> {
         let durable = self.connect_window(payloads)?;
-        self.close_epoch(&payloads[durable..])
+        let committed = self
+            .close_epoch(&payloads[durable..])
             .map_err(|mut error| {
                 error.applied += durable;
                 error
             })?;
-        Ok(payloads.len())
+        Ok(durable + committed)
     }
 
-    pub(crate) fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<(), WindowStop> {
+    pub(crate) fn close_epoch(&self, payloads: &[&BlockImage]) -> Result<usize, WindowStop> {
         let mut slot = self.epoch.lock();
         #[cfg(test)]
         if self
@@ -292,9 +293,12 @@ impl SyncEndpoint {
             });
         }
         let Some(epoch) = slot.take() else {
-            return Ok(());
+            return Ok(0);
         };
-        let result = epoch.commit(payloads).map(drop).map_err(WindowStop::from);
+        let result = epoch
+            .commit(payloads)
+            .map(|committed| committed.len())
+            .map_err(WindowStop::from);
         self.connected.store(None);
         result
     }
@@ -2278,7 +2282,7 @@ mod tests {
             let closed = match adapter.connect_window(&window) {
                 Ok(durable) => adapter
                     .close_epoch(&window[durable..])
-                    .map(|()| window.len())
+                    .map(|committed| durable + committed)
                     .map_err(|mut error| {
                         error.applied += durable;
                         error
@@ -2747,6 +2751,7 @@ mod tests {
                 adapter
                     .close_epoch(&[held])
                     .map_err(|error| TestError::message(error.to_string()))
+                    .map(|_| ())
             })
         }
 
@@ -2783,6 +2788,34 @@ mod tests {
                 );
                 Ok(())
             })
+        }
+
+        // SYNC-02, RCV-02
+        #[test]
+        fn shutdown_before_the_first_sub_window_reports_zero_committed() -> Result<(), TestError> {
+            let (handles, blocks, _store) = regtest_chainstate(2)?;
+            let adapter = SyncEndpoint::new(
+                Arc::clone(&handles),
+                crate::chain_effects::ChainFollowers::noop(),
+                sync_unit_test_budget(),
+            );
+            adapter.bootstrap_genesis();
+            let images: Vec<BlockImage> =
+                blocks.iter().cloned().map(BlockImage::from_local).collect();
+            let payloads: Vec<&BlockImage> = images.iter().collect();
+            let durable_before = handles.durable_commit_id();
+            let gated = Arc::clone(&handles);
+            crate::sync::gate_connect_sub_windows(move || gated.request_shutdown());
+            let applied = adapter
+                .connect_and_close_epoch(&payloads)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert_eq!(
+                applied, 0,
+                "a shutdown-stopped window must not report applied blocks"
+            );
+            assert_eq!(applied_height(&handles), Some(0));
+            assert_eq!(handles.durable_commit_id(), durable_before);
+            Ok(())
         }
 
         // SYNC-02, SYNC-03, RCV-02

@@ -480,10 +480,10 @@ impl PreparedBlock {
         capabilities: IndexCapabilities,
         block: PreparedFacts,
     ) -> Result<Self, IndexError> {
-        let mut rows = pending_rows_for_facts(&block, capabilities)?;
+        let tail = PreparedTail::for_capabilities(&block, capabilities);
+        let mut rows = pending_rows_for_facts(&block, capabilities, &tail)?;
         rows.sort();
         let row_count = rows.total();
-        let tail = PreparedTail::for_capabilities(&block, capabilities);
         let family_bytes = rows
             .encoded_bytes_by_family()?
             .checked_add(&planned_tail_bytes(&block, &tail)?)?;
@@ -521,10 +521,7 @@ impl PreparedBlock {
         spent_scripts
             .bind_block(image)
             .map_err(|source| IndexError::BlockTransactionCommitment { height, source })?;
-        let mut rows = pending_rows_for_image(image, height, capabilities, spent_scripts)?;
         let parent_hash = image.header().prev_blockhash.0.to_le_bytes();
-        rows.sort();
-        let row_count = rows.total();
         let needs_scripts = capabilities.contains(IndexCapability::ScriptHistory)
             || capabilities.contains(IndexCapability::CompactFilters);
         let committed = Box::new(committed_block_from_image(
@@ -538,6 +535,9 @@ impl PreparedBlock {
             },
         )?);
         let tail = PreparedTail::for_capabilities(&committed, capabilities);
+        let mut rows = pending_rows_for_image(image, height, capabilities, spent_scripts, &tail)?;
+        rows.sort();
+        let row_count = rows.total();
         let family_bytes = rows
             .encoded_bytes_by_family()?
             .checked_add(&planned_tail_bytes(&committed, &tail)?)?;
