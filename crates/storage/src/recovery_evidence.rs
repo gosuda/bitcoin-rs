@@ -190,6 +190,16 @@ fn write_sidecar(
     payload: &str,
     valid: impl Fn(&[u8]) -> bool,
 ) -> Result<(), EvidenceError> {
+    write_sidecar_with_sync(dir, name, payload, valid, crate::checkpoint::fs::sync_dir)
+}
+
+fn write_sidecar_with_sync(
+    dir: &Path,
+    name: &str,
+    payload: &str,
+    valid: impl Fn(&[u8]) -> bool,
+    sync_dir: impl Fn(&Dir) -> std::io::Result<()>,
+) -> Result<(), EvidenceError> {
     use std::io::Write;
     let current = dir.join(name);
     let prev = dir.join(format!("{name}.prev"));
@@ -218,6 +228,9 @@ fn write_sidecar(
             Ok(data) if valid(&data) => {
                 let _ = std::fs::remove_file(&prev);
                 std::fs::rename(&current, &prev)?;
+                let capability =
+                    cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+                sync_dir(&capability)?;
             }
             Ok(_) => {
                 let _ = std::fs::remove_file(&current);
@@ -227,7 +240,7 @@ fn write_sidecar(
         }
         std::fs::rename(&tmp, &current)?;
         let capability = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-        crate::checkpoint::fs::sync_dir(&capability)?;
+        sync_dir(&capability)?;
         Ok(())
     })();
     if result.is_err() {
@@ -724,6 +737,49 @@ mod tests {
             Some(w1),
             ".prev preserves last valid .prev, not corrupt garbage"
         );
+    }
+
+    // RCV-04, RCV-12
+    #[test]
+    fn witness_rotation_syncs_the_directory_between_the_two_renames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w1 = AppliedTipWitness::new(G, 1, 100, "aaa", 1000);
+        let w2 = AppliedTipWitness::new(G, 2, 200, "bbb", 2000);
+
+        write_sidecar_with_sync(
+            dir.path(),
+            WITNESS_FILE,
+            &sonic_rs::to_string(&w1).expect("encode"),
+            |data| AppliedTipWitness::decode(data, G).is_some(),
+            crate::checkpoint::fs::sync_dir,
+        )
+        .expect("write w1");
+
+        let recorded = std::cell::RefCell::new(Vec::new());
+        write_sidecar_with_sync(
+            dir.path(),
+            WITNESS_FILE,
+            &sonic_rs::to_string(&w2).expect("encode"),
+            |data| AppliedTipWitness::decode(data, G).is_some(),
+            |synced| {
+                recorded.borrow_mut().push((
+                    synced.read(WITNESS_FILE).ok(),
+                    synced.read(format!("{WITNESS_FILE}.prev")).ok(),
+                ));
+                Ok(())
+            },
+        )
+        .expect("write w2");
+
+        let w1_bytes = format!("{}\n", sonic_rs::to_string(&w1).expect("encode")).into_bytes();
+        let recorded = recorded.into_inner();
+        assert!(
+            recorded
+                .iter()
+                .any(|(current, prev)| current.is_none() && prev.as_ref() == Some(&w1_bytes)),
+            "rotation must sync the directory between the two renames, recorded: {recorded:?}"
+        );
+        assert_eq!(read_witness(dir.path(), G), Some(w2));
     }
 
     #[test]
