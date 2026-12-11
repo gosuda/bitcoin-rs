@@ -131,6 +131,7 @@ mod tests {
         ));
     }
 
+    // EMB-01
     #[test]
     fn namespace_registry_reclaims_poison_only_after_proven_owner_exit() {
         let registry = NamespaceRegistry::new();

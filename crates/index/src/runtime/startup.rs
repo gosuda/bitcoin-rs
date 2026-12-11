@@ -1209,6 +1209,7 @@ mod tests {
         }
     }
 
+    // EMB-01
     #[test]
     fn abandoned_open_outcomes_poison_the_namespace_before_release() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1239,6 +1240,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn joined_open_stop_releases_the_namespace_for_reclaim() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1262,6 +1264,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn detached_open_helper_reclaims_the_namespace_after_store_drop() -> std::io::Result<()> {
         struct DropProbe(crossbeam_channel::Sender<()>);

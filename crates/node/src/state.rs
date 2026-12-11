@@ -2285,6 +2285,7 @@ mod tests {
             Ok(())
         }
 
+        // EMB-01
         #[test]
         fn abandoned_index_worker_reclaims_the_namespace_for_restart() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;

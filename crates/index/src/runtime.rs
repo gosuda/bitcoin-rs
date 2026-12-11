@@ -6476,6 +6476,7 @@ mod supervisor_tests {
             .expect("helper store must drop before tempdir cleanup");
     }
 
+    // EMB-01
     #[test]
     fn abandoned_host_detach_reclaims_the_namespace_after_worker_exit() {
         struct DropProbe(crossbeam_channel::Sender<()>);
