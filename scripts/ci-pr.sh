@@ -480,10 +480,20 @@ case "$1" in
 
   deny)
     # Full dependency graph: every storage backend plus the kernel engine.
-    # cargo-deny 0.20 takes the cargo metadata flags before the subcommand.
+    # cargo-deny 0.22 takes the cargo metadata flags before the subcommand.
     cargo deny \
       --workspace --features "kernel" \
       check
+    cargo deny \
+      --locked \
+      --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \
+      --config tools/stratum-sv2/template-provider/deny.toml \
+      check advisories
+    cargo deny \
+      --locked \
+      --manifest-path tools/compact-filter-interop/Cargo.toml \
+      --config tools/compact-filter-interop/deny.toml \
+      check advisories
     ;;
 
   contracts)
