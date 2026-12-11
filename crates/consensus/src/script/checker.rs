@@ -815,7 +815,7 @@ mod tests {
             "WITNESS_PROGRAM_MISMATCH"
         );
         assert_eq!(E::SigHighS.to_string(), "SIG_HIGH_S");
-        assert_eq!(E::SigNullFail.to_string(), "SIG_NULLFAIL");
+        assert_eq!(E::SigNullFail.to_string(), "NULLFAIL");
         assert_eq!(E::SchnorrSig.to_string(), "SCHNORR_SIG");
         assert_eq!(E::ScriptNum.to_string(), "SCRIPTNUM");
     }
