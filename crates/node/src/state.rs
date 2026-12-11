@@ -5929,7 +5929,7 @@ mod tests {
 
     use bitcoin_rs_consensus::primitives::BlockHash;
 
-    pub(super) fn publish_applied_tip_height(state: &NodeState, height: u32) {
+    fn publish_applied_tip_height(state: &NodeState, height: u32) {
         let mut hash = [0_u8; 32];
         hash[..size_of::<u32>()].copy_from_slice(&height.to_le_bytes());
         state

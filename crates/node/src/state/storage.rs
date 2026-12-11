@@ -552,9 +552,25 @@ impl bitcoin_rs_index::RollbackWarningSource for RecoveryReporter {
 #[cfg(test)]
 mod prune {
     use super::*;
-    use crate::state::{NodeState, tests::publish_applied_tip_height};
+    use crate::state::NodeState;
     use crate::test_support::TestError;
     use bitcoin_rs_storage::pruning::{ExecutedFrontier, block_body_key, load_pruneheight};
+
+    fn prune_authority(root: &std::path::Path) -> Result<NodeState, TestError> {
+        let mut config = NodeConfig::default_for_network(crate::Network::Regtest);
+        config.data_dir = root.join("authority");
+        config.p2p.listen.clear();
+        let state = NodeState::open(config, None)?;
+        let tip = bitcoin_rs_chain::chain::TipSnapshot {
+            tip_id: bitcoin_rs_chain::chain::node::NodeId::new(400),
+            height: 400,
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::ZERO,
+            hash: bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::UNKNOWN,
+        };
+        state.chainstate().applied_tip().store(Some(Arc::new(tip)));
+        Ok(state)
+    }
 
     fn body_rows(
         data_dir: &std::path::Path,
@@ -595,11 +611,7 @@ mod prune {
     #[test]
     fn automatic_prune_continues_past_an_unlinkable_orphan() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
-        let mut authority_config = NodeConfig::default_for_network(crate::Network::Regtest);
-        authority_config.data_dir = dir.path().join("authority");
-        authority_config.p2p.listen.clear();
-        let authority_state = NodeState::open(authority_config, None)?;
-        publish_applied_tip_height(&authority_state, 400);
+        let authority_state = prune_authority(dir.path())?;
         let data_dir = dir.path().join("node");
         let (store, block_files) = body_rows(&data_dir, 6000)?;
         let service = Arc::new(NodePruneService::new_with_target(
@@ -667,14 +679,9 @@ mod prune {
     }
 
     #[test]
-    fn manual_prune_reads_the_standing_height_under_the_transition_fence() -> Result<(), TestError>
-    {
+    fn manual_prune_honors_a_higher_request_that_finished_first() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
-        let mut authority_config = NodeConfig::default_for_network(crate::Network::Regtest);
-        authority_config.data_dir = dir.path().join("authority");
-        authority_config.p2p.listen.clear();
-        let authority_state = NodeState::open(authority_config, None)?;
-        publish_applied_tip_height(&authority_state, 400);
+        let authority_state = prune_authority(dir.path())?;
         let (store, block_files) = body_rows(&dir.path().join("node"), 10)?;
         let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
         let lease = retention
@@ -706,7 +713,7 @@ mod prune {
 
         assert_eq!(
             first.pruneheight, 10,
-            "a request that enters the fence after a higher one reports the higher prune height"
+            "the lower request reports the higher standing height"
         );
         assert_eq!(service.status().pruneheight, Some(10));
         assert!(
@@ -716,7 +723,7 @@ mod prune {
                     &block_body_key(9, hash)
                 )?
                 .is_none(),
-            "manual prune entering the fence second must execute the standing height 10"
+            "the lower request must prune through height 10 after lease release"
         );
         Ok(())
     }
@@ -727,11 +734,7 @@ mod prune {
         const LEASE_FLOOR: u32 = 30;
 
         let dir = tempfile::tempdir()?;
-        let mut authority_config = NodeConfig::default_for_network(crate::Network::Regtest);
-        authority_config.data_dir = dir.path().join("authority");
-        authority_config.p2p.listen.clear();
-        let authority_state = NodeState::open(authority_config, None)?;
-        publish_applied_tip_height(&authority_state, 400);
+        let authority_state = prune_authority(dir.path())?;
         let (store, block_files) = body_rows(&dir.path().join("node"), BODY_LEN)?;
         let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
         let lease = retention
