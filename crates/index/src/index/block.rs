@@ -3,6 +3,7 @@ use super::{
     error::IndexError,
     rows::{LiveOp, PendingRows},
 };
+use crate::segment::tail::PreparedTail;
 use crate::{
     types::MAX_POSITION_END_BYTES, types::ScriptHash, types::U24_MAX, types::encode_height,
 };
@@ -89,6 +90,7 @@ impl SpentCoins for CommittedBlockSpentCoins<'_> {
 pub(super) fn pending_rows_for_facts(
     block: &bitcoin_rs_storage::CommittedBlock,
     capabilities: IndexCapabilities,
+    tail: &PreparedTail,
 ) -> Result<PendingRows, IndexError> {
     let mut rows = PendingRows::default();
     rows.header_rows.push(block.header);
@@ -97,22 +99,35 @@ pub(super) fn pending_rows_for_facts(
     }
     let height_bytes = encode_height(block.height);
     let mut live_created: Vec<LiveCreation> = Vec::new();
-    let mut live_spent: Vec<([u8; 32], u32)> = Vec::new();
-    for tx in &block.txs {
-        live_spent.extend(
-            tx.inputs
-                .iter()
-                .filter(|input| !is_null_prevout(&input.txid, input.vout))
-                .map(|input| (input.txid, input.vout)),
-        );
+    let mut live_spent: Vec<([u8; 32], u32, Option<[u8; 32]>)> = Vec::new();
+    let history = !tail.outputs.is_empty();
+    for (tx_index, tx) in block.txs.iter().enumerate() {
+        let input_digests = tail.inputs.get(tx_index).map(Vec::as_slice).unwrap_or(&[]);
+        for (input_index, input) in tx.inputs.iter().enumerate() {
+            if is_null_prevout(&input.txid, input.vout) {
+                continue;
+            }
+            let digest = input_digests.get(input_index).copied().flatten();
+            live_spent.push((input.txid, input.vout, digest));
+        }
         if height_bytes == [0_u8; crate::types::HEIGHT_SIZE] {
             continue;
         }
-        for output in &tx.outputs {
+        let output_digests = tail.outputs.get(tx_index).map(Vec::as_slice).unwrap_or(&[]);
+        for (output_index, output) in tx.outputs.iter().enumerate() {
+            let digest = output_digests.get(output_index).copied().flatten();
+            let scripthash = match digest {
+                Some(bytes) if output.script.len() <= MAX_LIVE_SCRIPT_SIZE => {
+                    Some(ScriptHash::from_byte_array(bytes))
+                }
+                Some(_) => None,
+                None if history => None,
+                None => live_admission(output.script.as_ref()),
+            };
             live_created.push(LiveCreation {
                 txid: tx.txid,
                 vout: output.vout,
-                scripthash: live_admission(output.script.as_ref()),
+                scripthash,
                 value: output.value,
                 coinbase: tx
                     .inputs
@@ -140,6 +155,7 @@ pub(super) fn pending_rows_for_image(
     height: u32,
     capabilities: IndexCapabilities,
     spent_coins: &dyn SpentCoins,
+    tail: &PreparedTail,
 ) -> Result<PendingRows, IndexError> {
     let mut rows = PendingRows::default();
     rows.header_rows.push(image.header_bytes());
@@ -148,31 +164,44 @@ pub(super) fn pending_rows_for_image(
     }
     let height_bytes = encode_height(height);
     let mut live_created: Vec<LiveCreation> = Vec::new();
-    let mut live_spent: Vec<([u8; 32], u32)> = Vec::new();
+    let mut live_spent: Vec<([u8; 32], u32, Option<[u8; 32]>)> = Vec::new();
+    let history = !tail.outputs.is_empty();
     for index in 0..image.tx_count() {
         let tx = image.tx(index);
         let txid = *tx.txid().as_bytes();
+        let input_digests = tail.inputs.get(index).map(Vec::as_slice).unwrap_or(&[]);
         for input in 0..tx.input_count() {
             let outpoint = tx.input_outpoint(input);
             let prevout_txid = *outpoint.txid.as_bytes();
             if is_null_prevout(&prevout_txid, outpoint.vout) {
                 continue;
             }
-            live_spent.push((prevout_txid, outpoint.vout));
+            let digest = input_digests.get(input).copied().flatten();
+            live_spent.push((prevout_txid, outpoint.vout, digest));
         }
         if height_bytes == [0_u8; crate::types::HEIGHT_SIZE] {
             continue;
         }
         let coinbase = tx.is_coinbase();
+        let output_digests = tail.outputs.get(index).map(Vec::as_slice).unwrap_or(&[]);
         for output in 0..tx.output_count() {
             let Ok(vout) = u32::try_from(output) else {
                 continue;
             };
             let script = tx.output_script(output);
+            let digest = output_digests.get(output).copied().flatten();
+            let scripthash = match digest {
+                Some(bytes) if script.len() <= MAX_LIVE_SCRIPT_SIZE => {
+                    Some(ScriptHash::from_byte_array(bytes))
+                }
+                Some(_) => None,
+                None if history => None,
+                None => live_admission(script),
+            };
             live_created.push(LiveCreation {
                 txid,
                 vout,
-                scripthash: live_admission(script),
+                scripthash,
                 value: output_value_at(&tx, output),
                 coinbase,
             });
@@ -212,7 +241,7 @@ fn output_value_at(tx: &TransactionView<'_>, vout: usize) -> u64 {
 fn push_live_ops(
     rows: &mut PendingRows,
     created: Vec<LiveCreation>,
-    spent: Vec<([u8; 32], u32)>,
+    spent: Vec<([u8; 32], u32, Option<[u8; 32]>)>,
     height: u32,
     spent_coins: &dyn SpentCoins,
     created_lookup: &dyn SpentCoins,
@@ -223,7 +252,7 @@ fn push_live_ops(
         .collect();
     let mut cancelled = hashbrown::HashSet::new();
     let mut deletes = Vec::new();
-    for (txid, vout) in spent {
+    for (txid, vout, digest) in spent {
         if created_keys.contains(&(txid, vout)) {
             cancelled.insert((txid, vout));
             continue;
@@ -232,7 +261,9 @@ fn push_live_ops(
             .spent_coin(&txid, vout)
             .ok_or(IndexError::MissingSpentCoin { txid, vout, height })?;
         let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), vout);
-        let scripthash = ScriptHash::from_script_bytes(coin.script);
+        let scripthash = digest
+            .map(ScriptHash::from_byte_array)
+            .unwrap_or_else(|| ScriptHash::from_script_bytes(coin.script));
         deletes.push(LiveOp::Delete {
             row: crate::types::ScriptLiveRow::new(scripthash, &outpoint),
             coin: crate::types::ScriptLiveCoin::new(
@@ -487,7 +518,10 @@ mod tests {
     #[test]
     fn disabled_projections_allocate_no_live_row_buffers() -> Result<(), crate::portable::TestError>
     {
-        let rows = pending_rows_for_facts(&block_with_spend(), IndexCapabilities::NONE)?;
+        let block = block_with_spend();
+        let tail =
+            crate::segment::tail::PreparedTail::for_capabilities(&block, IndexCapabilities::NONE);
+        let rows = pending_rows_for_facts(&block, IndexCapabilities::NONE, &tail)?;
         assert_eq!(
             rows.header_rows.len(),
             1,
@@ -505,7 +539,12 @@ mod tests {
     #[test]
     fn enabled_script_live_turns_the_spend_into_a_live_op() -> Result<(), crate::portable::TestError>
     {
-        let rows = pending_rows_for_facts(&block_with_spend(), IndexCapabilities::SCRIPT_LIVE)?;
+        let block = block_with_spend();
+        let tail = crate::segment::tail::PreparedTail::for_capabilities(
+            &block,
+            IndexCapabilities::SCRIPT_LIVE,
+        );
+        let rows = pending_rows_for_facts(&block, IndexCapabilities::SCRIPT_LIVE, &tail)?;
         assert!(
             !rows.live_ops.is_empty(),
             "the spend must produce a live delete when ScriptLive is enabled"

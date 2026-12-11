@@ -235,8 +235,17 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
     use bitcoin_rs_storage::{BatchOp, BufferedWriteBatch, ColumnFamily};
 
+    use super::super::block::pending_rows_for_facts;
     use super::*;
+    use crate::MAX_LIVE_SCRIPT_SIZE;
+    use crate::segment::tail::{PreparedTail, SCRIPT_HASH_BUILDS};
+    use crate::types::SCRIPT_HASH_BUILDS as LIVE_SCRIPT_HASH_BUILDS;
     use crate::types::{ScriptHash, ScriptLiveRow};
+    use bitcoin_rs_storage::FactsScript;
+    use bitcoin_rs_storage::committed_facts::{
+        CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
+    };
+    use sha2::{Digest as _, Sha256};
 
     #[test]
     fn header_and_live_bytes_are_counted_from_pending_rows() -> Result<(), IndexError> {
@@ -717,4 +726,374 @@ mod tests {
         );
         Ok(())
     }
+
+    fn opt2_marker(height: u32) -> SpentPrevout {
+        SpentPrevout {
+            txid: [0u8; 32],
+            vout: u32::MAX,
+            value: 0,
+            script: FactsScript::copy_from_slice(&[]),
+            height,
+            coinbase: true,
+        }
+    }
+
+    fn opt2_edge_blocks() -> Vec<CommittedBlock> {
+        let script_a = [
+            0x76, 0xa9, 0x14, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x88, 0xac,
+        ];
+        let script_b = [
+            0x76, 0xa9, 0x14, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+            0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x88, 0xac,
+        ];
+        let script_c = [
+            0x76, 0xa9, 0x14, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+            0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x88, 0xac,
+        ];
+        let script_d = [
+            0x76, 0xa9, 0x14, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+            0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x88, 0xac,
+        ];
+        let op_return = [0x6au8, 0x01, 0x02];
+        let oversize = vec![0x51u8; MAX_LIVE_SCRIPT_SIZE + 1];
+        let coinbase_txid = [0xC0u8; 32];
+        let first = CommittedBlock {
+            height: 1,
+            hash: [1u8; 32],
+            parent_hash: [0u8; 32],
+            header: [0u8; 80],
+            txs: vec![
+                TxFacts {
+                    txid: coinbase_txid,
+                    offset: 0,
+                    len: 100,
+                    inputs: vec![opt2_marker(1)],
+                    outputs: vec![
+                        CreatedOutput {
+                            vout: 0,
+                            value: 50,
+                            script: FactsScript::copy_from_slice(&script_a),
+                        },
+                        CreatedOutput {
+                            vout: 1,
+                            value: 0,
+                            script: FactsScript::copy_from_slice(&op_return),
+                        },
+                    ],
+                },
+                TxFacts {
+                    txid: [0x11u8; 32],
+                    offset: 100,
+                    len: 100,
+                    inputs: vec![SpentPrevout {
+                        txid: coinbase_txid,
+                        vout: 0,
+                        value: 50,
+                        script: FactsScript::copy_from_slice(&script_a),
+                        height: 1,
+                        coinbase: true,
+                    }],
+                    outputs: vec![
+                        CreatedOutput {
+                            vout: 0,
+                            value: 40,
+                            script: FactsScript::copy_from_slice(&script_b),
+                        },
+                        CreatedOutput {
+                            vout: 1,
+                            value: 5,
+                            script: FactsScript::copy_from_slice(&oversize),
+                        },
+                        CreatedOutput {
+                            vout: 2,
+                            value: 1,
+                            script: FactsScript::copy_from_slice(&[]),
+                        },
+                    ],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 200,
+                    len: 100,
+                    inputs: vec![
+                        SpentPrevout {
+                            txid: [0x11u8; 32],
+                            vout: 0,
+                            value: 40,
+                            script: FactsScript::copy_from_slice(&script_b),
+                            height: 1,
+                            coinbase: false,
+                        },
+                        SpentPrevout {
+                            txid: [0xEEu8; 32],
+                            vout: 5,
+                            value: 33,
+                            script: FactsScript::copy_from_slice(&script_c),
+                            height: 0,
+                            coinbase: false,
+                        },
+                    ],
+                    outputs: vec![CreatedOutput {
+                        vout: 0,
+                        value: 30,
+                        script: FactsScript::copy_from_slice(&script_d),
+                    }],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 300,
+                    len: 100,
+                    inputs: vec![SpentPrevout {
+                        txid: [0xEEu8; 32],
+                        vout: 5,
+                        value: 33,
+                        script: FactsScript::copy_from_slice(&script_c),
+                        height: 0,
+                        coinbase: false,
+                    }],
+                    outputs: vec![CreatedOutput {
+                        vout: 0,
+                        value: 7,
+                        script: FactsScript::copy_from_slice(&[0x51]),
+                    }],
+                },
+                TxFacts {
+                    txid: [0x44u8; 32],
+                    offset: 400,
+                    len: 100,
+                    inputs: vec![SpentPrevout {
+                        txid: [0x11u8; 32],
+                        vout: 1,
+                        value: 5,
+                        script: FactsScript::copy_from_slice(&oversize),
+                        height: 1,
+                        coinbase: false,
+                    }],
+                    outputs: vec![CreatedOutput {
+                        vout: 0,
+                        value: 2,
+                        script: FactsScript::copy_from_slice(&script_a),
+                    }],
+                },
+            ],
+        };
+        let second = CommittedBlock {
+            height: 0,
+            hash: [0u8; 32],
+            parent_hash: [0u8; 32],
+            header: [0u8; 80],
+            txs: vec![
+                TxFacts {
+                    txid: coinbase_txid,
+                    offset: 0,
+                    len: 100,
+                    inputs: vec![opt2_marker(0)],
+                    outputs: vec![CreatedOutput {
+                        vout: 0,
+                        value: 50,
+                        script: FactsScript::copy_from_slice(&script_a),
+                    }],
+                },
+                TxFacts {
+                    txid: [0x55u8; 32],
+                    offset: 100,
+                    len: 100,
+                    inputs: vec![SpentPrevout {
+                        txid: coinbase_txid,
+                        vout: 0,
+                        value: 50,
+                        script: FactsScript::copy_from_slice(&script_a),
+                        height: 0,
+                        coinbase: true,
+                    }],
+                    outputs: vec![CreatedOutput {
+                        vout: 0,
+                        value: 40,
+                        script: FactsScript::copy_from_slice(&script_b),
+                    }],
+                },
+            ],
+        };
+        vec![first, second]
+    }
+
+    fn opt2_row_bytes(hash: [u8; 32], txid: [u8; 32], vout: u32) -> Vec<u8> {
+        ScriptLiveRow::new(
+            ScriptHash::from_byte_array(hash),
+            &OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), vout),
+        )
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn opt2_oracle(block: &CommittedBlock) -> Vec<(bool, Vec<u8>, [u8; 32], u64, u32, bool)> {
+        let mut created = Vec::new();
+        let live = crate::types::encode_height(block.height) != [0u8; crate::types::HEIGHT_SIZE];
+        for tx in &block.txs {
+            if !live {
+                break;
+            }
+            let coinbase = tx
+                .inputs
+                .iter()
+                .all(|input| input.vout == u32::MAX && input.txid == [0u8; 32]);
+            for output in &tx.outputs {
+                let script: &[u8] = &output.script;
+                let admitted =
+                    script.first() != Some(&0x6a) && script.len() <= MAX_LIVE_SCRIPT_SIZE;
+                let hash = admitted.then(|| Sha256::digest(script).into());
+                created.push(((tx.txid, output.vout), (hash, output.value, coinbase)));
+            }
+        }
+        let created_keys: std::collections::HashSet<([u8; 32], u32)> =
+            created.iter().map(|entry| entry.0).collect();
+        let mut cancelled = std::collections::HashSet::new();
+        let mut deletes = Vec::new();
+        for tx in &block.txs {
+            for input in &tx.inputs {
+                if input.vout == u32::MAX && input.txid == [0u8; 32] {
+                    continue;
+                }
+                let key = (input.txid, input.vout);
+                if created_keys.contains(&key) {
+                    cancelled.insert(key);
+                    continue;
+                }
+                let hash: [u8; 32] = Sha256::digest(&input.script).into();
+                deletes.push((
+                    false,
+                    opt2_row_bytes(hash, key.0, key.1),
+                    hash,
+                    input.value,
+                    input.height,
+                    input.coinbase,
+                ));
+            }
+        }
+        let mut ops = Vec::new();
+        for (key, admitted) in &created {
+            if cancelled.contains(key) {
+                continue;
+            }
+            let (hash, value, coinbase) = admitted;
+            let Some(hash) = hash else {
+                continue;
+            };
+            ops.push((
+                true,
+                opt2_row_bytes(*hash, key.0, key.1),
+                *hash,
+                *value,
+                block.height,
+                *coinbase,
+            ));
+        }
+        ops.extend(deletes);
+        ops
+    }
+
+    fn opt2_actual(rows: &PendingRows) -> Vec<(bool, Vec<u8>, [u8; 32], u64, u32, bool)> {
+        rows.live_ops
+            .iter()
+            .map(|op| {
+                let insert = matches!(op, LiveOp::Insert { .. });
+                let (row, coin) = match op {
+                    LiveOp::Insert { row, coin } | LiveOp::Delete { row, coin } => (row, coin),
+                };
+                (
+                    insert,
+                    row.as_bytes().to_vec(),
+                    coin.scripthash.to_byte_array(),
+                    coin.value,
+                    coin.height,
+                    coin.coinbase,
+                )
+            })
+            .collect()
+    }
+
+    fn opt2_expected_builds(block: &CommittedBlock, history: bool) -> (usize, usize) {
+        let live_height =
+            crate::types::encode_height(block.height) != [0u8; crate::types::HEIGHT_SIZE];
+        let mut created_keys = std::collections::HashSet::new();
+        if live_height {
+            for tx in &block.txs {
+                for output in &tx.outputs {
+                    created_keys.insert((tx.txid, output.vout));
+                }
+            }
+        }
+        let mut tail_builds = 0usize;
+        let mut live_builds = 0usize;
+        for tx in &block.txs {
+            for input in &tx.inputs {
+                if input.vout == u32::MAX && input.txid == [0u8; 32] {
+                    continue;
+                }
+                if history {
+                    tail_builds += 1;
+                } else if !created_keys.contains(&(input.txid, input.vout)) {
+                    live_builds += 1;
+                }
+            }
+            for output in &tx.outputs {
+                let script: &[u8] = &output.script;
+                if script.first() == Some(&0x6a) {
+                    continue;
+                }
+                if history {
+                    tail_builds += 1;
+                } else if live_height && script.len() <= MAX_LIVE_SCRIPT_SIZE {
+                    live_builds += 1;
+                }
+            }
+        }
+        (tail_builds, live_builds)
+    }
+
+    #[test]
+    fn opt2_live_rows_match_oracle() -> Result<(), IndexError> {
+        for block in opt2_edge_blocks() {
+            for capabilities in [
+                crate::IndexCapabilities::TX_AND_SCRIPTS,
+                crate::IndexCapabilities::SCRIPT_LIVE,
+            ] {
+                let history = capabilities.contains(crate::IndexCapability::ScriptHistory);
+                SCRIPT_HASH_BUILDS.with(|builds| builds.set(0));
+                LIVE_SCRIPT_HASH_BUILDS.with(|builds| builds.set(0));
+                let tail = PreparedTail::for_capabilities(&block, capabilities);
+                let rows = pending_rows_for_facts(&block, capabilities, &tail)?;
+                assert_eq!(
+                    opt2_actual(&rows),
+                    opt2_oracle(&block),
+                    "live rows must match the oracle"
+                );
+                let (tail_builds, live_builds) = opt2_expected_builds(&block, history);
+                assert_eq!(
+                    SCRIPT_HASH_BUILDS.with(|builds| builds.get()),
+                    tail_builds,
+                    "tail hashes every non-marker input and non-OP_RETURN output once"
+                );
+                assert_eq!(
+                    LIVE_SCRIPT_HASH_BUILDS.with(|builds| builds.get()),
+                    live_builds,
+                    "the live path hashes only what the tail does not cover"
+                );
+            }
+            for capabilities in [
+                crate::IndexCapabilities::SCRIPT_HISTORY,
+                crate::IndexCapabilities::NONE,
+            ] {
+                let tail = PreparedTail::for_capabilities(&block, capabilities);
+                let rows = pending_rows_for_facts(&block, capabilities, &tail)?;
+                assert!(
+                    rows.live_ops.is_empty(),
+                    "live rows stay empty without ScriptLive"
+                );
+            }
+        }
+        Ok(())
+    }
+
 }
