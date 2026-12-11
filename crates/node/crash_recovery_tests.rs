@@ -428,10 +428,10 @@ fn await_worker_ready(
         if Instant::now() > deadline {
             child.kill()?;
             let _ = child.wait();
-            let stderr = worker_stderr(stderr_path);
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready: {stderr}"
-            )));
+            return Err(TestError::WorkerReadinessTimeout {
+                scenario: scenario.to_owned(),
+                stderr: worker_stderr(stderr_path),
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -557,14 +557,16 @@ fn readiness_timeout_reports_worker_stderr() -> Result<()> {
         }
         Err(error) => error,
     };
-    let message = error.to_string();
-    assert!(
-        message.contains("did not become ready"),
-        "the timeout must name the missed bound: {message}"
+    let TestError::WorkerReadinessTimeout { scenario, stderr } = error else {
+        panic!("the short bound must surface a readiness timeout: {error:?}")
+    };
+    assert_eq!(
+        scenario, "apply",
+        "the timeout must name the scenario that missed its bound"
     );
     assert!(
-        message.contains("crash worker apply started"),
-        "the timeout must carry the worker stderr: {message}"
+        stderr.contains("crash worker apply started"),
+        "the timeout must carry the worker stderr: {stderr}"
     );
     Ok(())
 }
