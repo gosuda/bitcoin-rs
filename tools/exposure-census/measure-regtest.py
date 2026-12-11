@@ -3,10 +3,14 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+_SAMPLE_INTERVAL_S = 0.05
+_POST_KILL_WAIT_S = 30.0
 
 
 def allocated_bytes(directory):
@@ -25,7 +29,10 @@ def main():
     parser = argparse.ArgumentParser(description="Measure the Core regtest-200 census on Linux")
     parser.add_argument("--binary", type=Path, default=repo / "target/debug/exposure-census")
     parser.add_argument("--work-dir", type=Path, default=repo / "target")
+    parser.add_argument("--timeout-seconds", type=float, default=600.0)
     args = parser.parse_args()
+    if not args.timeout_seconds > 0:
+        parser.error("--timeout-seconds must be positive")
     if not sys.platform.startswith("linux"):
         parser.error("the resource counters in this fixture use Linux units")
     fixture = repo / "testdata/storage/fixtures/core-v2"
@@ -45,14 +52,32 @@ def main():
                "--snapshot-format", "core-v2", "--scratch-dir", scratch]
         peak_scratch = 0
         start = time.monotonic()
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+        deadline = start + args.timeout_seconds
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True) as child:
             while True:
                 peak_scratch = max(peak_scratch, allocated_bytes(scratch))
                 try:
-                    report, _ = child.communicate(timeout=0.005)
+                    report, _ = child.communicate(timeout=_SAMPLE_INTERVAL_S)
                     break
                 except subprocess.TimeoutExpired:
-                    continue
+                    if time.monotonic() >= deadline:
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            child.communicate(timeout=_POST_KILL_WAIT_S)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            child.communicate()
+                        print(
+                            f"census child exceeded the {args.timeout_seconds:g}s timeout",
+                            file=sys.stderr,
+                        )
+                        return 1
         elapsed = time.monotonic() - start
         if child.returncode:
             return child.returncode
