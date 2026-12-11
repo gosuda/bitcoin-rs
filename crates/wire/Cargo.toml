@@ -52,6 +52,7 @@ compact_str.workspace = true
 hashbrown.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+log.workspace = true
 metrics.workspace = true
 sha2.workspace = true
 corepc-types.workspace = true

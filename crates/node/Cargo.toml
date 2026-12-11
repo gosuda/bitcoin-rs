@@ -156,3 +156,4 @@ path = "global_pool_tests.rs"
 [[test]]
 name = "offline_pool"
 path = "offline_pool_tests.rs"
+

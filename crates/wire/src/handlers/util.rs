@@ -92,11 +92,14 @@ pub(crate) fn stop(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError
 }
 
 pub(crate) fn getmemoryinfo(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 1)?;
     let array = params_array(params)?;
-    let mode = array
-        .first()
-        .and_then(JsonValueTrait::as_str)
-        .unwrap_or("stats");
+    let mode = match array.first().filter(|value| !value.is_null()) {
+        None => "stats",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| super::wrong_type_plain(value, "string"))?,
+    };
     if mode != "stats" {
         return Err(RpcError::InvalidParams(
             "only mode=stats is supported in this implementation",
@@ -205,7 +208,9 @@ fn is_core_fee_estimate_mode(mode: &str) -> bool {
 }
 
 pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 2)?;
     let conf_target = required_u64(params, 0, "conf_target is required")?;
+    ensure_raw_fee_threshold(params)?;
     let pool = ctx.mempool.gateway.read();
     let Some(rate) = pool.estimate_fee_rate(conf_target_blocks(conf_target)) else {
         return Ok(json!({}));
@@ -222,6 +227,24 @@ pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value
     object.insert("medium", Value::from(medium));
     object.insert("long", Value::from(long));
     Ok(Value::from(object))
+}
+
+fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
+    let Some(value) = params_array(params)?
+        .get(1)
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    let Some(threshold) = value.as_f64() else {
+        return Err(RpcError::InvalidType(
+            "threshold must be a number".to_owned(),
+        ));
+    };
+    if (0.0..=1.0).contains(&threshold) {
+        return Ok(());
+    }
+    Err(RpcError::InvalidParameter("Invalid threshold".to_owned()))
 }
 
 pub(crate) fn validateaddress(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {

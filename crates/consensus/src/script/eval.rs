@@ -972,11 +972,11 @@ fn script_code(byte_offset: Option<usize>, script: &[u8]) -> &[u8] {
     }
 }
 
-pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
+pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Option<Vec<u8>>, usize) {
     if needle.is_empty() {
-        return (haystack.to_vec(), 0);
+        return (None, 0);
     }
-    let mut out = Vec::with_capacity(haystack.len());
+    let mut cleaned: Option<Vec<u8>> = None;
     let mut removed = 0_usize;
     let mut iter = instructions(haystack);
     let mut start = 0_usize;
@@ -988,12 +988,17 @@ pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
         };
         if haystack[start..end] == *needle {
             removed += 1;
-        } else {
+            if cleaned.is_none() {
+                let mut out = Vec::with_capacity(haystack.len());
+                out.extend_from_slice(&haystack[..start]);
+                cleaned = Some(out);
+            }
+        } else if let Some(out) = cleaned.as_mut() {
             out.extend_from_slice(&haystack[start..end]);
         }
         start = end;
     }
-    (out, removed)
+    (cleaned, removed)
 }
 
 fn eval_checksig(
@@ -1013,7 +1018,9 @@ fn eval_checksig(
             if sigversion == SigVersion::Base {
                 let needle = push_data(sig);
                 let (cleaned, found) = remove_all(&code, &needle);
-                code = Cow::Owned(cleaned);
+                if let Some(cleaned) = cleaned {
+                    code = Cow::Owned(cleaned);
+                }
                 if found > 0 && flags.contains(VerifyFlags::CONST_SCRIPTCODE) {
                     return Err(ScriptError::Invalid {
                         code: ScriptErrCode::SigFindAndDelete,
@@ -1130,7 +1137,9 @@ fn check_multisig<'a>(
                 .map_err(|_| invalid_stack())?;
             let needle = push_data(&item_bytes(sig_item));
             let (cleaned, found) = remove_all(&code, &needle);
-            code = Cow::Owned(cleaned);
+            if let Some(cleaned) = cleaned {
+                code = Cow::Owned(cleaned);
+            }
             if found > 0 && flags.contains(VerifyFlags::CONST_SCRIPTCODE) {
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::SigFindAndDelete,
@@ -1430,6 +1439,73 @@ mod consensus_tests {
                 expected,
                 "{label}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod remove_all_tests {
+    use super::{OP_CODESEPARATOR, remove_all};
+    use crate::script::{instructions, push_data};
+    use proptest::prelude::*;
+
+    fn remove_all_reference(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
+        if needle.is_empty() {
+            return (haystack.to_vec(), 0);
+        }
+        let mut cleaned = Vec::with_capacity(haystack.len());
+        let mut removed = 0_usize;
+        let mut iter = instructions(haystack);
+        let mut start = 0_usize;
+        while let Some(item) = iter.next() {
+            let end = if item.is_err() {
+                haystack.len()
+            } else {
+                haystack.len() - iter.remaining.len()
+            };
+            if haystack[start..end] == *needle {
+                removed += 1;
+            } else {
+                cleaned.extend_from_slice(&haystack[start..end]);
+            }
+            start = end;
+        }
+        (cleaned, removed)
+    }
+
+    proptest! {
+        #[test]
+        fn remove_all_matches_reference_on_random_scripts(
+            parts in prop::collection::vec(
+                (any::<bool>(), prop::collection::vec(any::<u8>(), 0..40)),
+                0..12,
+            ),
+            pick in any::<prop::sample::Index>(),
+            use_codesep in any::<bool>(),
+        ) {
+            let mut script = Vec::new();
+            for (is_push, bytes) in &parts {
+                if *is_push {
+                    script.extend(push_data(bytes));
+                } else {
+                    script.extend(bytes);
+                }
+            }
+            let needle = if use_codesep {
+                vec![OP_CODESEPARATOR]
+            } else if parts.is_empty() {
+                vec![]
+            } else {
+                push_data(&parts[pick.index(parts.len())].1)
+            };
+            let (expected, expected_removed) = remove_all_reference(&script, &needle);
+            let (cleaned, removed) = remove_all(&script, &needle);
+            prop_assert_eq!(removed, expected_removed);
+            prop_assert_eq!(
+                cleaned.as_deref().unwrap_or(&script),
+                expected.as_slice()
+            );
+            prop_assert_eq!(cleaned.is_some(), removed > 0);
         }
     }
 }

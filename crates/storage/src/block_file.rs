@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::{BodyExtent, StorageError};
+use crate::{BodyExtent, KvStore, StorageError};
 
 pub(crate) const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
 pub(crate) const BLOCK_FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -139,12 +139,22 @@ impl FlatFileBlockStore {
     /// Opens a store after admitting the durable head's committed body extent.
     ///
     /// The extent file must contain complete frames through the committed offset.
-    /// Corruption in that prefix refuses open without changing any
+    /// Corruption there refuses open without changing any block file. Records named
+    /// by committed body-locator rows in `index` must also decode, because a payload
+    /// that does not decode makes the committed prefix malformed; unreferenced orphan
+    /// frames past the committed prefix stay structurally valid only (`RCV-03`).
+    /// Past the extent, an incomplete or structurally invalid suffix is discarded;
+    /// a complete structurally valid orphan frame stays in its file.
     pub fn open_with_committed_extent(
         data_dir: impl AsRef<Path>,
         committed: BodyExtent,
+        index: &dyn KvStore,
     ) -> Result<Self, StorageError> {
-        Self::open_with_max_file_bytes(data_dir.as_ref(), BLOCK_FILE_MAX_BYTES, Some(committed))
+        Self::open_with_max_file_bytes(
+            data_dir.as_ref(),
+            BLOCK_FILE_MAX_BYTES,
+            Some((committed, index)),
+        )
     }
 
     /// Persists a block body unless `existing` already names its complete matching
@@ -245,6 +255,24 @@ impl FlatFileBlockStore {
         writer.append_offset = next_offset;
         let _ = self.usage.fetch_add(record_len, Ordering::Relaxed);
         Ok(position)
+    }
+
+    /// Removes a record that was just appended but never indexed, restoring
+    /// the file end to `offset`. Only the current tail can be truncated, so a
+    /// stale position fails instead of deleting committed bytes.
+    pub(crate) fn truncate_record(&self, file_no: u32, offset: u64) -> Result<(), StorageError> {
+        let mut writer = self.writer.lock();
+        if writer.file_no != file_no || writer.append_offset < offset {
+            return Err(StorageError::InvalidOperation(
+                "block file rollback target is no longer the tail",
+            ));
+        }
+        let dropped = writer.append_offset.saturating_sub(offset);
+        writer.file.set_len(offset)?;
+        writer.file.seek(SeekFrom::Start(offset)).map(drop)?;
+        writer.append_offset = offset;
+        self.usage.fetch_sub(dropped, Ordering::Relaxed);
+        Ok(())
     }
 
     #[must_use]
@@ -387,7 +415,7 @@ impl FlatFileBlockStore {
     fn open_with_max_file_bytes(
         data_dir: &Path,
         max_file_bytes: u64,
-        committed: Option<BodyExtent>,
+        committed: Option<(BodyExtent, &dyn KvStore)>,
     ) -> Result<Self, StorageError> {
         if max_file_bytes < RECORD_HEADER_LEN_U64 {
             return Err(StorageError::InvalidOperation(
@@ -395,8 +423,8 @@ impl FlatFileBlockStore {
             ));
         }
         let blocks_dir = data_dir.join(BLOCK_FILE_DIRECTORY);
-        if let Some(extent) = committed {
-            validate_committed_extent(&blocks_dir, extent)?;
+        if let Some((extent, index)) = committed {
+            validate_committed_extent(&blocks_dir, extent, index)?;
         }
         fs::create_dir_all(&blocks_dir)?;
         sync_blocks_dir(data_dir)?;
@@ -411,8 +439,9 @@ impl FlatFileBlockStore {
         sync_blocks_dir(&blocks_dir)?;
         let file_len = file.metadata()?.len();
         let scan_start = committed
-            .filter(|extent| extent.file_no == file_no)
-            .map_or(0, |extent| extent.offset);
+            .filter(|(extent, _)| extent.file_no == file_no)
+            .map(|(extent, _)| extent.offset)
+            .unwrap_or(0);
         if file_len < scan_start {
             return Err(StorageError::IncompatibleData(
                 "committed block file shortened after extent admission; preserving block files"
@@ -841,8 +870,10 @@ struct RecordEncoder {
 
 impl RecordEncoder {
     fn new() -> Result<Self, StorageError> {
+        let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+        compressor.include_checksum(true)?;
         Ok(Self {
-            compressor: zstd::bulk::Compressor::new(ZSTD_LEVEL)?,
+            compressor,
             scratch: Vec::new(),
         })
     }
@@ -896,7 +927,8 @@ impl RecordEncoder {
 /// the chunks. This function is the only writer of the record format.
 ///
 /// A chunk holds 64 KiB of the body. It is stored as one zstd frame, or raw when it is
-/// shorter than 1 KiB or when zstd does not make it smaller.
+/// shorter than 1 KiB or when zstd does not make it smaller. A compressed frame
+/// carries a zstd content checksum, so a stored byte change cannot decode.
 pub fn encode_block_record(
     height: u32,
     hash: [u8; 32],
@@ -924,27 +956,78 @@ fn write_record(writer: &mut impl io::Write, header: &[u8], body: &[u8]) -> io::
     Ok(())
 }
 
-fn validate_committed_extent(blocks_dir: &Path, extent: BodyExtent) -> Result<(), StorageError> {
+fn corrupt_committed_extent(extent: BodyExtent) -> StorageError {
+    StorageError::IncompatibleData(format!(
+        "committed block-file extent {}:{} is missing or malformed; preserving block files",
+        extent.file_no, extent.offset,
+    ))
+}
+
+fn validate_committed_extent(
+    blocks_dir: &Path,
+    extent: BodyExtent,
+    index: &dyn KvStore,
+) -> Result<(), StorageError> {
     let path = block_file_path(blocks_dir, extent.file_no);
-    let corrupt = || {
-        StorageError::IncompatibleData(format!(
-            "committed block-file extent {}:{} is missing or malformed; preserving block files",
-            extent.file_no, extent.offset,
-        ))
-    };
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(corrupt()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(corrupt_committed_extent(extent));
+        }
         Err(error) => return Err(error.into()),
     };
     if file.metadata()?.len() < extent.offset
         || framed_end_between(&mut file, 0, extent.offset)? != extent.offset
     {
-        return Err(corrupt());
+        return Err(corrupt_committed_extent(extent));
+    }
+    verify_committed_bodies(blocks_dir, extent, index)
+}
+
+/// Verifies the payload of every record named by a committed body-locator row that
+/// falls inside the committed extent. Records no row references (orphans) stay
+/// structural-only, matching the append-tail scan.
+fn verify_committed_bodies(
+    blocks_dir: &Path,
+    extent: BodyExtent,
+    index: &dyn KvStore,
+) -> Result<(), StorageError> {
+    let mut reader = FlatFileBlockReader {
+        blocks_dir: blocks_dir.to_path_buf(),
+        state: None,
+    };
+    for row in index.iter_prefix(
+        crate::pruning::BLOCK_DATA_CF,
+        crate::pruning::BLOCK_BODY_PREFIX_BYTES,
+    )? {
+        let (key, value) = row?;
+        let Some((height, hash)) = crate::pruning::decode_block_body_locator(&key) else {
+            continue;
+        };
+        let Some(position) = BlockFilePosition::decode(&value) else {
+            return Err(corrupt_committed_extent(extent));
+        };
+        if position.file_no != extent.file_no || position.offset >= extent.offset {
+            continue;
+        }
+        match reader.load_frame_bytes(position, height, hash, 0, None) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(corrupt_committed_extent(extent)),
+            Err(StorageError::CorruptBlockFrame(_)) => {
+                return Err(corrupt_committed_extent(extent));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
 
+/// Selects the chunk check of one framing scan.
+///
+/// The append-tail scan needs frame structure only: every frame past the committed
+/// extent stays in its file (`RCV-03`), and every frame inside the committed extent
+/// must be structurally complete. Payload decoding for committed records happens
+/// separately in `verify_committed_bodies`.
 fn framed_end_between(
     file: &mut File,
     mut offset: u64,
@@ -971,7 +1054,8 @@ fn framed_end_between(
             Some(next) if next <= file_len => next,
             _ => break,
         };
-        match read_chunk_table(file, body_len, u64::from(stored_len)) {
+        let checked = read_chunk_table(file, body_len, u64::from(stored_len));
+        match checked {
             Ok(_) => {}
             Err(StorageError::CorruptBlockFrame(_)) => break,
             Err(error) => return Err(error),
@@ -1055,10 +1139,27 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use bitcoin_rs_consensus::primitives::Hash256;
+
     use super::{
         BLOCK_FILE_MAGIC, BlockFilePosition, FlatFileBlockStore, RECORD_HEADER_LEN_U64,
         write_record,
     };
+    use crate::{KvStore as _, MemoryKvStore};
+
+    fn body_index(
+        rows: &[(u32, [u8; 32], BlockFilePosition)],
+    ) -> Result<MemoryKvStore, crate::StorageError> {
+        let index = MemoryKvStore::new();
+        for (height, hash, position) in rows {
+            index.put(
+                crate::pruning::BLOCK_DATA_CF,
+                &crate::pruning::block_body_key(*height, Hash256::from_le_bytes(hash)),
+                &position.encode(),
+            )?;
+        }
+        Ok(index)
+    }
 
     fn hash(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -1634,7 +1735,11 @@ mod tests {
                     std::fs::write(&orphan, b"BR")?;
                 }
                 assert!(matches!(
-                    FlatFileBlockStore::open_with_committed_extent(dir.path(), extent),
+                    FlatFileBlockStore::open_with_committed_extent(
+                        dir.path(),
+                        extent,
+                        &body_index(&[])?
+                    ),
                     Err(crate::StorageError::IncompatibleData(_))
                 ));
                 assert_eq!(std::fs::read(path)?, damaged);
@@ -1642,6 +1747,213 @@ mod tests {
                     assert_eq!(std::fs::read(orphan)?, b"BR");
                 }
             }
+        }
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn committed_extent_refuses_a_damaged_compressed_chunk() -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let position = store.append(1, hash(1), &body)?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let path = store.file_path(extent.file_no);
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(position.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let admitted = std::fs::read(&path)?;
+        let first_entry = u32::from_le_bytes(
+            admitted[table_at..table_at + size_of::<u32>()]
+                .try_into()
+                .map_err(|_| {
+                    crate::StorageError::InvalidOperation("test table entry exceeds usize")
+                })?,
+        );
+        assert_eq!(first_entry & super::RAW_CHUNK_FLAG, 0);
+        let index = body_index(&[(1, hash(1), position)])?;
+        FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &index)?;
+        let mut damaged = admitted.clone();
+        damaged[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &damaged)?;
+        assert!(matches!(
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &index),
+            Err(crate::StorageError::IncompatibleData(_))
+        ));
+        assert_eq!(std::fs::read(path)?, damaged);
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn complete_orphan_frames_after_a_damaged_payload_survive_restart()
+    -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let committed = store.append(1, hash(1), b"committed")?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let damaged = store.append(2, hash(2), &body)?;
+        let intact = store.append(3, hash(3), b"intact")?;
+        let path = store.file_path(extent.file_no);
+        let admitted = std::fs::read(&path)?;
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(damaged.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let mut corrupted = admitted.clone();
+        corrupted[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &corrupted)?;
+
+        let reopened =
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &body_index(&[])?)?;
+        assert_eq!(
+            std::fs::read(&path)?,
+            corrupted,
+            "a complete orphan frame must survive restart"
+        );
+        assert_eq!(
+            reopened.load(committed, 1, hash(1))?,
+            Some(b"committed".to_vec())
+        );
+        assert_eq!(
+            reopened.load(damaged, 2, hash(2))?,
+            None,
+            "a payload that does not decode is never served"
+        );
+        assert_eq!(reopened.load(intact, 3, hash(3))?, Some(b"intact".to_vec()));
+        assert_eq!(
+            reopened.append_cursor(),
+            crate::BodyExtent {
+                file_no: extent.file_no,
+                offset: u64::try_from(corrupted.len()).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test file length exceeds u64")
+                })?,
+            },
+            "the append cursor must follow every complete frame"
+        );
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn a_damaged_orphan_swept_into_a_later_extent_still_opens() -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let committed = store.append(1, hash(1), b"committed")?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let damaged = store.append(2, hash(2), &body)?;
+        let path = store.file_path(extent.file_no);
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(damaged.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let mut corrupted = std::fs::read(&path)?;
+        corrupted[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &corrupted)?;
+
+        let index = body_index(&[(1, hash(1), committed)])?;
+        let reopened = FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &index)?;
+        let replacement = reopened.persist(Some(damaged), 2, hash(2), &body)?;
+        assert_ne!(
+            replacement.offset, damaged.offset,
+            "the damaged orphan must not stand in for a fresh record"
+        );
+        let later = reopened.append_cursor();
+        assert!(
+            later.offset > damaged.offset,
+            "the later extent must sweep past the damaged orphan"
+        );
+        drop(reopened);
+
+        let later_index = body_index(&[(1, hash(1), committed), (2, hash(2), replacement)])?;
+        let reopened =
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), later, &later_index)?;
+        assert_eq!(
+            reopened.load(replacement, 2, hash(2))?,
+            Some(body),
+            "the committed replacement must still decode"
+        );
+        assert_eq!(
+            reopened.load(committed, 1, hash(1))?,
+            Some(b"committed".to_vec())
+        );
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn a_compressed_chunk_rejects_a_payload_change_that_would_alter_it()
+    -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let position = store.append(1, hash(1), &body)?;
+        let path = store.file_path(position.file_no);
+        drop(store);
+        let record = std::fs::read(&path)?;
+        let chunk_bytes = usize::try_from(super::CHUNK_BYTES)
+            .map_err(|_| crate::StorageError::InvalidOperation("test chunk size exceeds usize"))?;
+        let table_at = usize::try_from(position.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let table_len = body.len().div_ceil(chunk_bytes) * size_of::<u32>();
+        let mut stored_at = table_at + table_len;
+        let mut plain_at = 0;
+        for entry in record[table_at..stored_at].as_chunks::<4>().0 {
+            let entry = u32::from_le_bytes(*entry);
+            assert_eq!(
+                entry & super::RAW_CHUNK_FLAG,
+                0,
+                "the fixture must compress every chunk"
+            );
+            let stored_len = usize::try_from(entry & !super::RAW_CHUNK_FLAG).map_err(|_| {
+                crate::StorageError::InvalidOperation("test chunk length exceeds usize")
+            })?;
+            let plain_len = chunk_bytes.min(body.len() - plain_at);
+            let stored = &record[stored_at..stored_at + stored_len];
+            let plain = &body[plain_at..plain_at + plain_len];
+            for index in 0..stored.len() {
+                for bit in [1_u8, 2, 4, 8, 16, 32, 64, 128] {
+                    let mut changed = stored.to_vec();
+                    changed[index] ^= bit;
+                    if let Ok(decoded) = zstd::bulk::decompress(&changed, plain_len) {
+                        assert_eq!(
+                            decoded, plain,
+                            "stored chunk byte {index} bit {bit:#04x} decoded to other bytes"
+                        );
+                    }
+                }
+            }
+            stored_at += stored_len;
+            plain_at += plain_len;
         }
         Ok(())
     }
@@ -1665,7 +1977,11 @@ mod tests {
                 std::fs::write(&path, b"BR")?;
             }
             assert!(matches!(
-                FlatFileBlockStore::open_with_committed_extent(dir.path(), extent),
+                FlatFileBlockStore::open_with_committed_extent(
+                    dir.path(),
+                    extent,
+                    &body_index(&[])?
+                ),
                 Err(crate::StorageError::IncompatibleData(_))
             ));
             if missing {
@@ -1701,7 +2017,11 @@ mod tests {
                 .append(true)
                 .open(&tail_path)?
                 .write_all(b"BR")?;
-            let reopened = FlatFileBlockStore::open_with_committed_extent(dir.path(), extent)?;
+            let reopened = FlatFileBlockStore::open_with_committed_extent(
+                dir.path(),
+                extent,
+                &body_index(&[])?,
+            )?;
             assert_eq!(std::fs::read(committed_path)?, committed_bytes);
             assert_eq!(
                 reopened.load(committed, 1, hash(1))?,
@@ -1728,7 +2048,8 @@ mod tests {
         };
         assert!(store.delete_file_if_not_current(old.file_no)?);
         drop(store);
-        let reopened = FlatFileBlockStore::open_with_committed_extent(dir.path(), extent)?;
+        let reopened =
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &body_index(&[])?)?;
         assert_eq!(
             reopened.load(retained, 2, hash(2))?,
             Some(b"retained".to_vec())
