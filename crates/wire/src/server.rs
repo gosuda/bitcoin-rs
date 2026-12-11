@@ -907,11 +907,7 @@ fn serve_connection_with_policy(
         let _body_permit = if skip_body || head.content_length == 0 {
             None
         } else {
-            match handler
-                .context()
-                .http_body_budget
-                .try_acquire(head.content_length)
-            {
+            match handler.http_body_budget.try_acquire(head.content_length) {
                 Some(permit) => Some(permit),
                 None => {
                     let cors = match &route {
@@ -2792,7 +2788,6 @@ mod tests {
             let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
             let _held = public
                 .handler
-                .context()
                 .http_body_budget
                 .try_acquire(MAX_INFLIGHT_BODY_BYTES)
                 .expect("full budget");
@@ -2806,6 +2801,26 @@ mod tests {
                 response.contains("Access-Control-Allow-Origin:"),
                 "{response}"
             );
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn public_body_budget_exhaustion_preserves_management_rpc() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let management = RunningServer::start(&context, RpcSurface::Management, 8)?;
+            let _held = public
+                .handler
+                .http_body_budget
+                .try_acquire(MAX_INFLIGHT_BODY_BYTES)
+                .expect("full budget");
+            let refused = public.request(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n00",
+            )?;
+            assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+            let response = management.request(&management_request())?;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
             Ok(())
         }
 

@@ -459,7 +459,6 @@ pub struct Context {
     block_render_budget: Arc<BlockRenderBudget>,
     pub(crate) esplora_admission: crate::esplora::admission::Admission,
     pub(crate) tx_decode_admission: crate::tx_decode::Admission,
-    pub(crate) http_body_budget: crate::server::HttpBodyBudget,
     pub(crate) active_calls: ActiveCalls,
 }
 
@@ -710,7 +709,6 @@ impl Context {
             ),
             active_calls: ActiveCalls::new(),
             tx_decode_admission: crate::tx_decode::Admission::default(),
-            http_body_budget: crate::server::HttpBodyBudget::default(),
         }
     }
 

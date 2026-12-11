@@ -34,6 +34,7 @@ pub fn live_registry() -> impl Iterator<Item = &'static str> {
 #[derive(Debug)]
 pub struct Handler {
     ctx: Arc<Context>,
+    pub(crate) http_body_budget: crate::server::HttpBodyBudget,
     stop: bitcoin_rs_consensus::latch::LatchWriter,
     blocking_requests: parking_lot::Mutex<(usize, usize)>,
     blocking_requests_changed: parking_lot::Condvar,
@@ -44,6 +45,7 @@ impl Handler {
     pub fn new(ctx: Arc<Context>) -> Self {
         Self {
             ctx,
+            http_body_budget: crate::server::HttpBodyBudget::default(),
             stop: bitcoin_rs_consensus::latch::LatchWriter::new(),
             blocking_requests: parking_lot::Mutex::new((0, 16)),
             blocking_requests_changed: parking_lot::Condvar::new(),
