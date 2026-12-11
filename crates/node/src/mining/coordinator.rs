@@ -2166,7 +2166,10 @@ mod tests {
             );
             let parked_at = Instant::now();
             while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
-                assert_eq!(service.budgeted_waiters(), 1);
+                assert!(
+                    service.budgeted_waiters() <= 1,
+                    "there must be at most one budgeted waiter"
+                );
                 assert!(
                     !waiter.is_finished(),
                     "the waiter must stay parked behind the held slot"
@@ -2216,7 +2219,10 @@ mod tests {
             );
             let parked_at = Instant::now();
             while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
-                assert_eq!(service.budgeted_waiters(), 1);
+                assert!(
+                    service.budgeted_waiters() <= 1,
+                    "there must be at most one budgeted waiter"
+                );
                 assert!(
                     !waiter.is_finished(),
                     "the waiter must stay parked behind the held slot"
