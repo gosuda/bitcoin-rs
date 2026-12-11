@@ -5801,6 +5801,85 @@ mod script_core_vectors {
         );
     }
 
+    // VAL-02
+    #[test]
+    fn script_tests_native_error_codes_match_expected() {
+        let mut counts = Counts::default();
+        let rows = match load_script_tests(&mut counts) {
+            Ok(r) => r,
+            Err(e) => panic!("script_tests.json should load: {e}"),
+        };
+        assert!(!rows.is_empty(), "script_tests produced zero runnable rows");
+        let mut mismatches = Vec::new();
+        let mut overly_long_total = 0_u32;
+        let mut overly_long_sig_der = 0_u32;
+        for row in &rows {
+            let credit = build_crediting_tx(&row.script_pubkey, row.amount);
+            let spend = build_spending_tx(&row.script_sig, &row.witness, &credit);
+            let prevouts = [credit.outputs[0].clone()];
+            let result = Interpreter.execute_with_prevouts(
+                &row.script_pubkey,
+                &row.script_sig,
+                &Witness::from_stack(row.witness.clone()),
+                row.flags,
+                &prevouts,
+                &spend,
+                0,
+            );
+            let matched = if row.expected == "OK" {
+                matches!(result, Ok(true))
+            } else if row.expected == "EVAL_FALSE" {
+                matches!(
+                    result,
+                    Ok(false)
+                        | Err(ScriptError::Invalid {
+                            code: ScriptErrCode::EvalFalse
+                        })
+                )
+            } else {
+                matches!(&result, Err(ScriptError::Invalid { code }) if code.to_string() == row.expected)
+            };
+            if row
+                .comment
+                .contains("Overly long signature is incorrectly encoded for DERSIG")
+            {
+                overly_long_total += 1;
+                if matches!(&result, Err(ScriptError::Invalid { code }) if code.to_string() == "SIG_DER")
+                {
+                    overly_long_sig_der += 1;
+                }
+            }
+            if !matched {
+                mismatches.push(format!(
+                    "row {}: expected {}, got {:?} (flags {:#x}, sig {}, pubkey {}, comment: {})",
+                    row.row_index,
+                    row.expected,
+                    result,
+                    row.flags.bits(),
+                    hex_of(&row.script_sig),
+                    hex_of(&row.script_pubkey),
+                    row.comment
+                ));
+            }
+        }
+        assert!(
+            overly_long_total > 0,
+            "DERSIG overly-long-signature vector row is missing"
+        );
+        assert_eq!(
+            overly_long_sig_der, overly_long_total,
+            "DERSIG overly-long signature must report SIG_DER"
+        );
+        for m in mismatches.iter().take(mismatch_print_limit()) {
+            println!("  {m}");
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} native error-code mismatches",
+            mismatches.len()
+        );
+    }
+
     #[cfg(feature = "kernel")]
     const SCRIPT_TESTS_POLICY_SKIP: &str =
         "policy-only rejection: libbitcoinkernel enforces mandatory consensus flags only";
@@ -6002,6 +6081,81 @@ mod script_core_vectors {
             &[TX_INVALID_BADTX_SKIP],
             "tx_invalid",
         );
+    }
+
+    struct EmptyUtxo;
+
+    impl bitcoin_rs_consensus::UtxoView for EmptyUtxo {
+        fn lookup(&self, _outpoint: &OutPoint) -> Option<TxOut> {
+            None
+        }
+    }
+
+    // VAL-02
+    #[test]
+    fn tx_invalid_badtx_rows_reject_with_structure_error() {
+        use bitcoin_rs_consensus::{ConsensusError, verify_transaction_non_script};
+
+        let path = reference_path("tx_invalid.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => panic!("tx_invalid.json unreadable: {e}"),
+        };
+        let root: sonic_rs::Value = match sonic_rs::from_str(&text) {
+            Ok(root) => root,
+            Err(e) => panic!("tx_invalid.json parse: {e}"),
+        };
+        let arr = match root.as_array() {
+            Some(arr) => arr,
+            None => panic!("tx_invalid.json root is not an array"),
+        };
+        let mut badtx = Vec::new();
+        for (index, row) in arr.iter().enumerate() {
+            let Some(arr) = row.as_array() else {
+                continue;
+            };
+            if arr.len() < 3 || !arr[0].is_array() || arr[1].as_str().is_none() {
+                continue;
+            }
+            let flags_str = arr[2].as_str().unwrap_or("NONE");
+            if !flags_str.contains("BADTX") {
+                continue;
+            }
+            let tx_hex = arr[1].as_str().unwrap_or("");
+            let tx_bytes = match hex_to_bytes(tx_hex) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!("BADTX row {}: bad tx hex: {e}", index + 1),
+            };
+            let tx: Tx = match deserialize(&tx_bytes) {
+                Ok(tx) => tx,
+                Err(e) => panic!("BADTX row {}: unparseable: {e}", index + 1),
+            };
+            badtx.push((index + 1, tx));
+        }
+        assert_eq!(
+            badtx.len(),
+            9,
+            "BADTX corpus changed size; retriage expected errors"
+        );
+        let expected = [
+            ConsensusError::EmptyOutputs,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::DuplicateInput { input_index: 1 },
+            ConsensusError::CoinbaseScriptSigSize { len: 1 },
+            ConsensusError::CoinbaseScriptSigSize { len: 101 },
+            ConsensusError::NullPrevout { input_index: 0 },
+            ConsensusError::NullPrevout { input_index: 1 },
+        ];
+        let empty = EmptyUtxo;
+        for ((row_index, tx), expected_error) in badtx.iter().zip(expected) {
+            assert_eq!(
+                verify_transaction_non_script(tx, &empty, 0, 0, VerifyFlags::MANDATORY),
+                Err(expected_error),
+                "BADTX row {row_index}"
+            );
+        }
     }
 
     #[cfg(feature = "kernel")]
