@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::open::NodeOpenError;
 
+mod prune_target;
 mod snapshot_admission;
 
 pub(super) struct NodeStorage {
@@ -199,6 +200,7 @@ pub(super) trait DeferredChainstateServices: Send + Sync {
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
+        prune_target_mb: u64,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError>;
 }
 
@@ -213,13 +215,15 @@ impl<S: KvStore> DeferredChainstateServices for ChainstateStoreServices<S> {
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
+        prune_target_mb: u64,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError> {
-        Ok(Arc::new(NodePruneService::new(
+        Ok(Arc::new(NodePruneService::new_with_target(
             Arc::clone(&self.store),
             block_files,
             authority,
             durable_tip_height,
             retention,
+            prune_target_mb,
         )?))
     }
 }
@@ -304,15 +308,35 @@ pub(super) struct NodePruneService<S: KvStore> {
     pruneheight: Mutex<Option<u32>>,
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
+    prune_target_mb: u64,
 }
 
 impl<S: KvStore> NodePruneService<S> {
+    #[cfg(test)]
     pub(super) fn new(
         store: Arc<S>,
         block_files: Arc<FlatFileBlockStore>,
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
+    ) -> Result<Self, NodeOpenError> {
+        Self::new_with_target(
+            store,
+            block_files,
+            authority,
+            durable_tip_height,
+            retention,
+            0,
+        )
+    }
+
+    pub(super) fn new_with_target(
+        store: Arc<S>,
+        block_files: Arc<FlatFileBlockStore>,
+        authority: Arc<bitcoin_rs_chain::Chainstate>,
+        durable_tip_height: Arc<AtomicU32>,
+        retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
+        prune_target_mb: u64,
     ) -> Result<Self, NodeOpenError> {
         let pruneheight = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
         Ok(Self {
@@ -322,6 +346,7 @@ impl<S: KvStore> NodePruneService<S> {
             pruneheight: Mutex::new(pruneheight),
             durable_tip_height,
             retention,
+            prune_target_mb,
         })
     }
 }
@@ -370,10 +395,42 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             .map_err(|error| PruneServiceError::failed(error.to_string()))?
     }
 
+    fn prune_to_target(&self) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
+        let target_bytes = match self.prune_target_mb.checked_mul(1024 * 1024) {
+            Some(target_bytes) if target_bytes > 0 => target_bytes,
+            _ => return Ok(None),
+        };
+        let Some(body_store) = self.authority.block_body_store() else {
+            return Ok(None);
+        };
+        let applied_tip_height = self
+            .authority
+            .applied_tip_snapshot()
+            .ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?
+            .height;
+        let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
+        let selected_height = prune_target::select_target_height(
+            &*self.store,
+            body_store,
+            applied_tip_height,
+            durable_tip_height,
+            target_bytes,
+        )?;
+        match selected_height {
+            Some(height) => self.prune_to_height(height).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn status(&self) -> PruneStatus {
         PruneStatus {
             pruned: true,
             pruneheight: *self.pruneheight.lock(),
+            automatic_pruning: Some(self.prune_target_mb > 0),
+            prune_target_size: match self.prune_target_mb {
+                0 => None,
+                prune_target_mb => prune_target_mb.checked_mul(1024 * 1024),
+            },
         }
     }
 }

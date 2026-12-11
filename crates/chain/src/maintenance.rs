@@ -195,6 +195,7 @@ mod tests {
             chain_events: Arc::new(crate::events::ChainEventPublisher::detached(0)),
             durable_tip_height: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             store: Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            on_published: parking_lot::Mutex::new(None),
         })
     }
 

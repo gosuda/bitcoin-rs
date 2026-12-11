@@ -785,10 +785,21 @@ impl NodeState {
                 Arc::clone(&chainstate),
                 Arc::clone(&durable_tip_height),
                 storage.retention(),
+                config.storage.prune_target_mb,
             )?)
         } else {
             None
         };
+        if let Some(prune_service) = &prune_service {
+            let prune_service = Arc::downgrade(prune_service);
+            chainstate.set_checkpoint_published_hook(move || {
+                if let Some(prune_service) = prune_service.upgrade() {
+                    if let Err(error) = prune_service.prune_to_target() {
+                        log::warn!("prune to target failed after checkpoint publication: {error}");
+                    }
+                }
+            });
+        }
         tracing::info!(
             backend = storage.kind(),
             chainstate_dir = %config.data_dir.join("chainstate").display(),

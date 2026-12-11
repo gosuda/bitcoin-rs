@@ -114,12 +114,16 @@ pub struct SyncProgress {
     pub size_on_disk: u64,
     pub pruned: bool,
     pub prune_height: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PruneStatus {
     pub pruned: bool,
     pub pruneheight: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +146,10 @@ impl PruneServiceError {
 
 pub trait PruneService: Send + Sync {
     fn prune_to_height(&self, requested_height: u32) -> Result<PruneResult, PruneServiceError>;
+
+    fn prune_to_target(&self) -> Result<Option<PruneResult>, PruneServiceError> {
+        Ok(None)
+    }
 
     fn status(&self) -> PruneStatus;
 }
@@ -1158,6 +1166,8 @@ impl ChainHandles {
                 .unwrap_or_else(|| self.blocks.read().size_on_disk()),
             pruned: prune_status.pruned,
             prune_height: prune_status.pruneheight,
+            automatic_pruning: prune_status.automatic_pruning,
+            prune_target_size: prune_status.prune_target_size,
         }
     }
 

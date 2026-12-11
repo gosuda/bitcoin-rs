@@ -17,7 +17,7 @@ use crate::{
     events::ChainEventPublisher,
 };
 
-use parking_lot::{RwLock, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 
 use std::{
     path::PathBuf,
@@ -64,13 +64,38 @@ pub(crate) struct CheckpointPublisher {
     pub(crate) chain_events: Arc<ChainEventPublisher>,
     pub(crate) durable_tip_height: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) store: Arc<dyn bitcoin_rs_storage::KvStore>,
+    pub(crate) on_published: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CheckpointPublisher {
     pub(crate) fn publish(&self) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        self.publish_transaction(DisconnectRetirement::Ordinary)
+        let result = self.publish_transaction(DisconnectRetirement::Ordinary);
+        if matches!(result, Ok(CheckpointWrite::Published { .. })) {
+            let hook = {
+                let guard = self.on_published.lock();
+                guard.clone()
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        result
     }
 
+    pub(crate) fn set_on_published(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.on_published.lock() = Some(Arc::new(hook));
+    }
+}
+
+impl crate::Chainstate {
+    pub fn set_checkpoint_published_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        if let Some(publisher) = &self.checkpoint_publisher {
+            publisher.set_on_published(hook);
+        }
+    }
+}
+
+impl CheckpointPublisher {
     pub(crate) fn publish_recovered(
         &self,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
