@@ -19,6 +19,8 @@ python3 tools/exposure-census/measure-regtest.py \
   2> target/exposure-census-regtest200.metrics.json
 ```
 
+The script stops the census process and exits nonzero after `--timeout-seconds` (default: 600 seconds).
+
 Compare the report's `hash_serialized_3` with the commitment recorded by
 Bitcoin Core v31.1. Run the same fixture with only the snapshot to see how the
 available history affects classification. [Core fixture and provenance](../../testdata/storage/fixtures/core-v2/README.md)
