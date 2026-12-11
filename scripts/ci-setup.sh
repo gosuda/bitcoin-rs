@@ -28,7 +28,7 @@ for t in "$@"; do
   case "$t" in
     apt) dpkg -s cmake libboost-dev libclang-dev mold ripgrep >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq cmake libboost-dev libclang-dev mold ripgrep; } ;;
     nextest) tool cargo-nextest "$gh/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a ;;
-    deny) tool cargo-deny "$gh/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz" 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f ;;
+    deny) tool cargo-deny "$gh/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
     mdbook) tool mdbook "$gh/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz" 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7 ;;
     fuzz) tool cargo-fuzz "$gh/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz" b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c ;;
     helm) tool helm "https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz" 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 ;;
