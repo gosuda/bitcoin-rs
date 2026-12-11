@@ -2172,13 +2172,30 @@ mod handler_smoke {
             json!([txid.clone(), 0, null, "x"]),
             -32602,
         );
-        assert_err("estimaterawfee", json!([2, 3]), -32602);
+        assert_err("estimaterawfee", json!([2, 3]), -8);
+        assert_err("estimaterawfee", json!([2, 0.95, 1]), -32602);
         handler.dispatch("getmemoryinfo", &json!([]))?;
         handler.dispatch("getmemoryinfo", &json!(["stats"]))?;
         handler.dispatch("getblockhash", &json!([0]))?;
         handler.dispatch("estimaterawfee", &json!([2]))?;
+        handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
         assert_err("getblock", json!([genesis, 1]), -5);
-        assert_err("getrawtransaction", json!([txid, 0, null]), -5);
+        assert_err("getrawtransaction", json!([txid.clone(), 0, null]), -5);
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbosity": 2}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbose": 1}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid, "verbose": 1, "verbosity": 1}),
+            -8,
+        );
         Ok(())
     }
 
