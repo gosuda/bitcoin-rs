@@ -2,7 +2,7 @@
 
 The `changed` gate wrote its diff to a fixed /tmp path, so two concurrent
 invocations on one runner grepped each other's file set. The `corpus` fetch
-cloned into a fixed directory, so a rerun failed on the existing checkout.
+cloned into a fixed directory, so a rerun failed on the existing checkout. The refresh was also unconditional, so a caller-owned or unrelated checkout at that path was hard-reset; the script now refreshes only a checkout it cloned itself, from the canonical remote, with a clean tree.
 Both tests drive the script through a stubbed git binary.
 """
 
@@ -52,6 +52,7 @@ case "$1" in
       exit 128
     fi
     mkdir -p "$dest/corpus" "$dest/.git"
+    touch "$dest/.git/bitcoin-rs-ci-corpus"
     printf 'seed' > "$dest/corpus/seed-a"
     exit 0
     ;;
@@ -61,6 +62,8 @@ case "$1" in
     case "$1" in
       fetch) touch "$dest/.fetch-done" ;;
       reset) touch "$dest/.reset-done" ;;
+      remote) [ "$2" = get-url ] && [ "$3" = origin ] || exit 99; printf '%s\n' "${STUB_ORIGIN:-https://github.com/gosuda/bitcoin-rs-fuzz-corpus.git}" ;;
+      status) [ "${STUB_STATUS:-}" = "" ] || cat "$STUB_STATUS"; exit 0 ;;
       *) exit 99 ;;
     esac
     exit 0
@@ -172,6 +175,81 @@ class CiSetupTests(unittest.TestCase):
         self.assertTrue((checkout / "corpus" / "seed-a").is_file())
         self.assertTrue((checkout / ".fetch-done").is_file())
         self.assertTrue((checkout / ".reset-done").is_file())
+
+    def test_corpus_refuses_to_reset_a_checkout_it_did_not_clone(self):
+        checkout = self.root / "checkout"
+        (checkout / "corpus").mkdir(parents=True)
+        (checkout / ".git").mkdir(parents=True)
+        (checkout / "corpus" / "local-edit").write_text("keep", encoding="utf-8")
+        env = dict(self.base_env)
+        env["FUZZ_CORPUS_CHECKOUT"] = str(checkout)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(result.returncode, 2, msg=f"stderr: {result.stderr}")
+        self.assertIn("refusing", result.stderr)
+        self.assertEqual(
+            (checkout / "corpus" / "local-edit").read_text(encoding="utf-8"), "keep"
+        )
+        self.assertFalse((checkout / ".fetch-done").exists())
+        self.assertFalse((checkout / ".reset-done").exists())
+
+    def test_corpus_refuses_to_reset_an_owned_checkout_with_local_changes(self):
+        checkout = self.root / "checkout"
+        env = dict(self.base_env)
+        env["FUZZ_CORPUS_CHECKOUT"] = str(checkout)
+        first = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(first.returncode, 0, msg=f"stderr: {first.stderr}")
+        (checkout / "corpus" / "seed-a").write_text("edit", encoding="utf-8")
+        status = self.root / "status.txt"
+        status.write_text(" M corpus/seed-a\n", encoding="utf-8")
+        env["STUB_STATUS"] = str(status)
+        second = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(second.returncode, 2, msg=f"stderr: {second.stderr}")
+        self.assertEqual(
+            (checkout / "corpus" / "seed-a").read_text(encoding="utf-8"), "edit"
+        )
+        self.assertFalse((checkout / ".reset-done").exists())
+
+    def test_corpus_refuses_to_reset_an_owned_checkout_with_a_foreign_origin(self):
+        checkout = self.root / "checkout"
+        env = dict(self.base_env)
+        env["FUZZ_CORPUS_CHECKOUT"] = str(checkout)
+        first = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(first.returncode, 0, msg=f"stderr: {first.stderr}")
+        env["STUB_ORIGIN"] = "https://example.invalid/other.git"
+        second = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(second.returncode, 2, msg=f"stderr: {second.stderr}")
+        self.assertIn("foreign origin", second.stderr)
+        self.assertFalse((checkout / ".reset-done").exists())
 
     def test_drop_shared_changed_replaces_symlink_without_touching_target(self):
         setup_original = self.shared_original
