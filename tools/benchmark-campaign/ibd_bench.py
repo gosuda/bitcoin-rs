@@ -522,7 +522,24 @@ def _signal_bounded_group(pgid: int, signum: int) -> None:
         pass
 
 
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _handle_bounded_termination(signum: int, _frame: Any) -> None:
+    for pgid in tuple(_bounded_process_groups):
+        _signal_bounded_group(pgid, signum)
+    deadline = time.monotonic() + _TERMINATE_GRACE_S
+    while time.monotonic() < deadline:
+        if not any(_pgid_alive(pgid) for pgid in tuple(_bounded_process_groups)):
+            break
+        time.sleep(_BOUND_POLL_S)
     for pgid in tuple(_bounded_process_groups):
         _signal_bounded_group(pgid, signal.SIGKILL)
     signal.signal(signum, signal.SIG_DFL)
@@ -551,11 +568,14 @@ def _run_bounded(
     _bounded_process_groups.add(proc.pid)
     deadline = time.monotonic() + timeout_s
     try:
-        while proc.poll() is None:
-            if time.monotonic() >= deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise ContractError(f"{label} timed out after {timeout_s:g}s")
-            time.sleep(_BOUND_POLL_S)
-        return proc.returncode
+            try:
+                return proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                raise ContractError(f"{label} timed out after {timeout_s:g}s") from None
     except BaseException:
         _stop_bounded_group(proc)
         raise
@@ -1286,7 +1306,7 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                 with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
                     t0 = time.monotonic_ns()
                     returncode = _run_bounded(
-                        cmd, label="offline import", timeout_s=args.timeout_s,
+                        cmd, label="offline import", timeout_s=args.offline_timeout_s,
                         stdout=out_f, stderr=err_f,
                     )
                     wall_ns = time.monotonic_ns() - t0
@@ -1805,7 +1825,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow binaries without a complete build identity for diagnostic runs",
     )
     bin_p.add_argument("--runs", type=int, default=3)
-    bin_p.add_argument("--timeout-s", type=float, default=300.0, help="stop each offline import and bound each loopback readiness wait after this many seconds")
+    bin_p.add_argument("--timeout-s", type=float, default=300.0, help="bound each loopback readiness wait after this many seconds")
+    bin_p.add_argument("--offline-timeout-s", type=float, default=3600.0, help="stop each offline import after this many seconds")
     bin_p.add_argument(
         "--allow-volatile-tmp", action="store_true", help="allow unverified or volatile storage for diagnostics"
     )

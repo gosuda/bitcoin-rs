@@ -105,7 +105,7 @@ Use a new report filename. The runner creates missing output directories and che
 
 ### Child-process timeouts
 
-`run` stops the harness command, including the cargo build, after `--timeout-s` seconds. The default is 3600 seconds. `run-binary` stops each offline import and bounds each loopback readiness wait after `--timeout-s` seconds. The default is 300 seconds. On expiry the runner stops the whole child process group and exits with status 2. The runner publishes no report for an expired run.
+`run` stops the harness command, including the cargo build, after `--timeout-s` seconds. The default is 3600 seconds. `run-binary` stops each offline import after `--offline-timeout-s` seconds and bounds each loopback readiness wait after `--timeout-s` seconds. The defaults are 3600 seconds and 300 seconds. On expiry of a `run` or offline-import deadline, the runner stops the whole child process group and exits with status 2. On expiry of a loopback readiness wait, the runner terminates only the `bitcoin-rs` process and exits with status 1. The runner publishes no report for an expired run.
 
 ### Compare two revisions
 
