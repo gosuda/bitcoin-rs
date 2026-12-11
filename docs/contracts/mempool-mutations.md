@@ -199,6 +199,8 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - A provider can return no snapshot to request a transient retry.
 - The serving provider returns no snapshot when the coin store cannot read or decode a prevout row.
 - The serving provider reports confirmation status unknown, without withholding the snapshot, when the coin store cannot read the confirmation row.
+- Native package submission requires the confirmation answer. Unknown confirmation aborts batch preparation.
+- Peer ingress requires the confirmation answer. Unknown confirmation skips the transaction.
 - Peer and native package duplicate suppression uses positive live-coin evidence from `UtxoReader::has_live_outputs_for_txid`, answered from `CoinStore` in the engine `coins` keyspace.
 - The absence of live outputs leaves confirmation status unknown.
 - RPC transaction-body cache membership supplies no such evidence.
