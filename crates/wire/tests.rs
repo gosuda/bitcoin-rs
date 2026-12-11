@@ -2280,7 +2280,7 @@ mod handler_smoke {
             1
         );
         match handler.dispatch("getaddednodeinfo", &json!(["127.0.0.2:8333"])) {
-            Err(err) => assert_eq!(err.code(), -5),
+            Err(err) => assert_eq!(err.code(), -24),
             Ok(value) => panic!("unknown added node must error, got {value}"),
         }
         Ok(())

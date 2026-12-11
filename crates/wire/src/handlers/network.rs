@@ -387,10 +387,11 @@ pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Val
         .filter(|value| !value.is_null())
         .map(|_| required_str(params, 0, "node is required"))
         .transpose()?;
+    let wanted = node.map(|node| node.parse::<bitcoin_rs_p2p::PeerEndpoint>().ok());
     let sessions = ctx.network.peer_table.sessions();
     let mut entries = Vec::new();
     for addr in ctx.network.p2p.added_nodes() {
-        if node.is_some_and(|node| node != addr.to_string()) {
+        if wanted.is_some_and(|wanted| wanted != Some(addr)) {
             continue;
         }
         let addresses = sessions
@@ -413,7 +414,9 @@ pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Val
         });
     }
     if node.is_some() && entries.is_empty() {
-        return Err(RpcError::NotFound("Node not found in added nodes"));
+        return Err(RpcError::ClientNodeNotAdded(
+            "Error: Node has not been added.",
+        ));
     }
     typed_to_sonic(&v31::GetAddedNodeInfo(entries))
 }
@@ -2195,6 +2198,27 @@ mod ban_state_tests {
             arr[0].get("connected").and_then(JsonValueTrait::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn getaddednodeinfo_matches_equivalent_endpoint_spellings() {
+        let ctx = Arc::new(Context::new());
+        let _ = addnode(&ctx, &json!(["[::1]:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let result = getaddednodeinfo(&ctx, &json!(["[0:0:0:0:0:0:0:1]:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(arr) = result.as_array() else {
+            panic!("expected array: {result:?}");
+        };
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("addednode").and_then(JsonValueTrait::as_str),
+            Some("[::1]:8333")
+        );
+        let err = getaddednodeinfo(&ctx, &json!(["127.0.0.1:8334"]))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for unknown node"));
+        assert_eq!(err.code(), -24);
     }
 }
 
