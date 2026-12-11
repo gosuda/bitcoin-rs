@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +46,17 @@ pub struct RestoreReport {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "mempool snapshot {} was renamed into place but its directory sync failed; crash durability is uncertain: {error}",
+    live.display()
+)]
+struct PostRenameSyncFailed {
+    live: PathBuf,
+    #[source]
+    error: io::Error,
 }
 
 fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -361,7 +372,8 @@ impl PreparedSnapshot {
         }
         check_deadline(self.deadline)?;
         self.file.persist(&live).map_err(|error| error.error)?;
-        sync(&data_dir)?;
+        sync(&data_dir)
+            .map_err(|error| io::Error::new(error.kind(), PostRenameSyncFailed { live, error }))?;
         Ok(())
     }
 }
@@ -1210,6 +1222,14 @@ mod tests {
             .err()
             .ok_or("a failed directory sync must fail publication")?;
         assert_eq!(error.kind(), io::ErrorKind::Other);
+        let cause = std::error::Error::source(&error)
+            .ok_or("the publication error keeps the failed sync as its cause")?;
+        assert_eq!(cause.to_string(), "directory sync unavailable");
+        assert_ne!(
+            error.to_string(),
+            cause.to_string(),
+            "the publication error adds post-rename context around the sync cause"
+        );
         Ok(())
     }
 
