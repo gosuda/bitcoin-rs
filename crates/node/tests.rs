@@ -8347,10 +8347,11 @@ mod sync_smoke {
             inbound_blocks_rx,
             ibd,
         );
+        sync.tick();
 
         inbound_headers_tx
             .send(bitcoin_rs_p2p::InboundHeaders {
-                headers: vec![genesis.header, block_one.header, block_two.header],
+                headers: vec![block_one.header, block_two.header],
                 source: None,
                 wire_response: true,
             })
@@ -8565,10 +8566,16 @@ mod sync_smoke {
             inbound_blocks_rx,
             ibd,
         );
+        sync.tick();
 
         inbound_headers_tx
             .send(bitcoin_rs_p2p::InboundHeaders {
-                headers: fixture.blocks.iter().map(|block| block.header).collect(),
+                headers: fixture
+                    .blocks
+                    .iter()
+                    .skip(1)
+                    .map(|block| block.header)
+                    .collect(),
                 source: None,
                 wire_response: true,
             })
@@ -9899,6 +9906,7 @@ mod prune_target {
     const TARGET_BYTES: u64 = 1024 * 1024;
     const PAD_BYTES: usize = 3072;
     const HEIGHTS: u32 = 400;
+    const RAW_STORED_BODY_LIMIT_BYTES: usize = 1024;
 
     fn large_child(prev: BlockHash, height: u32, time: u32) -> Result<Block, TestError> {
         let mut coinbase = regtest_fixture::coinbase(height);
@@ -10101,7 +10109,11 @@ mod prune_target {
         let mut time = genesis.header.time;
         for height in 1..=HEIGHTS {
             time = time.saturating_add(1);
-            let block = large_child(previous, height, time)?;
+            let block = if height == HEIGHTS {
+                regtest_fixture::mined_regtest_child_at_time(previous, time, height)?
+            } else {
+                large_child(previous, height, time)?
+            };
             let body_len = BlockImage::from_local(block.clone()).bytes().len();
             let tip = state.apply_block(&BlockImage::from_local(block.clone()))?;
             applied.push((tip.height, tip.hash, body_len));
@@ -10118,6 +10130,12 @@ mod prune_target {
         if total <= TARGET_BYTES {
             return Err(TestError::message(format!(
                 "fixture total {total} must exceed target {TARGET_BYTES}"
+            )));
+        }
+        let (_, _, damaged_body_len) = *applied.last().ok_or(TestError::Missing("applied"))?;
+        if damaged_body_len >= RAW_STORED_BODY_LIMIT_BYTES {
+            return Err(TestError::message(format!(
+                "the damaged tip body must stay below {RAW_STORED_BODY_LIMIT_BYTES} bytes so the block file stores it without a content checksum; it is {damaged_body_len} bytes"
             )));
         }
         state.publish_checkpoint()?;
