@@ -16,6 +16,7 @@ use bitcoin_rs_storage::budget::{
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const STAGED_IMAGE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -169,6 +170,7 @@ pub struct NodeBudget {
     engine_cache_source: Mutex<Option<EngineCacheSource>>,
     reclaimers: RwLock<Vec<(BudgetOwner, Arc<dyn BudgetReclaimer>)>>,
     cpu: Arc<CpuShares>,
+    release_failures: AtomicU64,
 }
 
 impl NodeBudget {
@@ -183,6 +185,7 @@ impl NodeBudget {
             engine_cache_source: Mutex::new(None),
             reclaimers: RwLock::new(Vec::new()),
             cpu: Arc::new(CpuShares::new(total_workers, foreground_workers)),
+            release_failures: AtomicU64::new(0),
         }
     }
 
@@ -453,6 +456,23 @@ impl NodeBudget {
         self.released.notify_all();
         Ok(())
     }
+
+    #[must_use]
+    pub fn release_failure_count(&self) -> u64 {
+        self.release_failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn release_and_report(&self, owner: BudgetOwner, bytes: u64) {
+        if let Err(error) = self.release(owner, bytes) {
+            let charged = self.charged_bytes(owner);
+            log::warn!(
+                "failed to release {bytes} bytes for budget owner {owner:?}: {error:?} (charged: {charged})"
+            );
+            let _ = self.release_failures.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("node.budget.release_failures").increment(1);
+        }
+    }
+
     pub fn wait_released(&self, timeout: Duration) {
         let mut ledger = self.ledger.lock();
         self.released.wait_for(&mut ledger, timeout);
@@ -557,7 +577,7 @@ impl BudgetCharge for NodeBudget {
     }
 
     fn release_bytes(&self, owner: BudgetOwner, bytes: u64) {
-        let _ = self.release(owner, bytes);
+        self.release_and_report(owner, bytes);
     }
 
     fn available_bytes(&self, owner: BudgetOwner) -> u64 {
@@ -606,7 +626,8 @@ impl bitcoin_rs_p2p::inbound::block_memory::IngressLedger for BudgetedIngressLed
 
     fn give_back(&self, bytes: usize) {
         let bytes_u64 = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::StagedImages, bytes_u64);
+        self.budget
+            .release_and_report(BudgetOwner::StagedImages, bytes_u64);
     }
 
     fn wait_released(&self, timeout: Duration) {
@@ -635,7 +656,8 @@ impl bitcoin_rs_p2p::inbound::block_memory::IngressLedger for BudgetedIngressLed
 
     fn give_back_receive(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::PeerReceive, bytes);
+        self.budget
+            .release_and_report(BudgetOwner::PeerReceive, bytes);
     }
 }
 
@@ -665,7 +687,8 @@ impl bitcoin_rs_p2p::connection::OutboundLedger for BudgetedOutboundLedger {
 
     fn give_back(&self, bytes: usize) {
         let bytes_u64 = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::PeerOutbound, bytes_u64);
+        self.budget
+            .release_and_report(BudgetOwner::PeerOutbound, bytes_u64);
     }
 }
 
@@ -1347,6 +1370,20 @@ mod tests {
         );
         assert!(budget.is_safe());
         assert!(budget.total_committed() <= caps.total());
+    }
+
+    #[test]
+    fn over_release_reports_twice_and_leaves_charges_unchanged() {
+        use bitcoin_rs_p2p::inbound::block_memory::IngressLedger;
+
+        let budget = Arc::new(NodeBudget::new(differential_caps(), 4));
+        assert!(budget.reserve(BudgetOwner::StagedImages, 64).is_ok());
+        assert!(budget.allocate(BudgetOwner::StagedImages, 64).is_ok());
+        let ingress = super::BudgetedIngressLedger::new(Arc::clone(&budget));
+        ingress.give_back(65);
+        ingress.give_back(65);
+        assert_eq!(budget.release_failure_count(), 2);
+        assert_eq!(budget.charged_bytes(BudgetOwner::StagedImages), 64);
     }
 
     #[test]
