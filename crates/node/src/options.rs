@@ -90,6 +90,8 @@ pub enum OptionParseError {
         "blank public allowlist value clears the configured restriction; unset the variable instead"
     )]
     BlankPublicAllowlist,
+    #[error("blank onlynet value clears the configured restriction; unset the variable instead")]
+    BlankOnlynetList,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
 }
@@ -167,7 +169,7 @@ fn parse_peer_networks(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, 
 
 fn parse_onlynet_list(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, OptionParseError> {
     if value.split(',').all(|part| part.trim().is_empty()) {
-        return Err(OptionParseError::BlankPublicAllowlist);
+        return Err(OptionParseError::BlankOnlynetList);
     }
     parse_peer_networks(value)
 }

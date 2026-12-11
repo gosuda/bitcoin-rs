@@ -268,7 +268,7 @@ mod config_layered {
         assert!(matches!(
             environment.apply_env("BITCOIN_RS_ONLYNET", std::ffi::OsStr::new("  ")),
             Err(bitcoin_rs_node::ConfigError::OptionParse(
-                bitcoin_rs_node::options::OptionParseError::BlankPublicAllowlist
+                bitcoin_rs_node::options::OptionParseError::BlankOnlynetList
             ))
         ));
         assert_eq!(
