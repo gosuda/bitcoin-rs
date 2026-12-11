@@ -323,7 +323,12 @@ fn verify_image_witness_rules(
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_image_witness_malleation(image, context, wtxids);
+        return check_image_witness_malleation(
+            image,
+            context,
+            wtxids,
+            facts.witness_merkle_root().as_ref(),
+        );
     }
     if context.segwit_active && image_witness_commitment(image).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -356,6 +361,7 @@ fn check_image_witness_malleation(
     image: &BlockImage,
     context: BlockRuleContext,
     wtxids: &[Wtxid],
+    witness_root: Option<&Txid>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = image_witness_commitment(image) {
@@ -369,6 +375,7 @@ fn check_image_witness_malleation(
             if !image_witness_commitment_hash_matches(
                 image,
                 wtxids,
+                witness_root,
                 commitment,
                 coinbase.witness_item(0, 0),
             ) {
@@ -386,28 +393,31 @@ fn check_image_witness_malleation(
 fn image_witness_commitment_hash_matches(
     image: &BlockImage,
     wtxids: &[Wtxid],
+    witness_root: Option<&Txid>,
     commitment: &[u8],
     reserved: &[u8],
 ) -> bool {
     if wtxids.len() != image.tx_count() {
         return false;
     }
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(image.tx_count());
-    for (index, wtxid) in wtxids.iter().enumerate() {
-        leaves.push(if index == 0 {
-            [0_u8; 32]
-        } else {
-            *wtxid.as_bytes()
-        });
-    }
-    let Some(root) = compute_merkle_root(&mut leaves) else {
-        return false;
+    let root = match witness_root {
+        Some(root) => *root.as_bytes(),
+        None => {
+            let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(image.tx_count());
+            for (index, wtxid) in wtxids.iter().enumerate() {
+                leaves.push(if index == 0 {
+                    [0_u8; 32]
+                } else {
+                    *wtxid.as_bytes()
+                });
+            }
+            let Some(root) = compute_merkle_root(&mut leaves) else {
+                return false;
+            };
+            root
+        }
     };
-
-    let mut buffer = [0_u8; 64];
-    buffer[..32].copy_from_slice(&root);
-    buffer[32..].copy_from_slice(reserved);
-    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+    commitment_matches_root(commitment, &root, reserved)
 }
 
 fn verify_block_merkle_and_size(block: &Block, facts: &BlockFacts) -> Result<(), ConsensusError> {
@@ -872,7 +882,7 @@ pub fn check_image_body_binding(
         .iter()
         .map(|identity| identity.wtxid().unwrap_or_else(|| Wtxid(identity.txid().0)))
         .collect();
-    check_image_witness_malleation(image, context, &wtxids)
+    check_image_witness_malleation(image, context, &wtxids, None)
 }
 
 fn witness_commitment_hash_matches(
@@ -2108,6 +2118,42 @@ mod tests {
             } else {
                 assert_eq!(proven, Ok(()));
             }
+        }
+    }
+
+    #[test]
+    fn cached_witness_root_decides_the_image_commitment_like_a_recomputed_root() {
+        let context = BlockRuleContext {
+            segwit_active: true,
+        };
+        let reserved = vec![0u8; 32];
+        let valid = compute_witness_commitment(&[coinbase_tx(), witness_spend_tx()], &reserved);
+        let bogus = [0xff_u8; 32];
+        let build = |commitment: [u8; 32]| -> BlockImage {
+            let mut coinbase = coinbase_tx();
+            coinbase.inputs[0].witness = Witness::from_stack(vec![reserved.clone()]);
+            coinbase.outputs.push(commitment_output(commitment));
+            BlockImage::from_local(block_with_transactions(vec![coinbase, witness_spend_tx()]))
+        };
+
+        for (commitment, expected) in [
+            (valid, Ok(())),
+            (bogus, Err(ConsensusError::WitnessCommitment)),
+        ] {
+            let image = build(commitment);
+            let cached = BlockFacts::from_image(&image).with_witness_merkle_root();
+            let recomputed = BlockFacts::from_image(&image);
+            assert!(cached.witness_merkle_root().is_some());
+            assert!(recomputed.witness_merkle_root().is_none());
+            let legacy = block_image_legacy_sigop_cost(&image);
+            assert_eq!(
+                verify_block_image_rules_proven(&image, context, &cached, legacy),
+                expected
+            );
+            assert_eq!(
+                verify_block_image_rules_proven(&image, context, &recomputed, legacy),
+                expected
+            );
         }
     }
 }
