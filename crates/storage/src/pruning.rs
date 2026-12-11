@@ -6,6 +6,7 @@ mod block_pruner;
 mod lease;
 
 pub use crate::undo::block_undo_key;
+pub(crate) use block_pruner::{BLOCK_BODY_PREFIX_BYTES, decode_block_body_locator};
 pub use block_pruner::{BLOCK_DATA_CF, block_body_key};
 pub use lease::{
     HistoryAccess, HistoryLease, HistoryUnavailable, MandatoryRetention, PruneReservation,

@@ -145,3 +145,15 @@ fn row_height(key: &[u8], prefix: &[u8]) -> Option<u32> {
     bytes.copy_from_slice(&key[HEIGHT_START..HEIGHT_END]);
     Some(u32::from_be_bytes(bytes))
 }
+
+#[must_use]
+pub(crate) fn decode_block_body_locator(key: &[u8]) -> Option<(u32, [u8; 32])> {
+    if key.len() != KEY_LEN || key[0] != BLOCK_BODY_PREFIX {
+        return None;
+    }
+    let mut height_bytes = [0_u8; 4];
+    height_bytes.copy_from_slice(&key[HEIGHT_START..HEIGHT_END]);
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(&key[HEIGHT_END..]);
+    Some((u32::from_be_bytes(height_bytes), hash))
+}

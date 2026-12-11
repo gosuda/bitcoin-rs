@@ -6395,7 +6395,9 @@ mod overhaul_durable_head {
         )?);
         let head = KvDurableHeadStore::new(Arc::clone(&store));
         let files = Arc::new(match head.load()?.and_then(|head| head.body_extent) {
-            Some(extent) => FlatFileBlockStore::open_with_committed_extent(data_dir, extent)?,
+            Some(extent) => {
+                FlatFileBlockStore::open_with_committed_extent(data_dir, extent, &*store)?
+            }
             None => FlatFileBlockStore::open(data_dir)?,
         });
         let bodies = Arc::new(IndexedBlockBodyStore::new(
