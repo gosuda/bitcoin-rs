@@ -320,6 +320,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static BEFORE_CLEAN_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_INDEX_SHUTDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -353,8 +355,27 @@ fn run_before_clean_checkpoint_hook() {
     });
 }
 
+#[cfg(test)]
+fn inject_before_index_shutdown(hook: impl FnOnce() + 'static) {
+    BEFORE_INDEX_SHUTDOWN.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_before_index_shutdown_hook() {
+    BEFORE_INDEX_SHUTDOWN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 #[cfg(not(test))]
 const fn run_before_clean_checkpoint_hook() {}
+
+#[cfg(not(test))]
+const fn run_before_index_shutdown_hook() {}
 
 #[cfg(test)]
 fn inject_before_recovery_recheck(hook: impl FnOnce() + 'static) {
@@ -422,7 +443,13 @@ impl NodeServices {
         }
         self.teardown_started = true;
         let mut first_error = None;
+        if let Some(state) = state.as_ref() {
+            state.request_shutdown();
+            state.p2p().shutdown();
+        }
+        self.join_commit_producers(&mut first_error);
         let state = state.map(|state| {
+            run_before_index_shutdown_hook();
             if let Err(error) = state.bounded_index_shutdown(DRAIN_DEADLINE) {
                 set_first_error(&mut first_error, error.into());
             }
@@ -435,11 +462,6 @@ impl NodeServices {
                 set_first_error(&mut first_error, error);
             }
         }
-        if let Some(state) = state {
-            state.request_shutdown();
-            state.p2p().shutdown();
-        }
-
         self.join_core_services(state, &mut first_error);
         self.join_bootstrap_and_signal_workers(state, &mut first_error);
         if let Some(state) = state {
@@ -470,11 +492,7 @@ impl NodeServices {
         Ok(())
     }
 
-    fn join_core_services(
-        &mut self,
-        state: Option<&NodeState>,
-        first_error: &mut Option<RunError>,
-    ) {
+    fn join_commit_producers(&mut self, first_error: &mut Option<RunError>) {
         if let Some(handle) = self.event_loop.take() {
             if handle.join().is_err() {
                 set_first_error(first_error, RunError::EventLoopPanicked);
@@ -486,6 +504,13 @@ impl NodeServices {
             log::error!("chain writer panicked");
             set_first_error(first_error, RunError::ClosedForRecovery);
         }
+    }
+
+    fn join_core_services(
+        &mut self,
+        state: Option<&NodeState>,
+        first_error: &mut Option<RunError>,
+    ) {
         for handle in self.rpc_threads.drain(..) {
             match handle.join() {
                 Ok(Ok(())) => tracing::info!("rpc listener exited cleanly"),
@@ -2654,6 +2679,82 @@ mod tests {
             worker_joined_before_checkpoint.load(Ordering::Acquire),
             "the derived-index worker must be stopped and joined before the \
          clean checkpoint publishes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn teardown_stops_writer_commits_once_index_shutdown_begins() -> Result<(), TestError> {
+        struct GatedCommit;
+        impl bitcoin_rs_chain::mutation::ConnectObserver for GatedCommit {
+            type Change = ();
+            type Error = std::convert::Infallible;
+            fn begin(&self) -> Result<Self::Change, bitcoin_rs_chain::ApplyError> {
+                Ok(())
+            }
+            fn connected(
+                &self,
+                _: &BlockImage,
+                _: &bitcoin_rs_chain::ConnectOutcome,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn finish(&self, _: Self::Change) -> Result<(), bitcoin_rs_chain::ApplyError> {
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-writer-stop"));
+        let mut state = NodeState::open(config, None)?;
+        let (_current, _previous) = seed_checkpoint(&state)?;
+        let genesis_tip = state
+            .durable_head()
+            .load()?
+            .map(|head| (head.tip, head.height));
+        let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        let chain = state.chainstate();
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (done_tx, done_rx) = mpsc::sync_channel(0);
+        let writer = thread::Builder::new()
+            .name("bitcoin-rs-teardown-writer-probe".into())
+            .spawn(move || {
+                assert!(
+                    release_rx.recv().is_ok(),
+                    "teardown must signal index shutdown start"
+                );
+                let committed = chain.connect_window(&[&child], &GatedCommit).is_ok();
+                assert!(
+                    done_tx.send(committed).is_ok(),
+                    "teardown waits for the gated commit"
+                );
+            })?;
+        inject_before_index_shutdown(move || {
+            assert!(
+                release_tx.send(()).is_ok(),
+                "the gated writer must be waiting for index shutdown"
+            );
+            assert!(
+                done_rx.recv().is_ok(),
+                "the gated writer must answer before teardown continues"
+            );
+        });
+        let mut services = NodeServices::default();
+        let teardown_result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        writer.join().map_err(|_| TestError::ThreadPanicked)?;
+        teardown_result?;
+        assert_eq!(
+            state
+                .durable_head()
+                .load()?
+                .map(|head| (head.tip, head.height)),
+            genesis_tip,
+            "no commit may land after index shutdown begins"
         );
         Ok(())
     }
