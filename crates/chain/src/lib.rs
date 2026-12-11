@@ -1000,7 +1000,11 @@ impl Chainstate {
     }
 
     pub fn request_shutdown(&self) {
-        self.shutdown.trigger();
+        let wake = {
+            let _publication = self.admission.publication.lock();
+            self.shutdown.trigger_deferred()
+        };
+        wake();
         crate::chain::ActiveTipWait::wake_waiters(self);
     }
 
@@ -1526,7 +1530,7 @@ impl Chainstate {
 
     pub fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
         match &self.checkpoint_publisher {
-            Some(publisher) => publisher.settle_disconnect_debt(),
+            Some(publisher) => publisher.settle_disconnect_debt(&self.shutdown_reader()),
             None => Ok(false),
         }
     }
