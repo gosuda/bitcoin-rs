@@ -364,7 +364,7 @@ impl<S: KvStore> NodePruneService<S> {
                 let applied_tip_height =
                     tip.ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
                 let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
-                bitcoin_rs_storage::pruning::prune_to_height(
+                let staged = bitcoin_rs_storage::pruning::prune_to_height(
                     &*self.store,
                     &self.block_files,
                     &self.retention,
@@ -379,6 +379,11 @@ impl<S: KvStore> NodePruneService<S> {
                     }
                     other => PruneServiceError::failed(other.to_string()),
                 })?;
+                if let Some(error) = staged.reclaim_error {
+                    log::warn!(
+                        "failed to reclaim staged flat block files after prune commit; files remain queued: {error}"
+                    );
+                }
                 {
                     let mut published = self.pruneheight.lock();
                     *published = Some(published.map_or(height, |stored| stored.max(height)));
@@ -411,11 +416,14 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         if shutdown.is_triggered() {
             return Ok(None);
         }
-        bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(
+        if let Err(error) = bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(
             &*self.store,
             &self.block_files,
-        )
-        .map_err(|error| PruneServiceError::failed(error.to_string()))?;
+        ) {
+            log::warn!(
+                "failed to reclaim orphaned pruned block files; continuing automatic prune pass: {error}"
+            );
+        }
         if self.authority.block_body_store().is_none() {
             return Ok(None);
         }

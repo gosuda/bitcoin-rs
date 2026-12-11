@@ -3304,6 +3304,121 @@ mod tests {
             }
             Ok(())
         }
+
+        fn body_rows(
+            data_dir: &std::path::Path,
+            body_len: u32,
+        ) -> Result<
+            (
+                Arc<bitcoin_rs_storage::MemoryKvStore>,
+                Arc<bitcoin_rs_storage::FlatFileBlockStore>,
+            ),
+            TestError,
+        > {
+            std::fs::create_dir_all(data_dir.join("chainstate"))?;
+            let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+            let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(data_dir)?);
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
+            let mut seed = store.new_batch();
+            for height in 1..=400_u32 {
+                seed.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::pruning::block_body_key(height, hash),
+                    &bitcoin_rs_storage::BlockFilePosition {
+                        file_no: 0,
+                        offset: u64::from(height) * 8192,
+                        len: body_len,
+                    }
+                    .encode(),
+                );
+            }
+            seed.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &bitcoin_rs_storage::block_file_max_height_key(0),
+                &bitcoin_rs_storage::encode_block_file_max_height(400),
+            );
+            store.write(seed)?;
+            Ok((store, block_files))
+        }
+
+        #[test]
+        fn automatic_prune_continues_past_an_unlinkable_orphan() -> Result<(), TestError> {
+            use bitcoin_rs_storage::KvStore;
+            use bitcoin_rs_storage::pruning::block_body_key;
+            use std::sync::atomic::AtomicU32;
+
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let data_dir = dir.path().join("node");
+            let (store, block_files) = body_rows(&data_dir, 6000)?;
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                Arc::clone(&block_files),
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(400)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+                Some(2 * 1024 * 1024),
+            )?);
+            service
+                .prune_to_height(10)
+                .map_err(|error| TestError::message(format!("seed prune failed: {error}")))?;
+
+            let stuck_path = block_files.file_path(1);
+            let reclaimable_path = block_files.file_path(2);
+            std::fs::create_dir(&stuck_path)?;
+            std::fs::write(&reclaimable_path, b"orphaned-flat-file")?;
+            let stuck_key = bitcoin_rs_storage::block_file_max_height_key(1);
+            let reclaimable_key = bitcoin_rs_storage::block_file_max_height_key(2);
+            let mut orphans = store.new_batch();
+            orphans.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &stuck_key,
+                &bitcoin_rs_storage::encode_block_file_max_height(5),
+            );
+            orphans.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &reclaimable_key,
+                &bitcoin_rs_storage::encode_block_file_max_height(6),
+            );
+            store.write(orphans)?;
+
+            let result = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?
+                .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
+            assert!(result.pruneheight > 10);
+            assert!(
+                std::fs::metadata(&reclaimable_path).is_err(),
+                "reclaimable orphan must still be unlinked past a stuck sibling"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &reclaimable_key)?
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &stuck_key)?
+                    .is_some(),
+                "unlinkable orphan metadata must stay queued for retry"
+            );
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &block_body_key(20, hash)
+                    )?
+                    .is_none(),
+                "automatic pass must still prune over-target bodies past a stuck orphan"
+            );
+            Ok(())
+        }
     }
     mod recovery {
         use super::*;

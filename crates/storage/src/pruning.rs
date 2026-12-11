@@ -144,6 +144,7 @@ pub struct StagedPrune {
     pub undo: PruneOutcome,
     pub file_numbers: Vec<u32>,
     pub pruned_below: u32,
+    pub reclaim_error: Option<String>,
 }
 
 pub fn prune_to_height<S: crate::KvStore>(
@@ -172,7 +173,8 @@ pub fn prune_to_height<S: crate::KvStore>(
     let reservation = retention.reserve(policy_line);
 
     let mut batch = store.new_batch();
-    let staged = stage_block_and_undo_prune(store, &mut batch, block_files, policy, &reservation)?;
+    let mut staged =
+        stage_block_and_undo_prune(store, &mut batch, block_files, policy, &reservation)?;
     before_commit(staged.pruned_below)?;
     let stored_pruneheight =
         load_pruneheight(store)?.map_or(pruneheight, |persisted| persisted.max(pruneheight));
@@ -206,7 +208,11 @@ pub fn prune_to_height<S: crate::KvStore>(
                     && persisted_receipt == receipt =>
             {
                 reservation.commit(persisted.get());
-                reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)?;
+                if let Err(error) =
+                    reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)
+                {
+                    staged.reclaim_error = Some(error.to_string());
+                }
                 Ok(staged)
             }
             (Ok(_), Ok(_), Ok(_)) => Err(error.into()),
@@ -217,7 +223,9 @@ pub fn prune_to_height<S: crate::KvStore>(
         };
     }
     reservation.commit(executed.get());
-    reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)?;
+    if let Err(error) = reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers) {
+        staged.reclaim_error = Some(error.to_string());
+    }
     Ok(staged)
 }
 
@@ -253,6 +261,7 @@ pub fn stage_block_and_undo_prune<S: crate::KvStore>(
         undo,
         file_numbers,
         pruned_below,
+        reclaim_error: None,
     })
 }
 
@@ -263,19 +272,31 @@ pub fn reclaim_staged_flat_block_files<S: crate::KvStore>(
 ) -> Result<(), PruneError> {
     let mut batch = store.new_batch();
     let mut removed_metadata = false;
+    let mut first_error = None;
     for &file_no in file_numbers {
         if file_no == block_files.current_file_number() {
             continue;
         }
-        let _ = block_files.delete_file_if_not_current(file_no)?;
-        batch.delete(
-            block_pruner::BLOCK_DATA_CF,
-            &crate::block_file_max_height_key(file_no),
-        );
-        removed_metadata = true;
+        match block_files.delete_file_if_not_current(file_no) {
+            Ok(_) => {
+                batch.delete(
+                    block_pruner::BLOCK_DATA_CF,
+                    &crate::block_file_max_height_key(file_no),
+                );
+                removed_metadata = true;
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
     }
     if removed_metadata {
         store.write(batch)?;
+    }
+    if let Some(error) = first_error {
+        return Err(error.into());
     }
     Ok(())
 }
