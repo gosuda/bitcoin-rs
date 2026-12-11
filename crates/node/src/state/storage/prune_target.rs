@@ -92,6 +92,12 @@ mod tests {
     use bitcoin_rs_storage::KvStore;
     use bitcoin_rs_storage::MemoryKvStore;
     use bitcoin_rs_storage::pruning::{BLOCK_DATA_CF, block_body_key};
+    use bitcoin_rs_storage::{
+        BufferedWriteBatch, Bytes, ColumnFamily, KvIter, KvSnapshot, PersistFault, PrefixScan,
+        PrefixScanLimit, StorageError, WriteCondition,
+    };
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TIP: u32 = 400;
     const BODY_LEN: u32 = 10;
@@ -114,6 +120,104 @@ mod tests {
         let shutdown = LatchWriter::new();
         select_target_height(store, TIP, TIP, target_bytes, &shutdown.reader())
             .map_err(|error| TestError::message(error.to_string()))
+    }
+
+    struct TriggerMidScanStore {
+        inner: MemoryKvStore,
+        yielded: AtomicUsize,
+        shutdown: LatchWriter,
+    }
+
+    impl KvStore for TriggerMidScanStore {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            let rows = self.inner.iter_prefix(cf, prefix)?;
+            Ok(Box::new(rows.inspect(|_| {
+                if self.yielded.fetch_add(1, Ordering::SeqCst) == 10 {
+                    self.shutdown.trigger();
+                }
+            })))
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Bytes>>, StorageError> {
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
     }
 
     #[test]
@@ -153,6 +257,21 @@ mod tests {
         shutdown.trigger();
         assert_eq!(
             select_target_height(&store, TIP, TIP, 10, &shutdown.reader())
+                .map_err(|error| TestError::message(error.to_string()))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_during_the_scan_selects_nothing() -> TestResult {
+        let store = TriggerMidScanStore {
+            inner: store_with_bodies(1100, BODY_LEN)?,
+            yielded: AtomicUsize::new(0),
+            shutdown: LatchWriter::new(),
+        };
+        assert_eq!(
+            select_target_height(&store, 1400, 1400, 10, &store.shutdown.reader())
                 .map_err(|error| TestError::message(error.to_string()))?,
             None
         );
