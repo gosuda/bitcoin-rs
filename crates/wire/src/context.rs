@@ -391,7 +391,7 @@ impl AdmissionChain for ChainAdmissionView {
         match self.utxo.has_live_outputs_for_txid(&Hash256::from(txid)) {
             Ok(confirmed) => Some(confirmed),
             Err(error) => {
-                tracing::error!(%error, "admission confirmation unavailable: coin read failed");
+                log::error!("admission confirmation unavailable: coin read failed: {error}");
                 None
             }
         }
