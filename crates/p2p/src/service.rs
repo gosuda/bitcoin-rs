@@ -1130,6 +1130,16 @@ impl P2pService {
         name: &str,
         persist: bool,
     ) -> Result<(), P2pControlError> {
+        let record = AddedNodeRecord {
+            endpoint: addr,
+            name: name.to_owned(),
+        };
+        if persist {
+            let added = self.added_nodes.read();
+            if added.iter().any(|current| current.shares_identity(&record)) {
+                return Err(P2pControlError::AlreadyAdded);
+            }
+        }
         if !self.overlay.config.allows(addr.address().network()) {
             return Err(P2pControlError::NetworkDisabled);
         }
@@ -1138,10 +1148,6 @@ impl P2pService {
         }
         if persist {
             let mut added = self.added_nodes.write();
-            let record = AddedNodeRecord {
-                endpoint: addr,
-                name: name.to_owned(),
-            };
             if added.iter().any(|current| current.shares_identity(&record)) {
                 return Err(P2pControlError::AlreadyAdded);
             }
@@ -2834,6 +2840,31 @@ mod tests {
         );
         assert_eq!(service.added_nodes().as_slice(), &[]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
+    }
+    #[test]
+    fn added_node_duplicate_outranks_ban() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
+        service.add_node(addr, "127.0.0.1:8333").expect("add");
+        let subnet: crate::IpSubnet = "127.0.0.0/24".parse().expect("subnet");
+        service.set_ban(crate::BannedSubnet {
+            subnet,
+            ban_created: SystemTime::now(),
+            banned_until: None,
+            reason: String::new(),
+        });
+        assert_eq!(
+            service.add_node(addr, "127.0.0.1:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(addr, "other-name:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(service.added_nodes().len(), 1);
     }
     #[test]
     fn add_node_retains_the_accepted_name_beside_the_endpoint() {
