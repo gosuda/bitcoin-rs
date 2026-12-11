@@ -311,7 +311,10 @@ fn launch_command(
                 .arg(datadir.join("node"))
                 .arg("--rpc-bind")
                 .arg(rpc_addr.to_string());
-            (ClockControl::None, config_requests_p2p_listener(&config))
+            (
+                ClockControl::None,
+                requests_p2p_listener(&config, options.extra_args),
+            )
         }
     };
     command
@@ -397,22 +400,56 @@ fn p2p_bind_evidence_ready(kind: Kind, p2p_addr: SocketAddr, evidence: &Path) ->
     }
 }
 
-fn config_requests_p2p_listener(config: &str) -> bool {
+const NETWORK_DEFAULT_LISTENER: &str = "0.0.0.0:0";
+
+fn cli_values<'a>(args: &[&'a str], flag: &str) -> Option<Vec<&'a str>> {
+    let mut values = Vec::new();
+    let mut given = false;
+    let mut takes_next = false;
+    for arg in args {
+        if takes_next {
+            values.extend(arg.split(','));
+            takes_next = false;
+        } else if let Some(rest) = arg.strip_prefix(flag) {
+            match rest.strip_prefix('=') {
+                Some(value) => {
+                    values.extend(value.split(','));
+                    given = true;
+                }
+                None if rest.is_empty() => {
+                    takes_next = true;
+                    given = true;
+                }
+                None => {}
+            }
+        }
+    }
+    given.then_some(values)
+}
+
+fn requests_p2p_listener(config: &str, extra_args: &[&str]) -> bool {
     let Ok(table) = config.parse::<toml::Table>() else {
         return false;
     };
-    let Some(listen) = table.get("p2p_listen").and_then(toml::Value::as_array) else {
-        return false;
-    };
+    let listen = cli_values(extra_args, "--p2p-listen")
+        .or_else(|| {
+            table
+                .get("p2p_listen")
+                .and_then(toml::Value::as_array)
+                .map(|entries| entries.iter().filter_map(toml::Value::as_str).collect())
+        })
+        .unwrap_or_else(|| vec![NETWORK_DEFAULT_LISTENER]);
     if listen.is_empty() {
         return false;
     }
-    let onlynet: Vec<&str> = table
-        .get("onlynet")
-        .and_then(toml::Value::as_array)
-        .map(|arr| arr.iter().filter_map(toml::Value::as_str).collect())
-        .unwrap_or_default();
-    listen.iter().filter_map(toml::Value::as_str).any(|entry| {
+    let onlynet = cli_values(extra_args, "--onlynet").unwrap_or_else(|| {
+        table
+            .get("onlynet")
+            .and_then(toml::Value::as_array)
+            .map(|arr| arr.iter().filter_map(toml::Value::as_str).collect())
+            .unwrap_or_default()
+    });
+    listen.iter().any(|entry| {
         let Ok(addr) = entry.parse::<SocketAddr>() else {
             return true;
         };
@@ -1192,22 +1229,63 @@ mod tests {
 
     #[test]
     fn p2p_listener_expectation_follows_listen_and_onlynet() {
-        assert!(config_requests_p2p_listener(
-            "p2p_listen = [\"127.0.0.1:37681\"]\n"
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\n",
+            &[]
         ));
-        assert!(!config_requests_p2p_listener("p2p_listen = []\n"));
-        assert!(!config_requests_p2p_listener("p2p_listen = [\n"));
-        assert!(!config_requests_p2p_listener(
-            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"onion\"]\n"
+        assert!(!requests_p2p_listener("p2p_listen = []\n", &[]));
+        assert!(!requests_p2p_listener("p2p_listen = [\n", &[]));
+        assert!(!requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"onion\"]\n",
+            &[]
         ));
-        assert!(config_requests_p2p_listener(
-            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv4\", \"onion\"]\n"
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv4\", \"onion\"]\n",
+            &[]
         ));
-        assert!(!config_requests_p2p_listener(
-            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv6\"]\n"
+        assert!(!requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv6\"]\n",
+            &[]
         ));
-        assert!(config_requests_p2p_listener(
-            "p2p_listen = [\"[::1]:37681\"]\nonlynet = [\"ipv6\"]\n"
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"[::1]:37681\"]\nonlynet = [\"ipv6\"]\n",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn p2p_listener_expectation_follows_cli_listen_and_onlynet_over_toml() {
+        assert!(requests_p2p_listener(
+            "p2p_listen = []\n",
+            &["--p2p-listen=127.0.0.1:0"]
+        ));
+        assert!(requests_p2p_listener(
+            "p2p_listen = []\n",
+            &["--p2p-listen", "127.0.0.1:0"]
+        ));
+        assert!(!requests_p2p_listener(
+            "p2p_listen = []\n",
+            &["--p2p-listen=[::1]:0", "--onlynet=ipv4"]
+        ));
+        assert!(requests_p2p_listener(
+            "p2p_listen = []\n",
+            &["--p2p-listen=[::1]:0", "--onlynet=ipv6"]
+        ));
+        assert!(!requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\n",
+            &["--onlynet=ipv6"]
+        ));
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\nonlynet = [\"ipv6\"]\n",
+            &["--onlynet=ipv4,ipv6"]
+        ));
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\n",
+            &["--connect=127.0.0.1:18444"]
+        ));
+        assert!(!requests_p2p_listener(
+            "p2p_listen = [\"127.0.0.1:37681\"]\n",
+            &["--onlynet", "ipv6"]
         ));
     }
 }
