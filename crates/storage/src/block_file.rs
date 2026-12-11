@@ -139,8 +139,9 @@ impl FlatFileBlockStore {
     ///
     /// The extent file must contain complete frames through the committed offset, and
     /// every compressed chunk in that prefix must decode. Corruption there refuses open
-    /// without changing any block file. Past the extent only a torn append is discarded:
-    /// a complete orphan frame stays in its file (`RCV-03`).
+    /// without changing any block file. Past the extent, an incomplete or structurally
+    /// invalid suffix is discarded; a complete structurally valid orphan frame stays
+    /// in its file (`RCV-03`).
     pub fn open_with_committed_extent(
         data_dir: impl AsRef<Path>,
         committed: BodyExtent,
