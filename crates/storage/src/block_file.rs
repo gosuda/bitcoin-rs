@@ -835,6 +835,11 @@ fn verify_chunk_contents(
     let chunk_bytes = u64::from(CHUNK_BYTES);
     let mut chunk_start = 0_u64;
     let mut stored = Vec::new();
+    let mut decoded = Vec::with_capacity(
+        usize::try_from(CHUNK_BYTES)
+            .map_err(|_| StorageError::InvalidOperation("chunk size does not fit usize"))?,
+    );
+    let mut decompressor = zstd::bulk::Decompressor::new()?;
     for entry in entries {
         let plain_len = chunk_bytes.min(u64::from(body_len) - chunk_start);
         let stored_len_usize =
@@ -848,7 +853,9 @@ fn verify_chunk_contents(
         if entry & RAW_CHUNK_FLAG == 0 {
             let plain_len_usize = usize::try_from(plain_len)
                 .map_err(|_| StorageError::InvalidOperation("chunk length does not fit usize"))?;
-            let decoded = zstd::bulk::decompress(&stored, plain_len_usize)
+            decoded.clear();
+            decompressor
+                .decompress_to_buffer(&stored, &mut decoded)
                 .map_err(|_| StorageError::CorruptBlockFrame("chunk does not decompress"))?;
             if decoded.len() != plain_len_usize {
                 return Err(StorageError::CorruptBlockFrame("chunk length mismatch"));
