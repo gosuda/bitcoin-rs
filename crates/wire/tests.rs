@@ -2179,6 +2179,18 @@ mod handler_smoke {
         handler.dispatch("getblockhash", &json!([0]))?;
         handler.dispatch("estimaterawfee", &json!([2]))?;
         handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
+        assert_eq!(
+            handler.dispatch(
+                "estimaterawfee",
+                &json!({"conf_target": 2, "threshold": 0.9})
+            )?,
+            handler.dispatch("estimaterawfee", &json!([2, 0.9]))?
+        );
+        assert_err(
+            "estimaterawfee",
+            json!({"conf_target": 2, "threshold": 3}),
+            -8,
+        );
         assert_err("getblock", json!([genesis, 1]), -5);
         assert_err("getrawtransaction", json!([txid.clone(), 0, null]), -5);
         assert_err(
