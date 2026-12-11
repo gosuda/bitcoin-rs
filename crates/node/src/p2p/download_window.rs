@@ -7572,17 +7572,7 @@ mod tests {
             assert!(script.stager.retire_applied(&first.hash));
             script.window.note_stored_bodies([(first.hash, None)]);
             assert!(script.window.has_request_capacity(&script.stager));
-            script.request(ALTERNATE, &second, first.height, second.height);
-            if script.window.pending_owner(&second.hash).is_none() {
-                let tip = script.tree.tip().expect("tree tip");
-                eprintln!(
-                    "debug pending={} cursor={} chain_tip=({},{}) request_start=1",
-                    script.window.pending_len(),
-                    script.window.request_cursor(),
-                    tip.height,
-                    tip.hash,
-                );
-            }
+            script.request(ALTERNATE, &second, second.height, second.height);
             assert_eq!(script.window.pending_owner(&second.hash), Some(alternate));
             script.deliver(ALTERNATE, second_body, second.hash);
             assert!(script.stager.contains(&second.hash));
