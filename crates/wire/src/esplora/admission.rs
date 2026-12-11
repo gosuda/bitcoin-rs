@@ -78,7 +78,7 @@ pub(super) fn is_backend_expensive_get(path: &str) -> bool {
     )
 }
 
-pub(super) fn is_backend_bulk_post(path: &str) -> bool {
+pub(crate) fn is_backend_bulk_post(path: &str) -> bool {
     matches!(
         path,
         "/internal/txs"
