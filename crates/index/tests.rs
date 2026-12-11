@@ -4,7 +4,7 @@ mod adversarial_index {
     use std::sync::Arc;
 
     use bitcoin_rs_consensus::primitives::{Hash256, encode};
-    use bitcoin_rs_index::types::{ScriptHash, ScriptHashRow, TxPosition};
+    use bitcoin_rs_index::types::{HASH_PREFIX_ROW_SIZE, ScriptHash, ScriptHashRow, TxPosition};
     use bitcoin_rs_index::{
         ConsumerCursorUpdate, IndexCapabilities, IndexError, IndexReader, IndexWatermark,
         IndexWriter, Indexer, PreparedBatch, PreparedBatchLimits, SpentCoin, SpentCoins,
@@ -293,6 +293,10 @@ mod adversarial_index {
             },
         )?;
         assert_eq!(scan_zero.rows.len(), 0, "limit 0 returns zero rows");
+        assert!(
+            !scan_zero.complete,
+            "zero-row page must not claim the history is exhausted"
+        );
 
         let scan_one = snapshot.funding_rows_from(
             script,
@@ -304,10 +308,34 @@ mod adversarial_index {
         )?;
         assert_eq!(scan_one.rows.len(), 1, "limit 1 returns exactly one row");
 
+        let scan_group_exceeds = snapshot.funding_rows_from(
+            script,
+            u32::MAX,
+            PrefixScanLimit {
+                max_rows: 1,
+                max_bytes: HASH_PREFIX_ROW_SIZE,
+            },
+        );
+        assert!(
+            matches!(
+                scan_group_exceeds,
+                Err(IndexError::HistoryGroupExceedsLimit)
+            ),
+            "nonzero budget too small for the first group must error"
+        );
+
         let scan_all = snapshot.funding_rows_from(script, u32::MAX, SCAN_ALL)?;
         assert!(
             scan_all.rows.len() >= 2,
             "script has funding and spending occurrences"
+        );
+        assert!(
+            !scan_one.complete,
+            "one-row page must not claim the history is exhausted"
+        );
+        assert!(
+            scan_all.complete,
+            "full-history scan must claim the history is exhausted"
         );
 
         let foreign_script = ScriptHash::from_script_bytes(&script_for(999));
