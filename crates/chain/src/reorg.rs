@@ -109,7 +109,65 @@ where
             )
         }
     })();
+    let (outcome, invalidated) = match outcome {
+        Ok(()) => (Ok(()), invalidated),
+        Err(error) => {
+            let (extra, extra_demoted) = error.invalidated_cleanup();
+            let mut combined = invalidated.invalid;
+            for hash in extra {
+                if !combined.contains(&hash) {
+                    combined.push(hash);
+                }
+            }
+            let combined_demoted = invalidated.demoted_tip.or(extra_demoted);
+            if combined.is_empty() && combined_demoted.is_none() {
+                (Err(error), InvalidationOutcome::default())
+            } else {
+                let error = embed_cleanup(error, combined, combined_demoted);
+                let (combined, combined_demoted) = error.invalidated_cleanup();
+                (
+                    Err(error),
+                    InvalidationOutcome {
+                        invalid: combined,
+                        demoted_tip: combined_demoted,
+                    },
+                )
+            }
+        }
+    };
     settle_reorg_transition(transition, observer, outcome, &mut settle).map(|()| invalidated)
+}
+
+fn embed_cleanup(
+    error: ReorgError,
+    invalidated: Vec<Hash256>,
+    demoted_tip: Option<Hash256>,
+) -> ReorgError {
+    match error {
+        ReorgError::ConnectFailed {
+            disconnected,
+            connected,
+            hash,
+            stopped_at,
+            source,
+            disposition,
+            ..
+        } => ReorgError::ConnectFailed {
+            disconnected,
+            connected,
+            hash,
+            stopped_at,
+            source,
+            disposition,
+            invalidated: invalidated.into_boxed_slice(),
+            demoted_tip,
+        },
+        error => ReorgError::InvalidatedCleanup {
+            source: Box::new(error),
+            invalidated: invalidated.into_boxed_slice(),
+            demoted_tip,
+        },
+    }
 }
 
 fn invalidation_root(
@@ -278,6 +336,13 @@ pub enum ReorgError {
         #[source]
         source: bitcoin_rs_storage::RetentionError,
     },
+    #[error("reorg failed after invalidating blocks: {source}")]
+    InvalidatedCleanup {
+        #[source]
+        source: Box<Self>,
+        invalidated: Box<[Hash256]>,
+        demoted_tip: Option<Hash256>,
+    },
 }
 
 impl ReorgError {
@@ -289,6 +354,7 @@ impl ReorgError {
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
+            Self::InvalidatedCleanup { source, .. } => source.requires_recovery(),
             Self::UnknownBlock(_)
             | Self::CannotInvalidateGenesis
             | Self::NoValidTip
@@ -323,7 +389,68 @@ impl ReorgError {
                 ..
             }
             | Self::Invalidation { original, .. } => original.reconsideration_failed(),
+            Self::InvalidatedCleanup { source, .. } => source.reconsideration_failed(),
             _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn invalidated_cleanup(&self) -> (Vec<Hash256>, Option<Hash256>) {
+        let mut invalidated = Vec::new();
+        let mut demoted_tip = None;
+        self.collect_cleanup(&mut invalidated, &mut demoted_tip);
+        (invalidated, demoted_tip)
+    }
+
+    fn collect_cleanup(&self, invalidated: &mut Vec<Hash256>, demoted_tip: &mut Option<Hash256>) {
+        match self {
+            Self::ConnectFailed {
+                invalidated: failed,
+                demoted_tip: demoted,
+                ..
+            } => {
+                for hash in failed.iter() {
+                    if !invalidated.contains(hash) {
+                        invalidated.push(*hash);
+                    }
+                }
+                if demoted_tip.is_none() {
+                    *demoted_tip = *demoted;
+                }
+            }
+            Self::InvalidatedCleanup {
+                source,
+                invalidated: failed,
+                demoted_tip: demoted,
+            } => {
+                for hash in failed.iter() {
+                    if !invalidated.contains(hash) {
+                        invalidated.push(*hash);
+                    }
+                }
+                if demoted_tip.is_none() {
+                    *demoted_tip = *demoted;
+                }
+                source.collect_cleanup(invalidated, demoted_tip);
+            }
+            Self::Invalidation { source, original }
+            | Self::RestorationFailed { source, original } => {
+                source.collect_cleanup(invalidated, demoted_tip);
+                original.collect_cleanup(invalidated, demoted_tip);
+            }
+            Self::TransitionSettlement { original, .. }
+            | Self::CheckpointSettlement { original, .. } => {
+                if let Some(original) = original {
+                    original.collect_cleanup(invalidated, demoted_tip);
+                }
+            }
+            Self::Reconsideration { source, original } => {
+                source.collect_cleanup(invalidated, demoted_tip);
+                if let Some(original) = original {
+                    original.collect_cleanup(invalidated, demoted_tip);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -970,9 +1097,13 @@ where
 mod tests {
     use super::*;
 
-    use crate::chain::regtest_fixture::{mined_regtest_child_at, mined_regtest_child_at_time};
+    use crate::chain::regtest_fixture::{
+        merkle_root, mine_block_to_declared_target, mined_regtest_child_at,
+        mined_regtest_child_at_time,
+    };
     use crate::test_fixtures::{TestError, TestResult, apply_headers, handles};
-    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_consensus::primitives::{Amount, Network};
+    use bitcoin_rs_storage::block_body::BlockBodyStore;
     use bitcoin_rs_storage::utxo::UtxoSet;
 
     use std::collections::HashMap;
@@ -1099,5 +1230,112 @@ mod tests {
         assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), tip_before);
         assert!(!chain.is_closed_for_recovery());
         Ok(())
+    }
+
+    struct MapBodyStore {
+        bodies: std::sync::Mutex<HashMap<(u32, Hash256), Vec<u8>>>,
+    }
+
+    impl BlockBodyStore for MapBodyStore {
+        fn persist_block_body(
+            &self,
+            height: u32,
+            hash: Hash256,
+            body: &[u8],
+        ) -> Result<(), bitcoin_rs_storage::StorageError> {
+            self.bodies
+                .lock()
+                .expect("map store lock")
+                .insert((height, hash), body.to_vec());
+            Ok(())
+        }
+
+        fn load_block_body(
+            &self,
+            height: u32,
+            hash: Hash256,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
+            Ok(self
+                .bodies
+                .lock()
+                .expect("map store lock")
+                .get(&(height, hash))
+                .cloned())
+        }
+
+        fn sync(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_alternative_keeps_the_explicit_invalidation_cleanup_on_the_error() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore {
+            bodies: std::sync::Mutex::new(HashMap::new()),
+        });
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at(genesis_hash, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        let applied_hash = Hash256::from(applied.block_hash());
+        let mut bad_first = mined_regtest_child_at_time(genesis_hash, genesis_time + 2, 1)?;
+        bad_first.txs[0].outputs[0].value = Amount::from_sat(u64::MAX);
+        bad_first.header.merkle_root =
+            merkle_root(&bad_first.txs).ok_or(TestError::Missing("bad first merkle root"))?;
+        mine_block_to_declared_target(&mut bad_first)?;
+        let bad_first_hash = Hash256::from(bad_first.block_hash());
+        let bad_second = mined_regtest_child_at_time(bad_first.block_hash(), genesis_time + 3, 2)?;
+        let bad_second_hash = Hash256::from(bad_second.block_hash());
+        apply_headers(&chain, &[&bad_first, &bad_second])?;
+        for (height, block) in [(1u32, &bad_first), (2u32, &bad_second)] {
+            let image = BlockImage::from_local(block.clone());
+            store.persist_block_body(height, Hash256::from(block.block_hash()), image.bytes())?;
+        }
+        let mut observer = NoopObserver;
+        let result = invalidate_block(&chain, &mut observer, applied_hash, |_, outcome| outcome);
+        let error = result.expect_err("the permanent-invalid alternative must fail");
+        let invalidated = match &error {
+            ReorgError::ConnectFailed { invalidated, .. } => invalidated.clone(),
+            other => panic!("expected ConnectFailed, got {other:?}"),
+        };
+        assert!(
+            invalidated.contains(&applied_hash),
+            "explicit invalidation lost: {invalidated:?} in {error:?}"
+        );
+        assert!(invalidated.contains(&bad_first_hash));
+        assert!(invalidated.contains(&bad_second_hash));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_survives_settlement_wrappers() {
+        let first = Hash256::from_le_bytes(&[1u8; 32]);
+        let second = Hash256::from_le_bytes(&[2u8; 32]);
+        let failed = ReorgError::ConnectFailed {
+            disconnected: 1,
+            connected: 0,
+            hash: first,
+            stopped_at: 0,
+            source: Box::new(ApplyError::Shutdown),
+            disposition: crate::WindowApplyDisposition::Permanent,
+            invalidated: Box::new([first, second]),
+            demoted_tip: Some(second),
+        };
+        let wrapped = ReorgError::TransitionSettlement {
+            source: Box::new(ApplyError::Shutdown),
+            original: Some(Box::new(failed)),
+        };
+        let wrapped = ReorgError::CheckpointSettlement {
+            source: crate::checkpoint::CheckpointError::ClosedForRecovery,
+            original: Some(Box::new(wrapped)),
+        };
+        let (invalidated, demoted_tip) = wrapped.invalidated_cleanup();
+        assert_eq!(invalidated, vec![first, second]);
+        assert_eq!(demoted_tip, Some(second));
+        assert!(!wrapped.requires_recovery());
     }
 }

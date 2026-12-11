@@ -17,6 +17,14 @@ impl BlockSync {
             &mut |hash| self.retire_applied_reorg_body(hash),
         );
         let mut displaced = None;
+        if let Err(error) = &outcome {
+            let (invalid, demoted) = error.invalidated_cleanup();
+            self.purge_invalidated(&invalid);
+            if let Some(hash) = demoted {
+                self.record_demoted_tip(hash);
+                displaced = Some(hash);
+            }
+        }
         match outcome {
             Ok(()) => {
                 let height = self.chain.connected_tip().map_or(0, |tip| tip.height);
