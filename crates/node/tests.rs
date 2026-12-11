@@ -9107,11 +9107,11 @@ mod tx_ingress_e2e {
     }
 
     fn open_loopback_peer(
+        listener: &TcpListener,
         wiring: &PeerWiring,
         gateway: Arc<MempoolGateway>,
         name: &'static str,
     ) -> Result<LoopbackPeer> {
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let dialer = TcpStream::connect(listener.local_addr()?)?;
         let (accepted, peer_addr) = listener.accept()?;
 
@@ -9132,9 +9132,13 @@ mod tx_ingress_e2e {
             pump: None,
             service: None,
         };
-        wiring
+        let replaced = wiring
             .peer_table
             .register(bitcoin_rs_p2p::PeerEndpoint::Ip(peer_addr), lease.clone());
+        assert!(
+            !replaced,
+            "loopback peer {name} replaced a peer at {peer_addr}",
+        );
         let pump_lease = lease.clone();
         peer.pump = Some(
             std::thread::Builder::new()
@@ -9421,6 +9425,7 @@ mod tx_ingress_e2e {
         mining: Arc<FakeMiningControl>,
         shutdown: bitcoin_rs_consensus::latch::LatchWriter,
         stop: Arc<AtomicBool>,
+        listener: TcpListener,
         source: LoopbackPeer,
         bystander: LoopbackPeer,
         ingress: Option<std::thread::JoinHandle<()>>,
@@ -9454,8 +9459,10 @@ mod tx_ingress_e2e {
 
             fund_utxo(&state, parent_txid(source_marker), 50_000)?;
 
-            let source = open_loopback_peer(&wiring, Arc::clone(&gateway), "source")?;
-            let bystander = open_loopback_peer(&wiring, Arc::clone(&gateway), "bystander")?;
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+            let source = open_loopback_peer(&listener, &wiring, Arc::clone(&gateway), "source")?;
+            let bystander =
+                open_loopback_peer(&listener, &wiring, Arc::clone(&gateway), "bystander")?;
             dial_handshake(&source.dialer, magic, false)?;
             dial_handshake(&bystander.dialer, magic, false)?;
             wait_until(OBSERVE_TIMEOUT, || {
@@ -9476,6 +9483,7 @@ mod tx_ingress_e2e {
                 mining,
                 shutdown,
                 stop: wiring.stop,
+                listener,
                 source,
                 bystander,
                 ingress: None,
@@ -9512,7 +9520,8 @@ mod tx_ingress_e2e {
                 ingress_tx: self.state.inbound_tx_sender(),
                 stop: Arc::clone(&self.stop),
             };
-            let peer = open_loopback_peer(&wiring, Arc::clone(&self.gateway), name)?;
+            let peer =
+                open_loopback_peer(&self.listener, &wiring, Arc::clone(&self.gateway), name)?;
             dial_handshake(&peer.dialer, self.magic, wtxid_relay)?;
             wait_until(OBSERVE_TIMEOUT, || {
                 wiring
