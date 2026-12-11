@@ -1034,6 +1034,11 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     if let Some(address) = settings.mining.payout_address {
         config.mining.payout_script = decode_payout_script(config.network, &address)?;
     }
+    if matches!(config.validation.mode, ValidationMode::Full)
+        && let Some(height) = settings.validation.assume_valid_height
+    {
+        return Err(ConfigError::AssumeValidHeightWithFullMode { height });
+    }
     config.validate()?;
     Ok(config)
 }
@@ -2887,6 +2892,23 @@ mod tests {
         };
         let Err(error) = super::resolve(&[&full_with_anchor]) else {
             panic!("an explicit assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
+        );
+
+        let full_with_zero = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(0),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_zero]) else {
+            panic!("an explicit zero assume-valid height with full mode must fail");
         };
         assert!(
             matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
