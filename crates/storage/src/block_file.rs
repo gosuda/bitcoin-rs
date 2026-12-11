@@ -137,8 +137,10 @@ impl FlatFileBlockStore {
 
     /// Opens a store after admitting the durable head's committed body extent.
     ///
-    /// The extent file must contain complete frames through the committed offset.
-    /// Corruption in that prefix refuses open without changing any
+    /// The extent file must contain complete frames through the committed offset, and
+    /// every compressed chunk in that prefix must decode. Corruption there refuses open
+    /// without changing any block file. Past the extent only a torn append is discarded:
+    /// a complete orphan frame stays in its file (`RCV-03`).
     pub fn open_with_committed_extent(
         data_dir: impl AsRef<Path>,
         committed: BodyExtent,
@@ -415,7 +417,8 @@ impl FlatFileBlockStore {
                     .to_owned(),
             ));
         }
-        let recovered_offset = framed_end_between(&mut file, scan_start, file_len)?;
+        let recovered_offset =
+            framed_end_between(&mut file, scan_start, file_len, ChunkCheck::Structure)?;
         if recovered_offset != file_len {
             tracing::info!(
                 target: "bitcoin_rs_storage::block_file",
@@ -865,7 +868,8 @@ fn read_u32(bytes: &[u8]) -> Result<u32, StorageError> {
 /// the chunks. This function is the only writer of the record format.
 ///
 /// A chunk holds 64 KiB of the body. It is stored as one zstd frame, or raw when it is
-/// shorter than 1 KiB or when zstd does not make it smaller.
+/// shorter than 1 KiB or when zstd does not make it smaller. A compressed frame
+/// carries a zstd content checksum, so a stored byte change cannot decode.
 pub fn encode_block_record(
     height: u32,
     hash: [u8; 32],
@@ -883,6 +887,7 @@ pub fn encode_block_record(
     payload[8..12].copy_from_slice(&height.to_le_bytes());
     payload[12..STORED_LEN_OFFSET].copy_from_slice(&hash);
     let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+    compressor.include_checksum(true)?;
     for (index, chunk) in body.chunks(chunk_bytes).enumerate() {
         let compressed = if chunk.len() < MIN_COMPRESSED_CHUNK_BYTES {
             Vec::new()
@@ -937,17 +942,30 @@ fn validate_committed_extent(blocks_dir: &Path, extent: BodyExtent) -> Result<()
         Err(error) => return Err(error.into()),
     };
     if file.metadata()?.len() < extent.offset
-        || framed_end_between(&mut file, 0, extent.offset)? != extent.offset
+        || framed_end_between(&mut file, 0, extent.offset, ChunkCheck::Contents)? != extent.offset
     {
         return Err(corrupt());
     }
     Ok(())
 }
 
+/// Selects the chunk check of one framing scan.
+///
+/// The append-tail scan needs frame structure only, because a complete orphan frame
+/// past the committed extent stays in its file (`RCV-03`). The committed-extent scan
+/// also decodes each compressed chunk, because a payload that does not decode makes
+/// the committed prefix malformed.
+#[derive(Clone, Copy)]
+enum ChunkCheck {
+    Structure,
+    Contents,
+}
+
 fn framed_end_between(
     file: &mut File,
     mut offset: u64,
     file_len: u64,
+    check: ChunkCheck,
 ) -> Result<u64, StorageError> {
     while offset < file_len {
         let remaining = file_len
@@ -970,12 +988,15 @@ fn framed_end_between(
             Some(next) if next <= file_len => next,
             _ => break,
         };
-        match read_chunk_table(file, body_len, u64::from(stored_len)) {
-            Ok(entries) => match verify_chunk_contents(file, &entries, body_len) {
-                Ok(()) => {}
-                Err(StorageError::CorruptBlockFrame(_)) => break,
-                Err(error) => return Err(error),
+        let checked = match read_chunk_table(file, body_len, u64::from(stored_len)) {
+            Ok(entries) => match check {
+                ChunkCheck::Structure => Ok(()),
+                ChunkCheck::Contents => verify_chunk_contents(file, &entries, body_len),
             },
+            Err(error) => Err(error),
+        };
+        match checked {
+            Ok(()) => {}
             Err(StorageError::CorruptBlockFrame(_)) => break,
             Err(error) => return Err(error),
         }
@@ -1688,6 +1709,114 @@ mod tests {
             Err(crate::StorageError::IncompatibleData(_))
         ));
         assert_eq!(std::fs::read(path)?, damaged);
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn complete_orphan_frames_after_a_damaged_payload_survive_restart()
+    -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let committed = store.append(1, hash(1), b"committed")?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let damaged = store.append(2, hash(2), &body)?;
+        let intact = store.append(3, hash(3), b"intact")?;
+        let path = store.file_path(extent.file_no);
+        let admitted = std::fs::read(&path)?;
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(damaged.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let mut corrupted = admitted.clone();
+        corrupted[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &corrupted)?;
+
+        let reopened = FlatFileBlockStore::open_with_committed_extent(dir.path(), extent)?;
+        assert_eq!(
+            std::fs::read(&path)?,
+            corrupted,
+            "a complete orphan frame must survive restart"
+        );
+        assert_eq!(
+            reopened.load(committed, 1, hash(1))?,
+            Some(b"committed".to_vec())
+        );
+        assert_eq!(
+            reopened.load(damaged, 2, hash(2))?,
+            None,
+            "a payload that does not decode is never served"
+        );
+        assert_eq!(reopened.load(intact, 3, hash(3))?, Some(b"intact".to_vec()));
+        assert_eq!(
+            reopened.append_cursor(),
+            crate::BodyExtent {
+                file_no: extent.file_no,
+                offset: u64::try_from(corrupted.len()).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test file length exceeds u64")
+                })?,
+            },
+            "the append cursor must follow every complete frame"
+        );
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn a_compressed_chunk_rejects_a_payload_change_that_would_alter_it()
+    -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let position = store.append(1, hash(1), &body)?;
+        let path = store.file_path(position.file_no);
+        drop(store);
+        let record = std::fs::read(&path)?;
+        let chunk_bytes = usize::try_from(super::CHUNK_BYTES)
+            .map_err(|_| crate::StorageError::InvalidOperation("test chunk size exceeds usize"))?;
+        let table_at = usize::try_from(position.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let table_len = body.len().div_ceil(chunk_bytes) * size_of::<u32>();
+        let mut stored_at = table_at + table_len;
+        let mut plain_at = 0;
+        for entry in record[table_at..stored_at].as_chunks::<4>().0 {
+            let entry = u32::from_le_bytes(*entry);
+            assert_eq!(
+                entry & super::RAW_CHUNK_FLAG,
+                0,
+                "the fixture must compress every chunk"
+            );
+            let stored_len = usize::try_from(entry & !super::RAW_CHUNK_FLAG).map_err(|_| {
+                crate::StorageError::InvalidOperation("test chunk length exceeds usize")
+            })?;
+            let plain_len = chunk_bytes.min(body.len() - plain_at);
+            let stored = &record[stored_at..stored_at + stored_len];
+            let plain = &body[plain_at..plain_at + plain_len];
+            for index in 0..stored.len() {
+                for bit in [1_u8, 2, 4, 8, 16, 32, 64, 128] {
+                    let mut changed = stored.to_vec();
+                    changed[index] ^= bit;
+                    if let Ok(decoded) = zstd::bulk::decompress(&changed, plain_len) {
+                        assert_eq!(
+                            decoded, plain,
+                            "stored chunk byte {index} bit {bit:#04x} decoded to other bytes"
+                        );
+                    }
+                }
+            }
+            stored_at += stored_len;
+            plain_at += plain_len;
+        }
         Ok(())
     }
 
