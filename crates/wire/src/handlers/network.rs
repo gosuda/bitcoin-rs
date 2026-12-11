@@ -584,6 +584,9 @@ fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcErro
             RpcError::InvalidParams("destination network disabled")
         }
         bitcoin_rs_p2p::P2pControlError::Banned => RpcError::InvalidParams("node is banned"),
+        bitcoin_rs_p2p::P2pControlError::AlreadyAdded => {
+            RpcError::ClientNodeAlreadyAdded("Error: Node already added.")
+        }
         bitcoin_rs_p2p::P2pControlError::QueueFull => {
             RpcError::Internal("p2p outbound queue full".to_owned())
         }
@@ -2302,6 +2305,35 @@ mod ban_state_tests {
             Some("[::ffff:127.0.0.1]:8333")
         );
         assert_eq!(canonical_arr[0], arr[0]);
+    }
+
+    #[test]
+    fn getaddednodeinfo_reports_one_entry_for_both_alias_spellings() {
+        let ctx = Arc::new(Context::new());
+        let _ = addnode(&ctx, &json!(["127.0.0.1:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        for spelling in ["[::ffff:127.0.0.1]:8333", "127.0.0.1:8333"] {
+            let err = addnode(&ctx, &json!([spelling, "add"]))
+                .err()
+                .unwrap_or_else(|| panic!("a duplicate endpoint must be refused: {spelling}"));
+            assert_eq!(err.code(), -23);
+        }
+        for spelling in ["127.0.0.1:8333", "[::ffff:127.0.0.1]:8333"] {
+            let result = getaddednodeinfo(&ctx, &json!([spelling]))
+                .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+            let Some(arr) = result.as_array() else {
+                panic!("expected array: {result:?}");
+            };
+            assert_eq!(arr.len(), 1, "one entry for {spelling}: {result}");
+        }
+        let _ = addnode(&ctx, &json!(["[::ffff:127.0.0.1]:8333", "remove"]))
+            .unwrap_or_else(|err| panic!("addnode remove failed: {err}"));
+        for spelling in ["127.0.0.1:8333", "[::ffff:127.0.0.1]:8333"] {
+            let err = getaddednodeinfo(&ctx, &json!([spelling]))
+                .err()
+                .unwrap_or_else(|| panic!("removed node must not be reported: {spelling}"));
+            assert_eq!(err.code(), -24);
+        }
     }
 
     #[test]

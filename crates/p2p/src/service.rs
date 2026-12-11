@@ -198,6 +198,8 @@ pub enum P2pControlError {
     QueueFull,
     #[error("p2p outbound queue is closed")]
     Closed,
+    #[error("node already added")]
+    AlreadyAdded,
 }
 
 struct Workers {
@@ -433,6 +435,12 @@ pub struct AddedNodeRecord {
 impl Borrow<PeerEndpoint> for AddedNodeRecord {
     fn borrow(&self) -> &PeerEndpoint {
         &self.endpoint
+    }
+}
+
+impl AddedNodeRecord {
+    fn shares_identity(&self, other: &Self) -> bool {
+        self.name == other.name || self.endpoint.to_canonical() == other.endpoint.to_canonical()
     }
 }
 
@@ -1134,9 +1142,10 @@ impl P2pService {
                 endpoint: addr,
                 name: name.to_owned(),
             };
-            if !added.contains(&record) {
-                added.push(record);
+            if added.iter().any(|current| current.shares_identity(&record)) {
+                return Err(P2pControlError::AlreadyAdded);
             }
+            added.push(record);
         }
         if !self.network_active() {
             return Ok(());
@@ -1152,7 +1161,7 @@ impl P2pService {
     pub fn remove_node(&self, addr: PeerEndpoint) {
         self.added_nodes
             .write()
-            .retain(|node| node.endpoint != addr);
+            .retain(|node| node.endpoint.to_canonical() != addr.to_canonical());
     }
 
     pub fn disconnect(&self, addr: impl Into<crate::PeerRemote>) -> bool {
@@ -2845,15 +2854,38 @@ mod tests {
                 name: "peername.i2p:8333".to_owned(),
             }]
         );
-        service
-            .add_node(endpoint, "peername.i2p:8333")
-            .expect("repeated addnode");
+        assert_eq!(
+            service.add_node(endpoint, "peername.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(endpoint, "other.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
         assert_eq!(service.added_nodes().len(), 1);
-        service
-            .add_node(endpoint, "other.i2p:8333")
-            .expect("second name");
-        assert_eq!(service.added_nodes().len(), 2);
         service.remove_node(endpoint);
+        assert!(service.added_nodes().is_empty());
+    }
+
+    #[test]
+    fn added_node_alias_spellings_share_one_identity() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let native: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
+        let mapped: PeerEndpoint = "[::ffff:127.0.0.1]:8333".parse().expect("alias");
+        service.add_node(native, "127.0.0.1:8333").expect("add");
+        assert_eq!(
+            service.add_node(mapped, "[::ffff:127.0.0.1]:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(native, "other-name.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(service.added_nodes().as_slice()[0].name, "127.0.0.1:8333");
+        service.remove_node(mapped);
         assert!(service.added_nodes().is_empty());
     }
 
