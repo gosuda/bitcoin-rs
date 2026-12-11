@@ -928,17 +928,10 @@ impl BlockSync {
             return Some(self.chain.admit_headers(headers));
         }
         let Some(source) = source else {
-            return Some(self.chain.admit_headers(headers));
+            return self.route_staged_page(headers);
         };
         if !wire_response {
-            return match self.presync_fork(headers) {
-                Err(error) => Some(HeaderAdmission::Rejected(error)),
-                Ok(Some(_)) => self
-                    .first_header_in_context(headers)
-                    .err()
-                    .map(HeaderAdmission::Rejected),
-                Ok(None) => Some(self.chain.admit_headers(headers)),
-            };
+            return self.route_staged_page(headers);
         }
         let outcome = {
             let parked = {
@@ -1004,6 +997,16 @@ impl BlockSync {
             return Some(admission);
         }
         None
+    }
+    fn route_staged_page(&self, headers: &[Header]) -> Option<HeaderAdmission> {
+        match self.presync_fork(headers) {
+            Err(error) => Some(HeaderAdmission::Rejected(error)),
+            Ok(Some(_)) => self
+                .first_header_in_context(headers)
+                .err()
+                .map(HeaderAdmission::Rejected),
+            Ok(None) => Some(self.chain.admit_headers(headers)),
+        }
     }
     fn first_header_in_context(&self, headers: &[Header]) -> Result<(), ChainError> {
         let Some(first) = headers.first() else {

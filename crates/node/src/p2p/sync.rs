@@ -15471,6 +15471,45 @@ mod tests {
             Ok(())
         }
 
+        // P2P-10
+        #[test]
+        fn retired_source_staged_header_stays_below_the_work_floor() -> TestResult {
+            let floor = ChainWork::from(1_000u64);
+            let mut tree = BlockTree::new();
+            let genesis = genesis_header();
+            tree.insert_node(None, genesis, NodeStatus::HeaderValid)?;
+            let SyncHarness { sync, peers, .. } =
+                SyncHarness::with_chain_work(tree, crate::p2p::sync::syncing_ibd_latch(), floor);
+            sync.chain.bootstrap_genesis();
+            let peer = test_addr(9721, 0)?;
+            let _rx = connect_peer(&peers, synthetic_peer(peer, 2));
+            let fork_block = regtest_fixture::mined_block_with_prev_hash(
+                genesis.compute_hash(),
+                1,
+                vec![regtest_fixture::coinbase(72)],
+            )
+            .or_fail("regtest fixture");
+            let fork_hash = Hash256::from(fork_block.block_hash());
+            let _ = sync.scheduler.lock().stager.insert_with_credit(
+                fork_hash,
+                None,
+                BlockImage::from_local(fork_block),
+                None,
+                Instant::now(),
+                None,
+            );
+            assert!(
+                sync.scheduler.lock().stager.contains(&fork_hash),
+                "the detached body must stage before the drain"
+            );
+            sync.tick();
+            assert!(
+                sync.chain.block_tree().lookup(fork_hash).is_none(),
+                "a retired peer's below-floor header must not reach the tree through its staged body"
+            );
+            Ok(())
+        }
+
         #[test]
         fn deferred_owned_body_fetch_settles_the_staged_gate() -> TestResult {
             let (tree, _blocks) = mined_chain(2, 0)?;
