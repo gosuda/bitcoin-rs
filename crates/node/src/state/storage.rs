@@ -265,6 +265,19 @@ impl BlockBodySource for StoredBlockBodySource {
             })
     }
 
+    fn has_block_body(
+        &self,
+        height: u32,
+        hash: bitcoin_rs_consensus::primitives::BlockHash,
+    ) -> Result<bool, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+        self.store
+            .block_position(height, hash.0)
+            .map(|position| position.is_some())
+            .map_err(|error| {
+                bitcoin_rs_storage::block_body::BlockBodyReadError::Read(error.to_string())
+            })
+    }
+
     fn disk_usage(&self) -> Option<u64> {
         self.store.disk_usage()
     }

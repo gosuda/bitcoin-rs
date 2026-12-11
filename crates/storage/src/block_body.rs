@@ -1544,6 +1544,14 @@ pub trait BlockBodySource: Send + Sync {
         hash: bitcoin_rs_consensus::primitives::BlockHash,
     ) -> Result<Option<Vec<u8>>, BlockBodyReadError>;
 
+    fn has_block_body(
+        &self,
+        height: u32,
+        hash: bitcoin_rs_consensus::primitives::BlockHash,
+    ) -> Result<bool, BlockBodyReadError> {
+        self.block_body(height, hash).map(|body| body.is_some())
+    }
+
     fn block_body_metadata(
         &self,
         _height: u32,

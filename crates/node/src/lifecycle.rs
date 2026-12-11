@@ -1174,6 +1174,7 @@ pub(crate) fn cap_global_thread_pool() {
 
 #[cfg(test)]
 mod tests {
+    mod chain_tip_body_status;
     mod operator_regressions;
 
     use bitcoin_rs_consensus::ValidationEngine;
