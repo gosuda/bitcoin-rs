@@ -881,7 +881,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 
 - Owner: `stop` in `crates/wire/src/handlers/util.rs`, triggering the node's single graceful-shutdown latch (`Chainstate::request_shutdown`, the same latch the SIGTERM/SIGINT handler trips). No second shutdown path exists.
 - The reply is this node's own status string (`bitcoin-rs stopping`); the latch is tripped before the reply is written, and teardown normally lets the reply finish before the process exits 0. The string deliberately differs from Core's (`Bitcoin Core stopping`, `src/rpc/server.cpp`): the functional framework discards the stop reply (`test_node.py` `stop` never reads it), so no test required Core-string equality, and this node does not imitate Core's identity elsewhere (`--version`). A context without attached node control (embedded/test use) answers `-32603`.
-- Declared deviation: Core's hidden numeric `wait` argument is not honored — any argument is refused with Core `-1` — and the node does not wait for other in-flight RPC connections to drain before exiting.
+- Declared deviation: Core's hidden numeric `wait` argument is not honored — any positional argument is refused with Core `-1` while a non-empty named object is refused with `-32602` — and the node does not wait for other in-flight RPC connections to drain before exiting.
 - Proof: `handlers::util::stop` unit tests (status string, shutdown trigger, missing control, argument refusal) and `e2e/tests/lifecycle.rs::stop_rpc_answers_the_node_status_and_exits_zero` (real binary, node-shaped reply, exit code 0 within a bounded wait).
 
 ### `API-37`: `gettxoutsetinfo` parameter arity
