@@ -817,7 +817,7 @@ pub(crate) fn start_node(
             if let Some((handle, stop)) = early_forwarder.take() {
                 stop.trigger();
                 if handle.join().is_err() {
-                    tracing::error!("shutdown forwarder panicked during startup rollback");
+                    log::error!("shutdown forwarder panicked during startup rollback");
                 }
             }
             return Err(error.into());
