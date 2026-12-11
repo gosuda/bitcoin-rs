@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -508,6 +509,80 @@ def _repo_root() -> Path:
     return HERE.parent.parent
 
 
+_BOUND_POLL_S = 0.05
+_TERMINATE_GRACE_S = 10.0
+
+_bounded_process_groups: set[int] = set()
+
+
+def _signal_bounded_group(pgid: int, signum: int) -> None:
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        pass
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _handle_bounded_termination(signum: int, _frame: Any) -> None:
+    for pgid in tuple(_bounded_process_groups):
+        _signal_bounded_group(pgid, signum)
+    deadline = time.monotonic() + _TERMINATE_GRACE_S
+    while time.monotonic() < deadline:
+        if not any(_pgid_alive(pgid) for pgid in tuple(_bounded_process_groups)):
+            break
+        time.sleep(_BOUND_POLL_S)
+    for pgid in tuple(_bounded_process_groups):
+        _signal_bounded_group(pgid, signal.SIGKILL)
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _stop_bounded_group(proc: subprocess.Popen[bytes]) -> None:
+    _signal_bounded_group(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_TERMINATE_GRACE_S)
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_bounded_group(proc.pid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=_TERMINATE_GRACE_S)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_bounded(
+    cmd: list[str], *, label: str, timeout_s: float, **popen_args: Any
+) -> int:
+    if not timeout_s > 0:
+        raise ContractError(f"{label} timeout must be positive: {timeout_s!r}")
+    proc = subprocess.Popen(cmd, start_new_session=True, **popen_args)
+    _bounded_process_groups.add(proc.pid)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ContractError(f"{label} timed out after {timeout_s:g}s")
+            try:
+                return proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                raise ContractError(f"{label} timed out after {timeout_s:g}s") from None
+    except BaseException:
+        _stop_bounded_group(proc)
+        raise
+    finally:
+        _bounded_process_groups.discard(proc.pid)
+
+
 def _run_harness_command(args: argparse.Namespace) -> int:
     if bool(args.archive) != bool(args.manifest):
         raise ContractError("--archive and --manifest must be passed together")
@@ -580,9 +655,9 @@ def _run_harness_command(args: argparse.Namespace) -> int:
         if args.engine:
             env["BITCOIN_RS_VALIDATION_ENGINE"] = args.engine
 
-        proc = subprocess.run(cmd, cwd=root, env=env, check=False)
-        if proc.returncode != 0:
-            return proc.returncode
+        returncode = _run_bounded(cmd, label="harness command", timeout_s=args.timeout_s, cwd=root, env=env)
+        if returncode != 0:
+            return returncode
 
         harness_doc = json.loads(raw_out.read_text(encoding="utf-8"))
     finally:
@@ -876,8 +951,11 @@ def _run_binary_p2p_arm(
 
                 try:
                     prom_metrics = _scrape_metrics("127.0.0.1", metrics_port)
-                except Exception:
-                    prom_metrics = {}
+                except Exception as error:
+                    raise ContractError(
+                        "metrics scrape failed on "
+                        f"127.0.0.1:{metrics_port}: {type(error).__name__}"
+                    ) from error
                 proc_stats = _read_proc_metrics(proc.pid)
             finally:
                 if proc is not None:
@@ -1227,11 +1305,14 @@ def _run_binary_command(args: argparse.Namespace) -> int:
                 capture_identity("local-no-index", cmd)
                 with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
                     t0 = time.monotonic_ns()
-                    proc = subprocess.run(cmd, stdout=out_f, stderr=err_f, check=False)
+                    returncode = _run_bounded(
+                        cmd, label="offline import", timeout_s=args.offline_timeout_s,
+                        stdout=out_f, stderr=err_f,
+                    )
                     wall_ns = time.monotonic_ns() - t0
-                if proc.returncode != 0:
+                if returncode != 0:
                     raise RuntimeError(
-                        f"offline_import failed (rc={proc.returncode}): {_read_log_tail(stderr_log)}"
+                        f"offline_import failed (rc={returncode}): {_read_log_tail(stderr_log)}"
                     )
                 certified = json.loads(state_path.read_text(encoding="utf-8"))
                 _require_terminal_tip(
@@ -1722,6 +1803,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--arm", default="candidate")
     run_p.add_argument("--allow-volatile-tmp", action="store_true")
     run_p.add_argument("--output", required=True)
+    run_p.add_argument("--timeout-s", type=float, default=3600.0, help="stop the harness command, including the cargo build, after this many seconds")
     run_p.set_defaults(func=_run_harness_command)
 
     bin_p = sub.add_parser("run-binary", help="Run compiled bitcoin-rs binary offline and P2P loopback IBD")
@@ -1743,7 +1825,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow binaries without a complete build identity for diagnostic runs",
     )
     bin_p.add_argument("--runs", type=int, default=3)
-    bin_p.add_argument("--timeout-s", type=float, default=300.0)
+    bin_p.add_argument("--timeout-s", type=float, default=300.0, help="bound each loopback readiness wait after this many seconds")
+    bin_p.add_argument("--offline-timeout-s", type=float, default=3600.0, help="stop each offline import after this many seconds")
     bin_p.add_argument(
         "--allow-volatile-tmp", action="store_true", help="allow unverified or volatile storage for diagnostics"
     )
@@ -1790,4 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_bounded_termination)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_bounded_termination)
     raise SystemExit(main())
