@@ -1484,6 +1484,15 @@ impl DownloadWindow {
         for hash in stale_pending {
             self.remove_pending(&hash, now);
         }
+        self.unanswered_stalls.retain(|(_, hash), _| {
+            let Some(id) = tree.lookup(*hash) else {
+                return false;
+            };
+            let Ok(node) = tree.node(id) else {
+                return false;
+            };
+            tree.node_at_height_from(chain_tip.tip_id, node.height) == Some(id)
+        });
         let stale_staged: Vec<Hash256> = stager
             .staged_hashes()
             .filter(|hash| {
@@ -6686,6 +6695,116 @@ mod tests {
                 window.observe_blocked(ctx, &stager, &tree, due),
                 expected,
                 "retarget must preserve silence only for a confirmed front completed on the selected ancestry ({case:?})"
+            );
+        }
+        Ok(())
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn retarget_after_alternate_delivery_filters_debt_by_selected_ancestry()
+    -> crate::test_support::TestResult {
+        use super::TipSnapshot;
+        use bitcoin_rs_chain::chain::NodeStatus;
+
+        let t0 = Instant::now();
+        for shared in [true, false] {
+            let mut window = DownloadWindow::new(stall_budget());
+            let mut stager = test_stager(&window);
+            let mut tree = test_tree();
+            let front = hash(1);
+            let owner = test_source(staller_addr());
+            let alternate = test_source(healthy_addr());
+            let third = test_source(peer_addr(3));
+            let old_id = tree.lookup(hash(4)).ok_or("missing old target")?;
+            let snapshot = |tree: &super::BlockTree,
+                            tip_id|
+             -> Result<TipSnapshot, crate::test_support::TestError> {
+                let node = tree.node(tip_id)?;
+                Ok(TipSnapshot {
+                    tip_id,
+                    hash: node.hash,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    chain_tx_count: node.chain_tx_count,
+                })
+            };
+            let old = snapshot(&tree, old_id)?;
+            window.retarget_request_branch(&mut stager, &old, 1, &tree, t0);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, owner, front, 1, t0);
+            for height in 2..=4_u8 {
+                let body = hash(height);
+                insert_pending(&mut window, third, body, u32::from(height), t0);
+                receive_staged(&mut window, &mut stager, body, SMALL_BODY, t0);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+                BlockedDecision::HedgeColdFront {
+                    owner,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(owner, alternate, front);
+            let delivered_at = t0 + Duration::from_secs(4);
+            window.mark_received_from(front, SMALL_BODY, Some(alternate), delivered_at);
+            assert!(
+                window.hedge_body_request(owner, front).is_some(),
+                "the alternate win must record the debt before the retarget"
+            );
+
+            let shared_height = if shared { 1_u8 } else { 0_u8 };
+            let mut parent = tree
+                .lookup(hash(shared_height))
+                .ok_or("missing fork point")?;
+            let mut header = TEST_CHAIN[usize::from(shared_height)];
+            for _ in shared_height..5 {
+                header.prev_blockhash = header.compute_hash();
+                header.time += 1;
+                header.nonce = header.nonce.wrapping_add(1);
+                parent = tree.insert_node(Some(parent), header, NodeStatus::HeaderValid)?;
+            }
+            let target = snapshot(&tree, parent)?;
+            assert!(target.chainwork > old.chainwork);
+            let retarget_at = t0 + Duration::from_secs(5);
+            window.retarget_request_branch(&mut stager, &target, 1, &tree, retarget_at);
+            assert_eq!(
+                window.hedge_body_request(owner, front).is_some(),
+                shared,
+                "a retarget must keep debt only for a shared ancestor"
+            );
+
+            let idle = BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            let due = t0 + Duration::from_secs(12);
+            assert_eq!(
+                window.observe_blocked(idle, &stager, &tree, due),
+                BlockedDecision::None
+            );
+            let expected = if shared {
+                BlockedDecision::Blame {
+                    owner,
+                    reason: BlameReason::Staller,
+                }
+            } else {
+                BlockedDecision::None
+            };
+            assert_eq!(
+                window.observe_blocked(idle, &stager, &tree, due),
+                expected,
+                "a retarget must not convict the owner for a block off the selected branch"
             );
         }
         Ok(())
