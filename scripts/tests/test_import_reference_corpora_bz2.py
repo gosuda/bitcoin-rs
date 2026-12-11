@@ -8,6 +8,7 @@ against the bz2 reference implementation.
 """
 
 import bz2
+import os
 import sys
 import tempfile
 import tracemalloc
@@ -81,6 +82,36 @@ class Bz2CapTests(unittest.TestCase):
         path.write_bytes(raw)
         self.assertEqual(corpora._bz2(path), first + second)
         self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
+
+    def test_trailing_garbage_after_stream_is_ignored(self):
+        payload = b"stream-payload" * 100
+        raw = bz2.compress(payload) + b"not-a-bzip2-trailer"
+        path = self.root / "trailer.bz2"
+        path.write_bytes(raw)
+        self.assertEqual(corpora._bz2(path), payload)
+        self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
+
+    def test_trailing_garbage_after_concatenated_streams_is_ignored(self):
+        first = b"first-stream-payload" * 100
+        second = b"second-stream-payload" * 100
+        raw = bz2.compress(first) + bz2.compress(second) + b"\x00junk"
+        path = self.root / "multi-trailer.bz2"
+        path.write_bytes(raw)
+        self.assertEqual(corpora._bz2(path), first + second)
+        self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
+
+    def test_large_compressed_input_is_streamed_not_read_whole(self):
+        payload = os.urandom(2 * 1024 * 1024)
+        path = self._write_bz2("incompressible.bz2", payload)
+        corpora._BZ2_MAX_BYTES = 1024
+        tracemalloc.start()
+        try:
+            with self.assertRaises(corpora.Bz2LimitError):
+                corpora._bz2(path)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1024 * 1024)
 
     def test_truncated_stream_raises(self):
         payload = b"truncated-payload" * 100

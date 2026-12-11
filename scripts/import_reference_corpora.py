@@ -995,34 +995,36 @@ _BZ2_MAX_BYTES = 256 * 1024 * 1024
 
 
 def _bz2(path: Path) -> bytes:
-    raw = path.read_bytes()
     out = bytearray()
-    pending = bytes(raw)
-    while pending:
-        decoder = bz2.BZ2Decompressor()
-        pos = 0
-        end = len(pending)
-        while pos < end and not decoder.eof:
-            stop = pos + _BZ2_READ_BYTES
-            if stop > end:
-                stop = end
-            data = pending[pos:stop]
-            pos = stop
+    streams = 0
+    decoder = bz2.BZ2Decompressor()
+    started = False
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_BZ2_READ_BYTES), b""):
+            data = chunk
             while True:
-                allowance = _BZ2_MAX_BYTES + 1 - len(out)
-                out += decoder.decompress(data, allowance)
+                started = True
+                try:
+                    out += decoder.decompress(data, _BZ2_MAX_BYTES + 1 - len(out))
+                except OSError:
+                    if streams:
+                        return bytes(out)
+                    raise
                 if len(out) > _BZ2_MAX_BYTES:
                     raise Bz2LimitError(f"refusing to expand {path} past {_BZ2_MAX_BYTES} bytes")
-                if decoder.eof or decoder.needs_input:
-                    break
                 data = b""
-        if not decoder.eof:
-            raise ValueError(f"truncated bzip2 stream in {path}")
-        rest = decoder.unused_data + pending[pos:]
-        if not rest:
-            return bytes(out)
-        pending = bytes(rest)
-    return bytes(out)
+                if decoder.eof:
+                    streams += 1
+                    data = decoder.unused_data
+                    decoder = bz2.BZ2Decompressor()
+                    started = False
+                    if not data:
+                        break
+                elif decoder.needs_input:
+                    break
+    if decoder.eof or not started:
+        return bytes(out)
+    raise ValueError(f"truncated bzip2 stream in {path}")
 
 
 # --- Driver ------------------------------------------------------------------
