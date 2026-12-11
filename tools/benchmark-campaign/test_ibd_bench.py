@@ -226,7 +226,7 @@ def _pid_dead(pid: int) -> bool:
     except PermissionError:
         return False
     try:
-        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[2]
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
         return True
     return state in ("Z", "X")
@@ -266,7 +266,10 @@ def _run_cli(argv: list[str], timeout: float) -> subprocess.CompletedProcess[byt
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _silent_killpg(proc.pid)
-        proc.communicate()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         raise
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
@@ -1122,6 +1125,34 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertTrue(_pid_dead(harness_pid))
             self.assertTrue(_wait_pid_dead(grandchild_pid))
 
+    def test_run_cli_returns_promptly_with_a_detached_pipe_holder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            grandchild_pid_file = root / "holder-grandchild.pid"
+            stub = root / "detached-holder.py"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "grandchild = subprocess.Popen(\n"
+                "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                "    start_new_session=True,\n"
+                ")\n"
+                f"Path({str(grandchild_pid_file)!r}).write_text(str(grandchild.pid))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            def _cleanup_detached_holder() -> None:
+                try:
+                    _silent_kill(int(grandchild_pid_file.read_text(encoding="utf-8").strip()))
+                except (OSError, ValueError):
+                    pass
+            self.addCleanup(_cleanup_detached_holder)
+            started = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run_cli([str(stub)], timeout=5)
+            self.assertLess(time.monotonic() - started, 30.0)
+
     def test_run_command_times_out_a_hung_harness_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1192,7 +1223,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                     str(manifest),
                     "--runs",
                     "1",
-                    "--timeout-s",
+                    "--offline-timeout-s",
                     "3",
                     "--allow-volatile-tmp",
                     "--output",
@@ -1264,6 +1295,69 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         pass
             self.assertTrue(_pid_dead(harness_pid))
             self.assertTrue(_wait_pid_dead(grandchild_pid))
+            self.assertFalse(output.exists())
+
+    def test_terminating_the_runner_forwards_sigterm_before_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = root / "term-trapping-harness"
+            own_pid_file = root / "harness.pid"
+            child_pid_file = root / "grandchild.pid"
+            marker = root / "term-cleanup.marker"
+            harness.write_text(
+                "#!/bin/sh\n"
+                f"echo $$ > {_sh_quote(own_pid_file)}\n"
+                "sleep 600 &\n"
+                f"echo $! > {_sh_quote(child_pid_file)}\n"
+                f"trap 'echo cleaned > {_sh_quote(marker)}; exit 0' TERM\n"
+                "wait\n",
+                encoding="utf-8",
+            )
+            harness.chmod(0o700)
+            output = root / "result.json"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(HERE / "ibd_bench.py"),
+                    "run",
+                    "--harness-bin",
+                    str(harness),
+                    "--timeout-s",
+                    "600",
+                    "--output",
+                    str(output),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while not (own_pid_file.exists() and child_pid_file.exists()):
+                    if proc.poll() is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("stub did not start: cannot test termination forwarding")
+                    time.sleep(0.05)
+                self.assertIsNone(proc.poll(), "runner exited before the termination signal")
+                os.kill(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.fail("runner ignored SIGTERM")
+                self.assertEqual(proc.returncode, -signal.SIGTERM)
+            finally:
+                _silent_killpg(proc.pid)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                for pid_file in (own_pid_file, child_pid_file):
+                    try:
+                        _silent_kill(int(pid_file.read_text(encoding="utf-8").strip()))
+                    except (OSError, ValueError):
+                        pass
+            self.assertTrue(marker.exists(), "harness never saw SIGTERM before the kill")
             self.assertFalse(output.exists())
 
     def test_metrics_scrape_failure_fails_the_run(self) -> None:
