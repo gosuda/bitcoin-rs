@@ -1807,6 +1807,8 @@ struct PreparedApply<'b> {
     view: bitcoin_rs_consensus::BlockView<'b>,
     tx_plan: BlockTxPlan,
     resolved: Arc<ResolvedUtxoView>,
+    legacy_sigop_cost: Option<u32>,
+    bip30_duplicate_visible: Option<bool>,
 }
 
 struct ByteEquality<'a> {
