@@ -763,6 +763,7 @@ pub struct Chainstate {
     pub(crate) shutdown: Arc<LatchWriter>,
     pub(crate) tip_notification: Arc<tip_wait::TipNotification>,
     pub(crate) chain_transition: TransitionAuthority,
+    pub(crate) pending_reorg: Arc<Mutex<Option<reorg::PendingReorg>>>,
     pub(crate) assume_valid_height: u32,
     pub(crate) assume_valid_gate: Arc<AssumeValidGate>,
     pub(crate) validation_mode: ValidationMode,
@@ -932,6 +933,7 @@ impl Chainstate {
             self.applied_tip.store(Some(applied));
             self.tip_notification.changed.notify_all();
         }
+        self.retire_stale_reorg_preflight();
         self.chain_events.record(kind, tip.height, tip.hash);
     }
 
@@ -966,6 +968,7 @@ impl Chainstate {
             shutdown: Arc::new(LatchWriter::new()),
             tip_notification: Arc::default(),
             chain_transition: parts.chain_transition,
+            pending_reorg: Arc::default(),
             assume_valid_height: parts.assume_valid_height,
             assume_valid_gate,
             validation_mode: parts.validation_mode,
@@ -1006,6 +1009,8 @@ impl Chainstate {
             self.shutdown.trigger_deferred()
         };
         wake();
+        let pending = self.pending_reorg.lock().take();
+        drop(pending);
         crate::chain::ActiveTipWait::wake_waiters(self);
     }
 
@@ -1307,6 +1312,7 @@ impl Chainstate {
             crate::chain::HeaderValidationMode::LiveAdmission,
         );
         self.assume_valid_gate.evaluate(&tree);
+        self.retire_stale_reorg_preflight();
         let crate::chain::AcceptHeaders { ids, demoted_tip } =
             acceptance.map_err(HeaderAdmissionError::Rejected)?;
         let announced_tip = ids
@@ -1358,6 +1364,7 @@ impl Chainstate {
 
     pub(crate) fn publish_chain_tip(&self, tip: Option<Arc<TipSnapshot>>, tree: &BlockTree) {
         self.chain_tip.store(tip);
+        self.retire_stale_reorg_preflight();
         self.reevaluate_assume_valid_with(tree);
     }
 
@@ -1489,6 +1496,7 @@ impl Chainstate {
             shutdown: Arc::new(LatchWriter::new()),
             tip_notification: Arc::default(),
             chain_transition: TransitionDomain::new().authority(),
+            pending_reorg: Arc::default(),
             assume_valid_height: 0,
             assume_valid_gate,
             validation_mode: ValidationMode::AssumeValid,

@@ -456,9 +456,10 @@ fn admit_window_headers(handles: &Chainstate, payloads: &[&BlockImage]) {
             .insert_header_with_hash(header, hash, NodeStatus::HeaderValid)
             .is_err()
         {
-            return;
+            break;
         }
     }
+    handles.retire_stale_reorg_preflight();
 }
 
 fn proved_window<'a, 'h>(

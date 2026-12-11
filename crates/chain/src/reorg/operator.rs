@@ -275,9 +275,7 @@ fn activate_available_branch<O: ReorgObserver + ?Sized>(
         if tip_work <= best_work {
             break;
         }
-        let Some(plan) = current_reorg_plan(handles, target)? else {
-            continue;
-        };
+        let plan = current_reorg_plan(handles, target)?;
         let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
         let mut connect_nodes = branch_nodes(handles, &plan.connect)?;
         let retention = match retention_lease_for(handles, &disconnect_nodes, &connect_nodes) {
@@ -320,7 +318,6 @@ fn activate_available_branch<O: ReorgObserver + ?Sized>(
             disconnect_nodes,
             connect_nodes,
             connect,
-            missing_connect: None,
             retention,
         });
     }
