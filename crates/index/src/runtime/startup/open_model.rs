@@ -1,6 +1,6 @@
 //! Executable reference model for index store open helper ownership and lifecycle.
 //!
-//! Scope: one open attempt. Owner/generation arbitration across namespace reuse is enforced by the Rust NamespaceRegistry claim/release/reclaim owner checks and its tests, not by this model.
+//! Scope: one open attempt. Owner/generation arbitration across namespace reuse is enforced by the Rust NamespaceRegistry claim/release/poison owner checks and its tests, not by this model.
 
 mod proofs;
 

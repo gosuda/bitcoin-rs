@@ -632,6 +632,61 @@ mod tests {
         use bitcoin_rs_consensus::primitives::BlockImage;
 
         #[test]
+        fn node_datadir_gate_holds_spawned_checkpoint_publication_until_release()
+        -> Result<(), TestError> {
+            use std::time::Duration;
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            let data_dir = config.data_dir.clone();
+            let state = NodeState::open(config, None)?;
+            let genesis = crate::Network::Regtest.genesis_block();
+            let child = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?;
+            let genesis_hash = state.config().network.genesis_block_hash().to_string_be();
+            state.apply_block(&BlockImage::from_local(genesis))?;
+            let _ = state.publish_checkpoint()?;
+            let child_hash = child.block_hash().0.to_string_be();
+            state.apply_block(&BlockImage::from_local(child))?;
+            let durable_witness = || -> Result<_, TestError> {
+                bitcoin_rs_storage::recovery_evidence::read_witness(&data_dir, &genesis_hash)?
+                    .ok_or(TestError::Missing("published checkpoint witness"))
+            };
+            let (published_tx, published_rx) = crossbeam_channel::bounded(1);
+            state.chainstate().set_checkpoint_published_hook(move || {
+                let _ = published_tx.try_send(());
+            });
+            let mut gate =
+                bitcoin_rs_consensus::test_gate::arm_in("chain::checkpoint::publish", &data_dir);
+            let worker = state
+                .start_chainstate_maintenance()
+                .map_err(std::io::Error::other)?;
+            let result = (|| -> Result<_, TestError> {
+                gate.wait_reached(Duration::from_secs(30))
+                    .map_err(std::io::Error::other)?;
+                let paused = durable_witness()?;
+                gate.release();
+                published_rx.recv_timeout(Duration::from_secs(30))?;
+                Ok((paused, durable_witness()?))
+            })();
+            drop(gate);
+            state.request_shutdown();
+            worker.join().map_err(|_| TestError::ThreadPanicked)?;
+            let (paused, witness) = result?;
+            assert_eq!(
+                (paused.height, paused.block_hash),
+                (0, genesis_hash),
+                "background maintenance cannot publish the child checkpoint before release"
+            );
+            assert_eq!((witness.height, witness.block_hash), (1, child_hash));
+            Ok(())
+        }
+
+        #[test]
         fn the_chain_transaction_count_survives_a_checkpoint_restart() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
             let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);

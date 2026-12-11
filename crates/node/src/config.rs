@@ -105,8 +105,6 @@ pub enum ConfigError {
     PoolDatadirMissing,
     #[error("--pool requires --pool-share-difficulty")]
     PoolShareDifficultyMissing,
-    #[error("--pool requires --mining-payout-address")]
-    PoolPayoutAddressMissing,
     #[error("--mining-payout-address must encode the --pool-reward-script scriptPubKey")]
     PoolPayoutScriptMismatch,
     #[error("invalid mining payout address: {parse_error}")]
@@ -762,10 +760,9 @@ impl NodeConfig {
         validate_log_level(&self.observability.log_level)?;
         if let Some(pool) = &self.pool {
             pool.validate()?;
-            if self.mining.payout_script.is_empty() {
-                return Err(ConfigError::PoolPayoutAddressMissing);
-            }
-            if self.mining.payout_script != pool.reward_script {
+            if !self.mining.payout_script.is_empty()
+                && self.mining.payout_script != pool.reward_script
+            {
                 return Err(ConfigError::PoolPayoutScriptMismatch);
             }
         }
@@ -1091,9 +1088,6 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     config.pool = resolve_pool(&settings)?;
     if let Some(weight) = settings.mining.reserved_weight {
         config.mining.coinbase_reserve = bitcoin_rs_wire::mining::CoinbaseReserve::external(weight);
-    }
-    if config.pool.is_some() && settings.mining.payout_address.is_none() {
-        return Err(ConfigError::PoolPayoutAddressMissing);
     }
     if let Some(address) = settings.mining.payout_address {
         config.mining.payout_script = decode_payout_script(config.network, &address)?;
@@ -1462,7 +1456,7 @@ mod tests {
     #[cfg(feature = "pool")]
     #[test]
     fn pool_requires_explicit_policy_and_listener() {
-        for missing in 0..7 {
+        for missing in 0..6 {
             let mut layer = pool_layer();
             match missing {
                 0 => layer.pool.datadir = None,
@@ -1470,8 +1464,7 @@ mod tests {
                 2 => layer.pool.share_difficulty = None,
                 3 => layer.pool.window_work = None,
                 4 => layer.pool.reward_script = None,
-                5 => layer.mining.payout_address = None,
-                6 => layer.pool.datadir = Some(PathBuf::new()),
+                5 => layer.pool.datadir = Some(PathBuf::new()),
                 _ => unreachable!(),
             }
             assert!(
@@ -1479,6 +1472,13 @@ mod tests {
                 "missing explicit input {missing}"
             );
         }
+
+        let mut layer = pool_layer();
+        layer.mining.payout_address = None;
+        assert!(
+            super::resolve(&[&layer]).is_ok(),
+            "the reward script alone is sufficient without a payout address"
+        );
     }
 
     #[cfg(feature = "pool")]
@@ -1486,10 +1486,20 @@ mod tests {
     fn pool_payout_address_must_encode_the_reward_script() -> Result<(), TestError> {
         let mut layer = pool_layer();
         layer.pool.reward_script = Some("51".to_owned());
-        assert!(
-            super::resolve(&[&layer]).is_err(),
-            "payout address and reward script must match"
-        );
+        match super::resolve(&[&layer]) {
+            Err(ConfigError::PoolPayoutScriptMismatch) => {}
+            other => panic!("payout address and reward script must match: {other:?}"),
+        }
+
+        let mut layer = pool_layer();
+        layer.pool.reward_script = Some("51".to_owned());
+        layer.mining.payout_address = None;
+        let config = super::resolve(&[&layer])?;
+        let pool = config
+            .pool
+            .ok_or(TestError::Missing("pool configuration"))?;
+        assert_eq!(pool.reward_script, vec![0x51]);
+        assert!(config.mining.payout_script.is_empty());
 
         let matching = pool_layer();
         let config = super::resolve(&[&matching])?;

@@ -2267,6 +2267,58 @@ mod tests {
         rpc.dispatch(method, params)
     }
 
+    // API-02
+    #[test]
+    fn getblock_answers_core_pruned_data_error_for_a_pruned_body() -> Result<(), TestError> {
+        use bitcoin_rs_wire::RpcError;
+        use sonic_rs::json;
+
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        config.storage.prune_target_mb = 550;
+        let state = NodeState::open(config, None)?;
+        let genesis = BlockImage::from_local(
+            bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
+        );
+        state.apply_block(&genesis)?;
+        let mut previous = genesis.block_hash();
+        let margin = bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
+        let mut pruned = None;
+        for height in 1..=margin + 2 {
+            let block = BlockImage::from_local(
+                bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(previous, height)?,
+            );
+            state.apply_block(&block)?;
+            previous = block.block_hash();
+            if height == 1 {
+                pruned = Some(previous);
+            }
+        }
+        let pruned = pruned.ok_or(TestError::Missing("height 1 block hash"))?;
+        state.publish_checkpoint()?;
+        let rpc = production_rpc(&state)?;
+        call(&rpc, "pruneblockchain", &json!([2]))?;
+        for verbosity in [0, 1, 2] {
+            let error = call(&rpc, "getblock", &json!([pruned.to_string(), verbosity]))
+                .err()
+                .ok_or(TestError::ExpectationFailed(
+                    "getblock served a pruned body",
+                ))?;
+            assert!(
+                matches!(
+                    error,
+                    RpcError::Misc(ref reason) if reason == "Block not available (pruned data)"
+                ),
+                "verbosity {verbosity} answered {error:?}"
+            );
+        }
+        assert!(
+            call(&rpc, "getblock", &json!([previous.to_string(), 0])).is_ok(),
+            "the retained tip must still be served"
+        );
+        Ok(())
+    }
+
     // RCV-16, API-39
     #[test]
     fn a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it()
