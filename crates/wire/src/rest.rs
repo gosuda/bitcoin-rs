@@ -281,7 +281,7 @@ fn route_mempool(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
                 },
                 None => true,
             };
-            match query_param(query, "mempool_sequence") {
+            let include_sequence = match query_param(query, "mempool_sequence") {
                 Some(raw) if raw != "true" && raw != "false" => {
                     return bad_request(
                         "The \"mempool_sequence\" query parameter must be either \"true\" or \"false\".",
@@ -292,9 +292,10 @@ fn route_mempool(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
                         "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
                     );
                 }
-                _ => {}
-            }
-            json_response(getrawmempool(ctx, &json!([verbose])))
+                Some("true") => true,
+                _ => false,
+            };
+            json_response(getrawmempool(ctx, &json!([verbose, include_sequence])))
         }
         _ => unreachable!("mempool resource validated before rendering"),
     }
@@ -2197,5 +2198,31 @@ mod tests {
                 "{format}"
             );
         }
+    }
+
+    #[test]
+    fn mempool_contents_sequence_returns_object_with_txids_and_sequence() {
+        let ctx = Arc::new(Context::new());
+        let response = route(
+            &ctx,
+            "/rest/mempool/contents.json",
+            "verbose=false&mempool_sequence=true",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value =
+            sonic_rs::from_slice::<Value>(&response.body).expect("mempool contents JSON");
+        let txids = value
+            .get("txids")
+            .expect("txids")
+            .as_array()
+            .expect("txids array");
+        assert!(txids.is_empty());
+        assert!(
+            value
+                .get("mempool_sequence")
+                .and_then(Value::as_u64)
+                .is_some()
+        );
     }
 }
