@@ -75,10 +75,10 @@ jobs:
           path: .fuzz-corpus
           persist-credentials: false
       - uses: ./.github/actions/native-deps
-      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb # nightly
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@9534c84618278caac52cb373bb164ed464dbd8af # cargo-fuzz
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-fuzz
         with:
           tool: cargo-fuzz@0.13.2
       - name: Run campaign
@@ -112,7 +112,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Download campaign outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: daily-fuzz-*
           path: campaign-output
@@ -196,7 +196,7 @@ jobs:
           echo "changed=true" >> "${GITHUB_OUTPUT}"
           echo "changed_targets=${changed_targets[*]}" >> "${GITHUB_OUTPUT}"
           printf 'Updated targets: %s\n' "${changed_targets[*]}" >> "${GITHUB_STEP_SUMMARY}"
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.apply.outputs.changed == 'true'
       - uses: ./policy-owner/.github/actions/test-deps
         if: steps.apply.outputs.changed == 'true'

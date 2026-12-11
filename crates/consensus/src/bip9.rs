@@ -199,9 +199,10 @@ pub fn versionbits_block_version(
 mod tests {
     use super::DeploymentState::{Active, Defined, Failed, LockedIn, Started};
     use super::{
-        DeploymentContext, DeploymentParams, DeploymentState, compute_state,
-        versionbits_block_version,
+        CSV_DEPLOYMENT_ID, DeploymentContext, DeploymentParams, DeploymentState,
+        SEGWIT_DEPLOYMENT_ID, compute_state, deployment_params, versionbits_block_version,
     };
+    use crate::primitives::Network;
     use std::collections::BTreeMap;
 
     struct SyntheticCtx {
@@ -266,6 +267,118 @@ mod tests {
                 expected,
                 "{params:?} at {height}"
             );
+        }
+    }
+
+    #[test]
+    fn deployment_params_match_core_chainparams() {
+        assert_eq!(
+            deployment_params(Network::Mainnet, CSV_DEPLOYMENT_ID),
+            Some(DeploymentParams {
+                bit: 0,
+                start_time: 1_462_060_800,
+                timeout: 1_493_596_800,
+                period: 2016,
+                threshold: 1916
+            })
+        );
+        assert_eq!(
+            deployment_params(Network::Mainnet, SEGWIT_DEPLOYMENT_ID),
+            Some(DeploymentParams {
+                bit: 1,
+                start_time: 1_479_168_000,
+                timeout: 1_510_704_000,
+                period: 2016,
+                threshold: 1916
+            })
+        );
+        assert_eq!(
+            deployment_params(Network::Testnet3, CSV_DEPLOYMENT_ID),
+            Some(DeploymentParams {
+                bit: 0,
+                start_time: 1_456_790_400,
+                timeout: 1_493_596_800,
+                period: 2016,
+                threshold: 1512
+            })
+        );
+        assert_eq!(
+            deployment_params(Network::Testnet3, SEGWIT_DEPLOYMENT_ID),
+            Some(DeploymentParams {
+                bit: 1,
+                start_time: 1_462_060_800,
+                timeout: 1_493_596_800,
+                period: 2016,
+                threshold: 1512
+            })
+        );
+
+        for network in [Network::Testnet4, Network::Signet, Network::Regtest] {
+            for deployment_id in [CSV_DEPLOYMENT_ID, SEGWIT_DEPLOYMENT_ID] {
+                assert_eq!(deployment_params(network, deployment_id), None);
+            }
+        }
+        assert_eq!(deployment_params(Network::Mainnet, 2), None);
+    }
+
+    #[test]
+    fn deployment_state_pins_mtp_equality_and_timeout_priority() {
+        let params = DeploymentParams {
+            bit: 0,
+            start_time: 100,
+            timeout: 500,
+            period: 10,
+            threshold: 8,
+        };
+        let signalling: Vec<(u32, i32)> = (10..20)
+            .map(|height| (height, if height < 18 { 0x2000_0001 } else { 0 }))
+            .collect();
+        let ctx = |mtps: &[(u32, u32)], versions: &[(u32, i32)]| SyntheticCtx {
+            versions: versions.iter().copied().collect(),
+            mtps: mtps.iter().copied().collect(),
+        };
+
+        assert_eq!(compute_state(&ctx(&[(9, 99)], &[]), 10, params), Defined);
+        assert_eq!(compute_state(&ctx(&[(9, 100)], &[]), 10, params), Started);
+        assert_eq!(compute_state(&ctx(&[(9, 500)], &[]), 10, params), Failed);
+
+        assert_eq!(
+            compute_state(&ctx(&[(9, 100), (19, 500)], &signalling), 20, params),
+            Failed
+        );
+
+        assert_eq!(
+            compute_state(
+                &ctx(&[(9, 100), (19, 200), (29, 501)], &signalling),
+                30,
+                params
+            ),
+            Active
+        );
+
+        let Some(csv) = deployment_params(Network::Mainnet, CSV_DEPLOYMENT_ID) else {
+            panic!("Core defines CSV on Mainnet");
+        };
+        for (signal_count, expected) in [(1915_u32, Started), (1916_u32, LockedIn)] {
+            let versions: Vec<(u32, i32)> = (2016..4032)
+                .map(|height| {
+                    (
+                        height,
+                        if height < 2016 + signal_count {
+                            0x2000_0001
+                        } else {
+                            0
+                        },
+                    )
+                })
+                .collect();
+            let ctx = SyntheticCtx {
+                versions: versions.iter().copied().collect(),
+                mtps: [(2015, 1_462_060_800), (4031, 1_462_060_800)]
+                    .into_iter()
+                    .collect(),
+            };
+            assert_eq!(compute_state(&ctx, 4032, csv), expected);
         }
     }
 
