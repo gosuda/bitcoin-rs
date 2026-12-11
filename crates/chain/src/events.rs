@@ -151,19 +151,8 @@ pub struct ChainEventPublisher {
     snapshot: RwLock<ChainSnapshot>,
 }
 
-#[cfg(test)]
-thread_local! {
-    static RECORD_PAUSE: std::cell::RefCell<
-        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
-    > = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn pause_next_record(entered: std::sync::mpsc::Sender<()>, release: std::sync::mpsc::Receiver<()>) {
-    RECORD_PAUSE.with(|cell| {
-        *cell.borrow_mut() = Some((entered, release));
-    });
-}
+#[cfg(feature = "test-seam")]
+const RECORD_POINT: &str = "chain::events::record";
 
 impl ChainEventPublisher {
     pub fn new(initial: ChainSnapshot) -> Self {
@@ -196,11 +185,8 @@ impl ChainEventPublisher {
 
     pub fn record(&self, kind: HintKind, height: u32, hash: Hash256) -> ChainEventHint {
         let mut snapshot = self.snapshot.write();
-        #[cfg(test)]
-        if let Some((entered, release)) = RECORD_PAUSE.with(|cell| cell.take()) {
-            let _ = entered.send(());
-            let _ = release.recv();
-        }
+        #[cfg(feature = "test-seam")]
+        bitcoin_rs_consensus::test_gate::point(RECORD_POINT);
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
         *snapshot = ChainSnapshot {
             epoch: self.epoch,
@@ -492,24 +478,18 @@ mod tests {
         let initial = publisher.snapshot();
         assert_eq!(initial.sequence, 0);
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
         std::thread::scope(|scope| {
-            let _release_on_panic = ReleaseOnDrop(Some(release_tx.clone()));
-            scope.spawn(|| {
-                pause_next_record(entered_tx, release_rx);
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            let publisher = &publisher;
+            scope.spawn(move || {
+                let _ = gate_tx.send(bitcoin_rs_consensus::test_gate::arm(RECORD_POINT));
                 let _ = publisher.record(HintKind::Connected, 10, hash_a);
             });
-            entered_rx
-                .recv()
+            let timeout = std::time::Duration::from_secs(30);
+            let gate = gate_rx
+                .recv_timeout(timeout)
+                .expect("receive the record gate");
+            gate.wait_reached(timeout)
                 .expect("A must pause inside record holding the publish lock");
             assert!(
                 publisher.snapshot.try_read().is_none(),
@@ -521,7 +501,7 @@ mod tests {
                 "sequence allocation waits for the lock"
             );
             let second = scope.spawn(|| publisher.record(HintKind::Connected, 11, hash_b).sequence);
-            let _ = release_tx.send(());
+            drop(gate);
             let middle = publisher.snapshot();
             assert!(
                 middle.sequence == 1 || middle.sequence == 2,

@@ -1239,60 +1239,53 @@ mod tests {
         let mut first = bitcoin_rs_p2p::InboundBlock::from_local(block1);
         first.source = Some(source);
         inbound_blocks_tx.send(first)?;
-        let sync = Arc::new(sync);
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (wake_tx, queued_rx) = crossbeam_channel::bounded(1);
-        let ticking = Arc::clone(&sync);
-        let worker = std::thread::spawn(move || {
-            crate::sync::gate_connect_sub_windows(move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-            });
-            let shutdown = ticking.chain.shutdown_reader();
-            while !shutdown.is_triggered() {
-                crossbeam_channel::select_biased! {
-                    recv(shutdown.closed()) -> _ => break,
-                    recv(queued_rx) -> work => {
-                        if work.is_err() || shutdown.is_triggered() {
-                            break;
+        std::thread::scope(|scope| -> TestResult {
+            let point = crate::sync::CONNECT_SUB_WINDOW_POINT;
+            let (gates_tx, gates_rx) = std::sync::mpsc::channel();
+            let (wake_tx, queued_rx) = crossbeam_channel::bounded(1);
+            let ticking = &sync;
+            let worker = scope.spawn(move || {
+                let first = bitcoin_rs_consensus::test_gate::arm(point);
+                let second = bitcoin_rs_consensus::test_gate::arm(point);
+                if gates_tx.send((first, second)).is_err() {
+                    return;
+                }
+                let shutdown = ticking.chain.shutdown_reader();
+                while !shutdown.is_triggered() {
+                    crossbeam_channel::select_biased! {
+                        recv(shutdown.closed()) -> _ => break,
+                        recv(queued_rx) -> work => {
+                            if work.is_err() || shutdown.is_triggered() {
+                                break;
+                            }
+                            ticking.tick();
                         }
-                        ticking.tick();
                     }
                 }
-            }
-        });
-        wake_tx
-            .send(())
-            .map_err(|_| std::io::Error::other("tick thread did not start"))?;
-        if entered_rx.recv_timeout(Duration::from_secs(30)).is_err() {
+            });
+            let timeout = Duration::from_secs(30);
+            let (first, second) = gates_rx
+                .recv_timeout(timeout)
+                .map_err(std::io::Error::other)?;
+            wake_tx
+                .send(())
+                .map_err(|_| std::io::Error::other("tick thread did not start"))?;
+            first.wait_reached(timeout).map_err(std::io::Error::other)?;
+            let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(block2);
+            inbound.source = Some(source);
+            inbound_blocks_tx.send(inbound)?;
+            wake_tx
+                .send(())
+                .map_err(|_| std::io::Error::other("the second wake did not queue"))?;
+            drop(first);
+            second
+                .wait_reached(timeout)
+                .map_err(std::io::Error::other)?;
             sync.chain.request_shutdown();
-            let _ = release_tx.send(());
-            let _ = worker.join();
-            return Err(std::io::Error::other("the first block did not apply").into());
-        }
-        let mut second = bitcoin_rs_p2p::InboundBlock::from_local(block2);
-        second.source = Some(source);
-        inbound_blocks_tx.send(second)?;
-        wake_tx
-            .send(())
-            .map_err(|_| std::io::Error::other("the second wake did not queue"))?;
-        release_tx
-            .send(())
-            .map_err(|_| std::io::Error::other("tick thread ended before first release"))?;
-        if entered_rx.recv_timeout(Duration::from_secs(30)).is_err() {
-            sync.chain.request_shutdown();
-            let _ = release_tx.send(());
-            let _ = worker.join();
-            return Err(std::io::Error::other("the second block did not reach apply").into());
-        }
-        sync.chain.request_shutdown();
-        release_tx
-            .send(())
-            .map_err(|_| std::io::Error::other("tick thread ended before second release"))?;
-        worker
-            .join()
-            .map_err(|_| std::io::Error::other("tick thread panicked"))?;
+            drop(second);
+            worker.join().map_err(|_| TestError::ThreadPanicked)?;
+            Ok(())
+        })?;
         let applied = applied_tip
             .load_full()
             .ok_or_else(|| std::io::Error::other("missing applied tip"))?;
