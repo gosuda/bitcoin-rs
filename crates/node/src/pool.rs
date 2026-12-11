@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub(crate) struct PoolService {
     chain: Arc<ledger::NodeChainView>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
     v1: Option<Server>,
     #[cfg(feature = "pool-sv2")]
     v2: Option<sv2::Sv2Service>,
@@ -136,6 +138,7 @@ impl PoolService {
             chain,
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
             v1: None,
             #[cfg(feature = "pool-sv2")]
             v2: None,
@@ -199,6 +202,7 @@ impl PoolService {
                 Arc::clone(&limiter),
             )?);
         }
+        let abandoned = Arc::clone(&self.abandoned);
         let core = Arc::clone(&self.core);
         let host = Arc::clone(&self.host);
         let chain = Arc::clone(&self.chain);
@@ -209,7 +213,7 @@ impl PoolService {
                 .spawn(move || {
                     let current = std::thread::current();
                     let _guard = cancel.on_cancel(move || current.unpark());
-                    while !cancel.is_triggered() {
+                    while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
                             Ok(_) => {
                                 if std::mem::take(&mut refused_by_quarantine) {
@@ -226,14 +230,19 @@ impl PoolService {
                                 log::warn!("pool template refresh unavailable: {error}");
                             }
                         }
-                        if let Err(error) = host.reconcile(&chain) {
+                        if let Err(error) = host.reconcile(&chain, &|| abandoned.load(Ordering::Acquire)) {
                             tracing::error!(%error, "pool chain reconciliation failed");
+                        }
+                        if abandoned.load(Ordering::Acquire) {
+                            break;
                         }
                         core.drain_outbox();
                         std::thread::park_timeout(Duration::from_millis(250));
                     }
-                    core.drain_outbox();
-                    while matches!(host.drain_one_block_record(), Ok(true)) {}
+                    if !abandoned.load(Ordering::Acquire) {
+                        core.drain_outbox();
+                        while !abandoned.load(Ordering::Acquire) && matches!(host.drain_one_block_record(), Ok(true)) {}
+                    }
                 })?,
         );
         Ok(())
@@ -273,6 +282,7 @@ impl PoolService {
                 }
             } else {
                 log::error!("pool reconciliation worker still blocked; abandoning join");
+                self.abandoned.store(true, Ordering::Release);
                 drop(worker);
                 failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
@@ -1234,7 +1244,7 @@ mod tests {
             .chainstate()
             .set_consensus_quarantine(quarantine_evidence())
             .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
-        round.host.reconcile(&round.view)?;
+        round.host.reconcile(&round.view, &|| false)?;
         assert_eq!(round.round_state()?, RoundState::Pending);
         assert_eq!(round.ledger.balance(MinerId(42))?, Balance::default());
 
@@ -1243,7 +1253,7 @@ mod tests {
             .chainstate()
             .clear_consensus_quarantine("verified")
             .map_err(|_| TestError::ExpectationFailed("quarantine clear"))?;
-        round.host.reconcile(&round.view)?;
+        round.host.reconcile(&round.view, &|| false)?;
         assert_eq!(round.round_state()?, RoundState::Matured);
         assert_eq!(
             round.ledger.balance(MinerId(42))?.available_sat,
@@ -1263,7 +1273,7 @@ mod tests {
 
         let staged = handle.set_while_parked(
             || quarantine.is_quarantined(),
-            || round.host.reconcile(&round.view),
+            || round.host.reconcile(&round.view, &|| false),
             || {
                 chain
                     .set_consensus_quarantine(quarantine_evidence())
@@ -1300,7 +1310,7 @@ mod tests {
 
         let staged = handle.set_while_parked(
             || quarantine.is_quarantined(),
-            || round.host.reconcile(&round.view),
+            || round.host.reconcile(&round.view, &|| false),
             || {
                 chain
                     .set_consensus_quarantine(quarantine_evidence())
