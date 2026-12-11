@@ -352,21 +352,15 @@ impl<S: KvStore> NodePruneService<S> {
             prune_target_mb,
         })
     }
-}
 
-impl<S: KvStore> PruneService for NodePruneService<S> {
-    fn prune_to_height(
+    fn execute_prune_height(
         &self,
-        requested_height: u32,
+        height: u32,
     ) -> core::result::Result<PruneResult, PruneServiceError> {
         self.authority
-            .prune_at_applied_tip(|height| {
-                let applied_tip_height = height
-                    .ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
-                let updated_pruneheight = self
-                    .pruneheight
-                    .lock()
-                    .map_or(requested_height, |height| height.max(requested_height));
+            .prune_at_applied_tip(|tip| {
+                let applied_tip_height =
+                    tip.ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
                 let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
                 bitcoin_rs_storage::pruning::prune_to_height(
                     &*self.store,
@@ -374,7 +368,7 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
                     &self.retention,
                     applied_tip_height,
                     durable_tip_height,
-                    updated_pruneheight,
+                    height,
                     |_pruned_below| Ok(()),
                 )
                 .map_err(|err| match err {
@@ -383,19 +377,28 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
                     }
                     other => PruneServiceError::failed(other.to_string()),
                 })?;
-
                 {
                     let mut published = self.pruneheight.lock();
-                    *published = Some(published.map_or(updated_pruneheight, |height| {
-                        height.max(updated_pruneheight)
-                    }));
+                    *published = Some(published.map_or(height, |stored| stored.max(height)));
                 }
-
                 Ok(PruneResult {
-                    pruneheight: updated_pruneheight,
+                    pruneheight: height,
                 })
             })
             .map_err(|error| PruneServiceError::failed(error.to_string()))?
+    }
+}
+
+impl<S: KvStore> PruneService for NodePruneService<S> {
+    fn prune_to_height(
+        &self,
+        requested_height: u32,
+    ) -> core::result::Result<PruneResult, PruneServiceError> {
+        let updated_pruneheight = self
+            .pruneheight
+            .lock()
+            .map_or(requested_height, |height| height.max(requested_height));
+        self.execute_prune_height(updated_pruneheight)
     }
 
     fn prune_to_target(&self) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
@@ -407,6 +410,11 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         if shutdown.is_triggered() {
             return Ok(None);
         }
+        bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(
+            &*self.store,
+            &self.block_files,
+        )
+        .map_err(|error| PruneServiceError::failed(error.to_string()))?;
         if self.authority.block_body_store().is_none() {
             return Ok(None);
         }
@@ -427,7 +435,7 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             return Ok(None);
         }
         match selected_height {
-            Some(height) => self.prune_to_height(height).map(Some),
+            Some(height) => self.execute_prune_height(height).map(Some),
             None => Ok(None),
         }
     }
