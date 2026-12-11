@@ -17532,6 +17532,8 @@ mod tests {
 
     // SYNC-04
     #[test]
+    fn reorg_preflight_body_persist_failure_closes_for_recovery_and_requests_shutdown() -> TestResult
+    {
         let dir = tempfile::tempdir()?;
         let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
         config.data_dir = dir.path().join("node");
