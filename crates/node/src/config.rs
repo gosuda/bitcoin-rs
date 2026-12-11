@@ -200,6 +200,13 @@ pub enum ConfigError {
     IndexBundleRequiresTxindex { flag: &'static str },
     #[error("transaction, script and compact-filter indexing are not compatible with -prune")]
     PruneWithIndexes,
+    #[error(
+        "prune target {prune_target_mb} MiB exceeds the {max_prune_target_mb} MiB limit that getblockchaininfo can report"
+    )]
+    PruneTargetTooLarge {
+        prune_target_mb: u64,
+        max_prune_target_mb: u64,
+    },
     #[error(transparent)]
     RpcAuth(#[from] bitcoin_rs_wire::auth::AuthError),
     #[error("failed to generate RPC cookie randomness: {randomness_error}")]
@@ -733,6 +740,13 @@ impl NodeConfig {
         if self.p2p.relay_offers.stale_tip_prefers_blocks && !self.p2p.relay_offers.stale_tip_relay
         {
             return Err(ConfigError::StaleTipPrefersBlocks);
+        }
+        const MAX_PRUNE_TARGET_MB: u64 = i64::MAX.unsigned_abs() / (1024 * 1024);
+        if self.storage.prune_target_mb > MAX_PRUNE_TARGET_MB {
+            return Err(ConfigError::PruneTargetTooLarge {
+                prune_target_mb: self.storage.prune_target_mb,
+                max_prune_target_mb: MAX_PRUNE_TARGET_MB,
+            });
         }
         if self.storage.prune_target_mb > 0
             && (self.indexes.txindex
@@ -2720,6 +2734,29 @@ mod tests {
                 panic!("prune with indexes must fail validation");
             };
             assert!(matches!(error, ConfigError::PruneWithIndexes), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn prune_target_beyond_the_rpc_reportable_size_is_refused() {
+        let max_mb = i64::MAX.unsigned_abs() / (1024 * 1024);
+        for (prune_target_mb, accepted) in [(max_mb, true), (max_mb + 1, false)] {
+            let user = UserConfig {
+                storage: StorageOverrides {
+                    prune_target_mb: Some(prune_target_mb),
+                    ..StorageOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let result = super::resolve(&[&user]);
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ConfigError::PruneTargetTooLarge { .. })
+                ));
+            }
         }
     }
 
