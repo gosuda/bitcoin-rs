@@ -110,6 +110,8 @@ impl ScriptHash {
     }
 
     pub fn from_script_bytes(script: &[u8]) -> Self {
+        #[cfg(test)]
+        SCRIPT_HASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
         Self {
             bytes: Sha256::digest(script).into(),
         }
@@ -129,6 +131,11 @@ impl ScriptHash {
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCRIPT_HASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub struct ScriptHashRow;
@@ -370,6 +377,21 @@ impl TxPosition {
     }
 
     #[must_use]
+    pub fn try_new(offset: u32, byte_len: u32) -> Option<Self> {
+        if offset > U24_MAX || byte_len > U24_MAX {
+            return None;
+        }
+        let end = offset.checked_add(byte_len)?;
+        if usize::try_from(end).map_or(true, |end| end > MAX_POSITION_END_BYTES) {
+            return None;
+        }
+        Some(Self {
+            offset: encode_u24_le(offset),
+            len: encode_u24_le(byte_len),
+        })
+    }
+
+    #[must_use]
     pub const fn offset(self) -> u32 {
         decode_u24_le(self.offset)
     }
@@ -559,6 +581,14 @@ mod tests {
         let third = super::TxPosition::new(256, 30);
         assert!(first < second);
         assert!(second < third);
+    }
+
+    #[test]
+    fn try_new_bounds_the_position_end_to_the_body_cap() {
+        use super::{MAX_POSITION_END_BYTES, TxPosition};
+        let cap = u32::try_from(MAX_POSITION_END_BYTES).unwrap_or(0);
+        assert!(TxPosition::try_new(cap - 100, 100).is_some());
+        assert!(TxPosition::try_new(cap - 99, 100).is_none());
     }
 
     #[test]

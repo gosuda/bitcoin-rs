@@ -114,7 +114,7 @@ fn finish_worker(
         }
         tracing::error!(%error, "txindex worker open or run failed");
         fail_worker(runtime, lifecycle, generation, &error.to_string());
-        if matches!(error, DerivedIndexWorkerError::OpenTimeout { .. }) {
+        if matches!(error, DerivedIndexWorkerError::OpenTimeout { .. } | DerivedIndexWorkerError::OpenStoppedDetached) {
             return;
         }
     }
@@ -475,6 +475,13 @@ pub(super) fn open_derived_index_with_timeout(
             Err(DerivedIndexWorkerError::OpenTimeout { secs })
         }
         Err(DerivedIndexWorkerError::OpenStopped) => {
+            let grace = Instant::now() + Duration::from_secs(5);
+            while rx.is_empty() && Instant::now() < grace {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if rx.is_empty() {
+                return Err(DerivedIndexWorkerError::OpenStoppedDetached);
+            }
             let _ = waiter_tx.send(());
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
@@ -1361,6 +1368,106 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
+    #[test]
+    fn open_stopped_detach_keeps_the_namespace_poisoned_until_helper_exit()
+    -> std::io::Result<()> {
+        struct DropProbe(crossbeam_channel::Sender<()>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("txindex");
+        let generation = Generation::new(7);
+        let runtime = DerivedIndexRuntime::new(crossbeam_channel::bounded(1).0);
+        let lifecycle = Arc::new(ArcSwap::from_pointee(DerivedIndexLifecycle::Opening));
+        assert!(NAMESPACE_REGISTRY.claim(key.clone(), generation.id()));
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
+        let store_dir = dir.path().join("txindex");
+        let mut spec = recovery_open_spec(dir.path());
+        spec.open_store = Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let guard: bitcoin_rs_storage::StoreGuard = Arc::new(DropProbe(dropped_tx.clone()));
+            let store = Arc::new(
+                bitcoin_rs_storage::RocksDbStore::open_with_cache(&store_dir, 8 * 1024 * 1024)
+                    .map(|store| store.guarded_by(guard))
+                    .map_err(DerivedIndexWorkerError::Storage)?,
+            );
+            open_derived_index_store_on_worker(store, crate::runtime::DEFAULT_BATCH_LIMITS, 1)
+        });
+        let shutdown = LatchWriter::new();
+        let shutdown_reader = shutdown.reader();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<bool>(1);
+        let worker_key = key.clone();
+        let opener = thread::spawn(move || {
+            let result = open_derived_index_with_timeout(
+                &spec,
+                &spec.data_dir.join("txindex"),
+                Duration::from_secs(30),
+                &shutdown_reader,
+                || false,
+                generation.id(),
+            );
+            let detached = matches!(result, Err(DerivedIndexWorkerError::OpenStoppedDetached));
+            finish_worker(
+                &runtime,
+                &lifecycle,
+                &generation,
+                &worker_key,
+                result.map(drop),
+                &LatchWriter::new(),
+            );
+            let _ = done_tx.send(detached);
+        });
+
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "helper must block in open before the shutdown"
+        );
+        shutdown.trigger();
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| std::io::Error::other("worker must finish"))?,
+            "open must detach via shutdown while the helper is stalled"
+        );
+        opener
+            .join()
+            .map_err(|_| std::io::Error::other("worker must exit after the shutdown detach"))?;
+        assert!(
+            NAMESPACE_REGISTRY.is_poisoned(&key),
+            "namespace must be poisoned on open stopped detach"
+        );
+        assert!(
+            !NAMESPACE_REGISTRY.claim(key.clone(), 999),
+            "restart must fail while the detached helper still runs"
+        );
+
+        release_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("release stalled helper"))?;
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| std::io::Error::other("detached helper store must drop after release"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !NAMESPACE_REGISTRY.claim(key.clone(), 999) {
+            assert!(
+                Instant::now() < deadline,
+                "namespace must be reclaimable after proven writer exit"
+            );
+            std::thread::yield_now();
+        }
+        NAMESPACE_REGISTRY.release(&key, 999);
+        Ok(())
+    }
+
     #[test]
     fn completed_worker_outcomes_release_without_poisoning() -> std::io::Result<()> {
         for result in [
@@ -1899,6 +2006,52 @@ mod tests {
             "open thread must resume the helper panic, not another panic"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn open_stopped_detaches_from_a_blocked_helper() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_dir = dir.path().join("txindex");
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let mut spec = recovery_open_spec(dir.path());
+        spec.open_store = Arc::new(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Err(DerivedIndexWorkerError::Stopped)
+        });
+        let shutdown = LatchWriter::new();
+        let shutdown_reader = shutdown.reader();
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        thread::spawn(move || {
+            let result = open_derived_index_with_timeout(
+                &spec,
+                &store_dir,
+                Duration::from_secs(30),
+                &shutdown_reader,
+                || false,
+                spec.epoch,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert!(
+            started_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the helper must signal started before the shutdown"
+        );
+        shutdown.trigger();
+        let Ok(result) = result_rx.recv_timeout(Duration::from_secs(10)) else {
+            panic!("OpenStoppedDetached must return while the helper is still blocked in open_store");
+        };
+        assert!(
+            matches!(result, Err(DerivedIndexWorkerError::OpenStoppedDetached)),
+            "a blocked open must report OpenStoppedDetached, got {:?}",
+            result.as_ref().err()
+        );
+        assert!(
+            release_tx.send(()).is_ok(),
+            "the detached helper must still be blocked so it can be released"
+        );
         Ok(())
     }
 

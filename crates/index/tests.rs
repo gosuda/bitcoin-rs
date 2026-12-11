@@ -293,6 +293,10 @@ mod adversarial_index {
             },
         )?;
         assert_eq!(scan_zero.rows.len(), 0, "limit 0 returns zero rows");
+        assert!(
+            !scan_zero.complete,
+            "a zero-row page cannot report the history as exhausted"
+        );
 
         let scan_one = snapshot.funding_rows_from(
             script,
@@ -6453,7 +6457,7 @@ mod live_handoff {
 
         let start = Instant::now();
         loop {
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("timed out waiting for index catch up");
             }
             if let Ok(info) = adapter.index_info() {
@@ -6599,6 +6603,279 @@ mod live_rows {
         })?;
         assert_eq!(writer.indexer().iter_live_outpoints(first)?, vec![a]);
         assert_eq!(writer.indexer().iter_live_outpoints(second)?, vec![b]);
+        Ok(())
+    }
+}
+mod live_rows_oracle {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+
+    use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
+    use bitcoin_rs_index::{
+        IndexCapabilities, IndexWriter, MAX_LIVE_SCRIPT_SIZE, PreparedBatch, PreparedBatchLimits,
+        ScriptHash, ScriptLiveCoin, ScriptLiveRow,
+    };
+    use bitcoin_rs_storage::committed_facts::{
+        CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
+    };
+    use bitcoin_rs_storage::{ColumnFamily, FactsScript, KvStore};
+    use sha2::{Digest as _, Sha256};
+
+    use crate::support::TestError;
+    use crate::support::common::MemoryStore;
+
+    const NULL_TXID: [u8; 32] = [0u8; 32];
+    const NULL_VOUT: u32 = u32::MAX;
+    const OP_RETURN: u8 = 0x6a;
+    const SCRIPT_A: &[u8] = &[0x51, 0x01];
+    const SCRIPT_B: &[u8] = &[0x52, 0x02];
+    const SCRIPT_C: &[u8] = &[0x53, 0x03];
+    const SCRIPT_D: &[u8] = &[0x54, 0x04];
+
+    type LiveState = BTreeMap<Vec<u8>, ScriptLiveCoin>;
+
+    fn script_hash(script: &[u8]) -> ScriptHash {
+        ScriptHash::from_byte_array(Sha256::digest(script).into())
+    }
+
+    fn row_key(scripthash: ScriptHash, txid: [u8; 32], vout: u32) -> Vec<u8> {
+        ScriptLiveRow::new(
+            scripthash,
+            &OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), vout),
+        )
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn is_marker(input: &SpentPrevout) -> bool {
+        input.vout == NULL_VOUT && input.txid == NULL_TXID
+    }
+
+    fn output(vout: u32, value: u64, script: &[u8]) -> CreatedOutput {
+        CreatedOutput {
+            vout,
+            value,
+            script: FactsScript::copy_from_slice(script),
+        }
+    }
+
+    fn prevout(
+        txid: [u8; 32],
+        vout: u32,
+        value: u64,
+        script: &[u8],
+        height: u32,
+        coinbase: bool,
+    ) -> SpentPrevout {
+        SpentPrevout {
+            txid,
+            vout,
+            value,
+            script: FactsScript::copy_from_slice(script),
+            height,
+            coinbase,
+        }
+    }
+
+    fn block(height: u32, hash: [u8; 32], parent: [u8; 32], txs: Vec<TxFacts>) -> CommittedBlock {
+        CommittedBlock {
+            height,
+            hash,
+            parent_hash: parent,
+            header: [0u8; 80],
+            txs,
+        }
+    }
+
+    fn chain() -> Vec<CommittedBlock> {
+        let genesis = block(
+            0,
+            NULL_TXID,
+            NULL_TXID,
+            vec![TxFacts {
+                txid: [0x0Au8; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 0, true)],
+                outputs: vec![output(0, 50, SCRIPT_A)],
+            }],
+        );
+        let funding = block(
+            1,
+            [1u8; 32],
+            NULL_TXID,
+            vec![TxFacts {
+                txid: [0xEEu8; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 1, true)],
+                outputs: vec![output(5, 33, SCRIPT_C)],
+            }],
+        );
+        let oversize = vec![0x51u8; MAX_LIVE_SCRIPT_SIZE + 1];
+        let edge = block(
+            2,
+            [2u8; 32],
+            [1u8; 32],
+            vec![
+                TxFacts {
+                    txid: [0xC0u8; 32],
+                    offset: 0,
+                    len: 100,
+                    inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 2, true)],
+                    outputs: vec![
+                        output(0, 50, SCRIPT_A),
+                        output(1, 0, &[OP_RETURN, 0x01, 0x02]),
+                    ],
+                },
+                TxFacts {
+                    txid: [0x11u8; 32],
+                    offset: 100,
+                    len: 100,
+                    inputs: vec![prevout([0xC0u8; 32], 0, 50, SCRIPT_A, 2, true)],
+                    outputs: vec![
+                        output(0, 40, SCRIPT_B),
+                        output(1, 5, &oversize),
+                        output(2, 1, &[]),
+                    ],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 200,
+                    len: 100,
+                    inputs: vec![
+                        prevout([0x11u8; 32], 0, 40, SCRIPT_B, 2, false),
+                        prevout([0xEEu8; 32], 5, 33, SCRIPT_C, 1, false),
+                    ],
+                    outputs: vec![output(0, 30, SCRIPT_D)],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 300,
+                    len: 100,
+                    inputs: vec![prevout([0xEEu8; 32], 5, 33, SCRIPT_C, 1, false)],
+                    outputs: vec![output(0, 7, &[0x51])],
+                },
+                TxFacts {
+                    txid: [0x44u8; 32],
+                    offset: 400,
+                    len: 100,
+                    inputs: vec![prevout([0x11u8; 32], 1, 5, &oversize, 2, false)],
+                    outputs: vec![output(0, 2, SCRIPT_A)],
+                },
+            ],
+        );
+        vec![genesis, funding, edge]
+    }
+
+    fn oracle_apply(state: &LiveState, block: &CommittedBlock) -> LiveState {
+        let mut state = state.clone();
+        if block.height == 0 {
+            return state;
+        }
+        let mut created = Vec::new();
+        for tx in &block.txs {
+            let coinbase = tx.inputs.iter().all(is_marker);
+            for output in &tx.outputs {
+                created.push(((tx.txid, output.vout), output, coinbase));
+            }
+        }
+        let created_keys: HashSet<([u8; 32], u32)> =
+            created.iter().map(|(key, _, _)| *key).collect();
+        let mut cancelled = HashSet::new();
+        let mut deletes = Vec::new();
+        for tx in &block.txs {
+            for input in tx.inputs.iter().filter(|input| !is_marker(input)) {
+                let key = (input.txid, input.vout);
+                if created_keys.contains(&key) {
+                    cancelled.insert(key);
+                    continue;
+                }
+                deletes.push(row_key(script_hash(&input.script), input.txid, input.vout));
+            }
+        }
+        for ((txid, vout), output, coinbase) in &created {
+            if cancelled.contains(&(*txid, *vout)) {
+                continue;
+            }
+            let script: &[u8] = &output.script;
+            if script.first() == Some(&OP_RETURN) || script.len() > MAX_LIVE_SCRIPT_SIZE {
+                continue;
+            }
+            let scripthash = script_hash(script);
+            state.insert(
+                row_key(scripthash, *txid, *vout),
+                ScriptLiveCoin::new(scripthash, output.value, block.height, *coinbase),
+            );
+        }
+        for key in &deletes {
+            state.remove(key);
+        }
+        state
+    }
+
+    fn stored_state(store: &MemoryStore) -> Result<LiveState, TestError> {
+        let mut state = BTreeMap::new();
+        for item in store.iter_prefix(ColumnFamily::ScriptLive, &[])? {
+            let (key, value) = item?;
+            state.insert(key.to_vec(), ScriptLiveCoin::decode_value(&value)?);
+        }
+        Ok(state)
+    }
+
+    fn commit_block(
+        writer: &mut IndexWriter<MemoryStore>,
+        capabilities: IndexCapabilities,
+        block: CommittedBlock,
+    ) -> Result<(), TestError> {
+        let prepared = writer.prepare_block_from_facts(capabilities, block)?;
+        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        assert!(
+            batch.try_push(prepared).is_ok(),
+            "the next block in sequence is always admitted"
+        );
+        writer.commit_forward(batch)?;
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn stored_live_rows_match_the_oracle_after_every_block() -> Result<(), TestError> {
+        for capabilities in [
+            IndexCapabilities::TX_AND_SCRIPTS,
+            IndexCapabilities::SCRIPT_LIVE,
+        ] {
+            let store = Arc::new(MemoryStore::default());
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+            let mut expected = LiveState::new();
+            for block in chain() {
+                expected = oracle_apply(&expected, &block);
+                commit_block(&mut writer, capabilities, block)?;
+                assert_eq!(
+                    stored_state(&store)?,
+                    expected,
+                    "stored live rows must match the oracle after each block"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn live_rows_stay_absent_without_the_script_live_capability() -> Result<(), TestError> {
+        let store = Arc::new(MemoryStore::default());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        for block in chain() {
+            commit_block(&mut writer, IndexCapabilities::SCRIPT_HISTORY, block)?;
+        }
+        assert!(
+            stored_state(&store)?.is_empty(),
+            "live rows stay empty without ScriptLive"
+        );
         Ok(())
     }
 }

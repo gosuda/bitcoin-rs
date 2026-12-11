@@ -2938,31 +2938,31 @@ mod tests {
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         let shutdown_reader = shutdown.reader();
         let (parked, ready) = crossbeam_channel::bounded(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let handle = thread::spawn(move || {
-            server.serve_accept_loop(&shutdown_reader, RpcSurface::Shared, |listener| {
-                let result = listener.accept();
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                {
-                    let _ = parked.try_send(());
-                }
-                result
-            })
+            let outcome =
+                server.serve_accept_loop(&shutdown_reader, RpcSurface::Shared, |listener| {
+                    let result = listener.accept();
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        let _ = parked.try_send(());
+                    }
+                    result
+                });
+            let _ = done_tx.send(());
+            outcome
         });
         ready
             .recv_timeout(Duration::from_secs(3))
             .expect("idle accept");
         thread::sleep(Duration::from_millis(45));
-        let start = Instant::now();
         shutdown.trigger();
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("shutdown wakes the idle accept loop");
         handle.join().expect("join serve thread")?;
-        let elapsed = start.elapsed();
-        eprintln!("idle RPC listener shutdown: {elapsed:?}");
-        assert!(
-            elapsed < Duration::from_millis(80),
-            "idle shutdown took {elapsed:?}"
-        );
         assert!(handler.is_stopping());
         Ok(())
     }

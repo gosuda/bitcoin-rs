@@ -990,6 +990,8 @@ pub enum DerivedIndexWorkerError {
     Stopped,
     #[error("txindex store open abandoned on shutdown")]
     OpenStopped,
+    #[error("txindex store open abandoned on shutdown; helper thread detached")]
+    OpenStoppedDetached,
     #[error("txindex durable watermark changed while a forward batch was pending")]
     PendingDurableChanged,
     #[error("txindex storage error: {0}")]
@@ -1020,7 +1022,7 @@ pub enum DerivedIndexWorkerError {
 
 impl DerivedIndexWorkerError {
     fn abandoned_open(&self) -> bool {
-        matches!(self, Self::OpenStopped | Self::OpenTimeout { .. })
+        matches!(self, Self::OpenStopped | Self::OpenStoppedDetached | Self::OpenTimeout { .. })
     }
 
     fn requires_capability_rebuild(&self) -> bool {

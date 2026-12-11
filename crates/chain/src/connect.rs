@@ -1334,6 +1334,85 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn duplicate_spend_txids_fail_identically_on_direct_and_window_paths() -> TestResult {
+            for path in [Path::Direct, Path::Window] {
+                let (mut chain, funding, parent) = funded_chain()?;
+                let spend_tx = spend(vec![input(
+                    OutPoint::new(funding.txid(), 0),
+                    vec![],
+                    Witness::new(),
+                )]);
+                let mut confirmed = mined_child(parent, 101)?;
+                confirmed.txs.push(spend_tx.clone());
+                remine(&mut confirmed)?;
+                let confirmed_hash = confirmed.block_hash();
+                chain.apply_block(&BlockImage::from_local(confirmed))?;
+                let mut duplicate = mined_child(confirmed_hash, 102)?;
+                duplicate.txs.push(spend_tx);
+                remine(&mut duplicate)?;
+                check_budget(
+                    &mut chain,
+                    duplicate,
+                    path,
+                    &Err(ConsensusError::Bip {
+                        bip: "BIP30",
+                        reason: String::new(),
+                    }),
+                )?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn carried_bip30_verdict_replaces_the_coin_scan() -> TestResult {
+            let (chain, funding, parent) = funded_chain()?;
+            let spend_tx = spend(vec![input(
+                OutPoint::new(funding.txid(), 0),
+                vec![],
+                Witness::new(),
+            )]);
+            let mut confirmed = mined_child(parent, 101)?;
+            confirmed.txs.push(spend_tx.clone());
+            remine(&mut confirmed)?;
+            let image = BlockImage::from_local(confirmed);
+            let scope = || crate::connect::ApplyScope {
+                provenance: crate::BlockProvenance::Network,
+                staged: None,
+                proposal: None,
+            };
+            let billed = crate::connect::check_bip30_and_bip34(
+                &chain,
+                &image,
+                101,
+                &[spend_tx.txid()],
+                None,
+                scope(),
+                Some(true),
+            );
+            assert!(
+                matches!(
+                    billed,
+                    Err(ApplyError::Consensus(ConsensusError::Bip {
+                        bip: "BIP30",
+                        ..
+                    }))
+                ),
+                "a carried duplicate verdict must reject the block"
+            );
+            chain.apply_block(&image)?;
+            crate::connect::check_bip30_and_bip34(
+                &chain,
+                &image,
+                101,
+                &[spend_tx.txid()],
+                None,
+                scope(),
+                Some(false),
+            )?;
+            Ok(())
+        }
+
         #[derive(Clone, Copy)]
         struct SpendFaults {
             overpaid_coinbase: bool,
@@ -2750,6 +2829,9 @@ struct BlockRules<'a, 'b> {
     prior_tip_id: Option<NodeId>,
     intent: ApplyIntent,
     scope: ApplyScope<'b>,
+    transactions_proven: bool,
+    legacy_sigop_cost: Option<u32>,
+    bip30_duplicate_visible: Option<bool>,
 }
 
 impl BlockRules<'_, '_> {
@@ -2764,13 +2846,27 @@ impl BlockRules<'_, '_> {
             view.witness_ids();
         }
         let block_rules_started = quanta::Instant::now();
-        let block_rules_result = bitcoin_rs_consensus::verify_block_image_rules(
-            self.image,
-            bitcoin_rs_consensus::BlockRuleContext {
-                segwit_active: self.softfork.segwit_active,
-            },
-            view.facts(),
-        );
+        let block_rules_result = if self.transactions_proven {
+            let legacy_sigop_cost = self.legacy_sigop_cost.unwrap_or_else(|| {
+                bitcoin_rs_consensus::verify_block::block_image_legacy_sigop_cost(self.image)
+            });
+            bitcoin_rs_consensus::verify_block::verify_block_image_rules_proven(
+                self.image,
+                bitcoin_rs_consensus::BlockRuleContext {
+                    segwit_active: self.softfork.segwit_active,
+                },
+                view.facts(),
+                legacy_sigop_cost,
+            )
+        } else {
+            bitcoin_rs_consensus::verify_block_image_rules(
+                self.image,
+                bitcoin_rs_consensus::BlockRuleContext {
+                    segwit_active: self.softfork.segwit_active,
+                },
+                view.facts(),
+            )
+        };
         let block_rules_dur = block_rules_started.elapsed();
         metrics::histogram!("node.apply_block.block_rules_seconds")
             .record(block_rules_dur.as_secs_f64());
@@ -2807,6 +2903,7 @@ impl BlockRules<'_, '_> {
             view.txids(),
             self.prior_tip_id,
             self.scope,
+            self.bip30_duplicate_visible,
         );
         let bip30_bip34_dur = bip30_bip34_started.elapsed();
         metrics::histogram!("node.apply_block.bip30_bip34_seconds")
@@ -3584,6 +3681,8 @@ impl BlockValidation<'_, '_, '_> {
             mut view,
             tx_plan,
             resolved,
+            legacy_sigop_cost,
+            bip30_duplicate_visible,
         } = self.prepared;
         BlockRules {
             handles: self.handles,
@@ -3595,6 +3694,9 @@ impl BlockValidation<'_, '_, '_> {
             prior_tip_id: self.prior_tip_id,
             intent: self.intent,
             scope: self.scope,
+            transactions_proven: self.transactions_proven,
+            legacy_sigop_cost,
+            bip30_duplicate_visible,
         }
         .check(&mut view, tx_plan.has_witness, timings)?;
 
@@ -3917,6 +4019,7 @@ fn check_bip30_and_bip34(
     txids: &[Txid],
     previous_tip_id: Option<NodeId>,
     scope: ApplyScope<'_>,
+    bip30_verdict: Option<bool>,
 ) -> core::result::Result<(), ApplyError> {
     let replay_exempt = matches!(
         scope.provenance,
@@ -3931,27 +4034,31 @@ fn check_bip30_and_bip34(
             previous_tip_id,
         )
     {
-        for txid in txids {
-            let known = scope
-                .staged
-                .and_then(|workspace| workspace.coin_presence_before(*txid, height));
-            let present = match known {
-                Some(present) => present,
-                None => {
-                    let key = bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes());
-                    match scope.proposal {
-                        Some(view) => view
-                            .coins
-                            .get(bitcoin_rs_storage::ColumnFamily::Coins, key.as_bytes())
-                            .map(|row| row.is_some()),
-                        None => handles.coins.get(&key).map(|row| row.is_some()),
+        if let Some(visible) = bip30_verdict {
+            has_duplicate = visible;
+        } else {
+            for txid in txids {
+                let known = scope
+                    .staged
+                    .and_then(|workspace| workspace.coin_presence_before(*txid, height));
+                let present = match known {
+                    Some(present) => present,
+                    None => {
+                        let key = bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes());
+                        match scope.proposal {
+                            Some(view) => view
+                                .coins
+                                .get(bitcoin_rs_storage::ColumnFamily::Coins, key.as_bytes())
+                                .map(|row| row.is_some()),
+                            None => handles.coins.get(&key).map(|row| row.is_some()),
+                        }
+                        .map_err(ApplyError::CoinStoreRead)?
                     }
-                    .map_err(ApplyError::CoinStoreRead)?
+                };
+                if present {
+                    has_duplicate = true;
+                    break;
                 }
-            };
-            if present {
-                has_duplicate = true;
-                break;
             }
         }
     }

@@ -400,7 +400,7 @@ mod readiness_tests {
     // SYNC-03, SYNC-06
     #[test]
     fn foreground_submission_commits_while_the_real_index_open_is_paused() -> TestResult {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use bitcoin_rs_wire::mining::{BlockValidationResult, CoinbaseReserve, MiningControl};
 
@@ -469,6 +469,19 @@ mod readiness_tests {
             Some((1, expected))
         );
         assert!(still_opening);
+        let opened = Instant::now() + Duration::from_secs(60);
+        while state.derived_index.lifecycle_is_opening() {
+            if Instant::now() >= opened {
+                let _ = state.bounded_index_shutdown(Duration::from_secs(2));
+                return Err(TestError::Timeout("the released index open never resumed"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if state.derived_index.lifecycle_is_failed() {
+            return Err(TestError::ExpectationFailed(
+                "the released index open failed",
+            ));
+        }
         state.bounded_index_shutdown(Duration::from_secs(2))?;
         Ok(())
     }
