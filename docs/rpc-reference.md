@@ -83,7 +83,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `getmempoolancestors` | 0.4.0 |  |
 | `getmempooldescendants` | 0.4.0 |  |
 | `uptime` | 0.4.0 |  |
-| `getzmqnotifications` | 0.4.0 | Requires the zmq feature and --enablezmq* startup flags. |
+| `getzmqnotifications` | 0.4.0 | Requires the zmq cargo feature and a configured [[notifications.zmq]] TOML endpoint. ZeroMQ is configured only in TOML; see docs/book/src/use/zmq.md. |
 | `getdescriptorinfo` | 0.4.0 |  |
 | `deriveaddresses` | 0.4.0 |  |
 | `getnetworkinfo` | 0.4.0 |  |
@@ -249,10 +249,10 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 
 | surface | since | notes |
 |---|---|---|
-| `hashblock` | 0.4.0 | Requires the zmq feature and a --zmqpubhashblock endpoint. |
-| `hashtx` | 0.4.0 | Requires the zmq feature and a --zmqpubhashtx endpoint. |
-| `rawblock` | 0.4.0 | Requires the zmq feature and a --zmqpubrawblock endpoint. |
-| `rawtx` | 0.4.0 | Requires the zmq feature and a --zmqpubrawtx endpoint. |
-| `sequence` | 0.4.0 | Requires the zmq feature and a --zmqpubsequence endpoint. Publishes C/D block events and A/R mempool events; A/R carry reversed txid, the label byte, and the mempool sequence as u64 LE (crates/wire/src/zmq.rs). |
+| `hashblock` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the hashblock topic. See docs/book/src/use/zmq.md. |
+| `hashtx` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the hashtx topic. See docs/book/src/use/zmq.md. |
+| `rawblock` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the rawblock topic. See docs/book/src/use/zmq.md. |
+| `rawtx` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the rawtx topic. See docs/book/src/use/zmq.md. |
+| `sequence` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the sequence topic. See docs/book/src/use/zmq.md. Publishes C/D block events and A/R mempool events; A/R carry reversed txid, the label byte, and the mempool sequence as u64 LE (crates/wire/src/zmq.rs). |
 
 Row counts: Supported 0, Deviation 36, Implemented (unverified) 55, Extension 17, Disabled 0, Unimplemented 83 - total 191.
