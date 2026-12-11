@@ -2604,12 +2604,12 @@ mod handler_smoke {
         let txindex = handler.dispatch("getindexinfo", &json!(["txindex"]))?;
         assert!(txindex.get("txindex").is_some(), "txindex must be present");
         match handler.dispatch("getindexinfo", &json!([])) {
-            Err(RpcError::Internal(_)) => {}
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
             Err(err) => panic!("a failing filter index must surface, got {err:?}"),
             Ok(value) => panic!("a failing filter index must fail the unfiltered request: {value}"),
         }
         match handler.dispatch("getindexinfo", &json!(["basic block filter index"])) {
-            Err(RpcError::Internal(_)) => {}
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
             Err(err) => {
                 panic!("filter errors must propagate for the named filter index, got {err:?}")
             }

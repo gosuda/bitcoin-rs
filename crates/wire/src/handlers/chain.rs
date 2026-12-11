@@ -1180,6 +1180,16 @@ pub(crate) fn gettxoutsetinfo(
     format_txoutsetinfo_response(ctx, &view, scan)
 }
 
+fn block_filter_index_message(error: TxQueryError) -> String {
+    match error {
+        TxQueryError::Retry(_) | TxQueryError::ExpiredView => {
+            "Block filter index is still catching up; retry later".to_owned()
+        }
+        TxQueryError::Unavailable(cause) => format!("Block filter index unavailable: {cause}"),
+        TxQueryError::Storage(reason) => format!("Block filter index unavailable: {reason}"),
+    }
+}
+
 pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
@@ -1210,16 +1220,7 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
         .compact_filters
         .as_ref()
         .ok_or_else(|| RpcError::Misc("Index is not enabled for filtertype basic".into()))?;
-    let filter = index.block_filter(hash).map_err(|error| {
-        use bitcoin_rs_index::TxQueryError;
-        match error {
-            TxQueryError::Retry(_) | TxQueryError::ExpiredView => RpcError::Misc("Block filter index is still catching up; retry later".into()),
-            TxQueryError::Unavailable(cause) =>
-                RpcError::Misc(format!("Block filter index unavailable: {cause}")),
-            TxQueryError::Storage(reason) =>
-                RpcError::Misc(format!("Block filter index unavailable: {reason}")),
-        }
-    })?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
+    let filter = index.block_filter(hash).map_err(|error| RpcError::Misc(block_filter_index_message(error)))?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
     Ok(json!({
         "filter": filter.filter.to_lower_hex_string(),
         "header": Hash256::from_le_bytes(&filter.header).to_string_be(),
@@ -1276,6 +1277,7 @@ pub(crate) fn getindexinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
                         synced: info.synced,
                         best_block_height: info.best_block_height,
                     })
+                    .map_err(|error| RpcError::Internal(block_filter_index_message(error)))
             })
             .transpose()?
     {
