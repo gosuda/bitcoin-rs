@@ -900,6 +900,7 @@ fn serve_connection_with_policy(
                 &policy,
                 head.origin.as_deref(),
             )?;
+            drain_refused_body(&mut reader, head.content_length);
             return Ok(());
         }
         let skip_body = body_limit == 0 && head.content_length > 0;
@@ -1058,6 +1059,18 @@ fn write_unauthorized(stream: &mut TcpStream) -> io::Result<()> {
 fn drain_request(reader: &mut BufReader<RequestDeadlineStream>, declared: usize) {
     reader.get_mut().reset_deadline(DRAIN_BUDGET);
     let mut remaining = declared.min(MAX_DRAIN_BYTES);
+    let mut chunk = [0_u8; BODY_READ_CHUNK];
+    while remaining > 0 {
+        match reader.read(&mut chunk[..remaining.min(BODY_READ_CHUNK)]) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => remaining = remaining.saturating_sub(read),
+        }
+    }
+}
+
+fn drain_refused_body(reader: &mut BufReader<RequestDeadlineStream>, declared: usize) {
+    reader.get_mut().reset_deadline(DRAIN_BUDGET);
+    let mut remaining = declared;
     let mut chunk = [0_u8; BODY_READ_CHUNK];
     while remaining > 0 {
         match reader.read(&mut chunk[..remaining.min(BODY_READ_CHUNK)]) {
