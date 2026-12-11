@@ -198,11 +198,12 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - They use it with no gateway ownership, shadow version, or copied chain-state model.
 - A provider can return no snapshot to request a transient retry.
 - The serving provider returns no snapshot when the coin store cannot read or decode a prevout row.
-- The serving provider reports confirmation status unknown, without withholding the snapshot, when the coin store cannot read the confirmation row.
-- Native package submission requires the confirmation answer. Unknown confirmation aborts batch preparation.
-- Peer ingress requires the confirmation answer. Unknown confirmation skips the transaction.
+- The serving provider reports confirmation unreadable, without withholding the snapshot, when the coin store cannot read the confirmation row.
+- Native package submission requires the confirmation answer. Unreadable confirmation aborts batch preparation.
+- Peer ingress requires the confirmation answer. Unreadable confirmation skips the transaction.
+- Proof: `crates/mempool/src/admission.rs::unreadable_confirmation_blocks_peers_but_not_rpc` checks that unreadable confirmation skips peer admission and retries to exhaustion while RPC admission commits. `crates/mempool/src/package.rs::unreadable_confirmation_aborts_native_package_preparation` checks that unreadable confirmation aborts native package preparation with no mutation. `crates/mempool/src/snapshot.rs::graph_build_reports_unavailable_confirmation_as_would_block` checks that unreadable confirmation stops restore-graph construction. `crates/wire/src/context.rs::unreadable_confirmation_row_is_reported_without_withholding_the_snapshot` checks that the serving provider keeps the snapshot while reporting confirmation unreadable. `crates/node/tests.rs::reorg_settlement_refuses_only_unreadable_coin_rows_it_needs` checks that the reorg sweep keeps a resident whose inputs resolve when only its confirmation row is unreadable, and still refuses settlement when an input row is unreadable.
 - Peer and native package duplicate suppression uses positive live-coin evidence from `UtxoReader::has_live_outputs_for_txid`, answered from `CoinStore` in the engine `coins` keyspace.
-- The absence of live outputs leaves confirmation status unknown.
+- The absence of live outputs reports the transaction as unconfirmed.
 - RPC transaction-body cache membership supplies no such evidence.
 - The gateway identifies a resident orphan by its witness transaction hash, as Core 31.1's orphanage does.
 - It stores one body per wtxid, plus the set of exact connection tokens that announced it.
