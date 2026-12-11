@@ -18,8 +18,8 @@ futures-executor = "=0.3.34"
 # SRI protocol plumbing only: Noise_XX transport (`network`) and the SV2
 # codec/frame types (`core`). `bitcoin-core-sv2`, `config`, `sv1` and every
 # role bundle stay disabled. The node is embedded through its production API.
-stratum-apps = { version = "0.8.0", default-features = false, features = ["network", "core", "std"] }
-# Key material for `Secp256k1SecretKey`: stratum-apps 0.8 wraps secp256k1
+stratum-apps = { version = "0.9.0", default-features = false, features = ["network", "core", "std"] }
+# Key material for `Secp256k1SecretKey`: stratum-apps 0.9 wraps secp256k1
 # 0.28, while its rust-bitcoin re-export uses 0.29 — a different type.
 secp256k1 = { version = "0.28", default-features = false, features = ["alloc", "rand"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync", "signal"] }
