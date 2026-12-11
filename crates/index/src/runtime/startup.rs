@@ -423,6 +423,7 @@ pub(super) fn open_derived_index_with_timeout(
     if shutdown.is_triggered() || should_stop() {
         return Err(DerivedIndexWorkerError::Stopped);
     }
+    let (waiter_tx, waiter_rx) = crossbeam_channel::bounded(1);
     let (tx, rx) = crossbeam_channel::bounded(1);
     let open_store = Arc::clone(&spec.open_store);
     let dir = txindex_dir.to_path_buf();
@@ -449,8 +450,8 @@ pub(super) fn open_derived_index_with_timeout(
                 },
                 |path| open_store(path),
             );
-            let detached = tx.send(result).is_err();
-            if detached {
+            let _ = tx.send(result);
+            if waiter_rx.recv().is_err() {
                 if let Some(key) = &reclaim_key {
                     NAMESPACE_REGISTRY.poison(key, namespace_owner);
                     NAMESPACE_REGISTRY.reclaim(key, namespace_owner);
@@ -474,6 +475,7 @@ pub(super) fn open_derived_index_with_timeout(
             Err(DerivedIndexWorkerError::OpenTimeout { secs })
         }
         Err(DerivedIndexWorkerError::OpenStopped) => {
+            let _ = waiter_tx.send(());
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
             }
@@ -488,6 +490,7 @@ pub(super) fn open_derived_index_with_timeout(
             }
         }
         Ok(open) => {
+            let _ = waiter_tx.send(());
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
             }
@@ -499,6 +502,7 @@ pub(super) fn open_derived_index_with_timeout(
             }
         }
         Err(err) => {
+            let _ = waiter_tx.send(());
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
             }
