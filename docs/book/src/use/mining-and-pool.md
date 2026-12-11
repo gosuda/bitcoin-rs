@@ -69,8 +69,9 @@ To start a pool you must supply all of these:
 - `--pool-share-difficulty` as an exact plain-decimal string such as `1` or `0.001`. Zero, signs, and exponent notation are refused.
 - A positive `--pool-window-work` in accepted-share work units, not a share count.
 - `--pool-reward-script` as hexadecimal scriptPubKey bytes, nonempty, at most 10,000 bytes, minimally encoded, and not starting with `OP_RETURN`.
-- `--mining-payout-address`, whose coinbase script must match the reward script. The ledger only credits coinbase outputs matching its configured reward script.
 - An SV2 authority key at `--pool-sv2-authority-key` when an SV2 bind is set. On Unix the file must be mode `0600` and contain a 64-hex BIP340 x-only public key followed by a 64-hex secret, separated by whitespace.
+
+`--mining-payout-address` is optional. When present its coinbase script MUST match `--pool-reward-script`; startup refuses a mismatch. A reward script with no address form runs without this option. The ledger only credits coinbase outputs matching its configured reward script.
 
 Defaults and bounds:
 
@@ -92,7 +93,7 @@ A regtest startup looks like this, with your own paths, address, script, and key
 ```
 bitcoin-rs --network regtest --data-dir /var/lib/bitcoin-rs \
   --txindex=true \
-  --mining-payout-address <regtest-address> \
+  --mining-payout-address <regtest-address> \ # optional; omit for a reward script with no address form
   --pool --pool-datadir /var/lib/bitcoin-rs-pool \
   --pool-v1-bind 127.0.0.1:3333 \
   --pool-sv2-bind 127.0.0.1:3336 \
