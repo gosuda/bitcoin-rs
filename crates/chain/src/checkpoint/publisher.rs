@@ -97,11 +97,17 @@ impl CheckpointPublisher {
         self.publish_frozen(applied_tip.as_deref(), retirement, exclusive_apply)
     }
 
-    pub(crate) fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
+    pub(crate) fn settle_disconnect_debt(
+        &self,
+        shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> core::result::Result<bool, CheckpointError> {
         let Some(marker) = self.undo_store.load_disconnect_marker()? else {
             return Ok(false);
         };
         if marker.phase == DisconnectPhase::InFlight {
+            return Ok(false);
+        }
+        if shutdown.is_triggered() {
             return Ok(false);
         }
         match self.publish()? {

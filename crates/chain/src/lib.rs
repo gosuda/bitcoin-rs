@@ -1526,7 +1526,7 @@ impl Chainstate {
 
     pub fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
         match &self.checkpoint_publisher {
-            Some(publisher) => publisher.settle_disconnect_debt(),
+            Some(publisher) => publisher.settle_disconnect_debt(&self.shutdown_reader()),
             None => Ok(false),
         }
     }

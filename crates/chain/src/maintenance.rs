@@ -51,7 +51,7 @@ fn maintenance_loop(
                 }
                 quarantine.retry_unsaved();
                 let elapsed = last_attempt.map_or(Duration::MAX, |attempt| attempt.elapsed());
-                if maintenance_step(publisher, elapsed) {
+                if maintenance_step(publisher, elapsed, shutdown) {
                     last_attempt = Some(Instant::now());
                 }
             }
@@ -59,11 +59,18 @@ fn maintenance_loop(
     }
 }
 
-fn maintenance_step(publisher: &CheckpointPublisher, elapsed: Duration) -> bool {
+fn maintenance_step(
+    publisher: &CheckpointPublisher,
+    elapsed: Duration,
+    shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+) -> bool {
+    if shutdown.is_triggered() {
+        return true;
+    }
     if elapsed < CHECKPOINT_PUBLICATION_CADENCE {
         return false;
     }
-    match publisher.settle_disconnect_debt() {
+    match publisher.settle_disconnect_debt(shutdown) {
         Ok(true) => {
             log::info!("maintenance settled completed disconnect debt with a checkpoint");
             return true;
@@ -81,6 +88,9 @@ fn maintenance_step(publisher: &CheckpointPublisher, elapsed: Duration) -> bool 
             );
             return true;
         }
+    }
+    if shutdown.is_triggered() {
+        return true;
     }
     let applied_height = publisher
         .applied_tip
@@ -130,7 +140,7 @@ impl crate::Chainstate {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
@@ -138,6 +148,7 @@ mod tests {
     use bitcoin_rs_storage::block_body::BlockBodyStore;
     use bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT;
     use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::{DisconnectMarker, StorageError, UndoStore};
 
     use crate::chain::regtest_fixture::mined_regtest_child_at;
     use crate::checkpoint::publisher::CheckpointPublisher;
@@ -507,22 +518,173 @@ mod tests {
                 .ok_or(TestError::Missing("checkpoint publisher"))?;
             let root = dir.path().join(CHECKPOINT_ROOT);
             let current = std::fs::read(root.join("CURRENT"))?;
-            assert!(!super::maintenance_step(publisher, Duration::ZERO));
+            assert!(!super::maintenance_step(
+                publisher,
+                Duration::ZERO,
+                &chain.shutdown_reader()
+            ));
             assert!(chain.undo_store.load_disconnect_marker()?.is_some());
             assert_eq!(std::fs::read(root.join("CURRENT"))?, current);
             assert!(super::maintenance_step(
                 publisher,
-                CHECKPOINT_PUBLICATION_CADENCE
+                CHECKPOINT_PUBLICATION_CADENCE,
+                &chain.shutdown_reader()
             ));
             assert!(chain.undo_store.load_disconnect_marker()?.is_none());
             assert_ne!(std::fs::read(root.join("CURRENT"))?, current);
             assert_eq!(publisher.durable_tip_height.load(Ordering::Acquire), 0);
-            assert!(!super::maintenance_step(publisher, Duration::ZERO));
             assert!(!super::maintenance_step(
                 publisher,
-                CHECKPOINT_PUBLICATION_CADENCE
+                Duration::ZERO,
+                &chain.shutdown_reader()
+            ));
+            assert!(!super::maintenance_step(
+                publisher,
+                CHECKPOINT_PUBLICATION_CADENCE,
+                &chain.shutdown_reader()
             ));
         }
+        Ok(())
+    }
+
+    struct GatedUndoStore {
+        inner: Arc<dyn UndoStore>,
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+        armed: AtomicBool,
+        loads: AtomicUsize,
+    }
+
+    impl UndoStore for GatedUndoStore {
+        fn persist_undo(
+            &self,
+            height: u32,
+            hash: Hash256,
+            record: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.persist_undo(height, hash, record)
+        }
+
+        fn load_undo(&self, height: u32, hash: Hash256) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.load_undo(height, hash)
+        }
+
+        fn remove_archived(&self, height: u32, hash: Hash256) -> Result<(), StorageError> {
+            self.inner.remove_archived(height, hash)
+        }
+
+        fn arm_disconnect(&self, height: u32, hash: Hash256) -> Result<(), StorageError> {
+            self.inner.arm_disconnect(height, hash)
+        }
+
+        fn complete_disconnect(&self, height: u32, hash: Hash256) -> Result<(), StorageError> {
+            self.inner.complete_disconnect(height, hash)
+        }
+
+        fn disarm_disconnect(&self) -> Result<(), StorageError> {
+            self.inner.disarm_disconnect()
+        }
+
+        fn retire_disconnect_marker(&self) -> Result<(), StorageError> {
+            self.inner.retire_disconnect_marker()
+        }
+
+        fn load_disconnect_marker(&self) -> Result<Option<DisconnectMarker>, StorageError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let _ = self.entered.try_send(());
+                let _ = self.release.recv();
+            }
+            self.inner.load_disconnect_marker()
+        }
+    }
+
+    #[test]
+    fn shutdown_requested_during_settle_skips_publication_and_keeps_current() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let network = Network::Regtest;
+        let mut chain = crate::test_fixtures::handles(network, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        let genesis = network.genesis_block();
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        chain.configure_checkpointing(dir.path(), Arc::new(AtomicU32::new(0)))?;
+        chain.publish_checkpoint()?;
+        let child = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        chain.apply_block(&BlockImage::from_local(child.clone()))?;
+        chain.disconnect_block(&child)?;
+        let hash = Hash256::from(child.block_hash());
+        chain.undo_store.arm_disconnect(1, hash)?;
+        chain.undo_store.complete_disconnect(1, hash)?;
+        let root = dir.path().join(CHECKPOINT_ROOT);
+        let current = std::fs::read(root.join("CURRENT"))?;
+        let base = chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let gate = Arc::new(GatedUndoStore {
+            inner: Arc::clone(&base.undo_store),
+            entered: entered_tx,
+            release: release_rx,
+            armed: AtomicBool::new(true),
+            loads: AtomicUsize::new(0),
+        });
+        let undo_store: Arc<dyn UndoStore> = gate.clone();
+        let gated = CheckpointPublisher {
+            admission: Arc::clone(&base.admission),
+            undo_store,
+            durable_head: Arc::clone(&base.durable_head),
+            block_body_store: Arc::clone(&base.block_body_store),
+            applied_tip: Arc::clone(&base.applied_tip),
+            checkpoint_data_dir: cap_std::fs::Dir::open_ambient_dir(
+                dir.path(),
+                cap_std::ambient_authority(),
+            )?,
+            network: base.network,
+            genesis_hash: base.genesis_hash,
+            block_tree: Arc::clone(&base.block_tree),
+            coin_stats: Arc::clone(&base.coin_stats),
+            data_dir: base.data_dir.clone(),
+            chain_events: Arc::clone(&base.chain_events),
+            durable_tip_height: Arc::clone(&base.durable_tip_height),
+            store: Arc::clone(&base.store),
+        };
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let reader = chain.shutdown_reader();
+        let worker = std::thread::spawn(move || {
+            let outcome =
+                super::maintenance_step(&gated, super::CHECKPOINT_PUBLICATION_CADENCE, &reader);
+            let _ = done_tx.send(outcome);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| TestError::Missing("settle did not start"))?;
+        chain.request_shutdown();
+        release_tx
+            .send(())
+            .map_err(|_| TestError::Missing("step exited before release"))?;
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| TestError::Missing("step did not return after release"))?;
+        worker
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("maintenance step panicked"))?;
+        assert_eq!(
+            gate.loads.load(Ordering::SeqCst),
+            1,
+            "publication must not run after shutdown"
+        );
+        assert_eq!(
+            std::fs::read(root.join("CURRENT"))?,
+            current,
+            "CURRENT must not flip after shutdown"
+        );
+        assert_eq!(
+            base.durable_tip_height.load(Ordering::Acquire),
+            0,
+            "no checkpoint height may advance after shutdown"
+        );
         Ok(())
     }
 }
