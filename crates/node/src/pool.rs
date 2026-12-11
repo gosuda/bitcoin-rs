@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub(crate) struct PoolService {
     chain: Arc<ledger::NodeChainView>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
     v1_listener: Option<std::net::TcpListener>,
     v1: Option<Server>,
     #[cfg(feature = "pool-sv2")]
@@ -137,6 +139,7 @@ impl PoolService {
             chain,
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
             v1_listener: None,
             v1: None,
             #[cfg(feature = "pool-sv2")]
@@ -205,6 +208,7 @@ impl PoolService {
                 Arc::clone(&limiter),
             )?);
         }
+        let abandoned = Arc::clone(&self.abandoned);
         let core = Arc::clone(&self.core);
         let host = Arc::clone(&self.host);
         let chain = Arc::clone(&self.chain);
@@ -215,7 +219,7 @@ impl PoolService {
                 .spawn(move || {
                     let current = std::thread::current();
                     let _guard = cancel.on_cancel(move || current.unpark());
-                    while !cancel.is_triggered() {
+                    while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
                             Ok(_) => {
                                 if std::mem::take(&mut refused_by_quarantine) {
@@ -232,14 +236,19 @@ impl PoolService {
                                 log::warn!("pool template refresh unavailable: {error}");
                             }
                         }
-                        if let Err(error) = host.reconcile(&chain) {
+                        if let Err(error) = host.reconcile(&chain, &|| abandoned.load(Ordering::Acquire)) {
                             tracing::error!(%error, "pool chain reconciliation failed");
+                        }
+                        if abandoned.load(Ordering::Acquire) {
+                            break;
                         }
                         core.drain_outbox();
                         std::thread::park_timeout(Duration::from_millis(250));
                     }
-                    core.drain_outbox();
-                    while matches!(host.drain_one_block_record(), Ok(true)) {}
+                    if !abandoned.load(Ordering::Acquire) {
+                        core.drain_outbox();
+                        while !abandoned.load(Ordering::Acquire) && matches!(host.drain_one_block_record(), Ok(true)) {}
+                    }
                 })?,
         );
         Ok(())
@@ -268,17 +277,20 @@ impl PoolService {
                 Err(error) => failure = Some(error),
             }
         }
-        if let Some(worker) = self.worker.as_ref() {
+        if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             while !worker.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !worker.is_finished() {
-                failure = Some(RunError::PoolShutdownDeadlineExceeded);
-            } else if let Some(worker) = self.worker.take() {
+            if worker.is_finished() {
                 if worker.join().is_err() {
                     failure = Some(RunError::PoolReconciliationPanicked);
                 }
+            } else {
+                log::error!("pool reconciliation worker still blocked; abandoning join");
+                self.abandoned.store(true, Ordering::Release);
+                drop(worker);
+                failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
         }
         if Instant::now() < deadline {
@@ -314,8 +326,12 @@ impl Drop for PoolService {
         }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            if worker.join().is_err() {
-                tracing::error!("pool reconciliation worker panicked during final join");
+            if worker.is_finished() {
+                if worker.join().is_err() {
+                    tracing::error!("pool reconciliation worker panicked during final join");
+                }
+            } else {
+                drop(worker);
             }
         }
     }
@@ -1234,7 +1250,7 @@ mod tests {
             .chainstate()
             .set_consensus_quarantine(quarantine_evidence())
             .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
-        round.host.reconcile(&round.view)?;
+        round.host.reconcile(&round.view, &|| false)?;
         assert_eq!(round.round_state()?, RoundState::Pending);
         assert_eq!(round.ledger.balance(MinerId(42))?, Balance::default());
 
@@ -1243,7 +1259,7 @@ mod tests {
             .chainstate()
             .clear_consensus_quarantine("verified")
             .map_err(|_| TestError::ExpectationFailed("quarantine clear"))?;
-        round.host.reconcile(&round.view)?;
+        round.host.reconcile(&round.view, &|| false)?;
         assert_eq!(round.round_state()?, RoundState::Matured);
         assert_eq!(
             round.ledger.balance(MinerId(42))?.available_sat,
@@ -1263,7 +1279,7 @@ mod tests {
 
         let staged = handle.set_while_parked(
             || quarantine.is_quarantined(),
-            || round.host.reconcile(&round.view),
+            || round.host.reconcile(&round.view, &|| false),
             || {
                 chain
                     .set_consensus_quarantine(quarantine_evidence())
@@ -1300,7 +1316,7 @@ mod tests {
 
         let staged = handle.set_while_parked(
             || quarantine.is_quarantined(),
-            || round.host.reconcile(&round.view),
+            || round.host.reconcile(&round.view, &|| false),
             || {
                 chain
                     .set_consensus_quarantine(quarantine_evidence())
@@ -1364,6 +1380,61 @@ mod tests {
         );
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
+        Ok(())
+    }
+
+    // POOL-09
+    #[test]
+    fn shutdown_detaches_a_blocked_reconcile_worker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 1)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
+            panic!("enabled pool must prepare a service");
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        service.worker = Some(
+            std::thread::Builder::new()
+                .name("pool-reconcile-blocked".into())
+                .spawn(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })?,
+        );
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| TestError::Timeout("the synthetic worker never blocked"))?;
+        let error = service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            .err()
+            .ok_or(TestError::Missing(
+                "a blocked worker must exceed the shutdown deadline",
+            ))?;
+        assert!(
+            matches!(error, crate::run::RunError::PoolShutdownDeadlineExceeded),
+            "a blocked worker must report the deadline, not {error:?}"
+        );
+        assert!(
+            service.worker.is_none(),
+            "the deadline path must detach the worker instead of retaining it for Drop"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("pool-drop-witness".into())
+            .spawn(move || {
+                drop(service);
+                let _ = done_tx.send(());
+            })?;
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                TestError::Timeout("drop must return promptly after a detached shutdown")
+            })?;
+        let _ = release_tx.send(());
         Ok(())
     }
 }
