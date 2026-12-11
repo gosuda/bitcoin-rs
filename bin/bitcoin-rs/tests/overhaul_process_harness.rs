@@ -448,7 +448,7 @@ fn named_rpc_arguments_follow_core() {
         let reference = core.rpc_raw(&request).expect("Core arity control");
         let candidate = node.rpc_raw(&request).expect("candidate arity control");
         assert_eq!(reference["error"]["code"], json!(-1));
-        assert_eq!(candidate["error"]["code"], json!(-32602));
+        assert_eq!(candidate["error"]["code"], json!(-1));
     }
     for body in [
         r#"{"jsonrpc":"2.0","id":"duplicate","method":"createrawtransaction","params":{"inputs":[],"inputs":[],"outputs":{}}}"#,
@@ -483,15 +483,11 @@ fn named_rpc_review_boundaries_are_explicit() {
         .expect("supported four-argument creation matches Core");
 
     for (params, code, message) in [
-        (
-            json!([[], {}, 0, false, 1]),
-            -32602,
-            "invalid params: too many parameters",
-        ),
+        (json!([[], {}, 0, false, 1]), -1, "too many parameters"),
         (
             json!({"args": [[], {}, 0, false, 1]}),
-            -32602,
-            "invalid params: too many parameters",
+            -1,
+            "too many parameters",
         ),
         (
             json!({"inputs": [], "outputs": {}, "locktime": 0, "replaceable": false, "version": 1}),
