@@ -254,7 +254,10 @@ fn bounded_block_body(ctx: &Context, record: &BlockRecord) -> Result<Vec<u8>, Re
                 record.hash
             )));
         }
-        Err(_) => return Err(internal_error("stored block body could not be read")),
+        Err(error) => {
+            log::error!("stored block body read failed for {}: {error}", record.hash);
+            return Err(internal_error("stored block body could not be read"));
+        }
     };
     if body.len() > MAX_REST_BLOCK_BODY_BYTES {
         return Err(internal_error(

@@ -158,7 +158,8 @@ fn load_block(ctx: &Context, record: &BlockRecord) -> Result<NativeBlock, RpcErr
     let bytes = ctx
         .chain
         .block_body_bytes(record)
-        .map_err(|_| {
+        .map_err(|error| {
+            log::error!("block body read failed for {}: {error}", record.hash);
             RpcError::CoreInternal(
                 "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
                     .to_owned(),
@@ -212,7 +213,7 @@ fn raw_transaction_with_spends(
     let _render = ctx
         .try_acquire_block_render()
         .ok_or_else(|| RpcError::Misc("too many concurrent full-block reads; retry".to_owned()))?;
-    let (block, spent) = super::chain::block_with_spends(ctx, record, view, 2)?;
+    let (block, spent) = super::chain::block_with_spends_for_transaction(ctx, record, view)?;
     let (index, tx) = block
         .txs
         .iter()
@@ -443,7 +444,8 @@ fn proof_from_single_record(
     let bytes = match ctx.chain.block_body_bytes(record) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(RpcError::Misc(block_unavailable_error(ctx))),
-        Err(_) => {
+        Err(error) => {
+            log::error!("block body read failed for {}: {error}", record.hash);
             return Err(RpcError::CoreInternal(
                 "Can't read block from disk".to_owned(),
             ));
@@ -1991,6 +1993,107 @@ mod tests {
             result,
             Err(RpcError::NotFound("block data pruned"))
         ));
+    }
+
+    #[test]
+    fn getrawtransaction_with_blockhash_reports_unreadable_body_as_core_internal() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let record = BlockRecord::from_block(0, &genesis);
+        let block_hash = record.hash;
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        ctx.chain
+            .block_tree
+            .write()
+            .insert_node(None, genesis.header, NodeStatus::Active)
+            .expect("insert genesis header");
+        ctx.chain.add_block(record);
+        let ctx = Arc::new(ctx);
+
+        for verbosity in [json!(false), json!(true), json!(2)] {
+            let result = getrawtransaction(
+                &ctx,
+                &json!([txid.to_string(), verbosity, block_hash.to_string()]),
+            );
+
+            assert!(
+                matches!(
+                    result,
+                    Err(RpcError::CoreInternal(reason))
+                        if reason
+                            == "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                ),
+                "verbosity {verbosity} reports the unreadable body as core internal"
+            );
+        }
+    }
+
+    #[test]
+    fn gettxoutproof_with_blockhash_reports_unreadable_body_as_core_internal() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let record = BlockRecord::from_block(0, &genesis);
+        let block_hash = record.hash;
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        ctx.chain
+            .block_tree
+            .write()
+            .insert_node(None, genesis.header, NodeStatus::Active)
+            .expect("insert genesis header");
+        ctx.chain.add_block(record);
+        let ctx = Arc::new(ctx);
+        let handler = Handler::new(Arc::clone(&ctx));
+
+        let result = handler.dispatch(
+            "gettxoutproof",
+            &json!([[txid.to_string()], block_hash.to_string()]),
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(RpcError::CoreInternal(reason)) if reason == "Can't read block from disk"
+            ),
+            "Core answers core internal for an unreadable explicit blockhash body"
+        );
     }
 
     #[test]

@@ -484,7 +484,10 @@ pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
         let block_payload_hex = match ctx.chain.block_body_hex(&record) {
             Ok(Some(hex)) => hex,
             Ok(None) => return Err(RpcError::NotFound("block data pruned")),
-            Err(_) => return Err(RpcError::Misc("Block not found on disk".to_owned())),
+            Err(error) => {
+                log::warn!("block body read failed for {}: {error}", record.hash);
+                return Err(RpcError::Misc("Block not found on disk".to_owned()));
+            }
         };
         return typed_to_sonic(&v31::GetBlockVerboseZero(block_payload_hex));
     }
@@ -1906,6 +1909,81 @@ fn block_spends_error(error: bitcoin_rs_storage::utxo::contract::BlockSpendsErro
     }
 }
 
+pub(super) fn block_with_spends_for_transaction(
+    ctx: &Context,
+    record: &BlockRecord,
+    view: &AppliedView,
+) -> Result<(Block, Option<SpentCoins>), RpcError> {
+    if let Some(source) = &ctx.chain.block_undo_source {
+        let result = source
+            .block_spends(record.hash.into(), view.hash(ctx.chain.chain_network))
+            .map_err(|error| {
+                if matches!(
+                    &error,
+                    bitcoin_rs_storage::utxo::contract::BlockSpendsError::BodyRead(_)
+                ) {
+                    log::error!("block body read failed for {}: {error}", record.hash);
+                    RpcError::CoreInternal(
+                        "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                            .to_owned(),
+                    )
+                } else {
+                    block_spends_error(error)
+                }
+            })?;
+        let spent = match result.spent {
+            Ok(spent) => Some(spent),
+            Err(
+                bitcoin_rs_storage::utxo::contract::HistoryUnavailable::Missing
+                | bitcoin_rs_storage::utxo::contract::HistoryUnavailable::Pruned { .. },
+            ) => None,
+            Err(reason) => {
+                return Err(block_spends_error(
+                    bitcoin_rs_storage::utxo::contract::BlockSpendsError::History(reason),
+                ));
+            }
+        };
+        if spent
+            .as_ref()
+            .is_some_and(|rows| rows.len() != result.block.txs.len())
+        {
+            return Err(RpcError::CoreInternal(
+                "block undo transaction count differs".to_owned(),
+            ));
+        }
+        return Ok((result.block, spent));
+    }
+    let (_, block) = decode_block_for_transaction(ctx, record)?;
+    Ok((block, None))
+}
+
+fn decode_block_for_transaction(
+    ctx: &Context,
+    record: &BlockRecord,
+) -> Result<(Vec<u8>, Block), RpcError> {
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(RpcError::NotFound("block data pruned")),
+        Err(error) => {
+            log::error!("block body read failed for {}: {error}", record.hash);
+            return Err(RpcError::CoreInternal(
+                "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                    .to_owned(),
+            ));
+        }
+    };
+    deserialize(bytes.as_slice())
+        .map(|block| (bytes, block))
+        .map_err(|error| {
+            tracing::warn!(
+                block_hash = %record.hash,
+                %error,
+                "stored block bytes are invalid"
+            );
+            RpcError::Internal("stored block body is corrupt".to_owned())
+        })
+}
+
 fn render_detailed_block(
     base: &v31::GetBlockVerboseTwo,
     block: &Block,
@@ -1947,7 +2025,10 @@ fn decode_block(ctx: &Context, record: &BlockRecord) -> Result<(Vec<u8>, Block),
     let bytes = match ctx.chain.block_body_bytes(record) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(RpcError::NotFound("block data pruned")),
-        Err(_) => return Err(RpcError::Misc("Block not found on disk".to_owned())),
+        Err(error) => {
+            log::warn!("block body read failed for {}: {error}", record.hash);
+            return Err(RpcError::Misc("Block not found on disk".to_owned()));
+        }
     };
     deserialize(bytes.as_slice())
         .map(|block| (bytes, block))
