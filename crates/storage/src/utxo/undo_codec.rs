@@ -97,6 +97,9 @@ pub fn encode(
     inputs: &[OutPoint],
 ) -> Result<Vec<u8>, UndoCodecError> {
     let restores = batch.restores();
+    if restores_follow_inputs(restores, inputs) {
+        return encode_in_block_order(restores, block_hash, inputs);
+    }
     let mut by_outpoint: HashMap<OutPoint, &UtxoAdd> = HashMap::with_capacity(restores.len());
     for add in restores {
         if by_outpoint.insert(add.outpoint, add).is_some() {
@@ -104,12 +107,7 @@ pub fn encode(
         }
     }
 
-    let mut out = Vec::new();
-    out.push(UNDO_FORMAT_VERSION);
-    out.extend_from_slice(&block_hash.to_le_bytes());
-    write_varint_into(&mut out, len_u64(inputs.len()));
-    let bitmap_at = out.len();
-    out.resize(bitmap_at + inputs.len().div_ceil(8), 0);
+    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
     for (index, outpoint) in inputs.iter().enumerate() {
         if let Some(add) = by_outpoint.remove(outpoint) {
             out[bitmap_at + index / 8] |= 1 << (index % 8);
@@ -126,6 +124,57 @@ pub fn encode(
         }
     }
     Ok(out)
+}
+
+/// Whether `restores` are exactly the restored block inputs, in block-input order.
+///
+/// Each restore must match a distinct block input, scanned in order, and there must
+/// be no restore that is not a block input.
+fn restores_follow_inputs(restores: &[UtxoAdd], inputs: &[OutPoint]) -> bool {
+    let mut matched = 0;
+    for outpoint in inputs {
+        if restores
+            .get(matched)
+            .is_some_and(|add| add.outpoint == *outpoint)
+        {
+            matched += 1;
+        }
+    }
+    matched == restores.len()
+}
+
+/// Encodes restores that follow block-input order, without building a map.
+///
+/// The block inputs are distinct, because a repeated spend fails block validation.
+/// For distinct inputs this pass yields the same bytes as the map form: the bitmap
+/// marks each restored input in order, and there are no extra restores.
+fn encode_in_block_order(
+    restores: &[UtxoAdd],
+    block_hash: Hash256,
+    inputs: &[OutPoint],
+) -> Result<Vec<u8>, UndoCodecError> {
+    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
+    let mut next = 0;
+    for (index, outpoint) in inputs.iter().enumerate() {
+        let Some(add) = restores.get(next) else { break };
+        if add.outpoint == *outpoint {
+            out[bitmap_at + index / 8] |= 1 << (index % 8);
+            put_coin(&mut out, add)?;
+            next += 1;
+        }
+    }
+    write_varint_into(&mut out, 0);
+    Ok(out)
+}
+
+fn start_record(block_hash: Hash256, input_count: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    out.push(UNDO_FORMAT_VERSION);
+    out.extend_from_slice(&block_hash.to_le_bytes());
+    write_varint_into(&mut out, len_u64(input_count));
+    let bitmap_at = out.len();
+    out.resize(bitmap_at + input_count.div_ceil(8), 0);
+    (out, bitmap_at)
 }
 
 /// Decodes a record against `inputs`, the `block_input_outpoints` of its block.
@@ -444,6 +493,39 @@ mod tests {
         let bytes = encode(&batch, hash(9), &inputs())?;
 
         assert_eq!(decode(&bytes, hash(9), &inputs())?, batch);
+        Ok(())
+    }
+
+    #[test]
+    fn restores_in_block_order_set_one_bit_per_restored_input() -> Result<(), UndoCodecError> {
+        let block_inputs: Vec<OutPoint> = (0..40u8)
+            .map(|index| outpoint(index, u32::from(index % 3)))
+            .collect();
+        let restored: Vec<u8> = (0..40u8).filter(|index| index % 4 != 3).collect();
+        let batch = UndoBatch::from_parts(
+            restored
+                .iter()
+                .map(|&index| {
+                    coin(
+                        block_inputs[usize::from(index)],
+                        1_000 + u64::from(index),
+                        p2pkh(index),
+                        false,
+                        u32::from(index),
+                    )
+                })
+                .collect(),
+            Vec::new(),
+        );
+        let bytes = encode(&batch, hash(9), &block_inputs)?;
+        let bitmap_at = 1 + 32 + 1;
+        let mut expected_bitmap = vec![0u8; 5];
+        for &index in &restored {
+            expected_bitmap[usize::from(index / 8)] |= 1 << (index % 8);
+        }
+        assert_eq!(bytes[bitmap_at - 1], 40);
+        assert_eq!(&bytes[bitmap_at..bitmap_at + 5], expected_bitmap.as_slice());
+        assert_eq!(decode(&bytes, hash(9), &block_inputs)?, batch);
         Ok(())
     }
 
