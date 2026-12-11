@@ -1,32 +1,60 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+BITCOIN_RS_NIGHTLY_PIN="nightly-2026-11-13"
+
+retry() {
+  local attempts=3 delay="${CI_RETRY_DELAY:-2}" n=1
+  while :; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$n" -ge "$attempts" ]; then
+      return 1
+    fi
+    n=$((n + 1))
+    sleep "$delay"
+  done
+}
+
+CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 600 --connect-timeout 10 --max-time 600 --speed-limit 1024 --speed-time 30)
+
 if [ "$1" = changed ]; then
   [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || exit 0
-  git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 2
-  git diff --name-only FETCH_HEAD HEAD > /tmp/changed.txt || exit 2
-  grep -Eq "$2" /tmp/changed.txt
+  retry git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 2
+  changed_file="$(mktemp "${TMPDIR:-/tmp}/ci-changed.XXXXXX")" || exit 2
+  trap 'rm -f "$changed_file"' EXIT
+  git diff --name-only FETCH_HEAD HEAD > "$changed_file" || exit 2
+  grep -Eq "$2" "$changed_file"
   exit
+fi
+
+if [ "$1" = nightly-pin ]; then
+  printf '%s\n' "${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
+  exit 0
 fi
 
 gh=https://github.com
 tool() {
   local d; d="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$d/t.tgz" "$2"
+  curl -fsSL "${CURL_FLAGS[@]}" -o "$d/t.tgz" "$2"
   echo "$3  $d/t.tgz" | sha256sum --check --strict -
   tar -xzf "$d/t.tgz" -C "$d"
   sudo install -m 0755 "$(find "$d" -type f -name "$1" | head -n 1)" "/usr/local/bin/$1"
 }
 binary() {
   local d; d="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$d/$1" "$2"
+  curl -fsSL "${CURL_FLAGS[@]}" -o "$d/$1" "$2"
   echo "$3  $d/$1" | sha256sum --check --strict -
   sudo install -m 0755 "$d/$1" "/usr/local/bin/$1"
 }
 
 for t in "$@"; do
   case "$t" in
-    apt) dpkg -s cmake libboost-dev libclang-dev mold ripgrep >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq cmake libboost-dev libclang-dev mold ripgrep; } ;;
+    apt) if ! dpkg -s cmake libboost-dev libclang-dev mold ripgrep >/dev/null 2>&1; then
+      retry sudo apt-get update -qq
+      retry sudo apt-get install -y -qq cmake libboost-dev libclang-dev mold ripgrep
+    fi ;;
     nextest) tool cargo-nextest "$gh/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a ;;
     deny) tool cargo-deny "$gh/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
     mdbook) tool mdbook "$gh/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz" 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7 ;;
@@ -34,9 +62,21 @@ for t in "$@"; do
     helm) tool helm "https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz" 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 ;;
     kind) binary kind "$gh/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64" aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d ;;
     kubeconform) tool kubeconform "$gh/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
-    corpus) git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" /tmp/fuzz-corpus ;;
-    nightly) rustup toolchain install nightly --profile minimal ;;
-    msrv) rustup toolchain install 1.99.0 --profile minimal --component clippy ;;
+    corpus) checkout="${FUZZ_CORPUS_CHECKOUT:-/tmp/fuzz-corpus}"
+      if [ -d "$checkout/.git" ]; then
+        retry git -C "$checkout" fetch -q --depth 1 origin HEAD || exit 2
+        git -C "$checkout" reset -q --hard FETCH_HEAD || exit 2
+      else
+        retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" "$checkout" || exit 2
+      fi ;;
+    nightly)
+      pin="${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
+      retry timeout 600 rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
+      if [ -n "${GITHUB_ENV:-}" ]; then
+        printf 'BITCOIN_RS_NIGHTLY=%s\n' "$pin" >> "$GITHUB_ENV"
+      fi
+      ;;
+    msrv) retry rustup toolchain install 1.99.0 --profile minimal --component clippy ;;
     *) echo "unknown tool: $t" >&2; exit 2 ;;
   esac
 done
