@@ -18,9 +18,10 @@ bitcoin-rs-p2p = { path = "../crates/p2p", default-features = false, features = 
 bitcoin-rs-consensus = { path = "../crates/consensus", default-features = false }
 bitcoin-rs-chain = { path = "../crates/chain", default-features = false, features = ["test-seam"] }
 bitcoin-rs-mempool = { path = "../crates/mempool", default-features = false }
+bitcoin-rs-node = { path = "../crates/node", default-features = false }
 tempfile = "3"
 bitcoin-rs-index = { path = "../crates/index" }
-bitcoin-rs-wire = { path = "../crates/wire", default-features = false, features = ["test-seam"] }
+bitcoin-rs-wire = { path = "../crates/wire", default-features = false, features = ["test-seam", "pool", "pool-sv2"] }
 bitcoin-rs-storage = { path = "../crates/storage", default-features = false }
 sonic-rs = "0.5"
 miniscript = { version = ">=13, <14", default-features = false, features = ["std"] }
@@ -115,3 +116,35 @@ path = "fuzz_targets/chainstate_reorg_model.rs"
 [[bin]]
 name = "block_decode_roundtrip"
 path = "fuzz_targets/block_decode_roundtrip.rs"
+
+[[bin]]
+name = "pkgtxns_plan"
+path = "fuzz_targets/pkgtxns_plan.rs"
+
+[[bin]]
+name = "stratum_sv1"
+path = "fuzz_targets/stratum_sv1.rs"
+
+[[bin]]
+name = "stratum_sv2"
+path = "fuzz_targets/stratum_sv2.rs"
+
+[[bin]]
+name = "pool_ledger_tx"
+path = "fuzz_targets/pool_ledger_tx.rs"
+
+[[bin]]
+name = "pool_payout_codec"
+path = "fuzz_targets/pool_payout_codec.rs"
+
+[[bin]]
+name = "compressed_tx_decompress"
+path = "fuzz_targets/compressed_tx_decompress.rs"
+
+[[bin]]
+name = "signet_solution"
+path = "fuzz_targets/signet_solution.rs"
+
+[[bin]]
+name = "storage_framing"
+path = "fuzz_targets/storage_framing.rs"
