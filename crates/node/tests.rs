@@ -1342,36 +1342,10 @@ mod embed {
     #[test]
     fn startup_failure_after_state_open_rolls_back_releases_state() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let held_dir = dir.path().join("held");
         let failed_dir = dir.path().join("failed");
 
-        let mut held = None;
-        for _ in 0..10_u32 {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let candidate = probe.local_addr()?;
-            drop(probe);
-            let mut held_config = embedded_config(&held_dir)?;
-            held_config.rpc.bind = candidate;
-            match block_on(Node::start(
-                held_config,
-                bitcoin_rs_node::RuntimeInputs::default(),
-            )) {
-                Ok(node) => {
-                    held = Some((node, candidate));
-                    break;
-                }
-                Err(NodeError::Startup(message))
-                    if message.to_lowercase().contains("address")
-                        || message.to_lowercase().contains("bind") =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let (held, port) = held.ok_or_else(|| {
-            TestError::message("no probe port survived to the first start without a thief")
-        })?;
+        let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = held.local_addr()?;
 
         let mut failed_config = embedded_config(&failed_dir)?;
         failed_config.rpc.bind = port;
@@ -1399,8 +1373,7 @@ mod embed {
 
         let resumed = NodeState::open(seed_config(&failed_dir), None)?;
         drop(resumed);
-
-        block_on(held.shutdown())?;
+        drop(held);
         Ok(())
     }
 }
