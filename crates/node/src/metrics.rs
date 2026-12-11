@@ -1225,7 +1225,17 @@ mod tests {
     #[test]
     fn pending_network_accept_errors_are_transient() {
         use std::io;
-        for errno in super::PENDING_NETWORK_ERRNOS {
+        let expected = [
+            rustix::io::Errno::PROTO,
+            rustix::io::Errno::NOPROTOOPT,
+            rustix::io::Errno::NETDOWN,
+            rustix::io::Errno::NETUNREACH,
+            rustix::io::Errno::HOSTDOWN,
+            rustix::io::Errno::HOSTUNREACH,
+            rustix::io::Errno::NONET,
+            rustix::io::Errno::OPNOTSUPP,
+        ];
+        for errno in expected {
             let error = io::Error::from_raw_os_error(errno.raw_os_error());
             assert!(
                 super::accept_error_is_transient(&error),
