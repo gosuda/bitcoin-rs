@@ -332,7 +332,9 @@ pub fn read_file(dir: &Dir, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
-    target_os = "redox"
+    target_os = "redox",
+    target_os = "freebsd",
+    target_os = "illumos"
 ))]
 pub fn sync_dir(dir: &Dir) -> io::Result<()> {
     let mut options = OpenOptions::new();
@@ -359,6 +361,8 @@ pub fn sync_dir(dir: &Dir) -> io::Result<()> {
     target_os = "linux",
     target_os = "android",
     target_os = "redox",
+    target_os = "freebsd",
+    target_os = "illumos",
     windows
 )))]
 pub fn sync_dir(_dir: &Dir) -> io::Result<()> {
