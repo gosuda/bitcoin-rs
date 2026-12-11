@@ -117,18 +117,16 @@ where
             .read()
             .operator_roots_to_reconsider(hash)
             .ok_or(ReorgError::UnknownBlock(hash))?;
-        if roots.is_empty() {
-            return Ok(());
+        if !roots.is_empty() {
+            handles
+                .commit_authority
+                .reconsider_blocks(&roots)
+                .map_err(ReorgError::OperatorInvalidation)?;
+            let mut tree = handles.block_tree.write();
+            tree.reconsider_operator_roots(&roots)
+                .map_err(ReorgError::OperatorPublication)?;
+            handles.publish_chain_tip(tree.tip(), &tree);
         }
-        handles
-            .commit_authority
-            .reconsider_blocks(&roots)
-            .map_err(ReorgError::OperatorInvalidation)?;
-        let mut tree = handles.block_tree.write();
-        tree.reconsider_operator_roots(&roots)
-            .map_err(ReorgError::OperatorPublication)?;
-        handles.publish_chain_tip(tree.tip(), &tree);
-        drop(tree);
         activate_available_branch(transition, observer)
     })
 }

@@ -1265,6 +1265,7 @@ mod tests {
     struct MapBodyStore {
         bodies: Mutex<HashMap<(u32, Hash256), Vec<u8>>>,
         reads: std::sync::atomic::AtomicUsize,
+        fail_read: Mutex<Option<Hash256>>,
     }
 
     impl BlockBodyStore for MapBodyStore {
@@ -1285,6 +1286,11 @@ mod tests {
         ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail_read.lock().as_ref() == Some(&hash) {
+                return Err(bitcoin_rs_storage::StorageError::InvalidOperation(
+                    "injected reorg body read failure",
+                ));
+            }
             Ok(self.bodies.lock().get(&(height, hash)).cloned())
         }
 
@@ -1427,6 +1433,48 @@ mod tests {
         );
         assert!(invalidated.contains(&bad_first_hash));
         assert!(invalidated.contains(&bad_second_hash));
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_reconsideration_activates_after_a_transient_body_read_failure() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(hash, time + 1, 1)?;
+        let applied_hash = applied.block_hash().0;
+        let b1 = mined_regtest_child_at_time(hash, time + 20, 1)?;
+        let b1_hash = b1.block_hash().0;
+        let b2 = mined_regtest_child_at_time(b1.block_hash(), time + 21, 2)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+        apply_headers(&chain, &[&b1, &b2])?;
+        invalidate_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        let b1 = BlockImage::from_local(b1);
+        let b2 = BlockImage::from_local(b2);
+        store.persist_block_body(1, b1_hash, b1.bytes())?;
+        store.persist_block_body(2, b2.block_hash().0, b2.bytes())?;
+        *store.fail_read.lock() = Some(b1_hash);
+        let first = super::reconsider_block(
+            &chain,
+            &mut NoopObserver,
+            b1_hash,
+            |_, outcome| outcome,
+        );
+        assert!(matches!(first, Err(ReorgError::BodyStore { hash, .. }) if hash == b1_hash));
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(applied_hash)
+        );
+        *store.fail_read.lock() = None;
+        super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(b2.block_hash().0)
+        );
         Ok(())
     }
 
