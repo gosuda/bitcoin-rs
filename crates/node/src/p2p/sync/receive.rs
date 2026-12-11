@@ -6,6 +6,7 @@ use crate::p2p::block_stager::StagedBlock;
 use crate::p2p::download_window::HedgeBodyRequest;
 use crate::p2p::download_window::INBOUND_BLOCK_STAGE_CHUNK;
 use crate::p2p::download_window::RejectDelivery;
+use crate::p2p::download_window::StagedDelivery;
 use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
 use bitcoin_rs_chain::chain::NodeId;
@@ -518,13 +519,16 @@ impl BlockSync {
                 return DeliveryOutcome::Ignored;
             }
             let memory_credit = inbound.memory_credit.take();
-            stager.insert_with_credit(
-                hash,
-                context.next_expected_hash,
-                inbound.into_payload(),
-                source,
-                context.now,
-                memory_credit,
+            window.stage_delivery(
+                stager,
+                StagedDelivery {
+                    hash,
+                    next_expected_hash: context.next_expected_hash,
+                    payload: inbound.into_payload(),
+                    source,
+                    now: context.now,
+                    credit: memory_credit,
+                },
             )
         };
         match staged {
@@ -537,11 +541,10 @@ impl BlockSync {
                     window.release_pending(&hash, context.now);
                 }
             }
-            StagedBlock::Memory { bytes, dropped } => {
+            StagedBlock::Memory { dropped, .. } => {
                 if gate_pending {
                     stager.set_gate_pending(&hash);
                 }
-                window.mark_received_from(hash, bytes, source, context.now);
                 if let Some(source) = source {
                     body_unavailable.clear(source, hash);
                 }
