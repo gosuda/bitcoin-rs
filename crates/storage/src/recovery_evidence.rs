@@ -739,7 +739,7 @@ mod tests {
         );
     }
 
-    // RCV-12
+    // RCV-04, RCV-12
     #[test]
     fn witness_rotation_syncs_the_directory_between_the_two_renames() {
         let dir = tempfile::tempdir().expect("tempdir");
