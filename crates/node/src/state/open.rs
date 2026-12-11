@@ -884,6 +884,15 @@ impl NodeState {
             chainstate.set_checkpoint_published_hook(move || hook_trigger.request());
             Some(trigger)
         } else {
+            if prune_service.is_some()
+                && let Err(error) = storage
+                    .deferred
+                    .reclaim_pruned_flat_block_files(&block_files)
+            {
+                log::warn!(
+                    "failed to reclaim orphaned pruned block files at startup; files remain queued: {error}"
+                );
+            }
             None
         };
         let shutdown = Arc::new(chainstate.shutdown_reader().child());

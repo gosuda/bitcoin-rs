@@ -2863,6 +2863,98 @@ mod tests {
         }
 
         #[test]
+        fn manual_prune_open_reclaims_orphaned_flat_block_files() -> Result<(), TestError> {
+            use bitcoin_rs_storage::ColumnFamily;
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 1;
+
+            let blocks_dir = config.data_dir.join("blocks");
+            let reclaimable_path = blocks_dir.join("blk00001.dat");
+            let stuck_path = blocks_dir.join("blk00002.dat");
+            let retained_path = blocks_dir.join("blk00003.dat");
+            let current_path = blocks_dir.join("blk00004.dat");
+            let reclaimable_key = bitcoin_rs_storage::block_file_max_height_key(1);
+            let stuck_key = bitcoin_rs_storage::block_file_max_height_key(2);
+            let retained_key = bitcoin_rs_storage::block_file_max_height_key(3);
+
+            {
+                let seeded = NodeState::open(config.clone(), None)?;
+                let authority = seeded.storage.commit_authority();
+                let store = authority.store();
+                let mut batch = store.new_batch();
+                batch.put(
+                    ColumnFamily::UtxoMeta,
+                    b"node:pruneheight",
+                    &60_u32.to_be_bytes(),
+                );
+                batch.put(
+                    ColumnFamily::UtxoMeta,
+                    b"node:prune_executed",
+                    &60_u32.to_be_bytes(),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &reclaimable_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(59),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &stuck_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(58),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &retained_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(60),
+                );
+                store.write(batch)?;
+                std::fs::write(&reclaimable_path, b"orphaned-flat-file")?;
+                std::fs::create_dir(&stuck_path)?;
+                std::fs::write(&retained_path, b"retained-flat-file")?;
+                std::fs::write(&current_path, b"")?;
+            }
+
+            let reopened = NodeState::open(config, None)?;
+            assert!(
+                reopened.prune_trigger.is_none(),
+                "manual pruning must not spawn an automatic prune worker"
+            );
+            assert!(
+                std::fs::metadata(&reclaimable_path).is_err(),
+                "manual prune open must reclaim orphaned flat block files below the executed frontier"
+            );
+            assert!(
+                retained_path.exists(),
+                "files at or above the executed frontier must remain"
+            );
+            let authority = reopened.storage.commit_authority();
+            let store = authority.store();
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &reclaimable_key)?
+                    .is_none(),
+                "reclaimed orphan metadata must be deleted"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &stuck_key)?
+                    .is_some(),
+                "unlinkable orphan metadata must remain queued for retry"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &retained_key)?
+                    .is_some(),
+                "retained file metadata must remain"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn preserved_bytes_apply_matches_lazy_serialization() -> Result<(), TestError> {
             let local = BlockImage::from_local(
                 bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),

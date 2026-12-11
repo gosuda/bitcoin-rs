@@ -207,6 +207,11 @@ pub(super) trait DeferredChainstateServices: Send + Sync {
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
         automatic_target_bytes: Option<u64>,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError>;
+
+    fn reclaim_pruned_flat_block_files(
+        &self,
+        block_files: &FlatFileBlockStore,
+    ) -> Result<(), PruneError>;
 }
 
 struct ChainstateStoreServices<S> {
@@ -230,6 +235,13 @@ impl<S: KvStore> DeferredChainstateServices for ChainstateStoreServices<S> {
             retention,
             automatic_target_bytes,
         )?))
+    }
+
+    fn reclaim_pruned_flat_block_files(
+        &self,
+        block_files: &FlatFileBlockStore,
+    ) -> Result<(), PruneError> {
+        bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(&*self.store, block_files)
     }
 }
 
