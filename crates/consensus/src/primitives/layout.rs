@@ -733,6 +733,7 @@ impl BlockLayout {
 pub struct ParsedTransaction<'a> {
     bytes: &'a [u8],
     layout: TxLayout,
+    identity: TxIdentity,
 }
 
 impl<'a> ParsedTransaction<'a> {
@@ -765,10 +766,11 @@ impl<'a> ParsedTransaction<'a> {
     }
 
     pub(crate) fn parse_at(image: &'a [u8], cursor: &mut u64) -> Result<Self, DecodeError> {
-        let (layout, _) = TxLayout::parse_at_internal(image, cursor, false)?;
+        let (layout, identity) = TxLayout::parse_at_internal(image, cursor, false)?;
         Ok(Self {
             bytes: image,
             layout,
+            identity,
         })
     }
 
@@ -780,6 +782,16 @@ impl<'a> ParsedTransaction<'a> {
     #[must_use]
     pub const fn is_segwit(&self) -> bool {
         self.layout.segwit
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> TxIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub const fn wtxid(&self) -> Option<Wtxid> {
+        self.identity.wtxid()
     }
 
     #[must_use]
@@ -860,24 +872,12 @@ impl<'a> ParsedTransaction<'a> {
 
     #[must_use]
     pub fn txid(&self) -> Txid {
-        if !self.layout.segwit {
-            return Txid(double_sha256(slice_at(self.bytes, self.layout.span)));
-        }
-        let mut engine = Sha256::new();
-        engine.update(slice_at(self.bytes, self.layout.version));
-        engine.update(self.segwit_base_body());
-        engine.update(slice_at(self.bytes, self.layout.lock_time));
-        Txid(finalize_double_sha256(engine))
+        self.identity.txid()
     }
 
     #[must_use]
     pub fn base_size(&self) -> usize {
-        if !self.layout.segwit {
-            return widen(self.layout.span.len());
-        }
-        slice_at(self.bytes, self.layout.version).len()
-            + self.segwit_base_body().len()
-            + slice_at(self.bytes, self.layout.lock_time).len()
+        widen(self.identity.base_size())
     }
 
     fn segwit_base_body(&self) -> &'a [u8] {
@@ -1075,12 +1075,13 @@ impl<'a> ParsedBlock<'a> {
         for remaining in (0..tx_count_value).rev() {
             let tx_image = image_before_reserved_transactions(image, remaining);
             let tx_start = cur.pos;
-            let (tx, _) = TxLayout::parse_at_internal(tx_image, &mut cur.pos, false)
+            let (tx, identity) = TxLayout::parse_at_internal(tx_image, &mut cur.pos, false)
                 .map_err(|error| first_unreserved_error(image, tx_start, remaining + 1, error))?;
             tx_spans.push(tx.span);
             txs.push(ParsedTransaction {
                 bytes: image,
                 layout: tx,
+                identity,
             });
         }
 
