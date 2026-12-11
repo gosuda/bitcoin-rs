@@ -95,8 +95,7 @@ fn automatic_prune_converges_to_target_after_checkpoint() -> TestResult {
         }
     }
     if retained_count
-        == u64::try_from(applied.len())
-            .map_err(|error| TestError::message(error.to_string()))?
+        == u64::try_from(applied.len()).map_err(|error| TestError::message(error.to_string()))?
     {
         return Err(TestError::message(format!(
             "automatic prune deleted nothing; retained {retained} of {total}"
