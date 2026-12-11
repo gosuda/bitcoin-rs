@@ -79,7 +79,7 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if let Some(suffix) = path.strip_prefix("/rest/block/") {
         return route_block(ctx, suffix, BlockTxVerbosity::Full);
     }
-    if path.starts_with("/rest/chaininfo") {
+    if chaininfo_suffix(path).is_some() {
         return route_chaininfo(ctx, path);
     }
     if let Some(suffix) = path.strip_prefix("/rest/mempool/") {
@@ -88,10 +88,10 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if let Some(suffix) = path.strip_prefix("/rest/headers/") {
         return route_headers(ctx, suffix, query);
     }
-    if let Some(suffix) = path.strip_prefix("/rest/getutxos") {
+    if let Some(suffix) = getutxos_suffix(path) {
         return route_getutxos(ctx, suffix, &[]);
     }
-    if let Some(suffix) = path.strip_prefix("/rest/deploymentinfo") {
+    if let Some(suffix) = deploymentinfo_suffix(path) {
         return route_deploymentinfo(ctx, suffix);
     }
     if let Some(suffix) = path.strip_prefix("/rest/blockhashbyheight/") {
@@ -105,6 +105,16 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
 
 pub(crate) fn getutxos_suffix(path: &str) -> Option<&str> {
     path.strip_prefix("/rest/getutxos")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(['/', '.']))
+}
+
+pub(crate) fn chaininfo_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix("/rest/chaininfo")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+pub(crate) fn deploymentinfo_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix("/rest/deploymentinfo")
         .filter(|suffix| suffix.is_empty() || suffix.starts_with(['/', '.']))
 }
 
@@ -1672,6 +1682,10 @@ mod tests {
             (format!("/rest/blockpart/{HASH}.json"), "", 404),
             ("/rest/chaininfo.json".into(), "", 200),
             ("/rest/chaininfo.bin".into(), "", 404),
+            ("/rest/chaininfoXYZ.json".into(), "", 404),
+            ("/rest/chaininfo/foo.json".into(), "", 404),
+            ("/rest/getutxosXYZ.json".into(), "", 404),
+            ("/rest/deploymentinfoXYZ.json".into(), "", 404),
             ("/rest/mempool/info.json".into(), "", 200),
             ("/rest/mempool/contents.json".into(), "", 200),
             ("/rest/mempool/contents.json".into(), "verbose=false", 200),
