@@ -83,6 +83,14 @@ class Bz2CapTests(unittest.TestCase):
         self.assertEqual(corpora._bz2(path), first + second)
         self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
 
+    def test_concatenated_streams_spanning_read_chunks_round_trip(self):
+        parts = [os.urandom(150_000), os.urandom(90_000), os.urandom(70_000)]
+        raw = b"".join(bz2.compress(part) for part in parts)
+        path = self.root / "chunked.bz2"
+        path.write_bytes(raw)
+        self.assertEqual(corpora._bz2(path), b"".join(parts))
+        self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
+
     def test_trailing_garbage_after_stream_is_ignored(self):
         payload = b"stream-payload" * 100
         raw = bz2.compress(payload) + b"not-a-bzip2-trailer"
