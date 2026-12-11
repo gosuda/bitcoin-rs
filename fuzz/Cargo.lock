@@ -290,8 +290,7 @@ version = "0.15.0"
 dependencies = [
  "bitcoin-rs-consensus",
  "bytemuck",
- "hashbrown 0.17.1",
- "log",
+"hashbrown 0.17.1",
  "metrics",
  "parking_lot 0.13.0",
  "sha2",

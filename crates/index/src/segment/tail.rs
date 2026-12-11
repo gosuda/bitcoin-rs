@@ -14,11 +14,11 @@ use std::collections::VecDeque;
 
 pub(crate) const LOG_PREFIX: &[u8] = b"tail/log/";
 pub(crate) const LOG_END: &[u8] = b"tail/log0";
-const LOG_HEADER_LEN: usize = 44;
+pub(crate) const LOG_HEADER_LEN: usize = 44;
 const LOG_CODE_STATS: u8 = 6;
 const LOG_CODE_HASH: u8 = 7;
-const HASH_OP_LEN: usize = 1 + size_of::<[u8; 32]>();
-const STATS_OP_LEN: u64 = 14;
+pub(crate) const HASH_OP_LEN: usize = 1 + size_of::<[u8; 32]>();
+pub(crate) const STATS_OP_LEN: u64 = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BlockBounds {
@@ -420,7 +420,7 @@ fn script_hash(script: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(script).into()
 }
 
-fn is_coinbase_marker(txid: &[u8; 32], vout: u32) -> bool {
+pub(crate) fn is_coinbase_marker(txid: &[u8; 32], vout: u32) -> bool {
     *txid == [0u8; 32] && vout == u32::MAX
 }
 
