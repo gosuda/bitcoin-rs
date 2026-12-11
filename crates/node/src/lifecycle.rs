@@ -16,6 +16,7 @@ use bitcoin_rs_wire::{
     },
 };
 
+use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
 use crossbeam_channel::bounded;
 
 use crate::config::{ConfigError, NodeConfig, RuntimeInputs};
@@ -421,9 +422,12 @@ impl NodeServices {
             return Ok(());
         }
         self.teardown_started = true;
+        let drain_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         let mut first_error = None;
         let state = state.map(|state| {
-            if let Err(error) = state.bounded_index_shutdown(DRAIN_DEADLINE) {
+            if let Err(error) = state.bounded_index_shutdown(
+                drain_deadline.saturating_duration_since(std::time::Instant::now()),
+            ) {
                 set_first_error(&mut first_error, error.into());
             }
             &*state
@@ -431,7 +435,7 @@ impl NodeServices {
         shutdown::mark_shutdown_stage();
         #[cfg(feature = "pool")]
         if let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
+            if let Err(error) = pool.shutdown(drain_deadline) {
                 set_first_error(&mut first_error, error);
             }
         }
@@ -439,9 +443,9 @@ impl NodeServices {
             state.request_shutdown();
             state.p2p().shutdown();
         }
-
-        self.join_core_services(state, &mut first_error);
-        self.join_bootstrap_and_signal_workers(state, &mut first_error);
+        let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+        self.join_core_services(state, &mut first_error, join_deadline);
+        self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
         if let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
@@ -474,53 +478,107 @@ impl NodeServices {
         &mut self,
         state: Option<&NodeState>,
         first_error: &mut Option<RunError>,
+        deadline: std::time::Instant,
     ) {
         if let Some(handle) = self.event_loop.take() {
-            if handle.join().is_err() {
-                set_first_error(first_error, RunError::EventLoopPanicked);
+            match join_with_deadline(handle, deadline, "event loop") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    set_first_error(first_error, RunError::EventLoopPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "event loop",
+                        },
+                    );
+                }
             }
         }
-        if let Some(handle) = self.chain_writer.take()
-            && handle.join().is_err()
-        {
-            log::error!("chain writer panicked");
-            set_first_error(first_error, RunError::ClosedForRecovery);
+        if let Some(handle) = self.chain_writer.take() {
+            match join_with_deadline(handle, deadline, "chain writer") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    log::error!("chain writer panicked");
+                    set_first_error(first_error, RunError::ClosedForRecovery);
+                }
+                JoinOutcome::TimedOut => {
+                    log::error!("chain writer did not exit within the shutdown deadline");
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "chain writer",
+                        },
+                    );
+                }
+            }
         }
         for handle in self.rpc_threads.drain(..) {
-            match handle.join() {
-                Ok(Ok(())) => tracing::info!("rpc listener exited cleanly"),
-                Ok(Err(error)) => {
+            match join_with_deadline(handle, deadline, "rpc listener") {
+                JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("rpc listener exited cleanly"),
+                JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "rpc listener exited with i/o error");
                     set_first_error(first_error, error.into());
                 }
-                Err(_) => {
+                JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("rpc listener panicked");
                     set_first_error(first_error, RunError::RpcListenerPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "rpc listener",
+                        },
+                    );
                 }
             }
         }
         if let Some(mut metrics) = self.metrics.take()
-            && let Err(error) = metrics.stop_and_join()
+            && let Err(error) = metrics.stop_and_join(deadline)
         {
             set_first_error(first_error, error);
         }
         if let Some(handle) = self.readiness_sampler.take() {
-            if handle.join().is_err() {
-                tracing::error!("readiness sampler panicked");
-                set_first_error(first_error, RunError::ReadinessSamplerPanicked);
+            match join_with_deadline(handle, deadline, "readiness sampler") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("readiness sampler panicked");
+                    set_first_error(first_error, RunError::ReadinessSamplerPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "readiness sampler",
+                        },
+                    );
+                }
             }
         }
         if let Some(state) = state {
-            if let Err(error) = state.p2p().join_core_workers() {
+            if let Err(error) = state.p2p().join_core_workers(deadline) {
                 set_first_error(first_error, error.into());
             }
         }
         if let Some(handle) = self.tx_ingress.take() {
-            if matches!(handle.join(), Ok(())) {
-                tracing::info!("tx ingress consumer exited cleanly");
-            } else {
-                tracing::error!("tx ingress consumer panicked");
-                set_first_error(first_error, RunError::TxIngressPanicked);
+            match join_with_deadline(handle, deadline, "tx ingress consumer") {
+                JoinOutcome::Joined(Ok(())) => {
+                    tracing::info!("tx ingress consumer exited cleanly");
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("tx ingress consumer panicked");
+                    set_first_error(first_error, RunError::TxIngressPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "tx ingress consumer",
+                        },
+                    );
+                }
             }
         }
         if let Some(state) = state {
@@ -534,19 +592,41 @@ impl NodeServices {
             }
         }
         if let Some(handle) = self.tx_relay.take() {
-            if matches!(handle.join(), Ok(())) {
-                tracing::info!("tx relay worker exited cleanly");
-            } else {
-                tracing::error!("tx relay worker panicked");
-                set_first_error(first_error, RunError::TxRelayPanicked);
+            match join_with_deadline(handle, deadline, "tx relay worker") {
+                JoinOutcome::Joined(Ok(())) => {
+                    tracing::info!("tx relay worker exited cleanly");
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("tx relay worker panicked");
+                    set_first_error(first_error, RunError::TxRelayPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "tx relay worker",
+                        },
+                    );
+                }
             }
         }
         if let Some(handle) = self.block_announce.take() {
-            if matches!(handle.join(), Ok(())) {
-                tracing::info!("block announce worker exited cleanly");
-            } else {
-                tracing::error!("block announce worker panicked");
-                set_first_error(first_error, RunError::BlockAnnouncePanicked);
+            match join_with_deadline(handle, deadline, "block announce worker") {
+                JoinOutcome::Joined(Ok(())) => {
+                    tracing::info!("block announce worker exited cleanly");
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("block announce worker panicked");
+                    set_first_error(first_error, RunError::BlockAnnouncePanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "block announce worker",
+                        },
+                    );
+                }
             }
         }
     }
@@ -555,32 +635,55 @@ impl NodeServices {
         &mut self,
         state: Option<&NodeState>,
         first_error: &mut Option<RunError>,
+        deadline: std::time::Instant,
     ) {
         if let Some(state) = state {
-            if let Err(error) = state.p2p().join_bootstrap_worker() {
+            if let Err(error) = state.p2p().join_bootstrap_worker(deadline) {
                 set_first_error(first_error, error.into());
             }
             mark_bootstrap_drain_reached();
         }
         if let Some(handle) = self.maintenance_worker.take() {
-            if matches!(handle.join(), Ok(())) {
-                tracing::info!("chainstate maintenance worker exited cleanly");
-            } else {
-                tracing::error!("chainstate maintenance worker panicked");
-                set_first_error(first_error, RunError::MaintenanceWorkerPanicked);
+            match join_with_deadline(handle, deadline, "chainstate maintenance worker") {
+                JoinOutcome::Joined(Ok(())) => {
+                    tracing::info!("chainstate maintenance worker exited cleanly");
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("chainstate maintenance worker panicked");
+                    set_first_error(first_error, RunError::MaintenanceWorkerPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "chainstate maintenance worker",
+                        },
+                    );
+                }
             }
         }
         if let Some((handle, stop)) = self.shutdown_forwarder.take() {
             stop.trigger();
-            if matches!(handle.join(), Ok(())) {
-                tracing::info!("shutdown forwarder exited cleanly");
-            } else {
-                tracing::error!("shutdown forwarder panicked");
-                set_first_error(first_error, RunError::ShutdownForwarderPanicked);
+            match join_with_deadline(handle, deadline, "shutdown forwarder") {
+                JoinOutcome::Joined(Ok(())) => {
+                    tracing::info!("shutdown forwarder exited cleanly");
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("shutdown forwarder panicked");
+                    set_first_error(first_error, RunError::ShutdownForwarderPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "shutdown forwarder",
+                        },
+                    );
+                }
             }
         }
         if let Some(mut handler) = self.signal_handler.take() {
-            if let Err(error) = handler.close_and_join() {
+            if let Err(error) = handler.close_and_join(deadline) {
                 tracing::error!(%error, "signal forwarding thread did not shut down cleanly");
                 set_first_error(first_error, error);
             }
@@ -2261,6 +2364,50 @@ mod tests {
         assert_ne!(std::fs::read(current)?, previous);
         drop(services);
         drop(state);
+        Ok(())
+    }
+
+    // EMB-09
+    #[test]
+    fn stuck_worker_times_out_teardown_and_withholds_checkpoint() -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-stuck-worker"));
+        let mut state = NodeState::open(config, None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::Builder::new()
+            .name("bitcoin-rs-tx-ingress".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })?;
+        let mut services = NodeServices::default();
+        services.tx_ingress = Some(stuck);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let teardown = std::thread::Builder::new()
+            .name("teardown-witness".to_owned())
+            .spawn(move || {
+                let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                let _ = result_tx.send(result);
+            })?;
+        match result_rx.recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND) {
+            Ok(Err(RunError::ShutdownJoinTimeout { worker })) => {
+                assert_eq!(worker, "tx ingress consumer");
+            }
+            Ok(Ok(())) => {
+                return Err(TestError::UnexpectedSuccess(
+                    "teardown with a stuck worker succeeded",
+                ));
+            }
+            Ok(Err(error)) => {
+                panic!("teardown with a stuck worker reported the wrong error: {error:?}");
+            }
+            Err(_) => {
+                return Err(TestError::Timeout("teardown with a stuck worker"));
+            }
+        }
+        assert_eq!(std::fs::read(&current)?, previous);
+        let _ = release_tx.send(());
+        teardown.join().map_err(|_| TestError::ThreadPanicked)?;
         Ok(())
     }
 

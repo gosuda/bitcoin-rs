@@ -89,6 +89,7 @@ pub struct FlatFileBlockStore {
     blocks_dir: PathBuf,
     max_file_bytes: u64,
     writer: Mutex<WriterState>,
+    encoder: Mutex<RecordEncoder>,
     usage: AtomicU64,
     usage_dirty: AtomicBool,
     /// Last field: drops after the writer's file handle above has closed.
@@ -180,7 +181,10 @@ impl FlatFileBlockStore {
         body: &[u8],
     ) -> Result<BlockFilePosition, StorageError> {
         let len = body_len(body)?;
-        let record = encode_block_record(height, hash, body)?;
+        let record = {
+            let mut encoder = self.encoder.lock();
+            encoder.encode(height, hash, body)?
+        };
         let record_len = u64::try_from(record.len())
             .map_err(|_| StorageError::InvalidOperation("block record length overflow"))?;
         let mut writer = self.writer.lock();
@@ -444,6 +448,7 @@ impl FlatFileBlockStore {
                 directory_dirty: false,
                 rollback_offset: None,
             }),
+            encoder: Mutex::new(RecordEncoder::new()?),
             usage,
             usage_dirty: AtomicBool::new(false),
             guard: None,
@@ -876,6 +881,66 @@ fn read_u32(bytes: &[u8]) -> Result<u32, StorageError> {
     })?))
 }
 
+struct RecordEncoder {
+    compressor: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+}
+
+impl RecordEncoder {
+    fn new() -> Result<Self, StorageError> {
+        let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+        compressor.include_checksum(true)?;
+        Ok(Self {
+            compressor,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn encode(
+        &mut self,
+        height: u32,
+        hash: [u8; 32],
+        body: &[u8],
+    ) -> Result<Vec<u8>, StorageError> {
+        let len = body_len(body)?;
+        let chunk_bytes = usize::try_from(CHUNK_BYTES)
+            .map_err(|_| StorageError::InvalidOperation("chunk size does not fit usize"))?;
+        let table_start = RECORD_HEADER_LEN;
+        let table_len = body.len().div_ceil(chunk_bytes) * 4;
+        let mut payload = vec![0_u8; table_start + table_len];
+        payload.reserve(body.len() / 2);
+        payload[..4].copy_from_slice(&BLOCK_FILE_MAGIC);
+        payload[4..8].copy_from_slice(&len.to_le_bytes());
+        payload[8..12].copy_from_slice(&height.to_le_bytes());
+        payload[12..STORED_LEN_OFFSET].copy_from_slice(&hash);
+        for (index, chunk) in body.chunks(chunk_bytes).enumerate() {
+            let compressed: &[u8] = if chunk.len() < MIN_COMPRESSED_CHUNK_BYTES {
+                &[]
+            } else {
+                self.scratch.clear();
+                self.scratch
+                    .reserve(zstd::zstd_safe::compress_bound(chunk.len()));
+                let written = self
+                    .compressor
+                    .compress_to_buffer(chunk, &mut self.scratch)?;
+                &self.scratch[..written]
+            };
+            let (stored, flag) = if !compressed.is_empty() && compressed.len() < chunk.len() {
+                (compressed, 0)
+            } else {
+                (chunk, RAW_CHUNK_FLAG)
+            };
+            let entry = body_len(stored)? | flag;
+            let at = table_start + index * 4;
+            payload[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+            payload.extend_from_slice(stored);
+        }
+        let stored_len = body_len(&payload[RECORD_HEADER_LEN..])?;
+        payload[STORED_LEN_OFFSET..RECORD_HEADER_LEN].copy_from_slice(&stored_len.to_le_bytes());
+        Ok(payload)
+    }
+}
+
 /// Encodes one complete block-file record: the 48-byte header, the chunk table, and
 /// the chunks. This function is the only writer of the record format.
 ///
@@ -887,38 +952,7 @@ pub fn encode_block_record(
     hash: [u8; 32],
     body: &[u8],
 ) -> Result<Vec<u8>, StorageError> {
-    let len = body_len(body)?;
-    let chunk_bytes = usize::try_from(CHUNK_BYTES)
-        .map_err(|_| StorageError::InvalidOperation("chunk size does not fit usize"))?;
-    let table_start = RECORD_HEADER_LEN;
-    let table_len = body.len().div_ceil(chunk_bytes) * 4;
-    let mut payload = vec![0_u8; table_start + table_len];
-    payload.reserve(body.len() / 2);
-    payload[..4].copy_from_slice(&BLOCK_FILE_MAGIC);
-    payload[4..8].copy_from_slice(&len.to_le_bytes());
-    payload[8..12].copy_from_slice(&height.to_le_bytes());
-    payload[12..STORED_LEN_OFFSET].copy_from_slice(&hash);
-    let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
-    compressor.include_checksum(true)?;
-    for (index, chunk) in body.chunks(chunk_bytes).enumerate() {
-        let compressed = if chunk.len() < MIN_COMPRESSED_CHUNK_BYTES {
-            Vec::new()
-        } else {
-            compressor.compress(chunk)?
-        };
-        let (stored, flag) = if !compressed.is_empty() && compressed.len() < chunk.len() {
-            (compressed.as_slice(), 0)
-        } else {
-            (chunk, RAW_CHUNK_FLAG)
-        };
-        let entry = body_len(stored)? | flag;
-        let at = table_start + index * 4;
-        payload[at..at + 4].copy_from_slice(&entry.to_le_bytes());
-        payload.extend_from_slice(stored);
-    }
-    let stored_len = body_len(&payload[RECORD_HEADER_LEN..])?;
-    payload[STORED_LEN_OFFSET..RECORD_HEADER_LEN].copy_from_slice(&stored_len.to_le_bytes());
-    Ok(payload)
+    RecordEncoder::new()?.encode(height, hash, body)
 }
 
 fn write_record(writer: &mut impl io::Write, header: &[u8], body: &[u8]) -> io::Result<()> {
