@@ -7,6 +7,7 @@ use super::PACKAGE_INGRESS_MAX_BYTES;
 use super::TxIndexSpawn;
 use super::build_derived_index_open_spec;
 use super::derived_index_capabilities;
+use super::storage::AutomaticPruneTrigger;
 use super::storage::NodeStorage;
 use super::storage::StoredBlockBodySource;
 use crate::NodeConfig;
@@ -64,6 +65,8 @@ pub enum NodeOpenError {
     ZmqBind(#[from] bitcoin_rs_wire::zmq::ZmqBindError),
     #[error(transparent)]
     Apply(Box<bitcoin_rs_chain::ApplyError>),
+    #[error("start automatic prune worker")]
+    PruneWorker(#[source] std::io::Error),
     #[error("create data_dir {path}")]
     CreateDataDir {
         path: PathBuf,
@@ -168,12 +171,22 @@ fn verify_startup_window(
     }
 }
 
+type IndexOpenStoreFn = Arc<
+    dyn Fn(
+            &std::path::Path,
+        ) -> Result<
+            bitcoin_rs_index::runtime::OpenDerivedIndex,
+            bitcoin_rs_index::runtime::DerivedIndexWorkerError,
+        > + Send
+        + Sync,
+>;
+
 impl NodeState {
     pub fn open(
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
     ) -> Result<Self, NodeOpenError> {
-        Self::open_inner(config, mempool_observer, |store| store)
+        Self::open_inner(config, mempool_observer, |store| store, None)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -187,13 +200,28 @@ impl NodeState {
             Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
         ) -> Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
     {
-        Self::open_inner(config, mempool_observer, wrap)
+        Self::open_inner(config, mempool_observer, wrap, None)
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn open_with_index_open_interceptor(
+        config: NodeConfig,
+        mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
+        intercept_index_open: impl FnOnce(IndexOpenStoreFn) -> IndexOpenStoreFn + 'static,
+    ) -> Result<Self, NodeOpenError> {
+        Self::open_inner(
+            config,
+            mempool_observer,
+            |store| store,
+            Some(Box::new(intercept_index_open)),
+        )
     }
 
     fn open_inner<W>(
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
         wrap: W,
+        intercept_index_open: Option<Box<dyn FnOnce(IndexOpenStoreFn) -> IndexOpenStoreFn>>,
     ) -> Result<Self, NodeOpenError>
     where
         W: FnOnce(
@@ -450,7 +478,7 @@ impl NodeState {
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
         ));
         chainstate.set_validation_cpu(budget.cpu());
-        let derived_index_open_spec = build_derived_index_open_spec(
+        let mut derived_index_open_spec = build_derived_index_open_spec(
             &config,
             crate::storage_backend::EngineCache {
                 bytes: Some(txindex_cache_bytes),
@@ -460,6 +488,11 @@ impl NodeState {
             &data_dir_guard,
             &budget,
         )?;
+        if let (Some(intercept), Some(spec)) =
+            (intercept_index_open, derived_index_open_spec.as_mut())
+        {
+            spec.open_store = intercept(Arc::clone(&spec.open_store));
+        }
         let (facts_queue, facts_parts) = if derived_index_open_spec.is_some() {
             let ledger: Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = budget.clone();
             let charge = bitcoin_rs_storage::budget::ChargeHandle::new(
@@ -795,6 +828,7 @@ impl NodeState {
                 Arc::clone(&chainstate),
                 Arc::clone(&durable_tip_height),
                 storage.retention(),
+                config.storage.prune_target_mb,
             )?)
         } else {
             None
@@ -814,6 +848,18 @@ impl NodeState {
             config.network,
         ));
         verify_startup_window(&chainstate, &config.data_dir)?;
+        let prune_trigger = if let Some(prune_service) = &prune_service {
+            let trigger = Arc::new(
+                AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
+                    .map_err(NodeOpenError::PruneWorker)?,
+            );
+            trigger.request();
+            let hook_trigger = Arc::clone(&trigger);
+            chainstate.set_checkpoint_published_hook(move || hook_trigger.request());
+            Some(trigger)
+        } else {
+            None
+        };
         let shutdown = Arc::new(chainstate.shutdown_reader().child());
         Ok(Self {
             config,
@@ -825,6 +871,7 @@ impl NodeState {
                 derived_index_status,
             ),
             prune_service,
+            prune_trigger,
             mempool_gateway,
             p2p,
             inbound_tx_tx,

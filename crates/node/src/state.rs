@@ -41,6 +41,7 @@ mod storage;
 
 pub use bitcoin_rs_storage::data_dir_lock::DataDirLockError;
 pub use index::IndexWorkerError;
+pub(crate) use storage::PruneWorkerError;
 
 struct IndexChainCursorSource(Arc<ChainEventPublisher>);
 
@@ -81,6 +82,7 @@ pub struct NodeState {
     storage: NodeStorage,
     derived_index: index::DerivedIndexHost,
     prune_service: Option<Arc<dyn PruneService>>,
+    prune_trigger: Option<Arc<storage::AutomaticPruneTrigger>>,
     mempool_gateway: Arc<bitcoin_rs_mempool::MempoolGateway>,
     p2p: Arc<bitcoin_rs_p2p::P2pService>,
     inbound_tx_tx: Sender<crate::p2p::tx_policy::ingress::InboundBody>,
@@ -113,6 +115,11 @@ impl Drop for NodeState {
         }
         self.chainstate.request_shutdown();
         let _admission = self.chainstate.close();
+        if let Err(error) = self
+            .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
+        {
+            log::warn!("failed to join automatic prune worker during node state drop: {error}");
+        }
         self.p2p.shutdown();
         if let Err(error) = self
             .p2p
@@ -310,6 +317,16 @@ impl NodeState {
     pub fn request_shutdown(&self) {
         self.shutdown.trigger();
         self.chainstate.request_shutdown();
+    }
+
+    pub(crate) fn shutdown_prune_worker(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), PruneWorkerError> {
+        match &self.prune_trigger {
+            Some(trigger) => trigger.close_and_join(deadline),
+            None => Ok(()),
+        }
     }
 
     #[must_use]
@@ -1483,41 +1500,51 @@ mod tests {
             let shutdown_thread = std::thread::spawn(move || {
                 let _ = done_tx.send(node.shutdown_blocking());
             });
-            let trigger = shutdown_observed
-                .closed()
-                .recv_timeout(SHUTDOWN_TRIGGER_HANG_GUARD);
-            if matches!(trigger, Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
-                return Err(TestError::Timeout("node shutdown never triggered"));
-            }
-            if idle_since.elapsed() + IDLE_CONNECTION_RELEASE_BOUND
-                >= crate::lifecycle::RPC_IDLE_TIMEOUT
-            {
-                return Err(TestError::Liveness(
-                    "shutdown trigger arrived after the RPC idle timeout; the close reason is ambiguous"
-                        .to_owned(),
-                ));
-            }
-            client.set_read_timeout(Some(IDLE_CONNECTION_RELEASE_BOUND))?;
-            let mut probe = [0_u8; 1];
-            match client.read(&mut probe) {
-                Ok(0) => {}
-                Ok(_) => {
-                    return Err(TestError::ExpectationFailed(
-                        "the server closed the idle connection without sending",
+            let probe_result: Result<(), TestError> = (|| {
+                let trigger = shutdown_observed
+                    .closed()
+                    .recv_timeout(SHUTDOWN_TRIGGER_HANG_GUARD);
+                if matches!(trigger, Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
+                    return Err(TestError::Timeout("node shutdown never triggered"));
+                }
+                if idle_since.elapsed() + IDLE_CONNECTION_RELEASE_BOUND
+                    >= crate::lifecycle::RPC_IDLE_TIMEOUT
+                {
+                    return Err(TestError::Liveness(
+                        "shutdown trigger arrived after the RPC idle timeout; the close reason is ambiguous"
+                            .to_owned(),
                     ));
                 }
-                Err(error) => {
-                    return Err(TestError::message(format!(
+                client.set_read_timeout(Some(IDLE_CONNECTION_RELEASE_BOUND))?;
+                let mut probe = [0_u8; 1];
+                match client.read(&mut probe) {
+                    Ok(0) => Ok(()),
+                    Ok(_) => Err(TestError::ExpectationFailed(
+                        "the server closed the idle connection without sending",
+                    )),
+                    Err(error) => Err(TestError::message(format!(
                         "the server kept the idle connection past shutdown: {error}"
-                    )));
+                    ))),
                 }
+            })();
+            let finish_result = done_rx.recv_timeout(SHUTDOWN_FINISH_HANG_GUARD);
+            let join_result = if matches!(
+                finish_result,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ) {
+                None
+            } else {
+                Some(
+                    shutdown_thread
+                        .join()
+                        .map_err(|_| TestError::ThreadPanicked),
+                )
+            };
+            probe_result?;
+            if let Some(join_result) = join_result {
+                join_result?;
             }
-            done_rx
-                .recv_timeout(SHUTDOWN_FINISH_HANG_GUARD)
-                .map_err(|_| TestError::Timeout("node shutdown never finished"))??;
-            shutdown_thread
-                .join()
-                .map_err(|_| TestError::ThreadPanicked)?;
+            finish_result.map_err(|_| TestError::Timeout("node shutdown never finished"))??;
 
             let reopened = NodeState::open(config, None)?;
             drop(reopened);
@@ -2329,6 +2356,90 @@ mod tests {
             Ok(())
         }
 
+        // EMB-01
+        #[test]
+        fn abandoned_index_worker_reclaims_the_namespace_for_restart() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.indexes.txindex = true;
+
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let mut state =
+                NodeState::open_with_index_open_interceptor(config.clone(), None, move |open| {
+                    Arc::new(move |path: &std::path::Path| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        open(path)
+                    })
+                })?;
+            state.start_index_workers()?;
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| TestError::Timeout("txindex worker blocked in open"))?;
+
+            let Err(error) = state.bounded_index_shutdown(Duration::from_millis(500)) else {
+                return Err(TestError::ExpectationFailed(
+                    "blocked worker must exceed the host deadline",
+                ));
+            };
+            assert!(
+                matches!(
+                    error,
+                    super::super::index::IndexWorkerError::JoinDeadlineExceeded
+                ),
+                "host must record the teardown error"
+            );
+            assert!(
+                state.derived_index.lifecycle_is_failed(),
+                "abandoned worker must surface ShutdownAbandoned"
+            );
+            drop(state);
+
+            let Err(reopen) = NodeState::open(config.clone(), None) else {
+                return Err(TestError::ExpectationFailed(
+                    "detached worker must retain the data-dir lock",
+                ));
+            };
+            assert!(
+                matches!(reopen, super::super::open::NodeOpenError::DataDirLock(_)),
+                "restart must stay blocked while the abandoned worker still runs"
+            );
+
+            let _ = release_tx.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut reopened = loop {
+                match NodeState::open(config.clone(), None) {
+                    Ok(state) => break state,
+                    Err(super::super::open::NodeOpenError::DataDirLock(_)) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(TestError::Timeout(
+                                "detached worker kept the data-dir lock",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => return Err(TestError::Open(Box::new(error))),
+                }
+            };
+            reopened.start_index_workers()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while reopened.derived_index.lifecycle_is_opening() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replacement txindex worker remained Opening"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !reopened.derived_index.lifecycle_is_failed(),
+                "the replacement worker must open the reclaimed namespace"
+            );
+            Ok(())
+        }
+
         #[test]
         fn script_index_builds_without_advertising_core_txindex() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
@@ -2920,6 +3031,164 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
+            Ok(())
+        }
+
+        #[test]
+        fn automatic_prune_executes_only_its_selected_height() -> Result<(), TestError> {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let data_dir = dir.path().join("node");
+            std::fs::create_dir_all(data_dir.join("chainstate"))?;
+            let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+            let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(&data_dir)?);
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[1_u8; 32]);
+            let mut seed = store.new_batch();
+            for height in 1..=400_u32 {
+                seed.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::pruning::block_body_key(height, hash),
+                    &bitcoin_rs_storage::BlockFilePosition {
+                        file_no: 0,
+                        offset: u64::from(height) * 64,
+                        len: 3000,
+                    }
+                    .encode(),
+                );
+            }
+            seed.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &bitcoin_rs_storage::block_file_max_height_key(0),
+                &bitcoin_rs_storage::encode_block_file_max_height(400),
+            );
+            store.write(seed)?;
+            let durable_tip_height = Arc::new(AtomicU32::new(120));
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::clone(&durable_tip_height),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+                1,
+            )?);
+            let manual = service.prune_to_height(100).map_err(|error| {
+                TestError::message(format!("capped manual prune failed: {error}"))
+            })?;
+            assert_eq!(manual.pruneheight, 100);
+            durable_tip_height.store(400, Ordering::SeqCst);
+            let automatic = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?
+                .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
+            assert_eq!(automatic.pruneheight, 52);
+            let body_key = |height| bitcoin_rs_storage::pruning::block_body_key(height, hash);
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &body_key(70))?
+                    .is_some(),
+                "automatic prune must retain bodies at and above its selected cutoff"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &body_key(50))?
+                    .is_none()
+            );
+            assert_eq!(
+                bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
+                Some(100)
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn automatic_prune_recovers_orphans_without_a_new_selection() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let data_dir = dir.path().join("node");
+            std::fs::create_dir_all(data_dir.join("chainstate"))?;
+            let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+            let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(&data_dir)?);
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[2_u8; 32]);
+            let mut seed = store.new_batch();
+            for height in 1..=400_u32 {
+                seed.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::pruning::block_body_key(height, hash),
+                    &bitcoin_rs_storage::BlockFilePosition {
+                        file_no: 0,
+                        offset: u64::from(height) * 64,
+                        len: 10,
+                    }
+                    .encode(),
+                );
+            }
+            seed.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &bitcoin_rs_storage::block_file_max_height_key(0),
+                &bitcoin_rs_storage::encode_block_file_max_height(400),
+            );
+            store.write(seed)?;
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(std::sync::atomic::AtomicU32::new(400)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+                1,
+            )?);
+            service
+                .prune_to_height(60)
+                .map_err(|error| TestError::message(format!("manual prune failed: {error}")))?;
+            let orphan_path = data_dir.join("blocks").join("blk00001.dat");
+            std::fs::write(&orphan_path, b"orphaned-flat-file")?;
+            let orphan_max_key = bitcoin_rs_storage::block_file_max_height_key(1);
+            let mut orphaned = store.new_batch();
+            orphaned.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &orphan_max_key,
+                &bitcoin_rs_storage::encode_block_file_max_height(59),
+            );
+            store.write(orphaned)?;
+            let selected = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?;
+            assert!(
+                selected.is_none(),
+                "remaining bodies already fit the target"
+            );
+            assert!(
+                std::fs::metadata(&orphan_path).is_err(),
+                "automatic prune must reclaim orphaned files without a new selection"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &orphan_max_key)?
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &bitcoin_rs_storage::pruning::block_body_key(60, hash)
+                    )?
+                    .is_some()
+            );
+            assert_eq!(
+                bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
+                Some(60)
+            );
             Ok(())
         }
     }
@@ -3961,7 +4230,6 @@ mod tests {
             }
 
             let handles = state.chainstate();
-            let served_through = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(20));
             let mut switches = 0_u32;
             loop {
                 switches += 1;
@@ -3969,26 +4237,16 @@ mod tests {
                     switches <= 48,
                     "bounded stepping did not converge after {switches} switches"
                 );
-                let served = served_through.clone();
-                let reporter = served_through.clone();
-                let reporter_heights = std::sync::Arc::clone(&height_of);
+                let ceiling = 20 + STAGED_PREFIX * switches;
                 let outcome = crate::reorg::switch_to_branch(
                     &handles,
                     &state.chain_followers(),
                     fork_tip,
                     |hash| match height_of.get(&hash) {
-                        Some(height)
-                            if *height <= served.load(Ordering::Acquire) + STAGED_PREFIX =>
-                        {
-                            fork_bodies.get(&hash).cloned()
-                        }
+                        Some(height) if *height <= ceiling => fork_bodies.get(&hash).cloned(),
                         _ => None,
                     },
-                    move |hash| {
-                        if let Some(height) = reporter_heights.get(&hash) {
-                            reporter.store(*height, Ordering::Release);
-                        }
-                    },
+                    |_| {},
                 );
                 match outcome {
                     Ok(()) => break,
@@ -5348,10 +5606,7 @@ mod tests {
 
     use bitcoin_rs_chain::{events::*, recovery::*};
 
-    use std::{
-        sync::{Arc, atomic::Ordering},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
     use bitcoin_rs_consensus::primitives::LockTime;

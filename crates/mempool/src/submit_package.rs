@@ -666,6 +666,9 @@ mod tests {
     struct Coins(Vec<(OutPoint, TxOut)>);
 
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),

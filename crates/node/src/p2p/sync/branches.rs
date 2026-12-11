@@ -11,14 +11,34 @@ impl BlockSync {
         if !self.close_open_epoch(&mut self.open_epoch.lock(), "branch switch") {
             return None;
         }
+        let mut served = Vec::new();
         let outcome = self.chain.switch_to_branch(
             target,
-            &mut |hash| self.scheduler.lock().stager.staged_body(hash),
+            &mut |hash| {
+                let body = self.scheduler.lock().stager.staged_body(hash);
+                if body.is_some() {
+                    served.push(hash);
+                }
+                body
+            },
             &mut |hash| self.retire_applied_reorg_body(hash),
         );
         let mut displaced = None;
+        if let Err(error) = &outcome {
+            if matches!(error, ReorgError::MissingBody { .. }) {
+                self.release_pinned_bodies(&served);
+                if let ReorgError::MissingBody { hash, .. } = error {
+                    self.scheduler.lock().window.forget_stored_body(*hash);
+                }
+            } else if !matches!(error, ReorgError::ConnectFailed { .. }) {
+                let (invalid, demoted) = error.invalidated_cleanup();
+                self.purge_invalidated(&invalid);
+                displaced = demoted;
+            }
+        }
         match outcome {
             Ok(()) => {
+                self.scheduler.lock().window.clear_stored_bodies();
                 let height = self.chain.connected_tip().map_or(0, |tip| tip.height);
                 tracing::info!(height, "block sync: switched to the heavier branch");
             }
@@ -48,7 +68,13 @@ impl BlockSync {
                 ..
             }) => {
                 displaced = demoted_tip;
-                let failed_source = self.scheduler.lock().stager.staged_source(&hash);
+                let failed_source = {
+                    let scheduler = self.scheduler.lock();
+                    scheduler
+                        .stager
+                        .staged_source(&hash)
+                        .or_else(|| scheduler.window.stored_source(&hash))
+                };
                 if disposition == WindowApplyDisposition::Permanent {
                     self.punish_permanent_delivery_source(failed_source, hash);
                 }
@@ -61,6 +87,7 @@ impl BlockSync {
                     };
                     let mut scheduler = self.scheduler.lock();
                     scheduler.stager.retire_applied(&hash);
+                    scheduler.window.forget_stored_body(hash);
                     scheduler
                         .window
                         .requeue_for_retry(&hash, height, Instant::now());
@@ -113,6 +140,21 @@ impl BlockSync {
         }
     }
 
+    fn release_pinned_bodies(&self, served: &[Hash256]) {
+        if !self.chain.has_block_body_store() {
+            return;
+        }
+        let mut scheduler = self.scheduler.lock();
+        let mut pinned = Vec::with_capacity(served.len());
+        for hash in served {
+            let source = scheduler.stager.staged_source(hash);
+            if scheduler.stager.retire_applied(hash) {
+                pinned.push((*hash, source));
+            }
+        }
+        scheduler.window.note_stored_bodies(pinned);
+    }
+
     #[doc(hidden)]
     pub fn purge_invalidated(&self, hashes: &[Hash256]) {
         if hashes.is_empty() {
@@ -124,6 +166,7 @@ impl BlockSync {
             scheduler.stager.retire_applied(hash);
             scheduler.window.release_pending(hash, now);
         }
+        scheduler.window.forget_stored_bodies(hashes);
     }
 
     pub(super) fn outweighed_branch_target(&self) -> Option<NodeId> {

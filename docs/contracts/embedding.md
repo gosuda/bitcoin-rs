@@ -24,6 +24,8 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - An abandoned join from an expired host teardown deadline or an un-canceled startup open timeout records a teardown error and marks the namespace poisoned.
   - A worker whose backend open was abandoned while a detached open thread still touches the store records a teardown error.
   - Eventual cleanup of a detached abandoned helper drops unowned store handles, but sticky poison prevents the abandoned path from becoming a clean completion.
+  - A poisoned namespace entry reclaims only after the owning generation's writer provably exited and dropped its store; a later generation may then claim the namespace.
+  - Proof: `crates/index/src/runtime/namespace.rs::namespace_registry_reclaims_poison_only_after_proven_owner_exit`, `crates/index/src/runtime/startup.rs::detached_open_helper_reclaims_the_namespace_after_store_drop`, `crates/index/src/runtime/startup.rs::open_stopped_detach_keeps_the_namespace_poisoned_until_helper_exit`, `crates/node/src/state.rs::abandoned_index_worker_reclaims_the_namespace_for_restart`.
   - The checkpoint never publishes while detached index I/O can still write or when any teardown error or poison is recorded.
 - **EMB-02: Caller-owned runtime.**
   - `Node::start` and `Node::shutdown` return futures that the caller polls on its executor.

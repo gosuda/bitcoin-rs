@@ -87,8 +87,9 @@ impl<'a> TxSignatureChecker<'a> {
             SigVersion::Base => {
                 let raw_hashtype = u32::from(*hashtype_byte);
                 let cleaned = remove_all(script_code, &[OP_CODESEPARATOR]).0;
+                let code = cleaned.as_deref().unwrap_or(script_code);
                 self.cache
-                    .legacy_signature_hash(self.input_index, &cleaned, raw_hashtype)
+                    .legacy_signature_hash(self.input_index, code, raw_hashtype)
                     .map_err(|e| ScriptError::Verification(e.to_string()))?
             }
             SigVersion::WitnessV0 => self
@@ -405,36 +406,29 @@ fn is_low_der_signature(sig: &[u8]) -> bool {
         0x20, 0xa0,
     ];
 
-    if !is_valid_der_encoding(sig) {
-        return false;
-    }
-
     let Some((_, der)) = sig.split_last() else {
         return false;
     };
-
-    let len_r = usize::from(der[3]);
-    let s_start = 6 + len_r;
-    let s_bytes = &der[s_start..];
-
-    let s_stripped = s_bytes
-        .iter()
-        .copied()
-        .skip_while(|&b| b == 0x00)
-        .collect::<Vec<_>>();
-
-    if s_stripped.is_empty() {
-        return true;
-    }
-
-    if s_stripped.len() > 32 {
+    if der.len() < 8 {
         return false;
     }
-    if s_stripped.len() < 32 {
+    let len_r = usize::from(der[3]);
+    let s_start = 6 + len_r;
+    if s_start > der.len() {
+        return false;
+    }
+    let s_bytes = &der[s_start..];
+    let Some(first) = s_bytes.iter().position(|&b| b != 0x00) else {
+        return true;
+    };
+    let stripped = &s_bytes[first..];
+    if stripped.len() > 32 {
+        return false;
+    }
+    if stripped.len() < 32 {
         return true;
     }
-
-    s_stripped.as_slice() <= HALF_ORDER.as_slice()
+    stripped <= HALF_ORDER.as_slice()
 }
 
 fn is_defined_hashtype(sig: &[u8]) -> bool {
@@ -779,7 +773,10 @@ mod tests {
             let tx = deserialize::<Tx>(&tx_bytes)
                 .unwrap_or_else(|e| panic!("tx decode at row {tested}: {e}"));
 
-            let script_code = remove_all(&hex_decode(script_hex), &[OP_CODESEPARATOR]).0;
+            let script_bytes = hex_decode(script_hex);
+            let script_code = remove_all(&script_bytes, &[OP_CODESEPARATOR])
+                .0
+                .unwrap_or(script_bytes);
 
             let mut raw_bytes = [0_u8; 4];
             raw_bytes.copy_from_slice(&hashtype_raw.to_le_bytes()[..4]);
