@@ -133,8 +133,11 @@ impl CheckpointPublisher {
         if self.admission.is_closed() {
             return Err(CheckpointError::ClosedForRecovery);
         }
-        if shutdown.is_some_and(bitcoin_rs_consensus::latch::LatchReader::is_triggered) {
-            return Err(CheckpointError::ShutdownRequested);
+        {
+            let _shutdown_gate = self.admission.shutdown_gate.lock();
+            if shutdown.is_some_and(bitcoin_rs_consensus::latch::LatchReader::is_triggered) {
+                return Err(CheckpointError::ShutdownRequested);
+            }
         }
         let applied_tip = self.applied_tip.load_full();
         self.publish_frozen(applied_tip.as_deref(), retirement, exclusive_apply)
