@@ -232,6 +232,10 @@ class AssemblyError(ValueError):
     pass
 
 
+class Bz2LimitError(ValueError):
+    pass
+
+
 def _push(data: bytes) -> bytes:
     length = len(data)
     if length < 0x4C:
@@ -986,9 +990,43 @@ def map_payload(
     _object_seed(out, selector + blob[: max_bytes - 1], max_bytes, emitted, truncate=False)
 
 
+_BZ2_READ_BYTES = 64 * 1024
+_BZ2_MAX_BYTES = 256 * 1024 * 1024
+
+
 def _bz2(path: Path) -> bytes:
-    with path.open("rb") as stream:
-        return bz2.decompress(stream.read())
+    out = bytearray()
+    completed = 0
+    streams = 0
+    decoder = bz2.BZ2Decompressor()
+    started = False
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_BZ2_READ_BYTES), b""):
+            data = chunk
+            while True:
+                started = True
+                try:
+                    out += decoder.decompress(data, _BZ2_MAX_BYTES + 1 - len(out))
+                except OSError:
+                    if streams:
+                        return bytes(out[:completed])
+                    raise
+                if len(out) > _BZ2_MAX_BYTES:
+                    raise Bz2LimitError(f"refusing to expand {path} past {_BZ2_MAX_BYTES} bytes")
+                data = b""
+                if decoder.eof:
+                    streams += 1
+                    completed = len(out)
+                    data = decoder.unused_data
+                    decoder = bz2.BZ2Decompressor()
+                    started = False
+                    if not data:
+                        break
+                elif decoder.needs_input:
+                    break
+    if decoder.eof or not started:
+        return bytes(out)
+    raise ValueError(f"truncated bzip2 stream in {path}")
 
 
 # --- Driver ------------------------------------------------------------------

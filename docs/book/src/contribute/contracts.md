@@ -38,11 +38,11 @@ cargo run --locked -p contract-index -- --check
 
 The check verifies that both generated files are current, that every tag resolves, and that Markdown links in the checked documents resolve. A stale file prints the path and the regeneration command. `./scripts/ci-pr.sh contracts` runs the same check as a CI profile.
 
-The [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) at this commit records 204 clauses, 157 with proof artifacts, and 47 gap clauses. The numbers come from the tree, not from a target. Quote them with the index link, or not at all.
+The [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. The numbers come from the tree, not from a target. Quote them with the index link, or not at all.
 
 ## Gaps stay gaps
 
-A gap row has no tagged proof artifact. It is not a waiver, not a skip, and not a pass. The 47 gap clauses stay gaps until an artifact lands with a tag and the index is regenerated in the same change-set. Adding an owner tag does not close one.
+A gap row has no tagged proof artifact. It is not a waiver, not a skip, and not a pass. Gap clauses stay gaps until an artifact lands with a tag and the index is regenerated in the same change-set. Adding an owner tag does not close one.
 
 Do not write a dashboard that turns the absence of a tag into a percentage of coverage. The contract index is a per-clause map. It has no denominator for correctness.
 

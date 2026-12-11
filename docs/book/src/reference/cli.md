@@ -95,9 +95,9 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--log-level` | level | `info` | Sets the tracing filter. |
+| `--log-level` | level | `info` | Sets the tracing filter from a level or comma-separated `target=level` pairs. A bare target name is rejected; append `=trace` to trace one target. |
 | `--metrics-bind` | socket address | unset | Exposes the metrics listener. |
-| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. |
+| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. Omit the option in full mode; it resolves to `0`. |
 | `--validation-mode` | `full`, `assume-valid` | `assume-valid` | Chooses full or assume-valid validation. |
 | `--validation-engine` | `native`, `kernel` | `native` | Selects the engine; `kernel` needs a build with the `kernel` feature, and the default binary is kernel-free. |
 | `--bip360-p2mr-experiment` | bare, `true`, or `false` | `false` | Enforces the proposed BIP360 P2MR rule and draft post-quantum signature checks on regtest only; needs the native engine, a build with the `p2mr-pqsig` feature, and a new data directory. |
@@ -106,7 +106,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--mining-payout-address` | address | unset | Sets the pool payout script; required with `--pool`. Generated blocks take their address from the call. |
+| `--mining-payout-address` | address | unset | Required with `--pool`; its scriptPubKey MUST equal `--pool-reward-script`, and startup refuses a mismatch. Generated blocks take their address from the call. |
 | `--block-reserved-weight` | weight units | `8000` | Reserves template weight for the header, transaction count, and external coinbase. Clamped to 2,000 through 4,000,000 WU. |
 
 ## Native pool

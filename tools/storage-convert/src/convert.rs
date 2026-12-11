@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 
@@ -2367,6 +2368,8 @@ fn copy_checkpoint_artifact_synced(
     Ok(())
 }
 
+static WRITE_SYNCED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ConvertError> {
     let parent = path.parent().ok_or_else(|| {
         ConvertError::IncompatibleData("checkpoint file path has no parent directory".into())
@@ -2374,17 +2377,33 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ConvertError> {
     let file_name = path.file_name().ok_or_else(|| {
         ConvertError::IncompatibleData("checkpoint file path has no file name".into())
     })?;
-    let mut tmp_name = file_name.to_owned();
-    tmp_name.push(".tmp");
-    let tmp_path = parent.join(tmp_name);
-    let mut file = std::fs::File::create(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, path)?;
+    let name = file_name.to_str().ok_or_else(|| {
+        ConvertError::IncompatibleData("checkpoint file name is not UTF-8".into())
+    })?;
     let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
-    sync_dir(&dir)?;
-    Ok(())
+    let mut attempt = WRITE_SYNCED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (temporary, mut output) = loop {
+        let candidate = format!("{name}.tmp.{}.{}", std::process::id(), attempt);
+        match create_file_no_follow(&dir, &candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt = attempt.wrapping_add(1);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let written = (|| -> Result<(), ConvertError> {
+        output.write_all(bytes)?;
+        output.sync_all()?;
+        drop(output);
+        dir.rename(&temporary, &dir, name)?;
+        sync_dir(&dir)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = dir.remove_file(&temporary);
+    }
+    written
 }
 
 fn checkpoint_network(name: &str) -> Result<Network, ConvertError> {
@@ -3267,6 +3286,34 @@ mod tests {
         }
         if dir.path().join("CURRENT.tmp").exists() {
             return Err("replacement write must not leave a temp file behind".to_owned());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_synced_ignores_planted_tmp_symlink() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("CURRENT");
+        let victim = dir.path().join("victim.bin");
+        std::fs::write(&victim, b"sentinel").map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&victim, dir.path().join("CURRENT.tmp"))
+            .map_err(|e| e.to_string())?;
+        write_synced(&path, b"new").map_err(|e| e.to_string())?;
+        let victim_bytes = std::fs::read(&victim).map_err(|e| e.to_string())?;
+        if victim_bytes != b"sentinel" {
+            return Err("write_synced must not follow a planted CURRENT.tmp symlink".to_owned());
+        }
+        if std::fs::symlink_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_symlink()
+        {
+            return Err("published CURRENT must be a regular file".to_owned());
+        }
+        let current = std::fs::read(&path).map_err(|e| e.to_string())?;
+        if current != b"new" {
+            return Err("published CURRENT must hold the new bytes".to_owned());
         }
         Ok(())
     }

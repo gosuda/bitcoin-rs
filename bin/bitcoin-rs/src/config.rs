@@ -358,10 +358,12 @@ impl CoreValue for Option<bool> {
 }
 
 impl CoreValue for Option<u64> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
-        if let Ok(number) = value.parse() {
-            *slot = Some(number);
-        }
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+        *slot = Some(
+            value
+                .parse()
+                .map_err(|_| format!("{key}={value:?} is not a valid nonnegative integer"))?,
+        );
         Ok(())
     }
 
@@ -630,10 +632,27 @@ uacomment=foo
     }
 
     #[test]
-    fn an_unparseable_number_keeps_the_default_and_a_word_bool_is_false() {
-        let layers = parse_for_network("dbcache=large\nrest=maybe\n", Network::Regtest)
-            .unwrap_or_else(|error| panic!("non-routing keys stay lenient: {error}"));
-        assert_eq!(layers[0].storage.dbcache_mb, None);
+    fn an_unparseable_number_names_its_key() {
+        for (conf, key) in [
+            ("dbcache=large\n", "dbcache"),
+            ("dbcache=-450\n", "dbcache"),
+            ("dbcache=450MiB\n", "dbcache"),
+            ("prune=-1\n", "prune"),
+        ] {
+            match parse_for_network(conf, Network::Regtest) {
+                Err(super::BinError::InvalidBitcoinConf { details }) => assert!(
+                    details.contains(key),
+                    "{key} is named in the refusal: {details:?}"
+                ),
+                _ => panic!("{conf:?} must be refused naming {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_bool_stays_lenient() {
+        let layers = parse_for_network("rest=maybe\n", Network::Regtest)
+            .unwrap_or_else(|error| panic!("a word bool stays lenient: {error}"));
         assert_eq!(
             layers[0].rpc.rest,
             Some(false),

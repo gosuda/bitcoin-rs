@@ -297,6 +297,7 @@ fn wait_for_shutdown(shutdown: &bitcoin_rs_consensus::latch::LatchReader) {
 }
 
 pub fn run(config: NodeConfig, runtime: RuntimeInputs) -> Result<(), RunError> {
+    crate::config::validate_log_level(&config.observability.log_level)?;
     install_tracing(&config.observability.log_level);
     let node = crate::lifecycle::start_node(config, runtime, true)?;
     let shutdown_reader = node.state.shutdown_reader();

@@ -90,6 +90,8 @@ pub enum OptionParseError {
         "blank public allowlist value clears the configured restriction; unset the variable instead"
     )]
     BlankPublicAllowlist,
+    #[error("blank onlynet value clears the configured restriction; unset the variable instead")]
+    BlankOnlynetList,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
 }
@@ -163,6 +165,13 @@ fn parse_peer_networks(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, 
         .split(',')
         .map(|network| parse_peer_network(network.trim()))
         .collect()
+}
+
+fn parse_onlynet_list(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, OptionParseError> {
+    if value.split(',').all(|part| part.trim().is_empty()) {
+        return Err(OptionParseError::BlankOnlynetList);
+    }
+    parse_peer_networks(value)
 }
 
 fn parse_socket_list(value: &str) -> Result<Vec<SocketAddr>, std::net::AddrParseError> {
@@ -615,7 +624,7 @@ macro_rules! option_rows {
                     }
                     onlynet as onlynet: Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
                         cli[#[arg(long = "onlynet", value_delimiter = ',', value_parser = $crate::options::parse_peer_network)]]
-                        env["BITCOIN_RS_ONLYNET", parse_peer_networks]
+                        env["BITCOIN_RS_ONLYNET", parse_onlynet_list]
                         toml each("onlynet", parse_peer_network)
                         conf["onlynet"]
                     }

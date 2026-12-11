@@ -22,8 +22,10 @@ CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 600 --connect-timeout 10 
 if [ "$1" = changed ]; then
   [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || exit 0
   retry git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 2
-  git diff --name-only FETCH_HEAD HEAD > /tmp/changed.txt || exit 2
-  grep -Eq "$2" /tmp/changed.txt
+  changed_file="$(mktemp "${TMPDIR:-/tmp}/ci-changed.XXXXXX")" || exit 2
+  trap 'rm -f "$changed_file"' EXIT
+  git diff --name-only FETCH_HEAD HEAD > "$changed_file" || exit 2
+  grep -Eq "$2" "$changed_file"
   exit
 fi
 
@@ -60,7 +62,13 @@ for t in "$@"; do
     helm) tool helm "https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz" 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656 ;;
     kind) binary kind "$gh/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64" aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d ;;
     kubeconform) tool kubeconform "$gh/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
-    corpus) retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" /tmp/fuzz-corpus ;;
+    corpus) checkout="${FUZZ_CORPUS_CHECKOUT:-/tmp/fuzz-corpus}"
+      if [ -d "$checkout/.git" ]; then
+        retry git -C "$checkout" fetch -q --depth 1 origin HEAD || exit 2
+        git -C "$checkout" reset -q --hard FETCH_HEAD || exit 2
+      else
+        retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" "$checkout" || exit 2
+      fi ;;
     nightly)
       pin="${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
       retry timeout 600 rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
