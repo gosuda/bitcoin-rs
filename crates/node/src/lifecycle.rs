@@ -2712,6 +2712,8 @@ mod tests {
                         },
                     );
                 });
+                drop(sync);
+                drop(chain);
                 let _ = finished_tx.send(());
             })?;
         stalled_rx
