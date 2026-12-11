@@ -2333,6 +2333,14 @@ mod handler_smoke {
             }
         }
 
+        fn reconsider_block(&self, _hash: Hash256) -> Result<(), ChainControlError> {
+            self.called.store(true, Ordering::SeqCst);
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
         fn dump_txoutset(
             &self,
             _path: &std::path::Path,
@@ -2403,6 +2411,63 @@ mod handler_smoke {
             )
             .expect_err("unknown block should map to an error");
         assert_eq!(err.code(), RpcError::CORE_NOT_FOUND);
+    }
+
+    #[test]
+    fn reconsiderblock_rejects_trailing_positional_parameters() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: None,
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!([
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "extra"
+            ]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("trailing parameter must be rejected, got {value:?}"),
+        };
+        assert_eq!(err.code(), RpcError::INVALID_PARAMS);
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "trailing parameters must fail before invoking chain control"
+        );
+    }
+
+    #[test]
+    fn reconsiderblock_preserves_chain_control_failure_message() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: Some(ChainControlError::Failed(
+                "reorg body read failed".to_owned(),
+            )),
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!(["0000000000000000000000000000000000000000000000000000000000000000"]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("failed reconsideration must return an error, got {value:?}"),
+        };
+        assert_eq!(err.code(), RpcError::INTERNAL_ERROR);
+        assert!(
+            err.to_string().contains("reorg body read failed"),
+            "failure cause must not be replaced by a generic fallback: {err}"
+        );
     }
 
     #[test]
