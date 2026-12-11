@@ -348,8 +348,8 @@ pub use peer::{
 pub use peer_info::{PeerInfo, PeerRole, service_flag_names};
 pub use peer_table::{PeerSession, PeerTable};
 pub use service::{
-    BannedReader, OutboundDial, P2pControlError, P2pJoinError, P2pService, P2pServiceConfig,
-    P2pServiceError,
+    BannedReader, JoinOutcome, OutboundDial, P2pControlError, P2pJoinError, P2pService,
+    P2pServiceConfig, P2pServiceError, join_with_deadline,
 };
 pub use subnet::{BannedSubnet, IpSubnet, SubnetParseError};
 pub use transport::{TransportFailure, TransportProtocol};

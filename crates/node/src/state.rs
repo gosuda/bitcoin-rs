@@ -114,7 +114,10 @@ impl Drop for NodeState {
         self.chainstate.request_shutdown();
         let _admission = self.chainstate.close();
         self.p2p.shutdown();
-        if let Err(error) = self.p2p.join() {
+        if let Err(error) = self
+            .p2p
+            .join(std::time::Instant::now() + core::time::Duration::from_secs(5))
+        {
             tracing::warn!(%error, "failed to join p2p workers during node state drop");
         }
         self.storage.retention().shutdown();
