@@ -17275,6 +17275,198 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-06
+    #[test]
+    fn forward_extension_forgets_stored_pins_for_redownload() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let next = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let next_hash = Hash256::from_le_bytes(next.block_hash().as_bytes());
+        chain
+            .admit_headers(&[next.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        let peers = state.peer_table();
+        let addr = test_addr(9_202, 0)?;
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 100));
+        let source = current_source(&peers, addr);
+        sync.scheduler
+            .lock()
+            .window
+            .note_stored_bodies([(next_hash, None)]);
+        sync.drain_inbound_blocks();
+        let tip = sync
+            .chain
+            .chain_tip()
+            .ok_or_else(|| TestError::message("missing chain tip"))?;
+        let tree = sync.chain.block_tree();
+        let never_refused = |_: Hash256| false;
+        let mut refusals = crate::p2p::download_window::RefusalFilter::new(&never_refused);
+        let mut scheduler = sync.scheduler.lock();
+        let super::SchedulerState { window, stager, .. } = &mut *scheduler;
+        let request = window
+            .next_peer_request(
+                stager,
+                source,
+                &tip,
+                1,
+                100,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a forward extension must re-request a pinned body"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![1]);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_invalid_body_still_punishes_its_source_on_retry() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let main = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let bad = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1), regtest_fixture::coinbase(2)],
+        )?;
+        let child = regtest_fixture::mined_block_with_prev_hash(
+            bad.block_hash(),
+            2,
+            vec![regtest_fixture::coinbase(2)],
+        )?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(main.clone()))?;
+        chain
+            .admit_headers(&[bad.header, child.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        let peers = state.peer_table();
+        let addr = test_addr(9_203, 0)?;
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 100));
+        let source = current_source(&peers, addr);
+        let bad_hash = Hash256::from_le_bytes(bad.block_hash().as_bytes());
+        {
+            let mut scheduler = sync.scheduler.lock();
+            match scheduler.stager.insert(
+                bad_hash,
+                None,
+                BlockImage::from_local(bad.clone()),
+                Some(source),
+                Instant::now(),
+            ) {
+                crate::p2p::block_stager::StagedBlock::Memory { .. } => {}
+                other => panic!("stage attributed body: {other:?}"),
+            }
+        }
+        assert!(sync.outweighed_branch_target().is_some());
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            !sync.scheduler.lock().stager.contains(&bad_hash),
+            "a pinned body must leave the stager so the missing tail can be requested"
+        );
+        {
+            let mut scheduler = sync.scheduler.lock();
+            let child_hash = Hash256::from_le_bytes(child.block_hash().as_bytes());
+            match scheduler.stager.insert(
+                child_hash,
+                None,
+                BlockImage::from_local(child.clone()),
+                Some(source),
+                Instant::now(),
+            ) {
+                crate::p2p::block_stager::StagedBlock::Memory { .. } => {}
+                other => panic!("stage attributed body: {other:?}"),
+            }
+        }
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            !peers.is_current(source),
+            "a retired invalid body must still punish its source on retry"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(main.block_hash().0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn purged_pins_are_requested_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let next = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let next_hash = Hash256::from_le_bytes(next.block_hash().as_bytes());
+        chain
+            .admit_headers(&[next.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        let peers = state.peer_table();
+        let addr = test_addr(9_204, 0)?;
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 100));
+        let source = current_source(&peers, addr);
+        sync.scheduler
+            .lock()
+            .window
+            .note_stored_bodies([(next_hash, None)]);
+        sync.purge_invalidated(&[next_hash]);
+        let tip = sync
+            .chain
+            .chain_tip()
+            .ok_or_else(|| TestError::message("missing chain tip"))?;
+        let tree = sync.chain.block_tree();
+        let never_refused = |_: Hash256| false;
+        let mut refusals = crate::p2p::download_window::RefusalFilter::new(&never_refused);
+        let mut scheduler = sync.scheduler.lock();
+        let super::SchedulerState { window, stager, .. } = &mut *scheduler;
+        let request = window
+            .next_peer_request(
+                stager,
+                source,
+                &tip,
+                1,
+                100,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a purged pin must be requested again"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![1]);
+        Ok(())
+    }
+
     struct PunishmentFixture {
         sync: Arc<BlockSync>,
         peers: Arc<PeerTable>,
