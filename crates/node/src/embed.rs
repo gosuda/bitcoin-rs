@@ -89,9 +89,9 @@ impl Node {
                     "block body pruned for {hash}"
                 )));
             }
-            Err(_) => {
+            Err(error) => {
                 return Err(NodeError::Unavailable(format!(
-                    "block body unreadable for {hash}"
+                    "block body unreadable for {hash}: {error}"
                 )));
             }
         };
