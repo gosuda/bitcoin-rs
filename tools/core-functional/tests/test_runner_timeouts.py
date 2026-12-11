@@ -170,7 +170,7 @@ class PrimeCacheDetachedPipeHolderTests(unittest.TestCase):
                 )
                 started = time.monotonic()
                 worker.start()
-                worker.join(60)
+                worker.join(10)
             finally:
                 runner.POST_KILL_WAIT_SECS = original_wait
                 try:
@@ -185,7 +185,7 @@ class PrimeCacheDetachedPipeHolderTests(unittest.TestCase):
                     wait_pid_dead(holder_pid)
             elapsed = time.monotonic() - started
             self.assertLess(
-                elapsed, 60.0, "prime_cache drained a detached pipe holder after the kill deadline"
+                elapsed, 10.0, "prime_cache drained a detached pipe holder after the kill deadline"
             )
             self.assertNotEqual(outcome.get("code", 0), 0)
 
