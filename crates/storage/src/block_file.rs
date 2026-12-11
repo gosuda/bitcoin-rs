@@ -1835,6 +1835,62 @@ mod tests {
         Ok(())
     }
 
+    // A damaged orphan swept into a later committed extent must not refuse the
+    // next open when no committed locator row references it (`RCV-03`).
+    #[test]
+    fn a_damaged_orphan_swept_into_a_later_extent_still_opens() -> Result<(), crate::StorageError> {
+        let dir = tempdir()?;
+        let body = vec![0x51_u8; 70_000];
+        let store = FlatFileBlockStore::open(dir.path())?;
+        let committed = store.append(1, hash(1), b"committed")?;
+        let extent = crate::BodyExtent {
+            file_no: store.current_file_number(),
+            offset: store.append_offset(),
+        };
+        let damaged = store.append(2, hash(2), &body)?;
+        let path = store.file_path(extent.file_no);
+        drop(store);
+        let chunks =
+            body.len()
+                .div_ceil(usize::try_from(super::CHUNK_BYTES).map_err(|_| {
+                    crate::StorageError::InvalidOperation("test chunk size exceeds usize")
+                })?);
+        let table_at = usize::try_from(damaged.offset)
+            .map_err(|_| crate::StorageError::InvalidOperation("test offset exceeds usize"))?
+            + super::RECORD_HEADER_LEN;
+        let mut corrupted = std::fs::read(&path)?;
+        corrupted[table_at + chunks * size_of::<u32>()] = 0;
+        std::fs::write(&path, &corrupted)?;
+
+        let index = body_index(&[(1, hash(1), committed)])?;
+        let reopened = FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, &index)?;
+        let replacement = reopened.persist(Some(damaged), 2, hash(2), &body)?;
+        assert_ne!(
+            replacement.offset, damaged.offset,
+            "the damaged orphan must not stand in for a fresh record"
+        );
+        let later = reopened.append_cursor();
+        assert!(
+            later.offset > damaged.offset,
+            "the later extent must sweep past the damaged orphan"
+        );
+        drop(reopened);
+
+        let later_index = body_index(&[(1, hash(1), committed), (2, hash(2), replacement)])?;
+        let reopened =
+            FlatFileBlockStore::open_with_committed_extent(dir.path(), later, &later_index)?;
+        assert_eq!(
+            reopened.load(replacement, 2, hash(2))?,
+            Some(body),
+            "the committed replacement must still decode"
+        );
+        assert_eq!(
+            reopened.load(committed, 1, hash(1))?,
+            Some(b"committed".to_vec())
+        );
+        Ok(())
+    }
+
     // RCV-03
     #[test]
     fn a_compressed_chunk_rejects_a_payload_change_that_would_alter_it()
