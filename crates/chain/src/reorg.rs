@@ -1867,6 +1867,28 @@ mod tests {
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(applied_hash)
         );
+        chain.block_body_store = Some(Arc::new(MapBodyStore {
+            bodies: Mutex::new(HashMap::new()),
+        }));
+        let mut retried = CountingObserver {
+            disconnected: 0,
+            connected: 0,
+        };
+        let retried_result = switch_to_branch(
+            &chain,
+            target,
+            |hash| bodies.get(&hash).cloned(),
+            &mut retried,
+            |_, outcome| outcome,
+        );
+        assert!(
+            retried_result.is_ok(),
+            "a healed store must let the refused switch proceed: {retried_result:?}"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(target_hash)
+        );
         Ok(())
     }
 }
