@@ -737,7 +737,7 @@ mod core_compat {
         let sequenced: corepc_types::v31::GetRawMempoolSequence =
             typed(&handler.dispatch("getrawmempool", &json!([false, true]))?)?;
         assert_eq!(sequenced.txids, Vec::<String>::new());
-        assert_eq!(sequenced.mempool_sequence, 0);
+        assert_eq!(sequenced.mempool_sequence, 1);
 
         let verbose: corepc_types::v31::GetRawMempoolVerbose =
             typed(&handler.dispatch("getrawmempool", &json!([true]))?)?;

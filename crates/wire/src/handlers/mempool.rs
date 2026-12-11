@@ -273,7 +273,7 @@ pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value,
     }
 
     let txids = pool.iter_txids();
-    let sequence = pool.sequence_number();
+    let sequence = pool.sequence_number().wrapping_add(1);
     drop(pool);
     let txids = txids
         .into_iter()
@@ -655,11 +655,47 @@ mod tests {
         else {
             panic!("mempool_sequence missing: {result:?}");
         };
-        assert_eq!(seq, 0);
+        assert_eq!(seq, 1);
         let Some(txids) = result.get("txids").and_then(JsonContainerTrait::as_array) else {
             panic!("txids missing: {result:?}");
         };
         assert!(txids.is_empty());
+    }
+
+    #[test]
+    fn getrawmempool_sequence_reports_next_mutation_after_admission() {
+        let ctx = Arc::new(Context::new());
+        let admitted = tx(9, Vec::new());
+        let admitted_txid = admitted.txid().to_string();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            let Ok(_) =
+                pool.insert_entry(MempoolEntry::new(Arc::new(admitted), 100, 1_000, 0, 0, 0))
+            else {
+                panic!("admitted insert failed");
+            };
+        }
+
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let result = handler
+            .dispatch("getrawmempool", &json!([false, true]))
+            .unwrap_or_else(|err| panic!("getrawmempool failed: {err}"));
+        let Some(seq) = result
+            .get("mempool_sequence")
+            .and_then(JsonValueTrait::as_u64)
+        else {
+            panic!("mempool_sequence missing: {result:?}");
+        };
+        assert_eq!(seq, 2);
+        assert_eq!(seq, 1_u64.wrapping_add(1));
+        let Some(txids) = result.get("txids").and_then(JsonContainerTrait::as_array) else {
+            panic!("txids missing: {result:?}");
+        };
+        assert_eq!(txids.len(), 1);
+        assert_eq!(
+            txids.first().and_then(|value| value.as_str()),
+            Some(admitted_txid.as_str())
+        );
     }
 
     #[test]
