@@ -200,7 +200,7 @@ script_errors! {
     SigHighS = "SIG_HIGH_S",
     SigNullDummy = "SIG_NULLDUMMY",
     MinimalIf = "MINIMALIF",
-    SigNullFail = "SIG_NULLFAIL",
+    SigNullFail = "NULLFAIL",
     DiscourageUpgradableNops = "DISCOURAGE_UPGRADABLE_NOPS",
     DiscourageUpgradableWitnessProgram = "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM",
     DiscourageUpgradableTaprootVersion = "DISCOURAGE_UPGRADABLE_TAPROOT_VERSION",
