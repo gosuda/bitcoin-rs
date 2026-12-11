@@ -293,6 +293,10 @@ mod adversarial_index {
             },
         )?;
         assert_eq!(scan_zero.rows.len(), 0, "limit 0 returns zero rows");
+        assert!(
+            !scan_zero.complete,
+            "a zero-row page cannot report the history as exhausted"
+        );
 
         let scan_one = snapshot.funding_rows_from(
             script,
