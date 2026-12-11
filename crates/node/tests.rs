@@ -3793,7 +3793,7 @@ mod mining {
             consensus_bytes, encode::double_sha256,
         };
         use bitcoin_rs_mempool::{
-            BodyInterest, MempoolObserver, MutationEnvelope, MutationOutcome,
+            BodyInterest, ChainChangeError, MempoolObserver, MutationEnvelope, MutationOutcome,
         };
         use parking_lot::Mutex;
         use sonic_rs::{JsonContainerTrait as _, JsonValueTrait, json};
@@ -3806,6 +3806,9 @@ mod mining {
             p2sh_true_spend_script_sig, priority_fixture, required_str, required_u64, seed_chain,
             seed_coinbase_spend, seed_coinbase_spend_with_fee, txid_strings,
         };
+        use bitcoin_rs_node::state::NodeState;
+        use bitcoin_rs_storage::ColumnFamily;
+        use bitcoin_rs_wire::context::ChainAdmissionView;
 
         #[test]
         fn template_renders_coinbase_subsidy_plus_fees_and_bip22_fields() -> Result<()> {
@@ -4085,6 +4088,86 @@ mod mining {
                     "connect removes two, reconsideration admits parent then child"
                 );
             }
+            Ok(())
+        }
+
+        fn poison_coin_row(state: &NodeState, txid: Hash256) -> Result<()> {
+            let chainstate = state.chainstate();
+            let coins = chainstate.coins();
+            coins
+                .store()
+                .put(ColumnFamily::Coins, &txid.to_le_bytes(), &[0xff; 3])
+                .map_err(|error| TestError::message(format!("coin row poison failed: {error}")))?;
+            coins.cache().clear();
+            Ok(())
+        }
+
+        fn admission_view(state: &NodeState) -> ChainAdmissionView {
+            ChainAdmissionView::new(
+                state.chainstate().utxo_reader(),
+                state.chainstate().applied_tip_reader(),
+                state.chainstate().block_tree_reader(),
+                bitcoin_rs_node::Network::Regtest,
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )
+        }
+
+        // MPL-04
+        #[test]
+        fn reorg_settlement_refuses_only_unreadable_coin_rows_it_needs() -> Result<()> {
+            let (state, _guard) = open_regtest()?;
+            apply_genesis(&state)?;
+            let _seed_tip_hash = seed_chain(&state, SEED_BLOCKS)?;
+
+            let resident = seed_coinbase_spend();
+            let resident_txid = resident.txid();
+            admit_to_mempool(&state, &resident)?;
+
+            let gateway = state.mempool_gateway();
+            let commit_id = state.chainstate().durable_commit_id();
+
+            poison_coin_row(&state, Hash256::from(resident_txid))?;
+            {
+                let view = admission_view(&state);
+                let change = gateway.begin_chain_change().map_err(|error| {
+                    TestError::message(format!("chain change refused: {error}"))
+                })?;
+                let settled = gateway.remove_for_reorg(&change, &view, commit_id);
+                change.finish().map_err(|error| {
+                    TestError::message(format!("chain change finish failed: {error}"))
+                })?;
+                assert!(
+                    settled.is_ok(),
+                    "an unreadable confirmation row must not stop the reorg sweep, got: {settled:?}"
+                );
+            }
+            assert!(
+                state.mempool().read().contains_txid(&resident_txid),
+                "the sweep keeps a resident whose inputs still resolve"
+            );
+
+            poison_coin_row(
+                &state,
+                Hash256::from(resident.inputs[0].previous_output.txid),
+            )?;
+            {
+                let view = admission_view(&state);
+                let change = gateway.begin_chain_change().map_err(|error| {
+                    TestError::message(format!("chain change refused: {error}"))
+                })?;
+                let settled = gateway.remove_for_reorg(&change, &view, commit_id);
+                change.finish().map_err(|error| {
+                    TestError::message(format!("chain change finish failed: {error}"))
+                })?;
+                assert!(
+                    matches!(settled, Err(ChainChangeError::SnapshotUnavailable)),
+                    "an unreadable input row still refuses settlement, got: {settled:?}"
+                );
+            }
+            assert!(
+                state.mempool().read().contains_txid(&resident_txid),
+                "a refused settlement leaves the pool unchanged"
+            );
             Ok(())
         }
 

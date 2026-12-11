@@ -467,13 +467,14 @@ fn build_restore_graph(
     };
     for row in &snapshot.transactions {
         check_deadline(deadline)?;
-        let view = chain.snapshot(&row.tx).ok_or_else(|| {
+        let unavailable = || {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "snapshot admission chain facts unavailable",
             )
-        })?;
-        if view.confirmed {
+        };
+        chain.snapshot(&row.tx).ok_or_else(unavailable)?;
+        if chain.is_confirmed(row.txid).ok_or_else(unavailable)? {
             graph.confirmed.insert(row.txid);
         }
         for input in &row.tx.inputs {
@@ -1108,7 +1109,7 @@ mod tests {
         coinbase: bool,
     }
     impl AdmissionChain for Coins {
-        fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+        fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.outputs.clone(),
                 height: self.height,
@@ -1126,12 +1127,12 @@ mod tests {
                         )
                     })
                     .collect(),
-                confirmed: self
-                    .outputs
-                    .iter()
-                    .any(|(point, _)| point.txid == tx.txid()),
                 ..Default::default()
             })
+        }
+
+        fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+            Some(self.outputs.iter().any(|(point, _)| point.txid == txid))
         }
     }
 
@@ -2431,6 +2432,9 @@ mod tests {
     }
 
     impl AdmissionChain for AncestorReads {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2546,5 +2550,36 @@ mod tests {
             );
         }
         Err("the deadline expired before the first chain read in every attempt".into())
+    }
+
+    struct UnreadableConfirmation;
+
+    impl AdmissionChain for UnreadableConfirmation {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            None
+        }
+
+        fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+            Some(ChainAdmissionSnapshot::default())
+        }
+    }
+
+    // MPL-04
+    #[test]
+    fn graph_build_reports_unavailable_confirmation_as_would_block() -> TestResult {
+        let snapshot = Snapshot {
+            transactions: saved_ancestor_chain(1),
+            deltas: Vec::new(),
+        };
+        let positions = snapshot
+            .transactions
+            .iter()
+            .map(|row| (row.txid, row))
+            .collect();
+        let error = build_restore_graph(&snapshot, &positions, &UnreadableConfirmation, deadline())
+            .err()
+            .ok_or("unreadable confirmation must stop graph construction")?;
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
     }
 }
