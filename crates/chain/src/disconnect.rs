@@ -142,10 +142,6 @@ pub(super) fn disconnect_block_admitted(
         .coin_stats
         .check_rewind(height, tx_count_delta)
         .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
-    handles
-        .coin_stats
-        .rewind_block(height, parent_tip.height, tx_count_delta)
-        .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
 
     let receipt = commit_disconnect_head(
         handles,
@@ -155,6 +151,10 @@ pub(super) fn disconnect_block_admitted(
         coin_delta,
     )
     .map_err(fatal)?;
+    handles
+        .coin_stats
+        .rewind_block(height, parent_tip.height, tx_count_delta)
+        .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
     let parent_tip = receipt.certify(parent_tip);
     handles
         .block_tree

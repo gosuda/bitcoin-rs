@@ -2668,7 +2668,8 @@ mod coin_stats_tests {
     };
     use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSet};
     use bitcoin_rs_storage::{
-        AcceptedPrefix, CoinStore, CommitError, DurableHead, DurableReceipt, KvStore, StorageError,
+        AcceptedPrefix, CoinStore, CommitError, DurableHead, DurableReceipt, KvStore, PersistFault,
+        StorageError,
     };
     use parking_lot::Mutex;
     use proptest::prelude::*;
@@ -2817,6 +2818,86 @@ mod coin_stats_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    // RCV-19
+    #[test]
+    fn failed_disconnect_batch_leaves_the_listener_at_the_old_head() -> TestResult {
+        let corpus = Corpus::build(&[
+            CorpusBlockPlan {
+                spends: vec![CorpusSpendPlan {
+                    spend: CorpusSpend::MatureCoinbase { height: 1 },
+                }],
+            },
+            CorpusBlockPlan {
+                spends: vec![CorpusSpendPlan {
+                    spend: CorpusSpend::EarlierBlock { block: 0, tx: 0 },
+                }],
+            },
+        ])?;
+        let store = Arc::new(MemoryKvStore::new());
+        let chain = funded_chain(&store, &corpus)?;
+        let blocks: Vec<&Block> = corpus.blocks.iter().collect();
+        apply_headers(&chain, &blocks)?;
+        let images = corpus.payloads();
+        chain.apply_window(&images.iter().collect::<Vec<_>>())?;
+        let before_stats = chain.coin_stats.snapshot();
+        let before_tip = chain.applied_tip_snapshot().map(|tip| tip.hash);
+        let before_head = durable_head(&chain)?;
+        store.arm_persist_fault(PersistFault::FailApply);
+        let tip = corpus
+            .blocks
+            .last()
+            .ok_or(TestError::Missing("corpus tip"))?;
+        assert!(
+            matches!(
+                chain.disconnect_block(tip),
+                Err(crate::DisconnectError::Fatal { .. })
+            ),
+            "a faulted disconnect batch fails"
+        );
+        let after_stats = chain.coin_stats.snapshot();
+        assert_eq!(
+            (after_stats.height, after_stats.tx_count),
+            (before_stats.height, before_stats.tx_count)
+        );
+        assert_eq!(
+            after_stats.muhash.finalize_hash(),
+            before_stats.muhash.finalize_hash()
+        );
+        assert_eq!(
+            (
+                after_stats.total_amount,
+                after_stats.utxo_count,
+                after_stats.bogo_size
+            ),
+            (
+                before_stats.total_amount,
+                before_stats.utxo_count,
+                before_stats.bogo_size
+            )
+        );
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), before_tip);
+        assert_eq!(durable_head(&chain)?.tip, before_head.tip);
+        let fresh_store = Arc::new(MemoryKvStore::new());
+        let fresh = funded_chain(&fresh_store, &corpus)?;
+        apply_headers(&fresh, &blocks)?;
+        fresh.apply_window(&images.iter().collect::<Vec<_>>())?;
+        fresh
+            .disconnect_block(tip)
+            .map_err(|_| TestError::Missing("disconnect of the tip"))?;
+        let head = durable_head(&fresh)?;
+        let snap = fresh.coin_stats.snapshot();
+        assert_eq!(
+            (snap.height, snap.tx_count),
+            (head.height, head.chain_tx_count)
+        );
+        let reopened = reopened_stats(&fresh_store, &fresh, &head)?;
+        assert_eq!(
+            (reopened.height, reopened.tx_count),
+            (head.height, head.chain_tx_count)
+        );
         Ok(())
     }
 

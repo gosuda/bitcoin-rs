@@ -1073,6 +1073,9 @@ mod manifest_tests {
     fn admitted_unconfirmed_rawtx_is_exact_and_not_repeated() -> TestResult {
         struct EmptyChain;
         impl bitcoin_rs_mempool::AdmissionChain for EmptyChain {
+            fn is_confirmed(&self, _txid: bitcoin_rs_consensus::primitives::Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(
                 &self,
                 _: &bitcoin_rs_consensus::primitives::Tx,

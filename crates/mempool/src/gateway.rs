@@ -95,6 +95,8 @@ pub enum ChainChangeError {
     GenerationMoved,
     #[error("chain change guard belongs to another gateway")]
     ForeignGuard,
+    #[error("chain snapshot is unavailable")]
+    SnapshotUnavailable,
     #[error("mempool delivery queue is full")]
     DeliveryQueueFull,
 }
@@ -1197,7 +1199,7 @@ impl MempoolGateway {
         let mut failing = Vec::new();
         for tx in residents {
             let Some(snapshot) = chain.snapshot(&tx) else {
-                continue;
+                return Err(ChainChangeError::SnapshotUnavailable);
             };
             let next_height = snapshot.height.saturating_add(1);
             let fails = {
