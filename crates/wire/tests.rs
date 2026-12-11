@@ -2179,13 +2179,56 @@ mod handler_smoke {
         handler.dispatch("getblockhash", &json!([0]))?;
         handler.dispatch("estimaterawfee", &json!([2]))?;
         handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
-        assert_eq!(
-            handler.dispatch(
-                "estimaterawfee",
-                &json!({"conf_target": 2, "threshold": 0.9})
-            )?,
-            handler.dispatch("estimaterawfee", &json!([2, 0.9]))?
-        );
+        {
+            let pool = ctx.mempool.gateway.pool();
+            let mut guard = pool.write();
+            let first = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[1_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            let second = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[2_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_001),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&first), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&second), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            let _ = guard.remove_for_block(
+                &bitcoin_rs_mempool::TransitionFacts::from_txs(&[first.as_ref(), second.as_ref()]),
+                8,
+                1,
+            );
+        }
+        let named = handler.dispatch(
+            "estimaterawfee",
+            &json!({"conf_target": 2, "threshold": 0.9}),
+        )?;
+        let positional = handler.dispatch("estimaterawfee", &json!([2, 0.9]))?;
+        assert_eq!(named, positional);
+        assert_ne!(named, json!({}));
         assert_err(
             "estimaterawfee",
             json!({"conf_target": 2, "threshold": 3}),
