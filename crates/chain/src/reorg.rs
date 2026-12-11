@@ -135,7 +135,12 @@ where
             }
         }
     };
-    settle_reorg_transition(transition, observer, outcome, &mut settle).map(|()| invalidated)
+    match settle_reorg_transition(transition, observer, outcome, &mut settle) {
+        Ok(()) => Ok(invalidated),
+        Err(error) => {
+            Err(error.with_fallback_cleanup(invalidated.invalid, invalidated.demoted_tip))
+        }
+    }
 }
 
 fn embed_cleanup(
@@ -234,6 +239,13 @@ pub enum ReorgError {
     MissingBody { hash: Hash256, height: u32 },
     #[error("failed to read body for block {hash} at height {height}: {source}")]
     BodyStore {
+        hash: Hash256,
+        height: u32,
+        #[source]
+        source: StorageError,
+    },
+    #[error("failed to persist body for block {hash} at height {height}: {source}")]
+    BodyPersist {
         hash: Hash256,
         height: u32,
         #[source]
@@ -348,9 +360,10 @@ pub enum ReorgError {
 impl ReorgError {
     pub fn requires_recovery(&self) -> bool {
         match self {
-            Self::Fatal(_) | Self::RestorationFailed { .. } | Self::TransitionSettlement { .. } => {
-                true
-            }
+            Self::Fatal(_)
+            | Self::RestorationFailed { .. }
+            | Self::TransitionSettlement { .. }
+            | Self::BodyPersist { .. } => true,
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
@@ -400,6 +413,22 @@ impl ReorgError {
         let mut demoted_tip = None;
         self.collect_cleanup(&mut invalidated, &mut demoted_tip);
         (invalidated, demoted_tip)
+    }
+
+    #[must_use]
+    pub fn with_fallback_cleanup(
+        self,
+        invalid: Vec<Hash256>,
+        demoted_tip: Option<Hash256>,
+    ) -> Self {
+        let (carried, carried_demoted) = self.invalidated_cleanup();
+        if carried.is_empty()
+            && carried_demoted.is_none()
+            && (!invalid.is_empty() || demoted_tip.is_some())
+        {
+            return embed_cleanup(self, invalid, demoted_tip);
+        }
+        self
     }
 
     fn collect_cleanup(&self, invalidated: &mut Vec<Hash256>, demoted_tip: &mut Option<Hash256>) {
@@ -513,13 +542,17 @@ where
     let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
     let connect_nodes = branch_nodes(handles, &plan.connect)?;
     let retention = retention_lease_for(handles, &disconnect_nodes, &connect_nodes)?;
-    let (connect, missing_connect) =
+    let (mut connect, missing_connect) =
         load_available_branch_prefix(handles, &connect_nodes, staged_body)?;
     if let Some((hash, height)) = missing_connect {
         return Err(ReorgError::MissingBody { hash, height });
     }
+    let retain_tail = handles.block_body_store().is_none();
     for &(hash, height) in &connect_nodes[connect.len()..] {
-        load_and_pin_branch_body(handles, hash, height, staged_body).map(|_| ())?;
+        let body = load_and_pin_branch_body(handles, hash, height, staged_body)?;
+        if retain_tail {
+            connect.push(body);
+        }
     }
     if !disconnect_nodes.is_empty() {
         preflight_disconnect_bodies(handles, &disconnect_nodes, staged_body)?;
@@ -741,7 +774,7 @@ where
         if let Some(store) = handles.block_body_store() {
             store
                 .persist_block_body(height, hash, body.payload.bytes())
-                .map_err(|source| ReorgError::BodyStore {
+                .map_err(|source| ReorgError::BodyPersist {
                     hash,
                     height,
                     source,
@@ -1319,9 +1352,7 @@ mod tests {
         let result = invalidate_block(&chain, &mut observer, applied_hash, |_, outcome| outcome);
         let error = match result {
             Err(error) => error,
-            Ok(outcome) => panic!(
-                "the permanent-invalid alternative must fail, got {outcome:?}"
-            ),
+            Ok(outcome) => panic!("the permanent-invalid alternative must fail, got {outcome:?}"),
         };
         let invalidated = match &error {
             ReorgError::ConnectFailed { invalidated, .. } => invalidated.clone(),
@@ -1528,6 +1559,245 @@ mod tests {
             Some(target_hash)
         );
         assert!(store.load_block_body(9, pinned_hash)?.is_some());
+        Ok(())
+    }
+    #[test]
+    fn settlement_failure_after_invalidation_keeps_cleanup_on_the_error() -> TestResult {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        let genesis_time = genesis.header.time;
+        let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=2u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let expected: Vec<Hash256> = fork
+            .iter()
+            .map(|block| Hash256::from(block.block_hash()))
+            .collect();
+        let mut observer = NoopObserver;
+        let result = invalidate_block(
+            &chain,
+            &mut observer,
+            Hash256::from(fork[0].block_hash()),
+            |_, _| {
+                Err(ReorgError::TransitionSettlement {
+                    source: Box::new(ApplyError::Shutdown),
+                    original: None,
+                })
+            },
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(outcome) => panic!("settlement failure must surface, got {outcome:?}"),
+        };
+        let (cleanup, demoted) = error.invalidated_cleanup();
+        for hash in &expected {
+            assert!(
+                cleanup.contains(hash),
+                "settlement failure must keep invalidated {hash}: {error:?}"
+            );
+        }
+        assert_eq!(demoted, None);
+        Ok(())
+    }
+    #[test]
+    fn storeless_late_connect_body_survives_stager_eviction() -> TestResult {
+        use std::cell::Cell;
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        let applied_hash = Hash256::from(applied.block_hash());
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=10u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let evicted_hash = Hash256::from(fork[8].block_hash());
+        let target_hash = Hash256::from(
+            fork.last()
+                .ok_or(TestError::Missing("fork tip"))?
+                .block_hash(),
+        );
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(target_hash)
+            .ok_or(TestError::Missing("fork tip node"))?;
+        let mut bodies = HashMap::new();
+        bodies.insert(applied_hash, BlockImage::from_local(applied.clone()));
+        for block in &fork {
+            bodies.insert(
+                Hash256::from(block.block_hash()),
+                BlockImage::from_local(block.clone()),
+            );
+        }
+        let evicted = Cell::new(false);
+        struct EvictingStorelessObserver<'a> {
+            disconnected: usize,
+            connected_count: usize,
+            evicted: &'a Cell<bool>,
+        }
+        impl ReorgObserver for EvictingStorelessObserver<'_> {
+            fn disconnected(&mut self, _: &DisconnectOutcome) {
+                self.disconnected += 1;
+                self.evicted.set(true);
+            }
+            fn connected(&mut self, _: &BlockImage, _: &ConnectOutcome) {
+                self.connected_count += 1;
+            }
+            fn reconsider_disconnected(&mut self, _: &BlockImage) {}
+        }
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(applied_hash),
+            "probe: the applied tip must be the fork base before the switch"
+        );
+        let mut observer = EvictingStorelessObserver {
+            disconnected: 0,
+            connected_count: 0,
+            evicted: &evicted,
+        };
+        let result = switch_to_branch(
+            &chain,
+            target,
+            |hash| {
+                if hash == evicted_hash && evicted.get() {
+                    None
+                } else {
+                    bodies.get(&hash).cloned()
+                }
+            },
+            &mut observer,
+            |_, outcome| outcome,
+        );
+        assert_eq!(
+            observer.disconnected, 1,
+            "eviction needs exactly one disconnect before the connect stream"
+        );
+        assert_eq!(
+            observer.connected_count, 10,
+            "all ten fork blocks must connect"
+        );
+        assert!(
+            result.is_ok(),
+            "storeless retained bodies survive stager eviction: {result:?}"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(target_hash)
+        );
+        Ok(())
+    }
+    struct FailingBodyStore;
+
+    impl BlockBodyStore for FailingBodyStore {
+        fn persist_block_body(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _body: &[u8],
+        ) -> Result<(), bitcoin_rs_storage::StorageError> {
+            Err(bitcoin_rs_storage::StorageError::backend(
+                "persist unavailable",
+            ))
+        }
+
+        fn load_block_body(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
+            Ok(None)
+        }
+
+        fn sync(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
+            Ok(())
+        }
+    }
+
+    // SYNC-04
+    #[test]
+    fn failed_body_persist_closes_admission_for_recovery() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        chain.block_body_store = Some(Arc::new(FailingBodyStore));
+        let applied_hash = Hash256::from(applied.block_hash());
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=10u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let target_hash = Hash256::from(
+            fork.last()
+                .ok_or(TestError::Missing("fork tip"))?
+                .block_hash(),
+        );
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(target_hash)
+            .ok_or(TestError::Missing("fork tip node"))?;
+        let mut bodies = HashMap::new();
+        bodies.insert(applied_hash, BlockImage::from_local(applied.clone()));
+        for block in &fork {
+            bodies.insert(
+                Hash256::from(block.block_hash()),
+                BlockImage::from_local(block.clone()),
+            );
+        }
+        let mut observer = CountingObserver {
+            disconnected: 0,
+            connected: 0,
+        };
+        let result = switch_to_branch(
+            &chain,
+            target,
+            |hash| bodies.get(&hash).cloned(),
+            &mut observer,
+            |_, outcome| outcome,
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(()) => panic!("a failed body persist must refuse the branch switch"),
+        };
+        assert!(
+            matches!(error, ReorgError::BodyPersist { .. }),
+            "a failed body persist must surface as a persist error, not a read error: {error:?}"
+        );
+        assert!(
+            error.requires_recovery(),
+            "a failed body persist must close admission: {error:?}"
+        );
+        assert!(
+            chain.is_closed_for_recovery(),
+            "a failed body persist must leave the chainstate closed for recovery"
+        );
         Ok(())
     }
 }
