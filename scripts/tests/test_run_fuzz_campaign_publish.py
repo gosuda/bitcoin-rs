@@ -154,8 +154,21 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
 
     def test_starter_seed_set_seeds_the_campaign(self):
         starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
-        shutil.rmtree(starter, ignore_errors=True)
-        self.addCleanup(shutil.rmtree, starter, True)
+        backup_parent = Path(
+            tempfile.mkdtemp(prefix=".tmp-starter-backup-", dir=REPO_ROOT / "fuzz")
+        )
+        self.addCleanup(shutil.rmtree, backup_parent, True)
+        backup = backup_parent / "starter-backup"
+        if starter.exists() or starter.is_symlink():
+            shutil.move(str(starter), str(backup))
+
+            def _restore_starter():
+                shutil.rmtree(starter, ignore_errors=True)
+                shutil.move(str(backup), str(starter))
+
+            self.addCleanup(_restore_starter)
+        else:
+            self.addCleanup(shutil.rmtree, starter, True)
         starter.mkdir(parents=True)
         digests = []
         for content in (b"starter-seed-a", b"starter-seed-b"):
