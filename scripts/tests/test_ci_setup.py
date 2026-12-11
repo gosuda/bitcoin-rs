@@ -52,7 +52,6 @@ case "$1" in
       exit 128
     fi
     mkdir -p "$dest/corpus" "$dest/.git"
-    touch "$dest/.git/bitcoin-rs-ci-corpus"
     printf 'seed' > "$dest/corpus/seed-a"
     exit 0
     ;;
@@ -63,7 +62,7 @@ case "$1" in
       fetch) touch "$dest/.fetch-done" ;;
       reset) touch "$dest/.reset-done" ;;
       remote) [ "$2" = get-url ] && [ "$3" = origin ] || exit 99; printf '%s\n' "${STUB_ORIGIN:-https://github.com/gosuda/bitcoin-rs-fuzz-corpus.git}" ;;
-      status) [ "${STUB_STATUS:-}" = "" ] || cat "$STUB_STATUS"; exit 0 ;;
+      status) [ "${STUB_STATUS_FAIL:-}" = "" ] || exit 1; [ "${STUB_STATUS:-}" = "" ] || cat "$STUB_STATUS"; exit 0 ;;
       *) exit 99 ;;
     esac
     exit 0
@@ -222,6 +221,34 @@ class CiSetupTests(unittest.TestCase):
             timeout=180,
         )
         self.assertEqual(second.returncode, 2, msg=f"stderr: {second.stderr}")
+        self.assertEqual(
+            (checkout / "corpus" / "seed-a").read_text(encoding="utf-8"), "edit"
+        )
+        self.assertFalse((checkout / ".reset-done").exists())
+
+    def test_corpus_refuses_when_status_fails(self):
+        checkout = self.root / "checkout"
+        env = dict(self.base_env)
+        env["FUZZ_CORPUS_CHECKOUT"] = str(checkout)
+        first = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(first.returncode, 0, msg=f"stderr: {first.stderr}")
+        env["STUB_STATUS_FAIL"] = "1"
+        (checkout / "corpus" / "seed-a").write_text("edit", encoding="utf-8")
+        second = subprocess.run(
+            ["bash", str(SCRIPT), "corpus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        self.assertEqual(second.returncode, 2, msg=f"stderr: {second.stderr}")
+        self.assertIn("refusing", second.stderr)
         self.assertEqual(
             (checkout / "corpus" / "seed-a").read_text(encoding="utf-8"), "edit"
         )

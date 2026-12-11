@@ -68,7 +68,8 @@ for t in "$@"; do
       if [ -d "$checkout/.git" ]; then
         [ -f "$owned" ] || { echo "refusing to reset a fuzz corpus checkout this script did not clone: $checkout" >&2; exit 2; }
         [ "$(git -C "$checkout" remote get-url origin)" = "$corpus_url" ] || { echo "refusing to reset a fuzz corpus checkout with a foreign origin: $checkout" >&2; exit 2; }
-        [ -z "$(git -C "$checkout" status --porcelain)" ] || { echo "refusing to reset a fuzz corpus checkout with local changes: $checkout" >&2; exit 2; }
+        corpus_status="$(git -C "$checkout" status --porcelain)" || { echo "refusing to reset a fuzz corpus checkout with unreadable status: $checkout" >&2; exit 2; }
+        [ -z "$corpus_status" ] || { echo "refusing to reset a fuzz corpus checkout with local changes: $checkout" >&2; exit 2; }
         retry git -C "$checkout" fetch -q --depth 1 origin HEAD || exit 2
         git -C "$checkout" reset -q --hard FETCH_HEAD || exit 2
       else
