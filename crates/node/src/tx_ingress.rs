@@ -14,6 +14,18 @@ use crate::state::NodeState;
 
 const TX_INGRESS_POLL: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+static WAIT_ENTERED_HOOK: parking_lot::Mutex<Option<crossbeam_channel::Sender<()>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+fn signal_wait_entered() {
+    let hook = WAIT_ENTERED_HOOK.lock().take();
+    if let Some(hook) = hook {
+        let _ = hook.send(());
+    }
+}
+
 pub fn spawn_tx_ingress_consumer(
     state: &NodeState,
     gateway: Arc<MempoolGateway>,
@@ -54,6 +66,8 @@ fn run_consumer_loop(
                 Err(crossbeam_channel::TryRecvError::Disconnected) => break,
             }
         } else {
+            #[cfg(test)]
+            signal_wait_entered();
             crossbeam_channel::select! {
                 recv(tx_rx) -> recv => match recv {
                     Ok(body) => consumer.process_body(body),
@@ -1071,13 +1085,13 @@ mod tests {
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
-            let _ = entered_tx.send(());
+            *super::WAIT_ENTERED_HOOK.lock() = Some(entered_tx);
             run_consumer_loop(&consumer, &shutdown, &tx_rx);
             let _ = done_tx.send(());
         });
         entered_rx
             .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("tx ingress consumer never entered its loop"));
+            .unwrap_or_else(|_| panic!("tx ingress consumer never entered its wait path"));
         writer.trigger();
         let res = done_rx.recv_timeout(Duration::from_secs(10));
         assert!(
