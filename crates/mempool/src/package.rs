@@ -653,9 +653,10 @@ mod tests {
         }
         impl AdmissionChain for ConfirmedParent {
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
-                let mut snapshot = self.coins.snapshot(tx)?;
-                snapshot.confirmed = tx.txid() == self.parent;
-                Some(snapshot)
+                self.coins.snapshot(tx)
+            }
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                Some(txid == self.parent)
             }
         }
         let gateway = gateway();

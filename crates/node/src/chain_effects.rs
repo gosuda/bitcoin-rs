@@ -754,7 +754,6 @@ mod tests {
                 prevout_meta: hashbrown::HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }

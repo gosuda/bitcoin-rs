@@ -9539,7 +9539,6 @@ mod mining_pool_jobs {
                 locktime_cutoff: 0,
                 csv_active: false,
                 next_block_script_flags: VerifyFlags::STANDARD,
-                confirmed: false,
                 ..ChainAdmissionSnapshot::default()
             })
         }
@@ -12988,7 +12987,6 @@ mod mining_pool_sv2 {
                 locktime_cutoff: 0,
                 csv_active: false,
                 next_block_script_flags: VerifyFlags::STANDARD,
-                confirmed: false,
                 ..ChainAdmissionSnapshot::default()
             })
         }

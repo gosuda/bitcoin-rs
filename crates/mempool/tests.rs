@@ -578,8 +578,11 @@ mod adversarial_mempool {
                 locktime_cutoff: 0,
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: true,
             })
+        }
+
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(true)
         }
     }
 
@@ -1716,7 +1719,6 @@ mod policy_contract {
                 locktime_cutoff: self.locktime_cutoff,
                 csv_active: self.csv_active,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }

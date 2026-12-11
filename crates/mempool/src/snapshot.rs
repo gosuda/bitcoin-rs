@@ -455,13 +455,14 @@ fn build_restore_graph(
     };
     for row in &snapshot.transactions {
         check_deadline(deadline)?;
-        let view = chain.snapshot(&row.tx).ok_or_else(|| {
+        let unavailable = || {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "snapshot admission chain facts unavailable",
             )
-        })?;
-        if view.confirmed {
+        };
+        chain.snapshot(&row.tx).ok_or_else(unavailable)?;
+        if chain.is_confirmed(row.txid).ok_or_else(unavailable)? {
             graph.confirmed.insert(row.txid);
         }
         for input in &row.tx.inputs {
@@ -1095,7 +1096,7 @@ mod tests {
         coinbase: bool,
     }
     impl AdmissionChain for Coins {
-        fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+        fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.outputs.clone(),
                 height: self.height,
@@ -1113,12 +1114,12 @@ mod tests {
                         )
                     })
                     .collect(),
-                confirmed: self
-                    .outputs
-                    .iter()
-                    .any(|(point, _)| point.txid == tx.txid()),
                 ..Default::default()
             })
+        }
+
+        fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+            Some(self.outputs.iter().any(|(point, _)| point.txid == txid))
         }
     }
 

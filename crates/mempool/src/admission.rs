@@ -35,7 +35,6 @@ pub struct ChainAdmissionSnapshot {
     pub locktime_cutoff: u32,
     pub csv_active: bool,
     pub next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags,
-    pub confirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +46,11 @@ pub struct PrevoutMeta {
 
 pub trait AdmissionChain: Send + Sync {
     fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot>;
+
+    /// Reports whether the chain still holds live outputs for `txid`; `None` means the chain cannot answer.
+    fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+        Some(false)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -262,12 +266,16 @@ fn batch_requests_impl(
     let mut requests = Vec::with_capacity(txs.len());
     let mut package_output_clones = 0_u64;
     for (tx, mempool_inputs) in txs.iter().zip(mempool_inputs) {
-        let snapshot = if mempool_inputs.is_some() {
+        let chain_facts = mempool_inputs.is_some();
+        let snapshot = if chain_facts {
             chain.snapshot(tx)?
         } else {
             ChainAdmissionSnapshot::default()
         };
-        if mode == crate::gateway::AdmissionMode::PackageSubmit && snapshot.confirmed {
+        if mode == crate::gateway::AdmissionMode::PackageSubmit
+            && chain_facts
+            && chain.is_confirmed(tx.txid())?
+        {
             continue;
         }
         let mut available = snapshot.prevouts.into_iter().collect::<HashMap<_, _>>();
@@ -571,7 +579,15 @@ impl MempoolGateway {
             } else {
                 None
             };
-            if peer && snapshot.as_ref().is_some_and(|snapshot| snapshot.confirmed) {
+            let confirmed = if snapshot.is_some() {
+                let Some(confirmed) = chain.is_confirmed(txid) else {
+                    continue;
+                };
+                confirmed
+            } else {
+                false
+            };
+            if peer && confirmed {
                 let pool = self.pool.read();
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
@@ -796,7 +812,6 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
@@ -1019,7 +1034,6 @@ mod tests {
                     prevout_meta: HashMap::new(),
                     csv_active: false,
                     next_block_script_flags: self.0,
-                    confirmed: false,
                 })
             }
         }
@@ -1077,7 +1091,6 @@ mod tests {
                     prevout_meta: HashMap::new(),
                     csv_active: false,
                     next_block_script_flags: RULES,
-                    confirmed: false,
                 })
             }
         }
@@ -2040,7 +2053,6 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
@@ -2066,9 +2078,10 @@ mod tests {
     struct Confirmed(Coins);
     impl AdmissionChain for Confirmed {
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
-            let mut snapshot = self.0.snapshot(tx)?;
-            snapshot.confirmed = true;
-            Some(snapshot)
+            self.0.snapshot(tx)
+        }
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(true)
         }
     }
 
@@ -2192,7 +2205,6 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
