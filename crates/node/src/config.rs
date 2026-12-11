@@ -43,6 +43,8 @@ pub enum ConfigError {
     PoolDatadirEmpty,
     #[error("data-dir must not be empty")]
     DataDirEmpty,
+    #[error("invalid log level {level:?}")]
+    InvalidLogLevel { level: String },
     #[error("--pool requires an explicit --pool-v1-bind or --pool-sv2-bind")]
     PoolBindMissing,
     #[error("pool listener addresses must differ")]
@@ -105,6 +107,8 @@ pub enum ConfigError {
     PoolShareDifficultyMissing,
     #[error("--pool requires --mining-payout-address")]
     PoolPayoutAddressMissing,
+    #[error("--mining-payout-address must encode the --pool-reward-script scriptPubKey")]
+    PoolPayoutScriptMismatch,
     #[error("invalid mining payout address: {parse_error}")]
     PayoutAddressInvalid {
         parse_error: Box<bitcoin::address::ParseError>,
@@ -150,6 +154,14 @@ pub enum ConfigError {
     ExperimentRequiresNativeEngine { engine: ValidationEngine },
     #[error(transparent)]
     ExperimentProfile(#[from] ExperimentProfileError),
+    #[error(
+        "--assume-valid-height {height} requires --validation-mode assume-valid; full mode executes every script"
+    )]
+    AssumeValidHeightWithFullMode { height: u32 },
+    #[error(
+        "--assume-valid-height {height} is not pinned for {network}; only the network assume-valid anchor height skips scripts"
+    )]
+    AssumeValidHeightNotAnchor { height: u32, network: &'static str },
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
     #[error(transparent)]
@@ -396,6 +408,44 @@ impl PoolConfig {
         Ok(())
     }
 }
+pub(crate) fn validate_log_level(level: &str) -> Result<(), ConfigError> {
+    if level.trim().is_empty() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    let directive = if level == "info" {
+        "info,rocksdb=warn".to_owned()
+    } else if level.contains(',') || level.contains('=') {
+        level.to_owned()
+    } else {
+        format!("{level},rocksdb=warn")
+    };
+    if tracing_subscriber::filter::EnvFilter::try_new(&directive).is_err() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    for token in level.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+        if !token.contains('=')
+            && token
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .is_err()
+        {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_reward_script_hex(reward: &str) -> Result<Vec<u8>, ConfigError> {
     if reward.len() > 20_000 || !reward.len().is_multiple_of(2) {
         return Err(ConfigError::PoolRewardScriptBoundedHex);
@@ -593,6 +643,17 @@ impl NodeConfig {
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".bitcoin-rs"));
+        let validation_mode = settings
+            .validation
+            .mode
+            .unwrap_or(ValidationMode::AssumeValid);
+        let assume_valid_height = settings.validation.assume_valid_height.unwrap_or(
+            if matches!(validation_mode, ValidationMode::Full) {
+                0
+            } else {
+                profile.assume_valid_height
+            },
+        );
         Self {
             network: selection.consensus_network(),
             persist_mempool: settings.persist_mempool.unwrap_or(true),
@@ -630,14 +691,8 @@ impl NodeConfig {
             },
             notifications: settings.notifications.clone().unwrap_or_default(),
             validation: ValidationConfig {
-                assume_valid_height: settings
-                    .validation
-                    .assume_valid_height
-                    .unwrap_or(profile.assume_valid_height),
-                mode: settings
-                    .validation
-                    .mode
-                    .unwrap_or(ValidationMode::AssumeValid),
+                assume_valid_height,
+                mode: validation_mode,
                 engine: settings
                     .validation
                     .engine
@@ -653,10 +708,14 @@ impl NodeConfig {
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::DataDirEmpty);
         }
+        validate_log_level(&self.observability.log_level)?;
         if let Some(pool) = &self.pool {
             pool.validate()?;
             if self.mining.payout_script.is_empty() {
                 return Err(ConfigError::PoolPayoutAddressMissing);
+            }
+            if self.mining.payout_script != pool.reward_script {
+                return Err(ConfigError::PoolPayoutScriptMismatch);
             }
         }
         if !(self.mempool_snapshot_max_bytes >= 1024 * 1024
@@ -729,6 +788,24 @@ impl NodeConfig {
             return Err(ConfigError::ValidationEngineUnsupported {
                 engine: self.validation.engine,
             });
+        }
+        if self.validation.assume_valid_height != 0 {
+            if matches!(self.validation.mode, ValidationMode::Full) {
+                return Err(ConfigError::AssumeValidHeightWithFullMode {
+                    height: self.validation.assume_valid_height,
+                });
+            }
+            if self
+                .network
+                .assume_valid_anchor()
+                .map_or(0, |(anchor_height, _)| anchor_height)
+                != self.validation.assume_valid_height
+            {
+                return Err(ConfigError::AssumeValidHeightNotAnchor {
+                    height: self.validation.assume_valid_height,
+                    network: self.network.identity_name(),
+                });
+            }
         }
         if self.p2p.relay_offers.stale_tip_prefers_blocks && !self.p2p.relay_offers.stale_tip_relay
         {
@@ -956,6 +1033,11 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     }
     if let Some(address) = settings.mining.payout_address {
         config.mining.payout_script = decode_payout_script(config.network, &address)?;
+    }
+    if matches!(config.validation.mode, ValidationMode::Full)
+        && let Some(height) = settings.validation.assume_valid_height
+    {
+        return Err(ConfigError::AssumeValidHeightWithFullMode { height });
     }
     config.validate()?;
     Ok(config)
@@ -1231,6 +1313,7 @@ mod tests {
 
     use super::{
         Auth, ConfigError, NetworkSelection, NodeConfig, ScriptIndexMode, ValidationEngine,
+        ValidationMode,
     };
     use crate::options::{
         P2pOverrides, RpcOverrides, StorageOverrides, UserConfig, ValidationOverrides,
@@ -1244,7 +1327,9 @@ mod tests {
                 v1_bind: Some(SocketAddr::from(([127, 0, 0, 1], 3333))),
                 share_difficulty: Some("1".to_owned()),
                 window_work: Some(1000),
-                reward_script: Some("51".to_owned()),
+                reward_script: Some(
+                    "76a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac".to_owned(),
+                ),
                 ..Default::default()
             },
             mining: crate::options::MiningOverrides {
@@ -1330,6 +1415,25 @@ mod tests {
                 "missing explicit input {missing}"
             );
         }
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn pool_payout_address_must_encode_the_reward_script() -> Result<(), TestError> {
+        let mut layer = pool_layer();
+        layer.pool.reward_script = Some("51".to_owned());
+        assert!(
+            super::resolve(&[&layer]).is_err(),
+            "payout address and reward script must match"
+        );
+
+        let matching = pool_layer();
+        let config = super::resolve(&[&matching])?;
+        let pool = config
+            .pool
+            .ok_or(TestError::Missing("pool configuration"))?;
+        assert_eq!(config.mining.payout_script, pool.reward_script);
+        Ok(())
     }
 
     #[cfg(feature = "pool")]
@@ -2307,6 +2411,36 @@ mod tests {
     }
 
     #[test]
+    fn invalid_log_levels_are_rejected_and_valid_levels_resolve() {
+        for level in ["", "   ", "not a level!!", "debg", "bitcoin_rs_node=tracee"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("log level {level:?} must fail validation")
+            };
+            assert!(
+                matches!(error, ConfigError::InvalidLogLevel { .. }),
+                "log level {level:?} gave the wrong error: {error:?}"
+            );
+        }
+        for level in ["debug", "bitcoin_rs_node=trace", "off"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(resolved(&[&layer]).observability.log_level, level);
+        }
+    }
+
+    #[test]
     fn apply_env_routes_unknown_network_through_the_option_parse_variant() {
         let Err(error) =
             UserConfig::default().apply_env("BITCOIN_RS_NETWORK", std::ffi::OsStr::new("bogus"))
@@ -2659,7 +2793,7 @@ mod tests {
                 ..P2pOverrides::default()
             },
             validation: ValidationOverrides {
-                assume_valid_height: Some(7),
+                assume_valid_height: Some(0),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -2685,13 +2819,100 @@ mod tests {
             "a later bare network selection keeps the seed choice an operator set"
         );
         assert_eq!(
-            config.validation.assume_valid_height, 7,
+            config.validation.assume_valid_height, 0,
             "a later bare network selection keeps the height an operator pinned"
         );
         assert_eq!(
             config.p2p.magic,
             bitcoin_rs_consensus::primitives::Network::Regtest.magic(),
             "a field no layer set still fills from the winning profile"
+        );
+    }
+
+    #[test]
+    fn assume_valid_height_rejects_unpinned_heights_and_full_mode() {
+        let anchor_height = bitcoin_rs_consensus::primitives::Network::Mainnet
+            .assume_valid_anchor()
+            .map_or(0, |(height, _)| height);
+
+        for (network, height) in [
+            (NetworkSelection::Mainnet, 900_000),
+            (NetworkSelection::Regtest, 10),
+        ] {
+            let layer = UserConfig {
+                network: Some(network),
+                validation: ValidationOverrides {
+                    assume_valid_height: Some(height),
+                    ..ValidationOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("{network:?} height {height} is not an assume-valid anchor");
+            };
+            assert!(
+                matches!(error, ConfigError::AssumeValidHeightNotAnchor { .. }),
+                "{network:?} height {height}: {error:?}"
+            );
+        }
+
+        let anchored = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&anchored])
+            .unwrap_or_else(|error| panic!("the mainnet anchor height must resolve: {error}"));
+        assert_eq!(config.validation.assume_valid_height, anchor_height);
+
+        let bare_full = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&bare_full])
+            .unwrap_or_else(|error| panic!("bare full validation must resolve: {error}"));
+        assert!(matches!(config.validation.mode, ValidationMode::Full));
+        assert_eq!(config.validation.assume_valid_height, 0);
+
+        let full_with_anchor = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_anchor]) else {
+            panic!("an explicit assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
+        );
+
+        let full_with_zero = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(0),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_zero]) else {
+            panic!("an explicit zero assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
         );
     }
 

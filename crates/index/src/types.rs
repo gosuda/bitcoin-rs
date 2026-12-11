@@ -110,6 +110,8 @@ impl ScriptHash {
     }
 
     pub fn from_script_bytes(script: &[u8]) -> Self {
+        #[cfg(test)]
+        SCRIPT_HASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
         Self {
             bytes: Sha256::digest(script).into(),
         }
@@ -129,6 +131,11 @@ impl ScriptHash {
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCRIPT_HASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub struct ScriptHashRow;
