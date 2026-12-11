@@ -33,7 +33,7 @@ pub(super) fn admission_error(error: SubmitError) -> Response {
 
 pub(super) fn dispatch_error(e: crate::RpcError) -> Response {
     match e {
-        crate::RpcError::NotFound(_) => not_found(),
+        crate::RpcError::NotFound(_) | crate::RpcError::ClientNodeNotAdded(_) => not_found(),
         crate::RpcError::InvalidParams(_)
         | crate::RpcError::InvalidType(_)
         | crate::RpcError::Deserialization(_)

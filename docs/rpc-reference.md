@@ -37,7 +37,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `estimatesmartfee` | 0.4.0 | See docs/contracts/external-api.md#api-26-estimatesmartfee-parameters-and-esplora-fee-estimates for conf_target and estimate_mode validation. The estimate comes from this node's mempool confirmation-history estimator with a 25-block horizon; estimate_mode is accepted and ignored (no ECONOMICAL/CONSERVATIVE split), and insufficient history returns an `errors` array (crates/wire/src/handlers/util.rs). |
 | `getrpcinfo` | 0.4.0 | active_commands lists calls executing through Handler::dispatch (method and elapsed microseconds, oldest first, including this call); unknown or quota-refused methods never register. logpath reports the configured debug log path (crates/wire/src/handlers/util.rs). |
 | `getmemoryinfo` | 0.4.0 | mode=mallocinfo is rejected with an invalid-parameter error instead of returning allocator XML (crates/wire/src/handlers/util.rs). The figures are resident set size read from the OS, not Core's locked-pool allocator accounting. |
-| `estimaterawfee` | 0.4.0 | local_shape: the fee estimator does not expose Core decay/scale/pass/fail internals, so horizon objects carry feerate only and the no-estimate branch stays {} (crates/wire/src/handlers/util.rs). All three horizons carry the same feerate where Core computes three independent estimates. |
+| `estimaterawfee` | 0.4.0 | local_shape: the fee estimator does not expose Core decay/scale/pass/fail internals, so horizon objects carry feerate only and the no-estimate branch stays {} (crates/wire/src/handlers/util.rs). All three horizons carry the same feerate where Core computes three independent estimates. The threshold argument is range-checked as in Core and does not change the estimate. |
 | `validateaddress` | 0.4.0 | local_shape (invalid branch): a malformed or wrong-network address is hand-built as Core's sparse {isvalid:false} object because corepc-types models the valid-only fields (address, scriptPubKey, isscript, iswitness) as required and cannot represent that wire shape; valid addresses round-trip the typed v31 contract (crates/wire/src/handlers/util.rs). |
 | `getpeerinfo` | 0.4.0 | Pinned v31 shape; aggregate byte totals, negotiated transaction-relay preference, and received minimum_fee_filter are measured, while per-message byte breakdowns report empty maps and last_transaction/last_block/last_inv_sequence report Core's zero-value defaults; unmeasured telemetry (ping times, addr relay stats, starting_height, address_local, mapped_as) is null-omitted; id is the connection's stable process-unique node id, not an array position, serialized at its full unsigned 64-bit width where the pinned v31 type narrows it to u32; anonymous inbound sessions render their tor-inbound-N:0 connection handle as addr (crates/wire/src/handlers/network.rs). |
 | `ping` | 0.4.0 | Answers immediately; Core schedules a P2P ping and reports the seen pong (crates/wire/src/handlers/network.rs). |
@@ -83,7 +83,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `getmempoolancestors` | 0.4.0 |  |
 | `getmempooldescendants` | 0.4.0 |  |
 | `uptime` | 0.4.0 |  |
-| `getzmqnotifications` | 0.4.0 | Requires the zmq feature and --enablezmq* startup flags. Reports the live socket high-water mark; an endpoint whose topics include `rawblock` and that does not set `hwm` reports 16 for every topic on that socket. |
+| `getzmqnotifications` | 0.4.0 | Requires the zmq cargo feature and a configured [[notifications.zmq]] TOML endpoint. ZeroMQ is configured only in TOML; see docs/book/src/use/zmq.md. Reports the live socket high-water mark; an endpoint whose topics include `rawblock` and that does not set `hwm` reports 16 for every topic on that socket. |
 | `getdescriptorinfo` | 0.4.0 |  |
 | `deriveaddresses` | 0.4.0 |  |
 | `getnetworkinfo` | 0.4.0 |  |
@@ -249,10 +249,10 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 
 | surface | since | notes |
 |---|---|---|
-| `hashblock` | 0.4.0 | Requires the zmq feature and a --zmqpubhashblock endpoint. |
-| `hashtx` | 0.4.0 | Requires the zmq feature and a --zmqpubhashtx endpoint. |
-| `rawblock` | 0.4.0 | Requires the zmq feature and a --zmqpubrawblock endpoint. |
-| `rawtx` | 0.4.0 | Requires the zmq feature and a --zmqpubrawtx endpoint. |
-| `sequence` | 0.4.0 | Requires the zmq feature and a --zmqpubsequence endpoint. Publishes C/D block events and A/R mempool events; A/R carry reversed txid, the label byte, and the mempool sequence as u64 LE (crates/wire/src/zmq.rs). |
+| `hashblock` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the hashblock topic. See docs/book/src/use/zmq.md. |
+| `hashtx` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the hashtx topic. See docs/book/src/use/zmq.md. |
+| `rawblock` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the rawblock topic. See docs/book/src/use/zmq.md. |
+| `rawtx` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the rawtx topic. See docs/book/src/use/zmq.md. |
+| `sequence` | 0.4.0 | Requires the zmq cargo feature and a [[notifications.zmq]] TOML endpoint with the sequence topic. See docs/book/src/use/zmq.md. Publishes C/D block events and A/R mempool events; A/R carry reversed txid, the label byte, and the mempool sequence as u64 LE (crates/wire/src/zmq.rs). |
 
 Row counts: Supported 0, Deviation 36, Implemented (unverified) 55, Extension 17, Disabled 0, Unimplemented 83 - total 191.
