@@ -839,7 +839,7 @@ fn verify_chunk_contents(
         usize::try_from(CHUNK_BYTES)
             .map_err(|_| StorageError::InvalidOperation("chunk size does not fit usize"))?,
     );
-    let mut decompressor = zstd::bulk::Decompressor::new()?;
+    let mut decompressor: Option<zstd::bulk::Decompressor> = None;
     for entry in entries {
         let plain_len = chunk_bytes.min(u64::from(body_len) - chunk_start);
         let stored_len_usize =
@@ -853,6 +853,10 @@ fn verify_chunk_contents(
         if entry & RAW_CHUNK_FLAG == 0 {
             let plain_len_usize = usize::try_from(plain_len)
                 .map_err(|_| StorageError::InvalidOperation("chunk length does not fit usize"))?;
+            let decompressor = match &mut decompressor {
+                Some(decompressor) => decompressor,
+                empty => empty.insert(zstd::bulk::Decompressor::new()?),
+            };
             decoded.clear();
             decompressor
                 .decompress_to_buffer(&stored, &mut decoded)
