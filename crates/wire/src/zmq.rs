@@ -1,5 +1,4 @@
 use bitcoin_rs_consensus::primitives::{Hash256, Txid};
-#[cfg(feature = "zmq")]
 use bitcoin_rs_consensus::verify_block::MAX_BLOCK_SERIALIZED_SIZE;
 
 #[cfg(test)]
@@ -26,10 +25,8 @@ pub enum ZmqTopic {
 
 const DEFAULT_ZMQ_HWM: u32 = 1_000;
 
-#[cfg(feature = "zmq")]
 const RAW_BLOCK_QUEUE_BYTE_BUDGET: u64 = 64 * 1024 * 1024;
 
-#[cfg(feature = "zmq")]
 fn raw_block_hwm_cap() -> u32 {
     let messages = RAW_BLOCK_QUEUE_BYTE_BUDGET / MAX_BLOCK_SERIALIZED_SIZE;
     u32::try_from(messages).unwrap_or_else(|err| panic!("queue cap fits: {err}"))
@@ -47,12 +44,7 @@ pub struct ZmqEndpointConfig {
 impl ZmqEndpointConfig {
     #[must_use]
     pub fn effective_hwm(&self) -> u32 {
-        self.hwm.unwrap_or(DEFAULT_ZMQ_HWM)
-    }
-
-    #[cfg(feature = "zmq")]
-    fn socket_hwm(&self) -> u32 {
-        let hwm = self.effective_hwm();
+        let hwm = self.hwm.unwrap_or(DEFAULT_ZMQ_HWM);
         if self.hwm.is_none() && self.topics.contains(&ZmqTopic::RawBlock) {
             hwm.min(raw_block_hwm_cap())
         } else {
@@ -330,7 +322,7 @@ impl SocketZmqPublisher {
         let mut notifiers = Vec::new();
 
         for endpoint_config in &deduped_configs {
-            let hwm = endpoint_config.socket_hwm();
+            let hwm = endpoint_config.effective_hwm();
             let endpoint = endpoint_config.endpoint.as_str();
             let socket = context
                 .socket(zmq::PUB)

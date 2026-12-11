@@ -1488,9 +1488,15 @@ mod tests {
             let _sent = tx.send(worker.chain.applied_view().height());
         });
         loop {
-            if let Ok(height) = rx.try_recv() {
-                assert_eq!(height, 5, "the capture must see the published tip");
-                break;
+            match rx.try_recv() {
+                Ok(height) => {
+                    assert_eq!(height, 5, "the capture must see the published tip");
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("capture worker exited without publishing a height")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
             assert!(
                 !authority.contended(),
