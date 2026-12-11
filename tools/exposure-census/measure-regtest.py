@@ -53,7 +53,8 @@ def main():
         peak_scratch = 0
         start = time.monotonic()
         deadline = start + args.timeout_seconds
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True) as child:
+        child = subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True)
+        try:
             while True:
                 peak_scratch = max(peak_scratch, allocated_bytes(scratch))
                 try:
@@ -72,12 +73,29 @@ def main():
                                 os.killpg(child.pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-                            child.communicate()
+                            try:
+                                child.stdout.close()
+                            except OSError:
+                                pass
+                            try:
+                                child.wait(timeout=_POST_KILL_WAIT_S)
+                            except subprocess.TimeoutExpired:
+                                pass
                         print(
                             f"census child exceeded the {args.timeout_seconds:g}s timeout",
                             file=sys.stderr,
                         )
                         return 1
+        finally:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
         elapsed = time.monotonic() - start
         if child.returncode:
             return child.returncode

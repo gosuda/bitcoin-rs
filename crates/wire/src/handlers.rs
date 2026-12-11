@@ -157,7 +157,7 @@ pub(crate) fn ensure_at_most_params(params: &Value, max: usize) -> Result<(), Rp
     }
     let array = params_array(params)?;
     if array.len() > max {
-        return Err(RpcError::InvalidParams("too many parameters"));
+        return Err(RpcError::Misc("too many parameters".to_owned()));
     }
     Ok(())
 }
@@ -166,13 +166,13 @@ pub(crate) fn ensure_no_params(params: &Value) -> Result<(), RpcError> {
     if params.is_null() {
         return Ok(());
     }
-    let Some(array) = params.as_array() else {
-        return Err(RpcError::InvalidParams("params must be an array"));
-    };
+    let array = params_array(params)?;
     if array.is_empty() {
         Ok(())
     } else {
-        Err(RpcError::InvalidParams("method does not accept parameters"))
+        Err(RpcError::Misc(
+            "method does not accept parameters".to_owned(),
+        ))
     }
 }
 
@@ -388,6 +388,7 @@ mod registry_tests {
 
     use alloc::collections::BTreeSet;
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use sonic_rs::{JsonValueTrait as _, json};
 
@@ -580,7 +581,7 @@ mod registry_tests {
             let error = handler
                 .dispatch("createrawtransaction", &params)
                 .expect_err("unsupported fifth argument must not produce version 2");
-            assert_eq!(error.code(), -32602);
+            assert_eq!(error.code(), -1);
         }
         assert_eq!(
             handler
@@ -791,11 +792,27 @@ mod registry_tests {
         (Arc::new(ctx), chainstate)
     }
 
-    fn await_waiter(handler: &Handler) {
+    const ADMISSION_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn await_admission(handler: &Handler, worker_done: &AtomicBool) {
+        let deadline = std::time::Instant::now() + ADMISSION_WATCHDOG;
         let mut budget = handler.blocking_requests.lock();
-        while budget.0 == 0 {
-            handler.blocking_requests_changed.wait(&mut budget);
-        }
+        let timed_out = loop {
+            if budget.0 > 0 || worker_done.load(Ordering::SeqCst) {
+                break false;
+            }
+            if handler
+                .blocking_requests_changed
+                .wait_until(&mut budget, deadline)
+                .timed_out()
+            {
+                break budget.0 == 0 && !worker_done.load(Ordering::SeqCst);
+            }
+        };
+        assert!(
+            !timed_out,
+            "worker neither reserved a blocking slot nor finished within {ADMISSION_WATCHDOG:?}"
+        );
     }
 
     #[test]
@@ -817,8 +834,24 @@ mod registry_tests {
         );
         handler.configure_blocking_admission(2);
         let waiter = Arc::clone(&handler);
-        let task = std::thread::spawn(move || waiter.dispatch("waitforblockheight", &json!([1])));
-        await_waiter(&handler);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&worker_done);
+        let task = std::thread::spawn(move || {
+            let outcome = waiter.dispatch("waitforblockheight", &json!([1]));
+            {
+                let _budget = waiter.blocking_requests.lock();
+                finished.store(true, Ordering::SeqCst);
+                waiter.blocking_requests_changed.notify_all();
+            }
+            outcome
+        });
+        await_admission(&handler, &worker_done);
+        if handler.blocking_requests.lock().0 == 0 {
+            panic!(
+                "waitforblockheight finished without reserving a blocking slot: {:?}",
+                task.join()
+            );
+        }
         assert!(handler.dispatch("waitfornewblock", &json!([1])).is_err());
         assert_eq!(
             handler
@@ -832,5 +865,166 @@ mod registry_tests {
             task.join().expect("waiter").expect("cancel returns tip")["height"].as_u64(),
             Some(0)
         );
+    }
+    // API-02
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn excess_arguments_return_core_misc_error_across_core_methods() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        let genesis = bitcoin_rs_consensus::primitives::Network::Mainnet
+            .genesis_block_hash()
+            .to_string();
+        let txid = "00".repeat(32);
+
+        assert_eq!(
+            handler
+                .dispatch("getblockhash", &json!([0]))
+                .expect("matched positional getblockhash control"),
+            json!(genesis.as_str())
+        );
+        assert_eq!(
+            handler
+                .dispatch("getblockhash", &json!({"height": 0}))
+                .expect("matched named getblockhash control"),
+            json!(genesis.as_str())
+        );
+        assert!(handler.dispatch("estimaterawfee", &json!([2])).is_ok());
+        assert!(
+            handler
+                .dispatch("estimaterawfee", &json!([2, 0.95]))
+                .is_ok()
+        );
+
+        for method in [
+            "getblockcount",
+            "getbestblockhash",
+            "getblockchaininfo",
+            "getdifficulty",
+            "getchaintips",
+            "getmempoolinfo",
+            "uptime",
+            "ping",
+            "getnetworkinfo",
+            "getpeerinfo",
+            "getconnectioncount",
+            "getnettotals",
+            "listbanned",
+            "clearbanned",
+            "getprioritisedtransactions",
+            "syncwithvalidationinterfacequeue",
+        ] {
+            let error = handler
+                .dispatch(method, &json!([1]))
+                .expect_err("zero-arg method must reject excess argument");
+            assert_eq!(error.code(), -1, "{method} [1]: {error:?}");
+        }
+
+        let named_bound_excess = [
+            ("getblockhash", json!([0, 1])),
+            ("getblock", json!([genesis.as_str(), 1, "extra"])),
+            ("getblockheader", json!([genesis.as_str(), true, "extra"])),
+            (
+                "getrawtransaction",
+                json!([txid.as_str(), 0, null, "extra"]),
+            ),
+            ("gettxout", json!([txid.as_str(), 0, true, "extra"])),
+            ("gettxoutproof", json!([[txid.as_str()], null, "extra"])),
+            ("verifytxoutproof", json!(["00", "extra"])),
+            ("sendrawtransaction", json!(["00", 0, 0, "extra"])),
+            ("testmempoolaccept", json!([[], 0, "extra"])),
+            ("decoderawtransaction", json!(["00", "extra"])),
+            ("createrawtransaction", json!([[], {}, 0, false, 1])),
+            ("finalizepsbt", json!(["zz", true, "extra"])),
+            ("submitpackage", json!([[], 0, 0, "extra"])),
+            ("gettxspendingprevout", json!([[], {}, false])),
+            ("getrawmempool", json!([false, false, "extra"])),
+            (
+                "getmempoolancestors",
+                json!([txid.as_str(), false, "extra"]),
+            ),
+            (
+                "getmempooldescendants",
+                json!([txid.as_str(), false, "extra"]),
+            ),
+            ("estimatesmartfee", json!([2, "conservative", 1])),
+            (
+                "getdescriptorinfo",
+                json!(["addr(1111111111111111111114oLvT2)", "extra"]),
+            ),
+            (
+                "deriveaddresses",
+                json!(["addr(1111111111111111111114oLvT2)", null, "extra"]),
+            ),
+            ("addnode", json!(["127.0.0.1:8333", "add", false, "extra"])),
+            ("disconnectnode", json!(["127.0.0.1:8333", null, "extra"])),
+            ("getaddednodeinfo", json!([null, "extra"])),
+            ("setban", json!(["127.0.0.1", "add", 0, false, "extra"])),
+            ("setnetworkactive", json!([true, "extra"])),
+            ("getnodeaddresses", json!([1, null, "extra"])),
+            ("dumptxoutset", json!(["out.dat", "latest", {}])),
+            ("gettxoutsetinfo", json!(["muhash", null, false, true])),
+            (
+                "getblockfilter",
+                json!([genesis.as_str(), "basic", "extra"]),
+            ),
+            ("getdeploymentinfo", json!([null, "extra"])),
+            ("scantxoutset", json!(["status", [], "extra"])),
+            ("decodescript", json!(["51", "extra"])),
+            ("waitforblock", json!([genesis.as_str(), 1, "extra"])),
+            ("waitforblockheight", json!([0, 1, "extra"])),
+            ("waitfornewblock", json!([1, genesis.as_str(), "extra"])),
+            (
+                "prioritisetransaction",
+                json!([txid.as_str(), 0, 0, "extra"]),
+            ),
+        ];
+        for (method, positional) in named_bound_excess {
+            let pos_err = handler
+                .dispatch(method, &positional)
+                .expect_err("excess positional arguments must fail");
+            assert_eq!(pos_err.code(), -1, "{method} {positional}: {pos_err:?}");
+
+            let named_args = json!({"args": positional});
+            let named_err = handler
+                .dispatch(method, &named_args)
+                .expect_err("excess args-prefix arguments must fail");
+            assert_eq!(named_err.code(), -1, "{method} {named_args}: {named_err:?}");
+        }
+
+        for (method, positional) in [
+            ("estimaterawfee", json!([2, 0.95, 1])),
+            ("getmemoryinfo", json!(["stats", "extra"])),
+            ("verifychain", json!([0, 0, 0])),
+            ("getchaintxstats", json!([10, null, "extra"])),
+            ("getblockstats", json!([0, null, "extra"])),
+            ("getindexinfo", json!([null, "extra"])),
+            ("pruneblockchain", json!([0, "extra"])),
+            ("invalidateblock", json!([genesis.as_str(), "extra"])),
+            ("combinepsbt", json!([[], "extra"])),
+            ("getmempoolentry", json!([txid.as_str(), "extra"])),
+            (
+                "validateaddress",
+                json!(["1111111111111111111114oLvT2", "extra"]),
+            ),
+        ] {
+            let err = handler
+                .dispatch(method, &positional)
+                .expect_err("excess positional arguments must fail");
+            assert_eq!(err.code(), -1, "{method} {positional}: {err:?}");
+        }
+
+        for (method, params) in [
+            ("getblockhash", json!({"args": [0, 1], "height": 0})),
+            ("getblockhash", json!({"args": [0, 1], "bogus": 1})),
+            (
+                "getblock",
+                json!({"args": [genesis.as_str(), 1, "extra"], "verbosity": 1}),
+            ),
+        ] {
+            let err = handler
+                .dispatch(method, &params)
+                .expect_err("named binding error must precede excess arity");
+            assert_eq!(err.code(), -8, "{method} {params}: {err:?}");
+        }
     }
 }

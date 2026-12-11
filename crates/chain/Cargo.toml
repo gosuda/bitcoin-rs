@@ -24,7 +24,7 @@ prevout-prefetch = ["bitcoin-rs-storage/prevout-prefetch"]
 # follower-free mutation. Any downstream can enable this feature; the
 # production-build guarantee is in-workspace, where only dev-dependencies
 # select it and the g17 gate fails if it leaks into a shipped target.
-test-seam = ["bitcoin-rs-storage/test-seam"]
+test-seam = ["bitcoin-rs-consensus/test-seam", "bitcoin-rs-storage/test-seam"]
 kernel = ["bitcoin-rs-consensus/kernel"]
 surrealkv = [
     "bitcoin-rs-storage/surrealkv",

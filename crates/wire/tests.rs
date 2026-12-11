@@ -2162,18 +2162,14 @@ mod handler_smoke {
             Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
         };
         assert_err("getmemoryinfo", json!([123]), -3);
-        assert_err("getmemoryinfo", json!(["stats", "x"]), -32602);
-        assert_err("getblockhash", json!([0, 1]), -32602);
+        assert_err("getmemoryinfo", json!(["stats", "x"]), -1);
+        assert_err("getblockhash", json!([0, 1]), -1);
         let genesis = Network::Mainnet.genesis_block_hash().to_string();
-        assert_err("getblock", json!([genesis.clone(), 1, "x"]), -32602);
+        assert_err("getblock", json!([genesis.clone(), 1, "x"]), -1);
         let txid = "00".repeat(32);
-        assert_err(
-            "getrawtransaction",
-            json!([txid.clone(), 0, null, "x"]),
-            -32602,
-        );
+        assert_err("getrawtransaction", json!([txid.clone(), 0, null, "x"]), -1);
         assert_err("estimaterawfee", json!([2, 3]), -8);
-        assert_err("estimaterawfee", json!([2, 0.95, 1]), -32602);
+        assert_err("estimaterawfee", json!([2, 0.95, 1]), -1);
         handler.dispatch("getmemoryinfo", &json!([]))?;
         handler.dispatch("getmemoryinfo", &json!(["stats"]))?;
         handler.dispatch("getblockhash", &json!([0]))?;
@@ -2435,7 +2431,7 @@ mod handler_smoke {
             Err(err) => err,
             Ok(value) => panic!("trailing parameter must be rejected, got {value:?}"),
         };
-        assert_eq!(err.code(), RpcError::INVALID_PARAMS);
+        assert_eq!(err.code(), -1);
         assert!(
             !called.load(Ordering::SeqCst),
             "trailing parameters must fail before invoking chain control"
