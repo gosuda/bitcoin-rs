@@ -303,6 +303,7 @@ pub(crate) struct DownloadWindow {
     recent_stallers: HashMap<StallerKey, Instant>,
     staller_strikes: HashMap<StallerKey, StallerStrikes>,
     unanswered_stalls: HashMap<(PeerSource, Hash256), UnansweredStall>,
+    stored_bodies: HashSet<Hash256>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -391,6 +392,7 @@ impl DownloadWindow {
             recent_stallers: HashMap::new(),
             staller_strikes: HashMap::new(),
             unanswered_stalls: HashMap::new(),
+            stored_bodies: HashSet::new(),
         }
     }
 
@@ -1586,6 +1588,7 @@ impl DownloadWindow {
             if !self.pending.contains_key(&node.hash)
                 && !stager.contains(&node.hash)
                 && selected_hashes.is_none_or(|hashes| !hashes.contains(&node.hash))
+                && !self.stored_bodies.contains(&node.hash)
             {
                 if refusals.keep(node.hash, node.height) {
                     candidates.push(PeerRequestEntry {
@@ -1612,6 +1615,18 @@ impl DownloadWindow {
         next_request_height
     }
 
+    pub(crate) fn note_stored_bodies(&mut self, hashes: impl IntoIterator<Item = Hash256>) {
+        self.stored_bodies.extend(hashes);
+    }
+
+    pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
+        self.stored_bodies.remove(&hash);
+    }
+
+    pub(crate) fn clear_stored_bodies(&mut self) {
+        self.stored_bodies.clear();
+    }
+
     fn expired_request_entries(
         &self,
         stager: &BlockStager,
@@ -1632,6 +1647,7 @@ impl DownloadWindow {
             if entry.height < request_floor
                 || stager.contains(&entry.hash)
                 || self.pending.contains_key(&entry.hash)
+                || self.stored_bodies.contains(&entry.hash)
             {
                 continue;
             }
@@ -1663,6 +1679,12 @@ impl DownloadWindow {
         let mut has_refused = false;
         for entry in &entries {
             has_refused |= !refusals.keep(entry.hash, entry.height);
+        }
+        if entries
+            .iter()
+            .any(|entry| self.stored_bodies.contains(&entry.hash))
+        {
+            return None;
         }
         if has_refused {
             return None;
@@ -5998,6 +6020,70 @@ mod tests {
             repeated.is_empty(),
             "heights requested more than once: {repeated:?}"
         );
+    }
+
+    // SYNC-06
+    #[test]
+    fn stored_prefix_is_skipped_so_the_missing_tail_is_requested() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 12);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=8u8).map(hash));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                12,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the missing tail must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert!(
+            heights.iter().all(|height| *height >= 9),
+            "a stored prefix must not be requested again: {heights:?}"
+        );
+        assert!(
+            heights.contains(&9),
+            "the missing tail must be requested: {heights:?}"
+        );
+    }
+
+    // SYNC-06
+    #[test]
+    fn forgotten_stored_body_is_requested_again() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 9);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies([hash(9)]);
+        window.forget_stored_body(hash(9));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                9,
+                9,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a forgotten body must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![9]);
     }
 
     // SYNC-04
