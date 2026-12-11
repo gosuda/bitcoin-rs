@@ -1130,6 +1130,15 @@ impl ChainHandles {
     }
 
     #[must_use]
+    pub(crate) fn block_unavailable_reason(&self) -> &'static str {
+        if self.prune_status().pruned {
+            "Block not available (pruned data)"
+        } else {
+            "Block not available (not fully downloaded)"
+        }
+    }
+
+    #[must_use]
     pub fn sync_progress(&self) -> SyncProgress {
         let applied = self.applied_view();
         self.sync_progress_at(&applied)
