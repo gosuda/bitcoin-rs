@@ -1304,7 +1304,7 @@ mod tests {
             csv_active: true,
             segwit_active: true,
         };
-        let cases: [(Network, u32, Hash256, SoftforkState, &[&str]); 10] = [
+        let cases: [(Network, u32, Hash256, SoftforkState, &[&str]); 16] = [
             (
                 Network::Mainnet,
                 0,
@@ -1356,6 +1356,40 @@ mod tests {
             ),
             (
                 Network::Testnet3,
+                330_775,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                330_776,
+                ordinary,
+                none,
+                &["DERSIG", "P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                581_884,
+                ordinary,
+                none,
+                &["DERSIG", "P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                581_885,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (
+                Network::Testnet3,
                 692_261,
                 core_block_hash(CORE_TAPROOT_EXCEPTION_MAINNET),
                 both,
@@ -1367,6 +1401,26 @@ mod tests {
                 core_block_hash(CORE_BIP16_EXCEPTION_MAINNET),
                 both,
                 &CORE_ALL_FLAGS,
+            ),
+            (
+                Network::Signet,
+                0,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Signet,
+                1,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
             ),
             (
                 Network::Regtest,
