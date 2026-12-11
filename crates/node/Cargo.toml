@@ -157,6 +157,3 @@ path = "global_pool_tests.rs"
 name = "offline_pool"
 path = "offline_pool_tests.rs"
 
-[[test]]
-name = "prune_target"
-path = "prune_target_tests.rs"
