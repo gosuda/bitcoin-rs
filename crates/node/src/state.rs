@@ -1511,20 +1511,23 @@ mod tests {
                 }
             })();
             let finish_result = done_rx.recv_timeout(SHUTDOWN_FINISH_HANG_GUARD);
-            let join_result = if finish_result.is_ok() {
+            let join_result = if matches!(
+                finish_result,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ) {
+                None
+            } else {
                 Some(
                     shutdown_thread
                         .join()
                         .map_err(|_| TestError::ThreadPanicked),
                 )
-            } else {
-                None
             };
             probe_result?;
-            finish_result.map_err(|_| TestError::Timeout("node shutdown never finished"))??;
             if let Some(join_result) = join_result {
                 join_result?;
             }
+            finish_result.map_err(|_| TestError::Timeout("node shutdown never finished"))??;
 
             let reopened = NodeState::open(config, None)?;
             drop(reopened);
