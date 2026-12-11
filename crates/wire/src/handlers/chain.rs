@@ -1262,19 +1262,22 @@ pub(crate) fn getindexinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
     if let Some(entry) = txindex_entry {
         indexes.insert("txindex".to_owned(), entry);
     }
-    if let Some(filters) = &ctx.indexes.compact_filters
-        && index_name
-            .as_deref()
-            .is_none_or(|name| name == "basic block filter index")
-        && let Ok(info) = filters.filter_index_info()
+    if index_name
+        .as_deref()
+        .is_none_or(|name| name == "basic block filter index")
+        && let Some(entry) = ctx
+            .indexes
+            .compact_filters
+            .as_ref()
+            .map(|filters| {
+                filters.filter_index_info().map(|info| v31::GetIndexInfoName {
+                    synced: info.synced,
+                    best_block_height: info.best_block_height,
+                })
+            })
+            .transpose()?
     {
-        indexes.insert(
-            "basic block filter index".to_owned(),
-            v31::GetIndexInfoName {
-                synced: info.synced,
-                best_block_height: info.best_block_height,
-            },
-        );
+        indexes.insert("basic block filter index".to_owned(), entry);
     }
     let selected = match index_name {
         None => indexes,

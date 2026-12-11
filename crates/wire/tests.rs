@@ -2587,11 +2587,18 @@ mod handler_smoke {
 
         let txindex = handler.dispatch("getindexinfo", &json!(["txindex"]))?;
         assert!(txindex.get("txindex").is_some(), "txindex must be present");
-        let all = handler.dispatch("getindexinfo", &json!([]))?;
-        assert!(
-            all.get("txindex").is_some(),
-            "no-param request includes txindex"
-        );
+        match handler.dispatch("getindexinfo", &json!([])) {
+            Err(RpcError::Internal(_)) => {}
+            Err(err) => panic!("a failing filter index must surface, got {err:?}"),
+            Ok(value) => panic!("a failing filter index must fail the unfiltered request: {value}"),
+        }
+        match handler.dispatch("getindexinfo", &json!(["basic block filter index"])) {
+            Err(RpcError::Internal(_)) => {}
+            Err(err) => panic!("filter errors must propagate for the named filter index, got {err:?}"),
+            Ok(value) => {
+                panic!("filter errors must propagate for the named filter index: {value}")
+            }
+        }
         let unknown = handler.dispatch("getindexinfo", &json!(["unknown"]))?;
         assert!(
             unknown.get("txindex").is_none(),
