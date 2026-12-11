@@ -5,7 +5,7 @@ use hashbrown::HashMap;
 #[derive(Debug)]
 enum NamespaceEntry {
     Active(u64),
-    Poisoned,
+    Poisoned(u64),
 }
 
 pub(super) struct NamespaceRegistry {
@@ -42,7 +42,7 @@ impl NamespaceRegistry {
                 entries.insert(key, NamespaceEntry::Active(owner));
                 true
             }
-            Some(NamespaceEntry::Active(_) | NamespaceEntry::Poisoned) => false,
+            Some(NamespaceEntry::Active(_) | NamespaceEntry::Poisoned(_)) => false,
         }
     }
 
@@ -59,13 +59,27 @@ impl NamespaceRegistry {
         let mut entries = self.entries.lock();
         if let Some(NamespaceEntry::Active(current)) = entries.get(key) {
             if *current == owner {
-                entries.insert(key.to_path_buf(), NamespaceEntry::Poisoned);
+                entries.insert(key.to_path_buf(), NamespaceEntry::Poisoned(owner));
             }
         }
     }
 
+    pub(super) fn reclaim(&self, key: &Path, owner: u64) -> bool {
+        let mut entries = self.entries.lock();
+        if let Some(NamespaceEntry::Poisoned(current)) = entries.get(key) {
+            if *current == owner {
+                entries.remove(key);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn is_poisoned(&self, key: &Path) -> bool {
-        matches!(self.entries.lock().get(key), Some(NamespaceEntry::Poisoned))
+        matches!(
+            self.entries.lock().get(key),
+            Some(NamespaceEntry::Poisoned(_))
+        )
     }
 }
 
@@ -114,6 +128,29 @@ mod tests {
         assert!(matches!(
             registry.entries.lock().get(&key),
             Some(NamespaceEntry::Active(1))
+        ));
+    }
+
+    #[test]
+    fn namespace_registry_reclaims_poison_only_after_proven_owner_exit() {
+        let registry = NamespaceRegistry::new();
+        let key = PathBuf::from("/tmp/test-namespace-reclaim");
+
+        assert!(registry.claim(key.clone(), 1));
+        registry.poison(&key, 1);
+        assert!(registry.is_poisoned(&key));
+        assert!(!registry.claim(key.clone(), 2));
+        assert!(!registry.reclaim(&key, 2));
+        assert!(registry.is_poisoned(&key));
+        assert!(registry.reclaim(&key, 1));
+        assert!(!registry.is_poisoned(&key));
+        assert!(registry.claim(key.clone(), 2));
+        registry.release(&key, 2);
+        assert!(registry.claim(key.clone(), 3));
+        assert!(!registry.reclaim(&key, 3));
+        assert!(matches!(
+            registry.entries.lock().get(&key),
+            Some(NamespaceEntry::Active(3))
         ));
     }
 
