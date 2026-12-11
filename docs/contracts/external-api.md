@@ -128,6 +128,7 @@ wallet interoperability remain unverified.
 - Pruned bodies and undo stay unavailable.
 - Genesis has one empty spent-output row without an undo record.
 - `getblock` still requires its real retained body for genesis.
+- A missing block body answers Core `-1` from `getblock` at every verbosity and from `getblockstats`: `Block not available (pruned data)` on a pruned node and `Block not available (not fully downloaded)` otherwise.
 - REST binary and hex formats encode a CompactSize transaction count, then per-input counts, then ordinary serialized TxOuts.
 - The disk undo encoding is never exposed.
 - JSON rows carry value and scriptPubKey.
