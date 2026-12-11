@@ -168,12 +168,22 @@ fn verify_startup_window(
     }
 }
 
+type IndexOpenStoreFn = Arc<
+    dyn Fn(
+            &std::path::Path,
+        ) -> Result<
+            bitcoin_rs_index::runtime::OpenDerivedIndex,
+            bitcoin_rs_index::runtime::DerivedIndexWorkerError,
+        > + Send
+        + Sync,
+>;
+
 impl NodeState {
     pub fn open(
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
     ) -> Result<Self, NodeOpenError> {
-        Self::open_inner(config, mempool_observer, |store| store)
+        Self::open_inner(config, mempool_observer, |store| store, None)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -187,13 +197,28 @@ impl NodeState {
             Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
         ) -> Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
     {
-        Self::open_inner(config, mempool_observer, wrap)
+        Self::open_inner(config, mempool_observer, wrap, None)
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn open_with_index_open_interceptor(
+        config: NodeConfig,
+        mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
+        intercept_index_open: impl FnOnce(IndexOpenStoreFn) -> IndexOpenStoreFn + 'static,
+    ) -> Result<Self, NodeOpenError> {
+        Self::open_inner(
+            config,
+            mempool_observer,
+            |store| store,
+            Some(Box::new(intercept_index_open)),
+        )
     }
 
     fn open_inner<W>(
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
         wrap: W,
+        intercept_index_open: Option<Box<dyn FnOnce(IndexOpenStoreFn) -> IndexOpenStoreFn>>,
     ) -> Result<Self, NodeOpenError>
     where
         W: FnOnce(
@@ -450,7 +475,7 @@ impl NodeState {
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
         ));
         chainstate.set_validation_cpu(budget.cpu());
-        let derived_index_open_spec = build_derived_index_open_spec(
+        let mut derived_index_open_spec = build_derived_index_open_spec(
             &config,
             crate::storage_backend::EngineCache {
                 bytes: Some(txindex_cache_bytes),
@@ -460,6 +485,11 @@ impl NodeState {
             &data_dir_guard,
             &budget,
         )?;
+        if let (Some(intercept), Some(spec)) =
+            (intercept_index_open, derived_index_open_spec.as_mut())
+        {
+            spec.open_store = intercept(Arc::clone(&spec.open_store));
+        }
         let (facts_queue, facts_parts) = if derived_index_open_spec.is_some() {
             let ledger: Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = budget.clone();
             let charge = bitcoin_rs_storage::budget::ChargeHandle::new(
