@@ -253,6 +253,8 @@ impl CheckpointPublisher {
             } else {
                 Some(exclusive_apply)
             };
+        #[cfg(feature = "test-seam")]
+        bitcoin_rs_consensus::test_gate::point_in("chain::checkpoint::publish", &self.data_dir);
         let reference = captured.publish()?;
         let witness = AppliedTipWitness::new(
             self.genesis_hash.to_string_be(),
