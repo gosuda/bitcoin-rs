@@ -575,7 +575,7 @@ mod tests {
             chain_events: Arc::clone(&base.chain_events),
             durable_tip_height: Arc::clone(&base.durable_tip_height),
             store: Arc::clone(&base.store),
-            on_published: parking_lot::Mutex::new(None),
+            on_published: parking_lot::Mutex::new(base.on_published.lock().clone()),
         })
     }
 
