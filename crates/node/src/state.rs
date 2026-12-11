@@ -3300,6 +3300,15 @@ mod tests {
                 .ok_or(TestError::Missing("reopened tip"))?;
             assert_eq!(reopened_tip.height, 1);
             assert_eq!(reopened_tip.hash, Hash256::from(block_one.block_hash()));
+            assert_eq!(
+                reopened
+                    .chainstate()
+                    .block_tree_reader()
+                    .read()
+                    .node_by_hash(block_two.block_hash().0)
+                    .map(|node| node.status),
+                Some(bitcoin_rs_chain::chain::NodeStatus::Invalid)
+            );
             assert!(
                 reopened
                     .chainstate()
