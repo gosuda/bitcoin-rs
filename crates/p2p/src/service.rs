@@ -922,6 +922,13 @@ impl P2pService {
             .bootstrap = Some(handle);
     }
 
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_workers_started(&self) -> bool {
+        self.workers.lock().is_some()
+    }
+
     #[must_use]
     pub fn table(&self) -> Arc<crate::PeerTable> {
         Arc::clone(&self.peer_table)

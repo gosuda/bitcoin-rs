@@ -721,11 +721,45 @@ pub(crate) fn start_node(
     bitcoin_rs_consensus::trace::register_probes();
     cap_global_thread_pool();
     let injected_shutdown = runtime.shutdown;
+    let external_shutdown = if injected_shutdown.is_some() || install_signals {
+        Some(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new()))
+    } else {
+        None
+    };
+    let mut early_forwarder = None;
+    let mut early_signal_handler = None;
+    if let Some(requested) = &external_shutdown {
+        if let Some(rx) = injected_shutdown {
+            let forwarder_stop = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
+            let stop = forwarder_stop.reader();
+            let trigger = Arc::clone(requested);
+            let worker = std::thread::Builder::new()
+                .name("bitcoin-rs-shutdown-forwarder".into())
+                .spawn(move || {
+                    crossbeam_channel::select! {
+                        recv(rx) -> _ => trigger.trigger(),
+                        recv(stop.closed()) -> _ => {}
+                    }
+                })?;
+            early_forwarder = Some((worker, forwarder_stop));
+        } else if install_signals {
+            let trigger = Arc::clone(requested);
+            early_signal_handler = Some(crate::signal::ShutdownHandler::install(move || {
+                trigger.trigger()
+            })?);
+        }
+    }
     let state = NodeState::open(config, runtime.mempool_observer.as_ref())?;
     let mut guard = StartupGuard {
         state: Some(state),
         services: NodeServices::default(),
     };
+    if let Some((worker, stop)) = early_forwarder {
+        guard.services.shutdown_forwarder = Some((worker, stop));
+    }
+    if let Some(handler) = early_signal_handler {
+        guard.services.signal_handler = Some(handler);
+    }
     {
         let Some(state) = guard.state.as_mut() else {
             panic!("state recorded above");
@@ -738,31 +772,7 @@ pub(crate) fn start_node(
     tracing::info!(config = ?state.config(), "bitcoin-rs node booting");
     init_metrics_services(state, &mut guard.services)?;
 
-    let external_shutdown = if injected_shutdown.is_some() || install_signals {
-        let requested = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
-        let pending = requested.reader();
-        if let Some(rx) = injected_shutdown {
-            let forwarder_stop = Arc::new(state.shutdown_reader().child());
-            let stop = forwarder_stop.reader();
-            let worker = std::thread::Builder::new()
-                .name("bitcoin-rs-shutdown-forwarder".into())
-                .spawn(move || {
-                    crossbeam_channel::select! {
-                        recv(rx) -> _ => requested.trigger(),
-                        recv(stop.closed()) -> _ => {}
-                    }
-                })?;
-            guard.services.shutdown_forwarder = Some((worker, forwarder_stop));
-        } else {
-            guard.services.signal_handler =
-                Some(crate::signal::ShutdownHandler::install(move || {
-                    requested.trigger()
-                })?);
-        }
-        Some(pending)
-    } else {
-        None
-    };
+    let external_shutdown = external_shutdown.map(|writer| writer.reader());
     let block_body_source = state.block_body_source()?;
     let chainstate = state.chainstate();
     let recent_block = crate::p2p::RecentBlockSlot::new(state.block_memory());
@@ -913,11 +923,21 @@ pub(crate) fn start_node(
     let pool_handles = bitcoin_rs_wire::context::PoolHandles::default();
     let RpcBindings { context, listeners } =
         bind_rpc_with_pool(state, &mining_control, block_body_source, pool_handles)?;
-    start_rpc_listeners(state, listeners, &mut guard.services)?;
     #[cfg(feature = "pool")]
     if let Some(pool) = guard.services.pool.as_mut() {
         pool.start()?;
     }
+    if let Some(pending) = external_shutdown {
+        let state_shutdown = state.shutdown_writer();
+        guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
+            state_shutdown.trigger();
+            chainstate.request_shutdown();
+        }));
+        if pending.is_triggered() {
+            return Ok(guard.finish(context));
+        }
+    }
+    start_rpc_listeners(state, listeners, &mut guard.services)?;
     let peer_ready: Arc<dyn Fn(bitcoin_rs_p2p::PeerSource) + Send + Sync> =
         Arc::new(move |source: bitcoin_rs_p2p::PeerSource| {
             peer_ready_sync.on_peer_ready(source);
@@ -945,13 +965,6 @@ pub(crate) fn start_node(
                 });
             })?,
     );
-    if let Some(pending) = external_shutdown {
-        let state_shutdown = state.shutdown_writer();
-        guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
-            state_shutdown.trigger();
-            chainstate.request_shutdown();
-        }));
-    }
     Ok(guard.finish(context))
 }
 fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Result<(), RunError> {
@@ -2394,6 +2407,67 @@ mod tests {
             );
             node.shutdown_blocking()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_shutdown_request_skips_service_starts_after_genesis() -> Result<(), TestError> {
+        struct ClearStartupWitness;
+        impl Drop for ClearStartupWitness {
+            fn drop(&mut self) {
+                BEFORE_BOOTSTRAP_GENESIS.with(|slot| drop(slot.take()));
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-startup-skip"));
+        let genesis = config.network.genesis_block_hash();
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        let _clear_witness = ClearStartupWitness;
+        BEFORE_BOOTSTRAP_GENESIS.with(|slot| {
+            slot.set(Some(Box::new(move |pending| {
+                assert_eq!(shutdown_tx.try_send(()), Ok(()));
+                assert_eq!(
+                    pending.closed().recv_timeout(WITNESS_BOUND),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                    "the real forwarder must record shutdown before genesis"
+                );
+            })));
+        });
+        let node = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        )?;
+        assert_eq!(
+            node.state
+                .durable_head()
+                .load()?
+                .map(|head| (head.tip, head.height)),
+            Some((genesis, 0))
+        );
+        assert!(node.state.shutdown_reader().is_triggered());
+        assert!(node.state.chainstate().shutdown_reader().is_triggered());
+        let services = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?;
+        assert!(
+            services.rpc_threads.is_empty(),
+            "a shutdown requested during startup must not start rpc listeners"
+        );
+        assert!(
+            services.event_loop.is_none(),
+            "a shutdown requested during startup must not start the event loop"
+        );
+        assert!(
+            services.maintenance_worker.is_none(),
+            "a shutdown requested during startup must not start maintenance"
+        );
+        assert!(
+            !node.state.p2p().test_workers_started(),
+            "a shutdown requested during startup must not start p2p workers"
+        );
+        node.shutdown_blocking()?;
         Ok(())
     }
 
