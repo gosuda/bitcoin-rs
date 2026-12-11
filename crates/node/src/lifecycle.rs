@@ -2647,6 +2647,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn failed_state_open_releases_the_shutdown_forwarder() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
