@@ -4748,6 +4748,7 @@ mod tests {
             assert_eq!(incremental, rebuilt, "linearization drifted at step {step}");
         }
 
+        // POL-05
         #[test]
         fn matches_full_rebuild_on_random_sequences() {
             let mut pool = Mempool::new(MempoolLimits::default());
