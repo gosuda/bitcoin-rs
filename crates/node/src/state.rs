@@ -2329,6 +2329,90 @@ mod tests {
             Ok(())
         }
 
+        // EMB-01
+        #[test]
+        fn abandoned_index_worker_reclaims_the_namespace_for_restart() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.indexes.txindex = true;
+
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let mut state =
+                NodeState::open_with_index_open_interceptor(config.clone(), None, move |open| {
+                    Arc::new(move |path: &std::path::Path| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        open(path)
+                    })
+                })?;
+            state.start_index_workers()?;
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| TestError::Timeout("txindex worker blocked in open"))?;
+
+            let Err(error) = state.bounded_index_shutdown(Duration::from_millis(500)) else {
+                return Err(TestError::ExpectationFailed(
+                    "blocked worker must exceed the host deadline",
+                ));
+            };
+            assert!(
+                matches!(
+                    error,
+                    super::super::index::IndexWorkerError::JoinDeadlineExceeded
+                ),
+                "host must record the teardown error"
+            );
+            assert!(
+                state.derived_index.lifecycle_is_failed(),
+                "abandoned worker must surface ShutdownAbandoned"
+            );
+            drop(state);
+
+            let Err(reopen) = NodeState::open(config.clone(), None) else {
+                return Err(TestError::ExpectationFailed(
+                    "detached worker must retain the data-dir lock",
+                ));
+            };
+            assert!(
+                matches!(reopen, super::super::open::NodeOpenError::DataDirLock(_)),
+                "restart must stay blocked while the abandoned worker still runs"
+            );
+
+            let _ = release_tx.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut reopened = loop {
+                match NodeState::open(config.clone(), None) {
+                    Ok(state) => break state,
+                    Err(super::super::open::NodeOpenError::DataDirLock(_)) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(TestError::Timeout(
+                                "detached worker kept the data-dir lock",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => return Err(TestError::Open(Box::new(error))),
+                }
+            };
+            reopened.start_index_workers()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while reopened.derived_index.lifecycle_is_opening() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replacement txindex worker remained Opening"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !reopened.derived_index.lifecycle_is_failed(),
+                "the replacement worker must open the reclaimed namespace"
+            );
+            Ok(())
+        }
+
         #[test]
         fn script_index_builds_without_advertising_core_txindex() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
