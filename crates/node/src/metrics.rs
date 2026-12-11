@@ -175,6 +175,10 @@ fn describe_node_metrics() {
         "node.package_charge_overrun",
         "bytes by which a decoded peer package's measured heap exceeded its planned charge"
     );
+    metrics::describe_counter!(
+        "node.budget.release_failures",
+        "counts refused budget releases from over-release accounting bugs"
+    );
     metrics::describe_histogram!(
         "node.event_loop.tick_seconds",
         "event loop tick latency seconds"
