@@ -137,6 +137,10 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib unusable_worker_makes_queries_unavailable
   profile "test: bitcoin-rs-index (integration suite)" \
     cargo_test -p bitcoin-rs-index --test suite
+  profile "test: bitcoin-rs-index (parse-once)" \
+    cargo_test -p bitcoin-rs-index --test parse_once
+  profile "test: bitcoin-rs-index (bulk script allocation)" \
+    cargo_test -p bitcoin-rs-index --test bulk_script_allocation
 }
 
 test_crates_consensus_chain() {
