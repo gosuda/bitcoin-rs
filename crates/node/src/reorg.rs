@@ -200,7 +200,16 @@ pub fn invalidate_block(
         hash,
         |observer, outcome| settle_node_reorg(handles, observer, outcome),
     );
-    settle_checkpoint_debt(handles, outcome)
+    let fallback = match &outcome {
+        Ok(invalidated) => Some((invalidated.invalid.clone(), invalidated.demoted_tip)),
+        Err(_) => None,
+    };
+    match (settle_checkpoint_debt(handles, outcome), fallback) {
+        (Err(error), Some((invalid, demoted_tip))) => {
+            Err(error.with_fallback_cleanup(invalid, demoted_tip))
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 pub fn switch_to_branch<F, G>(

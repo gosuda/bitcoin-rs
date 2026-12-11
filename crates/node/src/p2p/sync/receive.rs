@@ -58,6 +58,9 @@ impl BlockSync {
                 );
             }
         }
+        if self.outweighed_branch_target().is_none() {
+            self.scheduler.lock().window.clear_stored_bodies();
+        }
         if received == 0 && self.scheduler.lock().stager.received_len() == 0 {
             return;
         }

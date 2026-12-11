@@ -114,12 +114,16 @@ pub struct SyncProgress {
     pub size_on_disk: u64,
     pub pruned: bool,
     pub prune_height: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PruneStatus {
     pub pruned: bool,
     pub pruneheight: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +146,10 @@ impl PruneServiceError {
 
 pub trait PruneService: Send + Sync {
     fn prune_to_height(&self, requested_height: u32) -> Result<PruneResult, PruneServiceError>;
+
+    fn prune_to_target(&self) -> Result<Option<PruneResult>, PruneServiceError> {
+        Ok(None)
+    }
 
     fn status(&self) -> PruneStatus;
 }
@@ -377,16 +385,6 @@ impl AdmissionChain for ChainAdmissionView {
             );
             prevouts.push((input.previous_output, coin.txout));
         }
-        let confirmed = match self
-            .utxo
-            .has_live_outputs_for_txid(&Hash256::from(tx.txid()))
-        {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                tracing::error!(%error, "admission snapshot unavailable: coin read failed");
-                return None;
-            }
-        };
         Some(ChainAdmissionSnapshot {
             prevouts,
             prevout_meta,
@@ -394,8 +392,17 @@ impl AdmissionChain for ChainAdmissionView {
             locktime_cutoff,
             csv_active,
             next_block_script_flags,
-            confirmed,
         })
+    }
+
+    fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+        match self.utxo.has_live_outputs_for_txid(&Hash256::from(txid)) {
+            Ok(confirmed) => Some(confirmed),
+            Err(error) => {
+                log::error!("admission confirmation unavailable: coin read failed: {error}");
+                None
+            }
+        }
     }
 }
 
@@ -1158,6 +1165,8 @@ impl ChainHandles {
                 .unwrap_or_else(|| self.blocks.read().size_on_disk()),
             pruned: prune_status.pruned,
             prune_height: prune_status.pruneheight,
+            automatic_pruning: prune_status.automatic_pruning,
+            prune_target_size: prune_status.prune_target_size,
         }
     }
 
@@ -2290,8 +2299,9 @@ mod tests {
         );
     }
 
+    // MPL-04
     #[test]
-    fn admission_snapshot_withholds_unreadable_submitted_transaction()
+    fn unreadable_confirmation_row_is_reported_without_withholding_the_snapshot()
     -> Result<(), crate::test_error::TestError> {
         let mut tx = Network::Regtest.genesis_block().txs[0].clone();
         tx.inputs[0].previous_output = OutPoint::new(Txid(Hash256::from_le_bytes(&[0xd5; 32])), 7);
@@ -2306,7 +2316,8 @@ mod tests {
             Network::Regtest,
             RuleProfile::BITCOIN,
         );
-        assert!(view.snapshot(&tx).is_none());
+        assert!(view.snapshot(&tx).is_some());
+        assert_eq!(view.is_confirmed(tx.txid()), None);
         Ok(())
     }
 
@@ -2437,13 +2448,7 @@ mod admission_chain_tests {
             0,
         ));
         ctx.populate_fixture_coins(&changes)?;
-        assert!(
-            !ctx.chain
-                .admission_chain()
-                .snapshot(&tx)
-                .ok_or("snapshot")?
-                .confirmed
-        );
+        assert_eq!(ctx.chain.admission_chain().is_confirmed(txid), Some(false));
         let result = ctx.mempool.gateway.submit_transaction(
             Arc::new(tx),
             AdmissionOrigin::Peer(PeerToken {
@@ -2473,12 +2478,9 @@ mod admission_chain_tests {
         let mut changes = BlockChanges::default();
         changes.add(UtxoAdd::new(output, tx.outputs[0].clone(), false, 0));
         ctx.populate_fixture_coins(&changes)?;
-        assert!(
-            ctx.chain
-                .admission_chain()
-                .snapshot(&tx)
-                .ok_or("snapshot")?
-                .confirmed
+        assert_eq!(
+            ctx.chain.admission_chain().is_confirmed(tx.txid()),
+            Some(true)
         );
         Ok(())
     }
@@ -2521,8 +2523,9 @@ mod admission_chain_tests {
         assert_eq!(snapshot.prevouts.len(), 1);
         assert_eq!(snapshot.prevouts[0].0, outpoint);
         assert_eq!(snapshot.prevouts[0].1.value, 10_000);
-        assert!(
-            !snapshot.confirmed,
+        assert_eq!(
+            ctx.chain.admission_chain().is_confirmed(tx.txid()),
+            Some(false),
             "an input UTXO is not evidence that the spending transaction is confirmed"
         );
         Ok(())
@@ -2536,9 +2539,6 @@ mod admission_chain_tests {
         let mut ctx = Context::new();
 
         ctx.chain.utxo = crate::test_coins::utxo_reader_with_undecodable_coin(&unreadable)?;
-        assert!(ctx.chain.admission_chain().snapshot(&tx).is_none());
-
-        ctx.chain.utxo = crate::test_coins::utxo_reader_with_undecodable_coin(&tx.txid().0)?;
         assert!(ctx.chain.admission_chain().snapshot(&tx).is_none());
         Ok(())
     }

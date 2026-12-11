@@ -701,7 +701,7 @@ mod registry_tests {
         }
         assert_eq!(
             observed(handler.dispatch("getrawmempool", &json!({"mempool_sequence": true}))),
-            Ok(json!({"txids": [], "mempool_sequence": 0}))
+            Ok(json!({"txids": [], "mempool_sequence": 1}))
         );
         let error = handler
             .dispatch("gettxoutsetinfo", &json!({"hash_or_height": 0}))

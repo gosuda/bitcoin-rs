@@ -2686,6 +2686,7 @@ mod tests {
             crate::context::PruneStatus {
                 pruned: true,
                 pruneheight: Some(0),
+                ..Default::default()
             }
         }
     }

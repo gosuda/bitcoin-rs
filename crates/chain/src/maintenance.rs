@@ -210,6 +210,7 @@ mod tests {
             chain_events: Arc::new(crate::events::ChainEventPublisher::detached(0)),
             durable_tip_height: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             store: Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            on_published: parking_lot::Mutex::new(None),
         })
     }
 
@@ -574,6 +575,7 @@ mod tests {
             chain_events: Arc::clone(&base.chain_events),
             durable_tip_height: Arc::clone(&base.durable_tip_height),
             store: Arc::clone(&base.store),
+            on_published: parking_lot::Mutex::new(base.on_published.lock().clone()),
         })
     }
 
