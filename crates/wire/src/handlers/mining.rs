@@ -37,7 +37,11 @@ const PRIORITISE_DUMMY_ERROR: &str =
 const PRIORITISE_DUST_ERROR: &str = "Priority is not supported for transactions with dust outputs.";
 const GENERATE_INVALID_ADDRESS: &str = "Error: Invalid address";
 
-pub(crate) fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn getblocktemplate(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> Result<Value, RpcError> {
     let control = ctx
         .mining
         .mining_control
@@ -49,7 +53,7 @@ pub(crate) fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Val
         ensure_client_rules_for_template(ctx.chain.chain_network, &request.rules)?;
     }
     let client_rules = request.rules.clone();
-    match control.get_block_template(request) {
+    match control.get_block_template_cancel(request, cancel) {
         Ok(BlockTemplateResult::Template(template)) => {
             ensure_client_supports_mandatory_rules(&template, &client_rules)?;
             render_block_template(&template)
@@ -775,6 +779,14 @@ mod tests {
         GENERATEBLOCK_INVALID_OUTPUT, GENERATEBLOCK_MULTIPATH, GENERATEBLOCK_NEEDS_PRIVATE_KEYS,
         GENERATEBLOCK_RANGED, descriptor_checksum,
     };
+
+    fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+        super::getblocktemplate(
+            ctx,
+            params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        )
+    }
 
     fn sample_candidate() -> Candidate {
         let previous = Hash256::from_le_bytes(&[0x11; 32]);

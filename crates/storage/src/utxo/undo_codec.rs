@@ -97,6 +97,21 @@ pub fn encode(
     inputs: &[OutPoint],
 ) -> Result<Vec<u8>, UndoCodecError> {
     let restores = batch.restores();
+    if restores_follow_inputs(restores, inputs) {
+        return encode_in_block_order(restores, block_hash, inputs);
+    }
+    encode_with_outpoint_map(restores, block_hash, inputs)
+}
+
+/// Encodes restores of any order through a map from outpoint to coin.
+///
+/// These bytes are the reference for `encode_in_block_order`: the record format has
+/// one form, so restores that follow the block inputs must encode to these bytes.
+fn encode_with_outpoint_map(
+    restores: &[UtxoAdd],
+    block_hash: Hash256,
+    inputs: &[OutPoint],
+) -> Result<Vec<u8>, UndoCodecError> {
     let mut by_outpoint: HashMap<OutPoint, &UtxoAdd> = HashMap::with_capacity(restores.len());
     for add in restores {
         if by_outpoint.insert(add.outpoint, add).is_some() {
@@ -104,12 +119,7 @@ pub fn encode(
         }
     }
 
-    let mut out = Vec::new();
-    out.push(UNDO_FORMAT_VERSION);
-    out.extend_from_slice(&block_hash.to_le_bytes());
-    write_varint_into(&mut out, len_u64(inputs.len()));
-    let bitmap_at = out.len();
-    out.resize(bitmap_at + inputs.len().div_ceil(8), 0);
+    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
     for (index, outpoint) in inputs.iter().enumerate() {
         if let Some(add) = by_outpoint.remove(outpoint) {
             out[bitmap_at + index / 8] |= 1 << (index % 8);
@@ -126,6 +136,57 @@ pub fn encode(
         }
     }
     Ok(out)
+}
+
+/// Whether `restores` are exactly the restored block inputs, in block-input order.
+///
+/// Each restore must match a distinct block input, scanned in order, and there must
+/// be no restore that is not a block input.
+fn restores_follow_inputs(restores: &[UtxoAdd], inputs: &[OutPoint]) -> bool {
+    let mut matched = 0;
+    for outpoint in inputs {
+        if restores
+            .get(matched)
+            .is_some_and(|add| add.outpoint == *outpoint)
+        {
+            matched += 1;
+        }
+    }
+    matched == restores.len()
+}
+
+/// Encodes restores that follow block-input order, without building a map.
+///
+/// The block inputs are distinct, because a repeated spend fails block validation.
+/// For distinct inputs this pass yields the same bytes as the map form: the bitmap
+/// marks each restored input in order, and there are no extra restores.
+fn encode_in_block_order(
+    restores: &[UtxoAdd],
+    block_hash: Hash256,
+    inputs: &[OutPoint],
+) -> Result<Vec<u8>, UndoCodecError> {
+    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
+    let mut next = 0;
+    for (index, outpoint) in inputs.iter().enumerate() {
+        let Some(add) = restores.get(next) else { break };
+        if add.outpoint == *outpoint {
+            out[bitmap_at + index / 8] |= 1 << (index % 8);
+            put_coin(&mut out, add)?;
+            next += 1;
+        }
+    }
+    write_varint_into(&mut out, 0);
+    Ok(out)
+}
+
+fn start_record(block_hash: Hash256, input_count: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    out.push(UNDO_FORMAT_VERSION);
+    out.extend_from_slice(&block_hash.to_le_bytes());
+    write_varint_into(&mut out, len_u64(input_count));
+    let bitmap_at = out.len();
+    out.resize(bitmap_at + input_count.div_ceil(8), 0);
+    (out, bitmap_at)
 }
 
 /// Decodes a record against `inputs`, the `block_input_outpoints` of its block.
@@ -377,9 +438,15 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UNDO_FORMAT_VERSION, UndoCodecError, UtxoAdd, decode, encode};
+    use super::{
+        UNDO_FORMAT_VERSION, UndoCodecError, UtxoAdd, block_input_outpoints, decode, encode,
+        encode_in_block_order, encode_with_outpoint_map, restores_follow_inputs,
+    };
     use crate::utxo::contract::UndoBatch;
-    use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, TxOut};
+    use bitcoin_rs_consensus::primitives::{
+        Amount, Block, Hash256, OutPoint, Tx, TxIn, TxOut, Txid,
+    };
+    use proptest::prelude::*;
 
     fn hash(byte: u8) -> Hash256 {
         Hash256::from_le_bytes(&[byte; 32])
@@ -444,6 +511,39 @@ mod tests {
         let bytes = encode(&batch, hash(9), &inputs())?;
 
         assert_eq!(decode(&bytes, hash(9), &inputs())?, batch);
+        Ok(())
+    }
+
+    #[test]
+    fn restores_in_block_order_set_one_bit_per_restored_input() -> Result<(), UndoCodecError> {
+        let block_inputs: Vec<OutPoint> = (0..40u8)
+            .map(|index| outpoint(index, u32::from(index % 3)))
+            .collect();
+        let restored: Vec<u8> = (0..40u8).filter(|index| index % 4 != 3).collect();
+        let batch = UndoBatch::from_parts(
+            restored
+                .iter()
+                .map(|&index| {
+                    coin(
+                        block_inputs[usize::from(index)],
+                        1_000 + u64::from(index),
+                        p2pkh(index),
+                        false,
+                        u32::from(index),
+                    )
+                })
+                .collect(),
+            Vec::new(),
+        );
+        let bytes = encode(&batch, hash(9), &block_inputs)?;
+        let bitmap_at = 1 + 32 + 1;
+        let mut expected_bitmap = vec![0u8; 5];
+        for &index in &restored {
+            expected_bitmap[usize::from(index / 8)] |= 1 << (index % 8);
+        }
+        assert_eq!(bytes[bitmap_at - 1], 40);
+        assert_eq!(&bytes[bitmap_at..bitmap_at + 5], expected_bitmap.as_slice());
+        assert_eq!(decode(&bytes, hash(9), &block_inputs)?, batch);
         Ok(())
     }
 
@@ -660,5 +760,308 @@ mod tests {
             Err(UndoCodecError::MalformedTxOut)
         ));
         Ok(())
+    }
+
+    const COIN: u64 = 100_000_000;
+
+    type CoinSpec = (Vec<u8>, u64, bool, u32);
+
+    type InputPlan = (bool, u8, CoinSpec);
+
+    #[derive(Debug)]
+    struct BlockPlan {
+        density: u8,
+        inputs_per_tx: usize,
+        txid_tail: [u8; 24],
+        inputs: Vec<InputPlan>,
+    }
+
+    struct Case {
+        hash: Hash256,
+        txids: Vec<Txid>,
+        inputs: Vec<OutPoint>,
+        restores: Vec<UtxoAdd>,
+    }
+
+    fn height_strategy() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            3 => prop::sample::select(vec![
+                0_u32, 1, 2, 62, 63, 64, 65, 8_190, 8_191, 8_192, 8_193, 1_048_574, 1_048_575,
+                1_048_576, 1_048_577, 134_217_726, 134_217_727, 134_217_728, 134_217_729,
+                u32::MAX - 1, u32::MAX,
+            ]),
+            2 => any::<u32>(),
+        ]
+    }
+
+    fn sats_strategy() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            2 => prop::sample::select(vec![
+                0_u64,
+                1,
+                9,
+                10,
+                11,
+                COIN,
+                50 * COIN,
+                Amount::MAX_MONEY.to_sat(),
+            ]),
+            3 => 0_u64..=Amount::MAX_MONEY.to_sat(),
+        ]
+    }
+
+    fn coin_strategy() -> impl Strategy<Value = CoinSpec> {
+        (
+            prop_oneof![
+                3 => any::<[u8; 20]>().prop_map(p2pkh_script),
+                2 => any::<[u8; 20]>().prop_map(p2wpkh_script),
+                2 => any::<[u8; 32]>().prop_map(p2tr_script),
+                1 => (0x02_u8..=0x03, any::<[u8; 32]>())
+                    .prop_map(|(prefix, key)| p2pk_script(prefix, key)),
+                4 => prop::collection::vec(any::<u8>(), 68..=520),
+            ],
+            sats_strategy(),
+            any::<bool>(),
+            height_strategy(),
+        )
+    }
+
+    fn p2pkh_script(key: [u8; 20]) -> Vec<u8> {
+        let mut script = vec![0x76, 0xa9, 0x14];
+        script.extend_from_slice(&key);
+        script.extend_from_slice(&[0x88, 0xac]);
+        script
+    }
+
+    fn p2wpkh_script(key: [u8; 20]) -> Vec<u8> {
+        let mut script = vec![0x00, 0x14];
+        script.extend_from_slice(&key);
+        script
+    }
+
+    fn p2tr_script(x_only_key: [u8; 32]) -> Vec<u8> {
+        let mut script = vec![0x51, 0x20];
+        script.extend_from_slice(&x_only_key);
+        script
+    }
+
+    fn p2pk_script(prefix: u8, key: [u8; 32]) -> Vec<u8> {
+        let mut script = vec![0x21, prefix];
+        script.extend_from_slice(&key);
+        script.push(0xac);
+        script
+    }
+
+    fn block_plan_strategy() -> impl Strategy<Value = BlockPlan> {
+        (
+            prop_oneof![1 => Just(0_u8), 1 => Just(100), 2 => 0_u8..=100],
+            1_usize..=16,
+            any::<[u8; 24]>(),
+            prop::collection::vec((any::<bool>(), 0_u8..=99, coin_strategy()), 0..=300),
+        )
+            .prop_map(|(density, inputs_per_tx, txid_tail, inputs)| BlockPlan {
+                density,
+                inputs_per_tx,
+                txid_tail,
+                inputs,
+            })
+    }
+
+    fn random_case(plan: BlockPlan) -> Case {
+        let mut block = Block {
+            txs: vec![Tx {
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    ..TxIn::default()
+                }],
+                outputs: vec![TxOut::default()],
+                ..Tx::default()
+            }],
+            ..Block::default()
+        };
+        let mut txids = vec![block.txs[0].txid()];
+        let mut same_block_vouts = vec![0_u32];
+        let mut input_index = 0_usize;
+        for chunk in plan.inputs.chunks(plan.inputs_per_tx) {
+            let mut tx = Tx::default();
+            for &(same_block, _, _) in chunk {
+                let previous_output = if same_block {
+                    let referenced = input_index % txids.len();
+                    let vout = same_block_vouts[referenced];
+                    same_block_vouts[referenced] = vout.saturating_add(1);
+                    OutPoint::new(txids[referenced], vout)
+                } else {
+                    let counter = u64::try_from(input_index).unwrap_or(u64::MAX).to_le_bytes();
+                    let mut bytes = [0_u8; 32];
+                    bytes[..8].copy_from_slice(&counter);
+                    bytes[8..].copy_from_slice(&plan.txid_tail);
+                    OutPoint::new(Txid(Hash256::from_le_bytes(&bytes)), 0)
+                };
+                tx.inputs.push(TxIn {
+                    previous_output,
+                    ..TxIn::default()
+                });
+                input_index += 1;
+            }
+            tx.outputs.push(TxOut::default());
+            txids.push(tx.txid());
+            same_block_vouts.push(0);
+            block.txs.push(tx);
+        }
+        let inputs = block_input_outpoints(&block);
+        assert_eq!(
+            inputs.len(),
+            plan.inputs.len(),
+            "the block holds one input for each planned input"
+        );
+        let restores = plan
+            .inputs
+            .iter()
+            .zip(&inputs)
+            .filter(|((_, draw, _), _)| *draw < plan.density)
+            .map(|((_, _, (script, sats, coinbase, height)), outpoint)| {
+                coin(*outpoint, *sats, script.clone(), *coinbase, *height)
+            })
+            .collect();
+        Case {
+            hash: block.block_hash().into(),
+            txids,
+            inputs,
+            restores,
+        }
+    }
+
+    fn scrambled_restores(
+        case: &Case,
+        cut: usize,
+        with_extra: bool,
+        extra_at: usize,
+        extra_coin: CoinSpec,
+        extra_vout: u32,
+        extra_tx: usize,
+    ) -> (Vec<UtxoAdd>, UndoBatch) {
+        let in_order = &case.restores;
+        let with_extra = with_extra || in_order.len() < 2;
+        let last_cut = if with_extra {
+            in_order.len()
+        } else {
+            in_order.len() - 2
+        };
+        let cut = cut % (last_cut + 1);
+        let mut restores = in_order[..cut].to_vec();
+        let mut suffix = in_order[cut..].to_vec();
+        let extra = if with_extra {
+            let outpoint = OutPoint::new(
+                case.txids[extra_tx % case.txids.len()],
+                u32::MAX - extra_vout,
+            );
+            assert!(
+                !case.inputs.contains(&outpoint),
+                "an extra restore is not a block input"
+            );
+            let (script, sats, coinbase, height) = extra_coin;
+            Some(coin(outpoint, sats, script, coinbase, height))
+        } else {
+            None
+        };
+        if let Some(extra) = &extra {
+            suffix.insert(extra_at % (suffix.len() + 1), extra.clone());
+        } else {
+            suffix.rotate_left(1);
+        }
+        restores.extend(suffix);
+        let canonical = in_order.iter().cloned().chain(extra).collect();
+        (restores, UndoBatch::from_parts(canonical, Vec::new()))
+    }
+
+    fn proptest_config(default_cases: u32) -> ProptestConfig {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|val| val.parse().ok())
+            .unwrap_or(default_cases);
+        ProptestConfig {
+            cases,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn assert_same_bytes(actual: &[u8], expected: &[u8]) -> Result<(), TestCaseError> {
+        if actual == expected {
+            return Ok(());
+        }
+        let shared = actual
+            .iter()
+            .zip(expected)
+            .take_while(|(left, right)| left == right)
+            .count();
+        Err(TestCaseError::fail(format!(
+            "records differ at byte {shared} of {} and {} bytes",
+            actual.len(),
+            expected.len()
+        )))
+    }
+
+    proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        failure_persistence: Some(std::boxed::Box::new(
+            proptest::test_runner::FileFailurePersistence::Direct(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../testdata/storage/regressions/utxo/undo_codec.txt"
+            )),
+        )),
+        ..(proptest_config(1024))
+    })]
+
+        #[test]
+        fn restores_in_block_order_encode_to_the_map_form_bytes(plan in block_plan_strategy()) {
+            let case = random_case(plan);
+            prop_assume!(
+                case.inputs.iter().collect::<std::collections::HashSet<_>>().len()
+                    == case.inputs.len(),
+                "block inputs are distinct"
+            );
+            prop_assert!(restores_follow_inputs(&case.restores, &case.inputs));
+            let map_form = encode_with_outpoint_map(&case.restores, case.hash, &case.inputs)?;
+            assert_same_bytes(
+                &encode_in_block_order(&case.restores, case.hash, &case.inputs)?,
+                &map_form,
+            )?;
+            let batch = UndoBatch::from_parts(case.restores, Vec::new());
+            assert_same_bytes(&encode(&batch, case.hash, &case.inputs)?, &map_form)?;
+            prop_assert_eq!(decode(&map_form, case.hash, &case.inputs)?, batch);
+        }
+
+        #[test]
+        fn restores_out_of_block_order_take_the_map_path_and_decode(
+            plan in block_plan_strategy(),
+            cut in 0_usize..=400,
+            with_extra in any::<bool>(),
+            extra_at in 0_usize..=400,
+            extra_coin in coin_strategy(),
+            extra_vout in 0_u32..=1_000_000_000,
+            extra_tx in any::<usize>(),
+        ) {
+            let case = random_case(plan);
+            prop_assume!(
+                case.inputs.iter().collect::<std::collections::HashSet<_>>().len()
+                    == case.inputs.len(),
+                "block inputs are distinct"
+            );
+            let (restores, canonical) = scrambled_restores(
+                &case,
+                cut,
+                with_extra,
+                extra_at,
+                extra_coin,
+                extra_vout,
+                extra_tx,
+            );
+            prop_assert!(!restores_follow_inputs(&restores, &case.inputs));
+            let batch = UndoBatch::from_parts(restores, Vec::new());
+            let map_form = encode_with_outpoint_map(batch.restores(), case.hash, &case.inputs)?;
+            assert_same_bytes(&encode(&batch, case.hash, &case.inputs)?, &map_form)?;
+            assert_same_bytes(&encode(&canonical, case.hash, &case.inputs)?, &map_form)?;
+            prop_assert_eq!(decode(&map_form, case.hash, &case.inputs)?, canonical);
+        }
     }
 }
