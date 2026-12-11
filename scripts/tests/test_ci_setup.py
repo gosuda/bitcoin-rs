@@ -87,12 +87,15 @@ class CiSetupTests(unittest.TestCase):
         self.base_env["GITHUB_EVENT_NAME"] = "pull_request"
         self.base_env["GITHUB_BASE_REF"] = "main"
         self.base_env["STUB_STATE"] = str(self.state)
-        self.shared_preexisting = SHARED_CHANGED.exists()
+        self.shared_original = SHARED_CHANGED.read_bytes() if SHARED_CHANGED.exists() else None
         self.addCleanup(self._drop_shared_changed)
 
     def _drop_shared_changed(self):
-        if not self.shared_preexisting and SHARED_CHANGED.exists():
-            SHARED_CHANGED.unlink()
+        if self.shared_original is None:
+            if SHARED_CHANGED.exists():
+                SHARED_CHANGED.unlink()
+        else:
+            SHARED_CHANGED.write_bytes(self.shared_original)
 
     def _popen_changed(self, role, diff_path):
         env = dict(self.base_env)
