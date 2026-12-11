@@ -138,9 +138,7 @@ pub(crate) fn submitheader(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 }
 pub(crate) fn prioritisetransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let (txid_str, fee_delta, dummy) = if let Some(array) = params.as_array() {
-        if array.len() > 3 {
-            return Err(RpcError::InvalidParams("too many parameters"));
-        }
+        ensure_at_most_params(params, 3)?;
         let fee_delta = array
             .get(2)
             .and_then(JsonValueTrait::as_i64)
@@ -434,6 +432,7 @@ fn generateblock_tx_decode_failed(text: &str) -> RpcError {
 }
 
 fn parse_block_template_request(params: &Value) -> Result<BlockTemplateRequest, RpcError> {
+    ensure_at_most_params(params, 1)?;
     if params.is_null() {
         return Ok(BlockTemplateRequest {
             mode: BlockTemplateMode::Template,
@@ -1283,8 +1282,8 @@ mod tests {
         assert_eq!(control.submit_calls.load(Ordering::Relaxed), 1);
         let extra = submitblock(&ctx, &json!([hex.as_str(), "ignored", "too-many"]))
             .expect_err("a third submitblock argument must fail");
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
-        assert_eq!(extra.code(), RpcError::INVALID_PARAMS);
+        assert!(matches!(extra, RpcError::Misc(_)));
+        assert_eq!(extra.code(), -1);
     }
 
     #[test]
@@ -1443,10 +1442,7 @@ mod tests {
         assert_eq!(result.as_bool(), Some(true));
         let error = prioritisetransaction(&ctx, &json!([txid_hex.as_str(), 0, 500, "unexpected"]))
             .expect_err("extra parameters must fail");
-        assert!(matches!(
-            error,
-            RpcError::InvalidParams("too many parameters")
-        ));
+        assert_eq!(error.code(), -1);
         prioritisetransaction(&ctx, &json!({"txid": txid_hex, "fee_delta": 600}))
             .unwrap_or_else(|err| panic!("named fee_delta must be accepted: {err}"));
         prioritisetransaction(&ctx, &json!([txid_hex.as_str(), 0.0, 0]))
@@ -1718,7 +1714,7 @@ mod tests {
 
         let extra = getnetworkhashps(&ctx, &json!([120, -1, 1]))
             .expect_err("trailing getnetworkhashps arguments must fail");
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
+        assert_eq!(extra.code(), -1);
         assert!(control.last_hash_ps.lock().is_none());
 
         let nblocks = getnetworkhashps(&ctx, &json!([0])).expect_err("nblocks 0 must fail");
@@ -2242,10 +2238,7 @@ mod tests {
         let extra = generateblock(&ctx, &json!([REGTEST_ADDRESS, [], true, "unexpected"]))
             .err()
             .unwrap_or_else(|| panic!("trailing generateblock arguments must fail"));
-        assert!(matches!(
-            extra,
-            RpcError::InvalidParams("too many parameters")
-        ));
+        assert_eq!(extra.code(), -1);
     }
 
     // API-29

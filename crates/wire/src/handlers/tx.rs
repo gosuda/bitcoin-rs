@@ -231,6 +231,7 @@ fn raw_transaction_with_spends(
 }
 
 pub(crate) fn gettxout(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let vout = required_u64(params, 1, "vout is required")?;
     let vout_u32 = u32::try_from(vout).map_err(|_| RpcError::InvalidParams("vout exceeds u32"))?;
@@ -298,6 +299,7 @@ pub(crate) fn gettxoutproof(
     params: &Value,
     cancellation: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let array = params_array(params)?;
     let Some(txids_value) = array.first() else {
         return Err(RpcError::InvalidParams("txids must be an array"));
@@ -477,6 +479,7 @@ fn proof_from_body(bytes: &[u8], wanted: &hashbrown::HashSet<Txid>) -> Result<Va
 }
 
 pub(crate) fn verifytxoutproof(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let proof_hex = required_str(params, 0, "proof is required")?;
 
     let bytes = hex_decode(proof_hex)?;
@@ -657,6 +660,7 @@ pub(crate) fn decoderawtransaction(
     params: &Value,
     cancellation: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let raw = required_str(params, 0, "raw transaction is required")?;
     if cancellation.is_triggered() {
         return Err(RpcError::Misc(
@@ -682,6 +686,7 @@ pub(crate) fn compressrawtransaction(
             "compressrawtransaction is disabled; enable --compressed-transactions",
         ));
     }
+    super::ensure_at_most_params(params, 2)?;
     let raw = required_str(params, 0, "raw transaction is required")?;
     if raw.len() > crate::compressed_tx::MAX_COMPRESSED_TX_BYTES * 2 {
         return Err(RpcError::InvalidParameter(
@@ -722,6 +727,7 @@ pub(crate) fn decompressrawtransaction(
             "decompressrawtransaction is disabled; enable --compressed-transactions",
         ));
     }
+    super::ensure_at_most_params(params, 1)?;
     let raw = required_str(params, 0, "compressed transaction is required")?;
     if raw.len() > crate::compressed_tx::MAX_COMPRESSED_TX_BYTES * 2 {
         return Err(RpcError::InvalidParameter(
@@ -1120,6 +1126,7 @@ fn reject_reason_to_frozen_string(reason: AcceptanceRejectReason) -> String {
 }
 
 pub(crate) fn finalizepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let raw = required_str(params, 0, "psbt is required")?;
     let extract = optional_bool(params, 1, true)?;
     let decoded =
@@ -1153,6 +1160,7 @@ pub(crate) fn finalizepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn combinepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let array = params_array(params)?
         .first()
         .and_then(|value| value.as_array())
@@ -1533,7 +1541,7 @@ mod tests {
         let ctx = Arc::new(Context::new());
         let excess = super::testmempoolaccept(&ctx, &json!([[], 0, "extra"]))
             .expect_err("excess parameters must fail");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
 
         let handler = crate::Handler::new(Arc::clone(&ctx));
         let named = handler.dispatch("testmempoolaccept", &json!({"rawtxs": []}));

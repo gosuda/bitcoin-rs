@@ -249,6 +249,7 @@ fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
 
 pub(crate) fn validateaddress(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     use core::str::FromStr as _;
+    ensure_at_most_params(params, 1)?;
 
     let address_str = required_str(params, 0, "address is required")?;
     let network = convert::bitcoin_network(ctx.chain.chain_network);
@@ -1453,7 +1454,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("the hidden wait argument is refused"),
         };
-        assert!(matches!(error, RpcError::InvalidParams(_)));
+        assert_eq!(error.code(), -1);
     }
 
     #[test]
@@ -1530,7 +1531,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("trailing estimatesmartfee arguments must fail"),
         };
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
+        assert_eq!(extra.code(), -1);
     }
 
     #[test]
@@ -2341,7 +2342,7 @@ mod deriveaddresses_tests {
 
         let excess = deriveaddresses(&ctx, &json!([desc, Value::new_null(), "extra"]))
             .expect_err("excess parameters must be rejected");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
     }
 
     #[test]
@@ -2356,7 +2357,7 @@ mod deriveaddresses_tests {
 
         let excess = getdescriptorinfo(&ctx, &json!([desc, "extra"]))
             .expect_err("excess parameters must be rejected");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
     }
 }
 
