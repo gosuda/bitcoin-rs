@@ -2589,7 +2589,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
         let (current, previous) = seed_checkpoint(&state)?;
-        let chain = state.chainstate();
+        let mut chain = state.chainstate();
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (wake, worker) = chain.spawn_network_writer({
@@ -2636,6 +2636,22 @@ mod tests {
         assert_eq!(std::fs::read(&current)?, previous);
         let _ = release_tx.send(());
         teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        loop {
+            match Arc::try_unwrap(chain) {
+                Ok(chain) => {
+                    drop(chain);
+                    break;
+                }
+                Err(remaining) => {
+                    chain = remaining;
+                    if std::time::Instant::now() > deadline {
+                        return Err(TestError::Timeout("chain writer still holds the chain"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
         Ok(())
     }
 
