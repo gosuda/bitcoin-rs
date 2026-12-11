@@ -257,6 +257,8 @@ pub mod test_support {
     #[cfg(test)]
     const PARK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
     #[cfg(test)]
+    const PARK_CLASSIFY_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+    #[cfg(test)]
     static SET_WHILE_PARKED_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[cfg(test)]
@@ -320,10 +322,13 @@ pub mod test_support {
                 let staged: Result<_, TestError> = (|| {
                     self.entered.recv_timeout(PARK_WAIT)?;
                     let (blocked_tx, blocked_rx) = crossbeam_channel::unbounded();
-                    bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(blocked_tx));
                     let (returned_tx, returned_rx) = crossbeam_channel::unbounded();
                     let set = scope.spawn(move || {
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(
+                            blocked_tx,
+                        ));
                         let outcome = set();
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                         let _ = returned_tx.send(());
                         outcome
                     });
@@ -340,7 +345,10 @@ pub mod test_support {
                             break true;
                         }
                         if blocked_rx.try_recv().is_ok() {
-                            break false;
+                            let grace = deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(PARK_CLASSIFY_GRACE);
+                            break returned_rx.recv_timeout(grace).is_ok();
                         }
                         if std::time::Instant::now() >= deadline {
                             bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);

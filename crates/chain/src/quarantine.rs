@@ -16,11 +16,20 @@ pub const VERDICT_REJECTIONS_LIMIT: usize = 64;
 pub const OPERATIONAL_REJECTIONS_LIMIT: usize = 32;
 pub const REJECTION_REASON_MAX_BYTES: usize = 256;
 #[cfg(any(test, feature = "test-seam"))]
-static GATE_BLOCKED_HOOK: Mutex<Option<crossbeam_channel::Sender<()>>> = Mutex::new(None);
+struct GateBlockedHook {
+    thread: std::thread::ThreadId,
+    sender: crossbeam_channel::Sender<()>,
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+static GATE_BLOCKED_HOOK: Mutex<Option<GateBlockedHook>> = Mutex::new(None);
 
 #[cfg(any(test, feature = "test-seam"))]
 pub fn set_gate_blocked_hook_for_test(hook: Option<crossbeam_channel::Sender<()>>) {
-    *GATE_BLOCKED_HOOK.lock() = hook;
+    *GATE_BLOCKED_HOOK.lock() = hook.map(|sender| GateBlockedHook {
+        thread: std::thread::current().id(),
+        sender,
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,8 +214,16 @@ impl ConsensusQuarantine {
             ConsensusQuarantineRecord::new(&self.shared.genesis_hash, set_at, evidence.cleaned())?;
         let outcome = self.set_record(record);
         #[cfg(any(test, feature = "test-seam"))]
-        if let Some(hook) = GATE_BLOCKED_HOOK.lock().as_ref() {
-            let _ = hook.send(());
+        let gate_blocked_sender = GATE_BLOCKED_HOOK
+            .lock()
+            .as_ref()
+            .filter(|hook| hook.thread == std::thread::current().id())
+            .map(|hook| hook.sender.clone());
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(sender) = gate_blocked_sender
+            && self.shared.gate.try_write().is_none()
+        {
+            let _ = sender.send(());
         }
         drop(self.shared.gate.write());
         outcome

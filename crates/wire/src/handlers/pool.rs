@@ -1029,13 +1029,16 @@ mod tests {
                         .recv_timeout(Duration::from_secs(10))
                         .map_err(|_| "the payout call never reached the ledger")?;
                     let (blocked_tx, blocked_rx) = crossbeam_channel::unbounded();
-                    bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(blocked_tx));
                     let (returned_tx, returned_rx) = crossbeam_channel::unbounded();
                     let set = scope.spawn(move || {
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(
+                            blocked_tx,
+                        ));
                         let outcome = self
                             .quarantine
                             .set(quarantine_evidence(), 1)
                             .map_err(|error| error.to_string());
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                         let _ = returned_tx.send(());
                         outcome.map(|_| self.ledger.call_ended.load(Ordering::SeqCst))
                     });
@@ -1052,7 +1055,10 @@ mod tests {
                             break true;
                         }
                         if blocked_rx.try_recv().is_ok() {
-                            break false;
+                            let grace = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(100));
+                            break returned_rx.recv_timeout(grace).is_ok();
                         }
                         if Instant::now() >= deadline {
                             bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
