@@ -68,7 +68,13 @@ impl BlockSync {
                 ..
             }) => {
                 displaced = demoted_tip;
-                let failed_source = self.scheduler.lock().stager.staged_source(&hash);
+                let failed_source = {
+                    let scheduler = self.scheduler.lock();
+                    scheduler
+                        .stager
+                        .staged_source(&hash)
+                        .or_else(|| scheduler.window.stored_source(&hash))
+                };
                 if disposition == WindowApplyDisposition::Permanent {
                     self.punish_permanent_delivery_source(failed_source, hash);
                 }
@@ -138,10 +144,14 @@ impl BlockSync {
             return;
         }
         let mut scheduler = self.scheduler.lock();
+        let mut pinned = Vec::with_capacity(served.len());
         for hash in served {
-            scheduler.stager.retire_applied(hash);
+            let source = scheduler.stager.staged_source(hash);
+            if scheduler.stager.retire_applied(hash) {
+                pinned.push((*hash, source));
+            }
         }
-        scheduler.window.note_stored_bodies(served.iter().copied());
+        scheduler.window.note_stored_bodies(pinned);
     }
 
     #[doc(hidden)]
@@ -155,6 +165,7 @@ impl BlockSync {
             scheduler.stager.retire_applied(hash);
             scheduler.window.release_pending(hash, now);
         }
+        scheduler.window.forget_stored_bodies(hashes);
     }
 
     pub(super) fn outweighed_branch_target(&self) -> Option<NodeId> {
