@@ -152,12 +152,21 @@ impl VerifyFlags {
     }
 }
 
+macro_rules! script_err_doc_name {
+    ($name:literal) => {
+        $name
+    };
+    ($name:literal => $doc:literal) => {
+        $doc
+    };
+}
+
 macro_rules! script_errors {
-    ($($variant:ident = $name:literal,)*) => {
+    ($($variant:ident = $name:literal $(=> $doc:literal)?,)*) => {
         #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
         pub enum ScriptErrCode {
             $(
-                #[doc = concat!("`SCRIPT_ERR_", $name, "`")]
+                #[doc = concat!("`SCRIPT_ERR_", script_err_doc_name!($name $(=> $doc)?), "`")]
                 $variant,
             )*
         }
@@ -200,7 +209,7 @@ script_errors! {
     SigHighS = "SIG_HIGH_S",
     SigNullDummy = "SIG_NULLDUMMY",
     MinimalIf = "MINIMALIF",
-    SigNullFail = "SIG_NULLFAIL",
+    SigNullFail = "NULLFAIL" => "SIG_NULLFAIL",
     DiscourageUpgradableNops = "DISCOURAGE_UPGRADABLE_NOPS",
     DiscourageUpgradableWitnessProgram = "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM",
     DiscourageUpgradableTaprootVersion = "DISCOURAGE_UPGRADABLE_TAPROOT_VERSION",
