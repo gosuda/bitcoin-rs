@@ -121,9 +121,11 @@ impl CheckpointPublisher {
         if shutdown.is_triggered() {
             return Ok(false);
         }
-        match self.publish_unless_shutdown(shutdown)? {
-            crate::checkpoint::CheckpointWrite::Published { .. } => Ok(true),
-            crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip => Ok(false),
+        match self.publish_unless_shutdown(shutdown) {
+            Ok(crate::checkpoint::CheckpointWrite::Published { .. }) => Ok(true),
+            Ok(crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip) => Ok(false),
+            Err(CheckpointError::ShutdownRequested) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

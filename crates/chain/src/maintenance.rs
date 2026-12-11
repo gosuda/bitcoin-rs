@@ -82,10 +82,6 @@ fn maintenance_step(
             );
             return true;
         }
-        Err(CheckpointError::ShutdownRequested) => {
-            log::debug!("maintenance settlement skipped: shutdown was requested");
-            return true;
-        }
         Err(error) => {
             log::warn!(
                 "maintenance disconnect settlement failed; will retry on a later cadence tick: {error}"
