@@ -9741,8 +9741,8 @@ mod prune_target {
         let mut config = NodeConfig::default_for_network(NodeNetwork::Regtest);
         config.data_dir = dir.path().join("node");
         config.p2p.listen.clear();
-        config.storage.prune_target_mb = TARGET_MB;
-        let state = NodeState::open(config, None)?;
+        config.storage.prune_target_mb = 550;
+        let state = NodeState::open_with_prune_target_bytes(config, None, TARGET_BYTES)?;
         let genesis = Network::Regtest.genesis_block();
         let mut applied: Vec<(u32, Hash256, usize)> = Vec::new();
         let tip0 = state.apply_block(&BlockImage::from_local(genesis.clone()))?;

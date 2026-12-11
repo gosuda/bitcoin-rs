@@ -205,12 +205,29 @@ fn bitcoin_conf_is_overridden_by_cli() {
     let config = load_file(
         "--bitcoin-conf",
         "prune=777\n",
-        &["--prune-target-mb", "100"],
+        &["--prune-target-mb", "600"],
         std::iter::empty(),
     )
     .unwrap_or_else(|error| panic!("valid layered configuration: {error}"));
 
-    assert_eq!(config.storage.prune_target_mb, 100);
+    assert_eq!(config.storage.prune_target_mb, 600);
+}
+
+#[test]
+fn bitcoin_conf_prune_one_enables_manual_pruning_only() {
+    let manual = load_file("--bitcoin-conf", "prune=1\n", &[], std::iter::empty())
+        .unwrap_or_else(|error| panic!("prune=1 must be accepted as manual mode: {error}"));
+    assert_eq!(manual.storage.prune_target_mb, 1);
+    assert_eq!(
+        manual.storage.prune_mode(),
+        bitcoin_rs_node::config::PruneMode::Manual
+    );
+
+    let below_minimum = load_file("--bitcoin-conf", "prune=549\n", &[], std::iter::empty());
+    assert!(
+        below_minimum.is_err(),
+        "prune below 550 MiB must be refused: {below_minimum:?}"
+    );
 }
 
 #[test]

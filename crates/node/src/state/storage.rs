@@ -205,7 +205,7 @@ pub(super) trait DeferredChainstateServices: Send + Sync {
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
-        prune_target_mb: u64,
+        automatic_target_bytes: Option<u64>,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError>;
 }
 
@@ -220,7 +220,7 @@ impl<S: KvStore> DeferredChainstateServices for ChainstateStoreServices<S> {
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
-        prune_target_mb: u64,
+        automatic_target_bytes: Option<u64>,
     ) -> Result<Arc<dyn PruneService>, NodeOpenError> {
         Ok(Arc::new(NodePruneService::new_with_target(
             Arc::clone(&self.store),
@@ -228,7 +228,7 @@ impl<S: KvStore> DeferredChainstateServices for ChainstateStoreServices<S> {
             authority,
             durable_tip_height,
             retention,
-            prune_target_mb,
+            automatic_target_bytes,
         )?))
     }
 }
@@ -313,7 +313,7 @@ pub(super) struct NodePruneService<S: KvStore> {
     pruneheight: Mutex<Option<u32>>,
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
-    prune_target_mb: u64,
+    automatic_target_bytes: Option<u64>,
 }
 
 impl<S: KvStore> NodePruneService<S> {
@@ -331,7 +331,7 @@ impl<S: KvStore> NodePruneService<S> {
             authority,
             durable_tip_height,
             retention,
-            0,
+            None,
         )
     }
 
@@ -341,7 +341,7 @@ impl<S: KvStore> NodePruneService<S> {
         authority: Arc<bitcoin_rs_chain::Chainstate>,
         durable_tip_height: Arc<AtomicU32>,
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
-        prune_target_mb: u64,
+        automatic_target_bytes: Option<u64>,
     ) -> Result<Self, NodeOpenError> {
         let pruneheight = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
         Ok(Self {
@@ -351,7 +351,7 @@ impl<S: KvStore> NodePruneService<S> {
             pruneheight: Mutex::new(pruneheight),
             durable_tip_height,
             retention,
-            prune_target_mb,
+            automatic_target_bytes,
         })
     }
 
@@ -404,9 +404,8 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
     }
 
     fn prune_to_target(&self) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
-        let target_bytes = match self.prune_target_mb.checked_mul(1024 * 1024) {
-            Some(target_bytes) if target_bytes > 0 => target_bytes,
-            _ => return Ok(None),
+        let Some(target_bytes) = self.automatic_target_bytes.filter(|&bytes| bytes > 0) else {
+            return Ok(None);
         };
         let shutdown = self.authority.shutdown_reader();
         if shutdown.is_triggered() {
@@ -446,11 +445,8 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         PruneStatus {
             pruned: true,
             pruneheight: *self.pruneheight.lock(),
-            automatic_pruning: Some(self.prune_target_mb > 0),
-            prune_target_size: match self.prune_target_mb {
-                0 => None,
-                prune_target_mb => prune_target_mb.checked_mul(1024 * 1024),
-            },
+            automatic_pruning: Some(self.automatic_target_bytes.is_some()),
+            prune_target_size: self.automatic_target_bytes,
         }
     }
 }

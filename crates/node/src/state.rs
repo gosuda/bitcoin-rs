@@ -2830,6 +2830,35 @@ mod tests {
         }
 
         #[test]
+        fn prune_one_keeps_manual_pruning_without_an_automatic_target() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 1;
+            let state = NodeState::open(config, None)?;
+            assert!(
+                state.prune_trigger.is_none(),
+                "manual pruning must not spawn an automatic prune worker"
+            );
+            let Some(service) = state.prune_service() else {
+                return Err(TestError::message(
+                    "manual pruning must serve pruneblockchain",
+                ));
+            };
+            let status = service.status();
+            assert!(status.pruned);
+            assert_eq!(status.automatic_pruning, Some(false));
+            assert_eq!(status.prune_target_size, None);
+            assert!(
+                matches!(service.prune_to_target(), Ok(None)),
+                "manual pruning must run no automatic pass"
+            );
+            assert_eq!(service.status().pruneheight, None);
+            Ok(())
+        }
+
+        #[test]
         fn preserved_bytes_apply_matches_lazy_serialization() -> Result<(), TestError> {
             let local = BlockImage::from_local(
                 bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
@@ -3076,7 +3105,7 @@ mod tests {
                 authority_state.chainstate(),
                 Arc::clone(&durable_tip_height),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-                1,
+                Some(1024 * 1024),
             )?);
             let manual = service.prune_to_height(100).map_err(|error| {
                 TestError::message(format!("capped manual prune failed: {error}"))
@@ -3146,7 +3175,7 @@ mod tests {
                 authority_state.chainstate(),
                 Arc::new(std::sync::atomic::AtomicU32::new(400)),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-                1,
+                Some(1024 * 1024),
             )?);
             service
                 .prune_to_height(60)

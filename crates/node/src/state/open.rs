@@ -186,7 +186,7 @@ impl NodeState {
         config: NodeConfig,
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
     ) -> Result<Self, NodeOpenError> {
-        Self::open_inner(config, mempool_observer, |store| store, None)
+        Self::open_inner(config, mempool_observer, |store| store, None, None)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -200,7 +200,7 @@ impl NodeState {
             Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
         ) -> Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
     {
-        Self::open_inner(config, mempool_observer, wrap, None)
+        Self::open_inner(config, mempool_observer, wrap, None, None)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -214,6 +214,22 @@ impl NodeState {
             mempool_observer,
             |store| store,
             Some(Box::new(intercept_index_open)),
+            None,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn open_with_prune_target_bytes(
+        config: NodeConfig,
+        mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
+        target_bytes: u64,
+    ) -> Result<Self, NodeOpenError> {
+        Self::open_inner(
+            config,
+            mempool_observer,
+            |store| store,
+            None,
+            Some(target_bytes),
         )
     }
 
@@ -222,6 +238,7 @@ impl NodeState {
         mempool_observer: Option<&Arc<dyn bitcoin_rs_mempool::MempoolObserver>>,
         wrap: W,
         intercept_index_open: Option<Box<dyn FnOnce(IndexOpenStoreFn) -> IndexOpenStoreFn>>,
+        automatic_prune_target_bytes_override: Option<u64>,
     ) -> Result<Self, NodeOpenError>
     where
         W: FnOnce(
@@ -822,13 +839,20 @@ impl NodeState {
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
             sync.staged_image_reclaimer(&budget),
         );
-        let prune_service = if config.storage.prune_target_mb > 0 {
+        let prune_mode = config.storage.prune_mode();
+        let automatic_target_bytes = match prune_mode {
+            crate::config::PruneMode::Disabled | crate::config::PruneMode::Manual => None,
+            crate::config::PruneMode::Automatic { target_bytes } => {
+                Some(automatic_prune_target_bytes_override.unwrap_or(target_bytes))
+            }
+        };
+        let prune_service = if prune_mode.is_enabled() {
             Some(storage.deferred.prune_service(
                 Arc::clone(&block_files),
                 Arc::clone(&chainstate),
                 Arc::clone(&durable_tip_height),
                 storage.retention(),
-                config.storage.prune_target_mb,
+                automatic_target_bytes,
             )?)
         } else {
             None
@@ -848,7 +872,9 @@ impl NodeState {
             config.network,
         ));
         verify_startup_window(&chainstate, &config.data_dir)?;
-        let prune_trigger = if let Some(prune_service) = &prune_service {
+        let prune_trigger = if automatic_target_bytes.is_some()
+            && let Some(prune_service) = &prune_service
+        {
             let trigger = Arc::new(
                 AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
                     .map_err(NodeOpenError::PruneWorker)?,
