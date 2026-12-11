@@ -9768,13 +9768,13 @@ mod prune_target {
     }
 
     impl PruneGateBodies {
+        const PRE_VERIFICATION_PRUNE_OBSERVATION: Duration = Duration::from_secs(10);
+
         fn release_when_pruned(&self) {
             if self.released.swap(true, Ordering::SeqCst) {
                 return;
             }
-            // The bound is the observation budget for the startup-ordering regression: a prune
-            // incorrectly signaled before startup verification must get time to delete the probe body before the refused open's final check.
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Self::PRE_VERIFICATION_PRUNE_OBSERVATION;
             loop {
                 if matches!(
                     self.inner
