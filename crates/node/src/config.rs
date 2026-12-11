@@ -43,6 +43,8 @@ pub enum ConfigError {
     PoolDatadirEmpty,
     #[error("data-dir must not be empty")]
     DataDirEmpty,
+    #[error("invalid log level {level:?}")]
+    InvalidLogLevel { level: String },
     #[error("--pool requires an explicit --pool-v1-bind or --pool-sv2-bind")]
     PoolBindMissing,
     #[error("pool listener addresses must differ")]
@@ -404,6 +406,44 @@ impl PoolConfig {
         Ok(())
     }
 }
+pub(crate) fn validate_log_level(level: &str) -> Result<(), ConfigError> {
+    if level.trim().is_empty() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    let directive = if level == "info" {
+        "info,rocksdb=warn".to_owned()
+    } else if level.contains(',') || level.contains('=') {
+        level.to_owned()
+    } else {
+        format!("{level},rocksdb=warn")
+    };
+    if tracing_subscriber::filter::EnvFilter::try_new(&directive).is_err() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    for token in level.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+        if !token.contains('=')
+            && token
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .is_err()
+        {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_reward_script_hex(reward: &str) -> Result<Vec<u8>, ConfigError> {
     if reward.len() > 20_000 || !reward.len().is_multiple_of(2) {
         return Err(ConfigError::PoolRewardScriptBoundedHex);
@@ -666,6 +706,7 @@ impl NodeConfig {
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::DataDirEmpty);
         }
+        validate_log_level(&self.observability.log_level)?;
         if let Some(pool) = &self.pool {
             pool.validate()?;
             if self.mining.payout_script.is_empty() {
@@ -2336,6 +2377,36 @@ mod tests {
     fn resolved(layers: &[&UserConfig]) -> NodeConfig {
         super::resolve(layers)
             .unwrap_or_else(|error| panic!("valid layered configuration: {error}"))
+    }
+
+    #[test]
+    fn invalid_log_levels_are_rejected_and_valid_levels_resolve() {
+        for level in ["", "   ", "not a level!!", "debg", "bitcoin_rs_node=tracee"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("log level {level:?} must fail validation")
+            };
+            assert!(
+                matches!(error, ConfigError::InvalidLogLevel { .. }),
+                "log level {level:?} gave the wrong error: {error:?}"
+            );
+        }
+        for level in ["debug", "bitcoin_rs_node=trace", "off"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(resolved(&[&layer]).observability.log_level, level);
+        }
     }
 
     #[test]
