@@ -251,8 +251,9 @@ and the companion [corpus repository](https://github.com/gosuda/bitcoin-rs-fuzz-
 
 Prove the declared ranges, not only the committed lockfile
 (`docs/contracts/dependency-range.md`):
-This lane changes `Cargo.lock`. Run it in a disposable checkout, with nightly
-and kernel build dependencies installed:
+This lane changes `Cargo.lock`. Run it in a disposable checkout, with the
+pinned nightly toolchain and kernel build dependencies installed
+(`bash scripts/ci-setup.sh nightly` installs the pin that the script resolves):
 
 ```sh
 # Oldest allowed direct-dependency versions (nightly, mutates Cargo.lock)

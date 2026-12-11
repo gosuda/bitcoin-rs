@@ -2232,6 +2232,45 @@ mod listener_ban {
         SubnetParse(#[from] bitcoin_rs_p2p::SubnetParseError),
     }
 
+    const DELAYED_ACCEPT: Duration = Duration::from_millis(1500);
+
+    struct ServeGuard {
+        shutdown: bitcoin_rs_consensus::latch::LatchWriter,
+        handle: Option<thread::JoinHandle<Result<(), bitcoin_rs_p2p::listener::ListenerError>>>,
+    }
+
+    impl ServeGuard {
+        fn spawn(gate: Duration, listener: TcpListener, shared: ConnectionShared) -> Self {
+            let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+            let listener_shutdown = shutdown.reader();
+            let handle = thread::spawn(move || {
+                thread::sleep(gate);
+                serve(listener, listener_shutdown, shared)
+            });
+            Self {
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) -> Result<(), TestError> {
+            self.shutdown.trigger();
+            match self.handle.take() {
+                Some(handle) => join_listener(handle),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for ServeGuard {
+        fn drop(&mut self) {
+            self.shutdown.trigger();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     #[test]
     fn outbound_ban_short_circuits_before_connect_with_typed_error() -> Result<(), TestError> {
         let helper = TcpListener::bind(
@@ -2288,7 +2327,6 @@ mod listener_ban {
         )?;
         let addr = listener.local_addr()?;
 
-        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         let peer_table = Arc::new(PeerTable::new());
         let banned = Arc::new(RwLock::new(vec![ban(IpSubnet::new(
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
@@ -2300,24 +2338,13 @@ mod listener_ban {
             Arc::new(AtomicBool::new(true)),
             bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
         );
+        let server = ServeGuard::spawn(Duration::ZERO, listener, shared);
 
-        let listener_shutdown = shutdown.reader();
-        let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
 
-        let mut client = match connect_with_retry(addr.into(), Duration::from_secs(1)) {
-            Ok(client) => client,
-            Err(error) => {
-                shutdown.trigger();
-                join_listener(handle)?;
-                return Err(error.into());
-            }
-        };
-
-        wait_for_disconnect(&mut client, Duration::from_secs(1))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        server.join()?;
         assert!(peer_table.is_empty());
-
-        shutdown.trigger();
-        join_listener(handle)?;
 
         Ok(())
     }
@@ -2331,7 +2358,6 @@ mod listener_ban {
         )?;
         let addr = listener.local_addr()?;
 
-        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         let peer_table = Arc::new(PeerTable::new());
         let shared = wiring(
             Arc::clone(&peer_table),
@@ -2339,16 +2365,80 @@ mod listener_ban {
             Arc::new(AtomicBool::new(false)),
             bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
         );
+        let server = ServeGuard::spawn(Duration::ZERO, listener, shared);
 
-        let listener_shutdown = shutdown.reader();
-        let handle = thread::spawn(move || serve(listener, listener_shutdown, shared));
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        server.join()?;
+        assert!(peer_table.is_empty());
+        Ok(())
+    }
 
-        let mut client = connect_with_retry(addr.into(), Duration::from_secs(1))?;
-        wait_for_disconnect(&mut client, Duration::from_secs(1))?;
+    #[test]
+    fn inbound_ban_drops_connection_after_delayed_accept() -> Result<(), TestError> {
+        let listener = bind_listener(
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 0))
+                .socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+        )?;
+        let addr = listener.local_addr()?;
+
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+
+        let peer_table = Arc::new(PeerTable::new());
+        let banned = Arc::new(RwLock::new(vec![ban(IpSubnet::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            8,
+        )?)]));
+        let shared = wiring(
+            Arc::clone(&peer_table),
+            banned,
+            Arc::new(AtomicBool::new(true)),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+        );
+        let wait_started = Instant::now();
+        let server = ServeGuard::spawn(DELAYED_ACCEPT, listener, shared);
+
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        assert!(
+            wait_started.elapsed() >= Duration::from_secs(1),
+            "the drop must be observed only after the delayed accept, proving the old 1s budget would time out"
+        );
+        server.join()?;
         assert!(peer_table.is_empty());
 
-        shutdown.trigger();
-        join_listener(handle)?;
+        Ok(())
+    }
+
+    #[test]
+    fn network_inactive_drops_inbound_after_delayed_accept() -> Result<(), TestError> {
+        let listener = bind_listener(
+            PeerEndpoint::from((Ipv4Addr::LOCALHOST, 0))
+                .socket_addr()
+                .unwrap_or_else(|| panic!("expected IP fixture")),
+        )?;
+        let addr = listener.local_addr()?;
+
+        let mut client = connect_with_retry(addr.into(), Duration::from_secs(5))?;
+
+        let peer_table = Arc::new(PeerTable::new());
+        let shared = wiring(
+            Arc::clone(&peer_table),
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(AtomicBool::new(false)),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+        );
+        let wait_started = Instant::now();
+        let server = ServeGuard::spawn(DELAYED_ACCEPT, listener, shared);
+
+        wait_for_disconnect(&mut client, Duration::from_secs(5))?;
+        assert!(
+            wait_started.elapsed() >= Duration::from_secs(1),
+            "the drop must be observed only after the delayed accept, proving the old 1s budget would time out"
+        );
+        server.join()?;
+        assert!(peer_table.is_empty());
+
         Ok(())
     }
 

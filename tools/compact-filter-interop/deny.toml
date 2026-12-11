@@ -1,0 +1,47 @@
+# cargo-deny config for the compact-filter interop client.
+# Scope: `cargo deny check advisories` only. The root `deny.toml` owns bans,
+# licenses, and sources for the root workspace graph; this file documents the
+# forced-external splits of this side workspace and enforces yanked/advisory
+# screening on its own lockfile. CI runs this file through `scripts/ci-pr.sh
+# deny`. A full `cargo deny check` with this file is not a merge gate.
+# The client links the Kyoto `bip157` crate unmodified at the pinned revision
+# below; its dependency graph is isolated from normal node builds.
+
+[graph]
+all-features = true
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+# Audited, third-party-only splits forced by the pinned Kyoto revision
+# 0169dc3514c8238147302535a1123d5c37468de6. The newest line of each family
+# stays unskipped, so a new version of a skipped crate fails. Every other
+# duplicate in this graph is out of scope: only `advisories` is enforced here.
+skip = [
+    # bip157 0.7.0 resolves bitcoin_hashes 0.20.0; bip324 0.10.0 resolves
+    # 0.15.0; bitcoin 0.32.102 resolves the 0.14.101 reference line.
+    { crate = "bitcoin_hashes@0.14.101", reason = "bitcoin 0.32.102 reference implementation" },
+    { crate = "bitcoin_hashes@0.15.0", reason = "bip324 0.10.0 via pinned Kyoto rev 0169dc3" },
+    # bitcoin-internals follows the same three lines: 0.4.2 via 0.15.0,
+    # 0.5.0 via 0.20.0, anchored at 0.7.0.
+    { crate = "bitcoin-internals@0.4.2", reason = "bitcoin_hashes 0.15.0 via pinned Kyoto rev 0169dc3" },
+    { crate = "bitcoin-internals@0.5.0", reason = "bitcoin_hashes 0.20.0 via pinned Kyoto rev 0169dc3" },
+    # hex-conservative follows the same three lines, anchored at 1.3.0.
+    { crate = "hex-conservative@0.2.3", reason = "bitcoin_hashes 0.14.101 via bitcoin 0.32.102" },
+    { crate = "hex-conservative@0.3.2", reason = "bitcoin_hashes 0.15.0 and 0.20.0 via pinned Kyoto rev 0169dc3" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Only the pinned Kyoto source is approved. cargo-deny matches on URL; the
+# approved revision is 0169dc3514c8238147302535a1123d5c37468de6, recorded in
+# tools/compact-filter-interop/Cargo.toml. A URL change fails.
+allow-git = ["https://github.com/2140-dev/kyoto"]

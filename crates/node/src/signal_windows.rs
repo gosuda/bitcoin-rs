@@ -3,10 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
 use crossbeam_channel::Sender;
 
 use crate::run::RunError;
 use signal_hook::consts::signal::{SIGBREAK, SIGINT, SIGTERM};
+
+const DROP_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct ShutdownHandler {
     registrations: Vec<signal_hook::SigId>,
@@ -49,7 +52,7 @@ impl ShutdownHandler {
         })
     }
 
-    pub(crate) fn close_and_join(&mut self) -> Result<(), RunError> {
+    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         for id in self.registrations.drain(..) {
             signal_hook::low_level::unregister(id);
         }
@@ -57,9 +60,17 @@ impl ShutdownHandler {
         if let Some(thread) = self.thread.take() {
             #[cfg(test)]
             testing::note_closed();
-            thread
-                .join()
-                .map_err(|_| RunError::SignalForwardingPanicked)?;
+            match join_with_deadline(thread, deadline, "signal forwarding") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    return Err(RunError::SignalForwardingPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    return Err(RunError::ShutdownJoinTimeout {
+                        worker: "signal forwarding",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -67,7 +78,7 @@ impl ShutdownHandler {
 
 impl Drop for ShutdownHandler {
     fn drop(&mut self) {
-        let _ = self.close_and_join();
+        let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
     }
 }
 
@@ -119,7 +130,8 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            handler.close_and_join()?;
+            handler
+                .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
             return Ok(());
         }
         let test_name = concat!(module_path!(), "::crt_signal_reaches_shutdown_receiver")
@@ -142,8 +154,10 @@ mod tests {
     fn close_joins_once_and_allows_reinstallation() -> TestResult<()> {
         for _ in 0..2 {
             let mut handler = super::ShutdownHandler::install(|| {})?;
-            handler.close_and_join()?;
-            handler.close_and_join()?;
+            handler
+                .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+            handler
+                .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
             assert!(handler.thread.is_none());
             assert_eq!(handler.registrations, Vec::new());
         }

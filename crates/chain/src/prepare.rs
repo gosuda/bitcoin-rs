@@ -64,6 +64,8 @@ pub(super) fn prepare_apply<'b, S: bitcoin_rs_storage::utxo::contract::OutputSou
         view,
         tx_plan,
         resolved,
+        legacy_sigop_cost: None,
+        bip30_duplicate_visible: None,
     })
 }
 
@@ -216,9 +218,9 @@ pub(super) fn resolve_block_prevouts(
     tx_plan: &BlockTxPlan,
     height: u32,
     txids: &[Txid],
-    mut prevouts: Option<&mut super::window::WindowPrevouts>,
+    prevouts: Option<&super::window::WindowPrevouts>,
 ) -> core::result::Result<Vec<Vec<Option<TxOut>>>, ApplyError> {
-    let admitted_bytes = if let Some(p) = prevouts.as_deref_mut() {
+    let admitted_bytes = if let Some(p) = prevouts {
         let needed = preflight_block_prevouts_bytes(&resolved, image, tx_plan, height, txids)?;
         if !p.admit(needed) {
             return Err(ApplyError::StagedBudgetExhausted);
