@@ -262,17 +262,19 @@ impl PoolService {
                 Err(error) => failure = Some(error),
             }
         }
-        if let Some(worker) = self.worker.as_ref() {
+        if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             while !worker.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !worker.is_finished() {
-                failure = Some(RunError::PoolShutdownDeadlineExceeded);
-            } else if let Some(worker) = self.worker.take() {
+            if worker.is_finished() {
                 if worker.join().is_err() {
                     failure = Some(RunError::PoolReconciliationPanicked);
                 }
+            } else {
+                log::error!("pool reconciliation worker still blocked; abandoning join");
+                drop(worker);
+                failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
         }
         if Instant::now() < deadline {
@@ -308,8 +310,12 @@ impl Drop for PoolService {
         }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            if worker.join().is_err() {
-                tracing::error!("pool reconciliation worker panicked during final join");
+            if worker.is_finished() {
+                if worker.join().is_err() {
+                    tracing::error!("pool reconciliation worker panicked during final join");
+                }
+            } else {
+                drop(worker);
             }
         }
     }
@@ -1357,6 +1363,60 @@ mod tests {
         );
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_detaches_a_blocked_reconcile_worker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 1)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
+            panic!("enabled pool must prepare a service");
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        service.worker = Some(
+            std::thread::Builder::new()
+                .name("pool-reconcile-blocked".into())
+                .spawn(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })?,
+        );
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| TestError::Timeout("the synthetic worker never blocked"))?;
+        let error = service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            .err()
+            .ok_or(TestError::Missing(
+                "a blocked worker must exceed the shutdown deadline",
+            ))?;
+        assert!(
+            matches!(error, crate::run::RunError::PoolShutdownDeadlineExceeded),
+            "a blocked worker must report the deadline, not {error:?}"
+        );
+        assert!(
+            service.worker.is_none(),
+            "the deadline path must detach the worker instead of retaining it for Drop"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("pool-drop-witness".into())
+            .spawn(move || {
+                drop(service);
+                let _ = done_tx.send(());
+            })?;
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                TestError::Timeout("drop must return promptly after a detached shutdown")
+            })?;
+        let _ = release_tx.send(());
         Ok(())
     }
 }
