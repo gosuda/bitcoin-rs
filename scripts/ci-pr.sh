@@ -479,7 +479,7 @@ case "$1" in
 
   deny)
     # Full dependency graph: every storage backend plus the kernel engine.
-    # cargo-deny 0.20 takes the cargo metadata flags before the subcommand.
+    # cargo-deny 0.22 takes the cargo metadata flags before the subcommand.
     cargo deny \
       --workspace --features "kernel" \
       check
