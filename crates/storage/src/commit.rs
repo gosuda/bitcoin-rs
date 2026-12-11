@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{Hash256, Header};
 use bytes::Bytes;
 
 use crate::block_file::BlockFilePosition;
@@ -13,6 +13,33 @@ use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
 use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
+
+const OPERATOR_INVALID_ROOT_PREFIX: &[u8] = b"operator-invalid-root:";
+
+fn operator_invalid_root_key(hash: Hash256) -> [u8; OPERATOR_INVALID_ROOT_PREFIX.len() + 32] {
+    let mut key = [0; OPERATOR_INVALID_ROOT_PREFIX.len() + 32];
+    key[..OPERATOR_INVALID_ROOT_PREFIX.len()].copy_from_slice(OPERATOR_INVALID_ROOT_PREFIX);
+    key[OPERATOR_INVALID_ROOT_PREFIX.len()..].copy_from_slice(hash.as_byte_array());
+    key
+}
+
+fn stage_operator_invalidation(
+    batch: &mut crate::BufferedWriteBatch,
+    hash: Hash256,
+    header: &[u8; Header::LEN],
+) {
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        &operator_invalid_root_key(hash),
+        header,
+    );
+}
+
+#[derive(Clone, Copy)]
+pub enum DisconnectMode {
+    Ordinary,
+    Invalidate([u8; Header::LEN]),
+}
 
 /// Receipt certifying that an accepted prefix has committed durably.
 ///
@@ -343,12 +370,64 @@ impl CommitAuthority {
             fault.after_commit(prefix, &receipt);
         }
     }
+    pub fn operator_invalid_roots(
+        &self,
+    ) -> Result<Vec<(Hash256, [u8; Header::LEN])>, StorageError> {
+        self.store
+            .iter_prefix(ColumnFamily::UtxoMeta, OPERATOR_INVALID_ROOT_PREFIX)?
+            .map(|row| {
+                let (key, value) = row?;
+                let hash: &[u8; 32] = key[OPERATOR_INVALID_ROOT_PREFIX.len()..]
+                    .try_into()
+                    .map_err(|_| {
+                        StorageError::InvalidOperation("invalid operator invalidation key")
+                    })?;
+                let header = value.as_slice().try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation value")
+                })?;
+                Ok((Hash256::from_le_bytes(hash), header))
+            })
+            .collect()
+    }
+
+    pub fn invalidate_side_branch(
+        &self,
+        root: Hash256,
+        header: &[u8; Header::LEN],
+    ) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        stage_operator_invalidation(&mut batch, root, header);
+        self.commit_operator_invalidations(batch)
+    }
+
+    pub fn reconsider_blocks(&self, roots: &[Hash256]) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        for &root in roots {
+            batch.delete(ColumnFamily::UtxoMeta, &operator_invalid_root_key(root));
+        }
+        self.commit_operator_invalidations(batch)
+    }
+
+    fn commit_operator_invalidations(
+        &self,
+        batch: crate::BufferedWriteBatch,
+    ) -> Result<(), CommitError> {
+        if self.is_admission_closed() {
+            return Err(CommitError::AdmissionClosed);
+        }
+        self.store
+            .write_durable(batch)
+            .inspect_err(|_| self.close_admission())?;
+        Ok(())
+    }
+
     /// Commit a chain disconnection durably.
     pub fn commit_disconnect(
         &self,
         expected_head: &DurableHead,
         next_head: &DurableHead,
         coin_delta: WindowDelta,
+        mode: DisconnectMode,
     ) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
@@ -380,6 +459,9 @@ impl CommitAuthority {
             DURABLE_HEAD_KEY,
             &next_head.encode(),
         );
+        if let DisconnectMode::Invalidate(header) = mode {
+            stage_operator_invalidation(&mut batch, expected_head.tip, &header);
+        }
         self.coins.append_window(&mut batch, &coin_delta)?;
         let stats = self.batch_stats(&coin_delta)?;
         if let Some(stats) = &stats {

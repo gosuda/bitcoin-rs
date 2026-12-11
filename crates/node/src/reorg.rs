@@ -212,6 +212,22 @@ pub fn invalidate_block(
     }
 }
 
+pub fn reconsider_block(
+    handles: &Chainstate,
+    followers: &ChainFollowers,
+    hash: Hash256,
+) -> Result<(), ReorgError> {
+    let mut connected_body = |_| {};
+    let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
+    let outcome = bitcoin_rs_chain::reorg::reconsider_block(
+        handles,
+        &mut observer,
+        hash,
+        |observer, outcome| settle_node_reorg(handles, observer, outcome),
+    );
+    settle_checkpoint_debt(handles, outcome)
+}
+
 pub fn switch_to_branch<F, G>(
     handles: &Chainstate,
     followers: &ChainFollowers,

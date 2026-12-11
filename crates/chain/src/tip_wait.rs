@@ -272,8 +272,15 @@ mod tests {
         );
         {
             let transition = owner.begin_transition().expect("transition");
-            transition.disconnect(&second).expect("disconnect second");
-            transition.disconnect(&first).expect("disconnect first");
+            transition
+                .disconnect(
+                    &second,
+                    bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+                )
+                .expect("disconnect second");
+            transition
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
+                .expect("disconnect first");
             let first_payload = BlockImage::from_local(first);
             transition.connect(&first_payload).expect("reconnect first");
         }
@@ -367,7 +374,7 @@ mod tests {
         owner.apply_block(&first_payload).expect("first commit");
         let transition = owner.begin_transition().expect("transition");
         transition
-            .disconnect(&first)
+            .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
             .expect("durable rollback prefix");
         let committed = owner
             .durable_head
@@ -432,7 +439,9 @@ mod tests {
                 std::thread::yield_now();
             }
             let transition = owner.begin_transition().expect("transition");
-            transition.disconnect(&first).expect("durable rollback");
+            transition
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
+                .expect("durable rollback");
             let committed = owner
                 .durable_head
                 .load()

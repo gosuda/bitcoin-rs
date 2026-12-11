@@ -85,8 +85,11 @@ pub fn accept_headers(
     };
     for header in headers {
         let hash = Hash256::from(header.compute_hash());
+        if tree.is_operator_invalid_root(hash) {
+            return Err(ChainError::KnownInvalidHeader { hash });
+        }
         if let Some(existing_id) = tree.lookup(hash) {
-            if matches!(tree.node(existing_id)?.status, NodeStatus::Invalid) {
+            if tree.node(existing_id)?.status == NodeStatus::Invalid {
                 return Err(ChainError::KnownInvalidHeader { hash });
             }
             accepted.ids.push(existing_id);

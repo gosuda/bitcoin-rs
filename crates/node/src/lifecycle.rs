@@ -134,6 +134,23 @@ impl ChainControl for RpcChainControl {
         })
     }
 
+    fn reconsider_block(
+        &self,
+        hash: bitcoin_rs_consensus::primitives::Hash256,
+    ) -> Result<(), ChainControlError> {
+        crate::reorg::reconsider_block(&self.handles, &self.followers, hash).map_err(|error| {
+            let (invalid, demoted) = error.invalidated_cleanup();
+            self.sync.purge_invalidated(&invalid);
+            if let Some(demoted) = demoted {
+                self.sync.record_demoted_tip(demoted);
+            }
+            match error {
+                crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
+                other => ChainControlError::Failed(other.to_string()),
+            }
+        })
+    }
+
     fn set_consensus_quarantine(
         &self,
         evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
@@ -1809,6 +1826,70 @@ mod tests {
         assert!(Arc::ptr_eq(&handles.p2p, &p2p));
         assert_eq!(handles.local_services, p2p.local_services().to_u64());
         assert_eq!(handles.v2_transport, state.config().p2p.v2_transport);
+        Ok(())
+    }
+
+    #[test]
+    fn reconsiderblock_restores_header_eligibility_after_restart() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let config = isolated_config(dir.path());
+        let state = NodeState::open(config.clone(), None)?;
+        let genesis = BlockImage::from_local(crate::Network::Regtest.genesis_block());
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        state.apply_block(&genesis)?;
+        state.apply_block(&child)?;
+        state.publish_checkpoint()?;
+        let control = RpcChainControl {
+            handles: state.chainstate(),
+            followers: state.chain_followers(),
+            sync: state.sync(),
+            snapshots: Arc::clone(&state.snapshots),
+        };
+        control
+            .invalidate_block(child.block_hash().0)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        drop(control);
+        drop(state);
+        let state = NodeState::open(config, None)?;
+        let control = RpcChainControl {
+            handles: state.chainstate(),
+            followers: state.chain_followers(),
+            sync: state.sync(),
+            snapshots: Arc::clone(&state.snapshots),
+        };
+        let mut context = bitcoin_rs_wire::context::Context::default();
+        context.chain.chain_control = Some(Arc::new(control));
+        let handler = bitcoin_rs_wire::handlers::Handler::new(Arc::new(context));
+        let params = sonic_rs::json!([child.block_hash().to_string()]);
+        assert_eq!(
+            handler
+                .dispatch("reconsiderblock", &params)
+                .map_err(|error| TestError::message(error.to_string()))?,
+            sonic_rs::Value::new_null()
+        );
+        state
+            .chainstate()
+            .admit_headers(&[child.header()])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        if state
+            .chainstate()
+            .applied_tip_snapshot()
+            .is_none_or(|tip| tip.hash != child.block_hash().0)
+        {
+            state.apply_block(&child)?;
+        }
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            Some(child.block_hash().0)
+        );
         Ok(())
     }
 

@@ -841,8 +841,9 @@ impl<'a> ChainTransition<'a> {
     fn disconnect(
         &self,
         block: &Block,
+        mode: bitcoin_rs_storage::commit::DisconnectMode,
     ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
-        let result = disconnect_block_admitted(self.chainstate, block);
+        let result = disconnect_block_admitted(self.chainstate, block, mode);
         if matches!(
             result,
             Err(crate::DisconnectError::Fatal { .. } | crate::DisconnectError::MarkerStuck { .. })
@@ -1617,7 +1618,8 @@ impl Chainstate {
         let transition = self
             .begin_transition()
             .map_err(|error| crate::DisconnectError::Refused(Box::new(error)))?;
-        let result = transition.disconnect(block);
+        let result =
+            transition.disconnect(block, bitcoin_rs_storage::commit::DisconnectMode::Ordinary);
         drop(transition);
         result
     }
@@ -4980,7 +4982,9 @@ mod tests {
 
             handles.durable_head = Arc::new(InMemoryDurableHeadStore::new());
 
-            let outcome = handles.begin_transition()?.disconnect(&first);
+            let outcome = handles
+                .begin_transition()?
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary);
             let Err(crate::DisconnectError::Refused(error)) = outcome else {
                 panic!("an uncertified disconnect must be refused, got {outcome:?}");
             };

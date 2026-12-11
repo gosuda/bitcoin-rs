@@ -23,126 +23,8 @@ pub trait ReorgObserver {
     fn reconsider_disconnected(&mut self, block: &BlockImage);
 }
 
-pub fn invalidate_block<O, S>(
-    handles: &Chainstate,
-    observer: &mut O,
-    hash: Hash256,
-    mut settle: S,
-) -> core::result::Result<InvalidationOutcome, ReorgError>
-where
-    O: ReorgObserver + ?Sized,
-    S: FnMut(&mut O, core::result::Result<(), ReorgError>) -> core::result::Result<(), ReorgError>,
-{
-    if let Err(error) = invalidation_root(handles, hash).map(|_| ()) {
-        return settle_reorg_without_transition(handles, observer, Err(error), &mut settle)
-            .map(|()| InvalidationOutcome::default());
-    }
-
-    let transition = match handles.begin_transition() {
-        Ok(transition) => transition,
-        Err(source) => {
-            return settle_reorg_without_transition(
-                handles,
-                observer,
-                Err(ReorgError::Unavailable(Box::new(source))),
-                &mut settle,
-            )
-            .map(|()| InvalidationOutcome::default());
-        }
-    };
-    if let Err(source) = observer.begin() {
-        return settle_reorg_transition(
-            transition,
-            observer,
-            Err(ReorgError::Unavailable(Box::new(source))),
-            &mut settle,
-        )
-        .map(|()| InvalidationOutcome::default());
-    }
-    let mut invalidated = InvalidationOutcome::default();
-    let outcome = (|| {
-        let target = {
-            let root = invalidation_root(handles, hash)?;
-            let tree = handles.block_tree.read();
-            tree.tip_after_invalidation(root)
-                .map_err(ReorgError::Plan)?
-                .ok_or(ReorgError::NoValidTip)?
-        };
-        let plan = current_reorg_plan(handles, target)?;
-        let mut no_staged_body = |_| None;
-        let prepared = prepare_branches(handles, plan.as_ref(), &mut no_staged_body)?;
-        let _retention = &prepared.retention;
-        let (progress, outcome) = execute_streamed_plan(
-            &transition,
-            observer,
-            &prepared.disconnect_nodes,
-            &prepared.connect_nodes[..prepared.connect_limit()],
-            &prepared.connect,
-            &mut no_staged_body,
-        );
-        if progress.disconnected == prepared.disconnect_nodes.len()
-            && !outcome.as_ref().is_err_and(ReorgError::requires_recovery)
-        {
-            invalidated = invalidate_and_republish(handles, hash)?;
-            handles.record_block_rejection(
-                hash,
-                None,
-                crate::quarantine::RejectionCategory::OperatorInvalidated,
-                "invalidateblock".to_owned(),
-            );
-        }
-        if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {
-            outcome
-        } else {
-            let outcome = match (outcome, prepared.missing_connect) {
-                (Ok(()), Some((hash, height))) => Err(ReorgError::MissingBody { hash, height }),
-                (outcome, _) => outcome,
-            };
-            attach_reconsideration(
-                outcome,
-                revisit_disconnected_blocks(
-                    handles,
-                    observer,
-                    &prepared.disconnect_nodes,
-                    progress.disconnected,
-                    &mut no_staged_body,
-                ),
-            )
-        }
-    })();
-    let (outcome, invalidated) = match outcome {
-        Ok(()) => (Ok(()), invalidated),
-        Err(error) => {
-            let (extra, extra_demoted) = error.invalidated_cleanup();
-            let mut combined = invalidated.invalid;
-            for hash in extra {
-                if !combined.contains(&hash) {
-                    combined.push(hash);
-                }
-            }
-            let combined_demoted = invalidated.demoted_tip.or(extra_demoted);
-            if combined.is_empty() && combined_demoted.is_none() {
-                (Err(error), InvalidationOutcome::default())
-            } else {
-                let error = embed_cleanup(error, combined, combined_demoted);
-                let (combined, combined_demoted) = error.invalidated_cleanup();
-                (
-                    Err(error),
-                    InvalidationOutcome {
-                        invalid: combined,
-                        demoted_tip: combined_demoted,
-                    },
-                )
-            }
-        }
-    };
-    match settle_reorg_transition(transition, observer, outcome, &mut settle) {
-        Ok(()) => Ok(invalidated),
-        Err(error) => {
-            Err(error.with_fallback_cleanup(invalidated.invalid, invalidated.demoted_tip))
-        }
-    }
-}
+mod operator;
+pub use operator::{invalidate_block, reconsider_block, restore_operator_invalidations};
 
 fn embed_cleanup(
     error: ReorgError,
@@ -174,18 +56,6 @@ fn embed_cleanup(
             demoted_tip,
         },
     }
-}
-
-fn invalidation_root(
-    handles: &Chainstate,
-    hash: Hash256,
-) -> core::result::Result<NodeId, ReorgError> {
-    let tree = handles.block_tree.read();
-    let root = tree.lookup(hash).ok_or(ReorgError::UnknownBlock(hash))?;
-    if tree.node(root).map_err(ReorgError::Plan)?.height == 0 {
-        return Err(ReorgError::CannotInvalidateGenesis);
-    }
-    Ok(root)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +100,10 @@ pub enum ReorgError {
     UnknownBlock(Hash256),
     #[error("cannot invalidate the genesis block")]
     CannotInvalidateGenesis,
+    #[error("could not commit operator invalidation: {0}")]
+    OperatorInvalidation(#[source] bitcoin_rs_storage::CommitError),
+    #[error("could not publish committed operator invalidation: {0}")]
+    OperatorPublication(#[source] crate::chain::ChainError),
     #[error("invalidation left no valid chain tip")]
     NoValidTip,
     #[error("no applied tip; the chain cannot be switched before genesis is applied")]
@@ -361,9 +235,11 @@ pub enum ReorgError {
 impl ReorgError {
     pub fn requires_recovery(&self) -> bool {
         match self {
-            Self::Fatal(_) | Self::RestorationFailed { .. } | Self::TransitionSettlement { .. } => {
-                true
-            }
+            Self::Fatal(_)
+            | Self::OperatorInvalidation(_)
+            | Self::OperatorPublication(_)
+            | Self::RestorationFailed { .. }
+            | Self::TransitionSettlement { .. } => true,
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
@@ -920,31 +796,65 @@ where
     F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
     O: ReorgObserver + ?Sized,
 {
-    let handles = transition.chainstate();
     let mut progress = LoadedPlanProgress {
         disconnected: 0,
         connected: 0,
     };
+    let outcome = execute_disconnect_stream(
+        transition,
+        observer,
+        disconnect_nodes,
+        staged_body,
+        bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+        &mut progress,
+    )
+    .and_then(|()| {
+        execute_connect_stream(
+            transition,
+            observer,
+            connect_nodes,
+            connect_prefix,
+            staged_body,
+            &mut progress,
+        )
+    });
+    (progress, outcome)
+}
 
+fn execute_disconnect_stream<F, O>(
+    transition: &ChainTransition<'_>,
+    observer: &mut O,
+    disconnect_nodes: &[(Hash256, u32)],
+    staged_body: &mut F,
+    final_mode: bitcoin_rs_storage::commit::DisconnectMode,
+    progress: &mut LoadedPlanProgress,
+) -> Result<(), ReorgError>
+where
+    F: FnMut(Hash256) -> Option<BlockImage>,
+    O: ReorgObserver + ?Sized,
+{
+    let handles = transition.chainstate();
     for window in disconnect_nodes.chunks(DISCONNECT_STREAM_WINDOW) {
         let mut bodies = Vec::with_capacity(window.len());
         for (hash, height) in window {
             match load_branch_body(handles, *hash, *height, staged_body) {
                 Ok(body) => bodies.push(body),
                 Err(source) => {
-                    return (
-                        progress,
-                        Err(ReorgError::DisconnectBodyLost {
-                            disconnected: progress.disconnected,
-                            stopped_at: applied_tip_height(handles),
-                            source: Box::new(source),
-                        }),
-                    );
+                    return Err(ReorgError::DisconnectBodyLost {
+                        disconnected: progress.disconnected,
+                        stopped_at: applied_tip_height(handles),
+                        source: Box::new(source),
+                    });
                 }
             }
         }
         for body in bodies {
-            match transition.disconnect(&body.payload.materialize()) {
+            let mode = if progress.disconnected + 1 == disconnect_nodes.len() {
+                final_mode
+            } else {
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary
+            };
+            match transition.disconnect(&body.payload.materialize(), mode) {
                 Ok(outcome) => {
                     observer.disconnected(&outcome);
                     progress.disconnected += 1;
@@ -952,31 +862,19 @@ where
                 Err(
                     error @ (DisconnectError::Fatal { .. } | DisconnectError::MarkerStuck { .. }),
                 ) => {
-                    return (progress, Err(ReorgError::Fatal(Box::new(error))));
+                    return Err(ReorgError::Fatal(Box::new(error)));
                 }
                 Err(error) => {
-                    return (
-                        progress,
-                        Err(ReorgError::Refused {
-                            disconnected: progress.disconnected,
-                            stopped_at: body.height,
-                            source: Box::new(error),
-                        }),
-                    );
+                    return Err(ReorgError::Refused {
+                        disconnected: progress.disconnected,
+                        stopped_at: body.height,
+                        source: Box::new(error),
+                    });
                 }
             }
         }
     }
-
-    let outcome = execute_connect_stream(
-        transition,
-        observer,
-        connect_nodes,
-        connect_prefix,
-        staged_body,
-        &mut progress,
-    );
-    (progress, outcome)
+    Ok(())
 }
 
 fn execute_connect_stream<F, O>(
@@ -1113,6 +1011,14 @@ fn current_reorg_plan(
     target: NodeId,
 ) -> core::result::Result<Option<ReorgPlan>, ReorgError> {
     let tree = handles.block_tree.read();
+    let target_node = tree.node(target).map_err(ReorgError::Plan)?;
+    if target_node.status == crate::chain::NodeStatus::Invalid {
+        return Err(ReorgError::Plan(
+            crate::chain::ChainError::KnownInvalidHeader {
+                hash: target_node.hash,
+            },
+        ));
+    }
     let Some(current) = handles.applied_tip.load_full() else {
         return Err(ReorgError::NoAppliedTip);
     };

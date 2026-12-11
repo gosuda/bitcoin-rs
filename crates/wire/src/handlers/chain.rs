@@ -945,6 +945,21 @@ pub(crate) fn invalidateblock(ctx: &Arc<Context>, params: &Value) -> Result<Valu
     }
 }
 
+pub(crate) fn reconsiderblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
+    let control = ctx
+        .chain
+        .chain_control
+        .as_ref()
+        .ok_or(RpcError::MethodDisabled("reconsiderblock is unavailable"))?;
+    match control.reconsider_block(hash) {
+        Ok(()) => Ok(Value::new_null()),
+        Err(ChainControlError::UnknownBlock) => Err(RpcError::NotFound("block not found")),
+        Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
+        Err(_) => Err(RpcError::Internal("could not reconsider block".to_owned())),
+    }
+}
+
 pub(crate) fn verifychain(
     ctx: &Arc<Context>,
     params: &Value,

@@ -6729,9 +6729,12 @@ mod overhaul_durable_head {
             let mut removed = bitcoin_rs_storage::WindowDelta::default();
             removed.push_final(coin_key, None);
             family.store.arm_persist_fault(*fault);
-            let outcome = family
-                .authority
-                .commit_disconnect(&committed, &parent, removed);
+            let outcome = family.authority.commit_disconnect(
+                &committed,
+                &parent,
+                removed,
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+            );
             drop(family);
 
             match fault {
@@ -7497,10 +7500,123 @@ mod reorg_durable_head {
 
     type Result<T, E = TestError> = core::result::Result<T, E>;
 
-    use bitcoin_rs_chain::chain::regtest_fixture;
+    use bitcoin_rs_chain::HeaderAdmissionError;
+    use bitcoin_rs_chain::chain::{ChainError, regtest_fixture};
     use bitcoin_rs_node::{Network, NodeConfig, state::NodeState};
 
     use bitcoin_rs_consensus::primitives::{BlockHash, Hash256};
+
+    // SYNC-01, SYNC-05
+    #[test]
+    fn invalidateblock_preserves_the_valid_applied_prefix_without_replacement_bodies() -> Result<()>
+    {
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        let dir = tempfile::tempdir()?;
+        let mut config = NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("invalidate-node");
+        config.p2p.listen.clear();
+        let state = NodeState::open(config.clone(), None)?;
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let mut main = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=6 {
+            let block = regtest_fixture::mined_regtest_child_at_time(prev, time + height, height)?;
+            prev = block.block_hash();
+            state.apply_block(&BlockImage::from_local(block.clone()))?;
+            main.push(block);
+        }
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=5 {
+            let block =
+                regtest_fixture::mined_regtest_child_at_time(prev, time + 20 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let chain = state.chainstate();
+        chain
+            .admit_headers(&fork.iter().map(|block| block.header).collect::<Vec<_>>())
+            .map_err(|error| TestError::message(error.to_string()))?;
+        chain
+            .block_body_store()
+            .ok_or(TestError::Missing("body store"))?
+            .persist_block_body(
+                1,
+                fork[0].block_hash().0,
+                BlockImage::from_local(fork[0].clone()).bytes(),
+            )?;
+        state.publish_checkpoint()?;
+        let a4 = main[3].block_hash().0;
+        let a5 = main[4].block_hash().0;
+        let a6 = main[5].block_hash().0;
+        let b5 = prev.0;
+        let side = regtest_fixture::mined_regtest_child_at_time(genesis_hash, time + 40, 1)?;
+        chain
+            .admit_headers(&[side.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        bitcoin_rs_node::reorg::invalidate_block(&chain, &state.chain_followers(), a5)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        assert_eq!(
+            chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.hash, tip.height)),
+            Some((a4, 4))
+        );
+        assert_eq!(
+            chain.header_tip_reader().load_full().map(|tip| tip.hash),
+            Some(b5)
+        );
+        for hash in [a5, a6] {
+            assert_eq!(
+                chain
+                    .block_tree()
+                    .read()
+                    .node_by_hash(hash)
+                    .map(|node| node.status),
+                Some(bitcoin_rs_chain::chain::NodeStatus::Invalid)
+            );
+        }
+        bitcoin_rs_node::reorg::invalidate_block(
+            &chain,
+            &state.chain_followers(),
+            side.block_hash().0,
+        )
+        .map_err(|error| TestError::message(error.to_string()))?;
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), Some(a4));
+        assert_eq!(
+            chain.header_tip_reader().load_full().map(|tip| tip.hash),
+            Some(b5)
+        );
+        drop(chain);
+        drop(state);
+        let reopened = NodeState::open(config, None)?;
+        let chain = reopened.chainstate();
+        assert_eq!(
+            chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.hash, tip.height)),
+            Some((a4, 4))
+        );
+        for block in [&main[4], &side] {
+            let hash = block.block_hash().0;
+            let result = chain.admit_headers(&[block.header]);
+            assert!(matches!(
+                result,
+                Err(HeaderAdmissionError::Rejected(ChainError::KnownInvalidHeader { hash: rejected }))
+                    if rejected == hash
+            ));
+        }
+        assert!(
+            reopened
+                .apply_block(&BlockImage::from_local(main[4].clone()))
+                .is_err()
+        );
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), Some(a4));
+        Ok(())
+    }
 
     fn stable_utxo_hash(
         view: &bitcoin_rs_storage::utxo::UtxoSetView<'_>,
