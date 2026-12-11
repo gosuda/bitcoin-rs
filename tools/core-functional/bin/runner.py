@@ -36,6 +36,7 @@ import sys
 import time
 
 LOG_TAIL_LINES = 30
+POST_KILL_WAIT_SECS = 30
 
 
 def parse_args() -> argparse.Namespace:
@@ -93,20 +94,32 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[st
         f"--tmpdir={tmpdir}",
         f"--cachedir={results_dir / 'cache'}",
     ]
+    tmp = results_dir / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    stdout_path = tmp / f"{test}.stdout.log"
+    stderr_path = tmp / f"{test}.stderr.log"
     started = time.monotonic()
-    proc = subprocess.Popen(
-        command, cwd=test_dir, env=env, start_new_session=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            command, cwd=test_dir, env=env, start_new_session=True,
+            stdout=stdout_file, stderr=stderr_file)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
+            proc.communicate(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=POST_KILL_WAIT_SECS)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
     duration = time.monotonic() - started
     return {
         "name": test,
@@ -115,8 +128,8 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[st
         "timeout": timed_out,
         "duration_secs": round(duration, 1),
         "log_tail": log_tail(tmpdir / "test_framework.log") if proc.returncode != 0 else None,
-        "stdout_tail": tail_text(stdout),
-        "stderr_tail": tail_text(stderr),
+        "stdout_tail": log_tail(stdout_path),
+        "stderr_tail": log_tail(stderr_path),
     }
 
 
@@ -145,15 +158,35 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
     ]
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
     started = time.monotonic()
-    proc = subprocess.run(command, cwd=test_dir, env=env,
-                          capture_output=True, text=True)
+    proc = subprocess.Popen(command, cwd=test_dir, env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the group: create_cache + its nodes
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=POST_KILL_WAIT_SECS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # the group: create_cache + its nodes
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+        sys.stderr.write(f"runner: create_cache.py timed out after {args.timeout}s; aborting before the parallel run\n")
+        if tail_text(stdout):
+            sys.stderr.write(tail_text(stdout) + "\n")
+        if tail_text(stderr):
+            sys.stderr.write(tail_text(stderr) + "\n")
+        return proc.returncode or 1
     if proc.returncode != 0:
         sys.stderr.write(f"runner: create_cache.py failed (exit {proc.returncode});"
                          " aborting before the parallel run\n")
-        if tail_text(proc.stdout):
-            sys.stderr.write(tail_text(proc.stdout) + "\n")
-        if tail_text(proc.stderr):
-            sys.stderr.write(tail_text(proc.stderr) + "\n")
+        if tail_text(stdout):
+            sys.stderr.write(tail_text(stdout) + "\n")
+        if tail_text(stderr):
+            sys.stderr.write(tail_text(stderr) + "\n")
         return proc.returncode or 1
     print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
     return 0
