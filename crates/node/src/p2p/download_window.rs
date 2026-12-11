@@ -2193,9 +2193,11 @@ impl DownloadWindow {
             })
             .and_then(|hedge| hedge.confirmed_since.take())
             .is_some();
+        let dropped_debt = self.unanswered_stalls.remove(&(source, hash)).is_some();
         let released = cancelled_warm_hedge
             || self.pending_owner(&hash) == Some(source)
-            || self.hedge_offered(source, &hash);
+            || self.hedge_offered(source, &hash)
+            || dropped_debt;
         if released {
             self.reject_delivery(hash, Some(source), now);
         }
@@ -6396,6 +6398,73 @@ mod tests {
             window.preferred_peer(),
             None,
             "a warm hedge win must not pin request selection to one peer"
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn locally_dropped_owner_late_body_clears_warm_debt_without_credit() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(5_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+        assert!(
+            window.hedge_body_request(slow, hash(0x01)).is_some(),
+            "the alternate win must record the original owner's unanswered debt"
+        );
+        assert_eq!(window.pending_owner(&hash(0x01)), None);
+
+        let dropped_at = t0 + Duration::from_secs(6);
+        assert!(
+            window.release_locally_dropped_body(slow, hash(0x01), dropped_at),
+            "a locally shed late reply from the debtor must release the matching debt"
+        );
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_none());
+        assert!(
+            !window.owner_answers.contains_key(&slow),
+            "the shed body must not earn delivery credit"
+        );
+        assert!(window.completed_elsewhere.get(&hash(0x01)).is_none());
+
+        for secs in [10_u64, 11, 12] {
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)),
+                super::BlockedDecision::None,
+                "a shed reply must never convict its sender"
+            );
+        }
+        assert!(
+            window.peer_in_staller_cooldown(slow, dropped_at),
+            "the hedge loss cooldown must survive the shed reply"
         );
     }
 
