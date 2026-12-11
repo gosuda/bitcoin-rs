@@ -716,18 +716,37 @@ fn connect_batch(
     batch: &mut Vec<BlockImage>,
 ) -> Result<(), OfflineImportError> {
     let epoch: Vec<&BlockImage> = batch.iter().collect();
-    if let Err(error) = chain.connect_and_close_epoch(&epoch) {
-        let source = error.source;
-        if error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal {
-            return Err(OfflineImportError::SettleFailed { source });
+    match chain.connect_and_close_epoch(&epoch) {
+        Err(error) => {
+            let source = error.source;
+            if error.disposition == bitcoin_rs_chain::WindowApplyDisposition::Fatal {
+                return Err(OfflineImportError::SettleFailed { source });
+            }
+            return Err(match epoch.get(error.applied) {
+                Some(blocker) => OfflineImportError::ConnectFailed {
+                    hash: blocker.block_hash(),
+                    connect_error: source,
+                },
+                None => OfflineImportError::SettleFailed { source },
+            });
         }
-        return Err(match epoch.get(error.applied) {
-            Some(blocker) => OfflineImportError::ConnectFailed {
-                hash: blocker.block_hash(),
-                connect_error: source,
-            },
-            None => OfflineImportError::SettleFailed { source },
-        });
+        Ok(applied) => {
+            if applied < epoch.len() {
+                return Err(match epoch.get(applied) {
+                    Some(blocker) => OfflineImportError::ConnectFailed {
+                        hash: blocker.block_hash(),
+                        connect_error: Box::new(ConnectFailure::Apply(
+                            bitcoin_rs_chain::ApplyError::Shutdown,
+                        )),
+                    },
+                    None => OfflineImportError::SettleFailed {
+                        source: Box::new(ConnectFailure::Apply(
+                            bitcoin_rs_chain::ApplyError::Shutdown,
+                        )),
+                    },
+                });
+            }
+        }
     }
     batch.clear();
     Ok(())
@@ -2041,5 +2060,45 @@ mod tests {
                 "only the applied prefix is durable"
             );
         }
+    }
+
+    #[test]
+    fn offline_import_reports_a_shutdown_truncated_window_instead_of_clearing_it() {
+        let blocks = regtest_chain(3, None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node =
+            crate::state::NodeState::open(offline_import_config(&dir.path().join("node")), None)
+                .expect("open node");
+        let chain = crate::sync::SyncEndpoint::new(
+            node.chainstate(),
+            node.chain_followers(),
+            node.budget(),
+        );
+        let gated = node.chainstate();
+        crate::sync::gate_connect_sub_windows(move || gated.request_shutdown());
+        let mut batch: Vec<_> = blocks
+            .iter()
+            .cloned()
+            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+            .collect();
+        let error = connect_batch(&chain, &mut batch)
+            .expect_err("a shutdown-truncated window must not clear");
+        let OfflineImportError::ConnectFailed { connect_error, .. } = error else {
+            panic!(
+                "a shutdown-truncated window must point at the first unapplied block: {error:?}"
+            );
+        };
+        assert!(
+            matches!(
+                *connect_error,
+                ConnectFailure::Apply(bitcoin_rs_chain::ApplyError::Shutdown)
+            ),
+            "a shutdown-truncated window reports the shutdown cause"
+        );
+        assert_eq!(
+            batch.len(),
+            3,
+            "an unapplied batch stays buffered for retry"
+        );
     }
 }
