@@ -888,7 +888,8 @@ fn decode_tx(raw: &str, message: impl FnOnce() -> String) -> Result<Tx, RpcError
 }
 
 const MAX_BROADCAST_HEX_CHARS: u64 = 2 * bitcoin_rs_mempool::standardness::MAX_STANDARD_TX_WEIGHT;
-const BROADCAST_HEX_LIMIT_ERROR: &str = "transaction hex exceeds the broadcast size limit";
+pub(crate) const BROADCAST_HEX_LIMIT_ERROR: &str =
+    "transaction hex exceeds the broadcast size limit";
 
 pub(crate) fn check_broadcast_hex_len(raw: &str) -> Result<(), &'static str> {
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_BROADCAST_HEX_CHARS {
