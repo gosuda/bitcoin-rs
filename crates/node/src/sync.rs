@@ -43,25 +43,8 @@ pub struct SyncEndpoint {
     pub(crate) refuse_next_close: core::sync::atomic::AtomicBool,
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static CONNECT_SUB_WINDOW_GATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn gate_connect_sub_windows(gate: impl FnMut() + 'static) {
-    CONNECT_SUB_WINDOW_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
-}
-
-#[cfg(test)]
-fn pass_connect_sub_window_gate() {
-    CONNECT_SUB_WINDOW_GATE.with(|slot| {
-        if let Some(gate) = slot.borrow_mut().as_mut() {
-            gate();
-        }
-    });
-}
+#[cfg(feature = "test-seam")]
+pub(crate) const CONNECT_SUB_WINDOW_POINT: &str = "node::sync::connect_sub_window";
 
 impl SyncEndpoint {
     #[must_use]
@@ -102,8 +85,8 @@ impl SyncEndpoint {
         let shutdown = self.handles.shutdown_reader();
         let mut start = epoch.len().min(payloads.len());
         loop {
-            #[cfg(test)]
-            pass_connect_sub_window_gate();
+            #[cfg(feature = "test-seam")]
+            bitcoin_rs_consensus::test_gate::point(CONNECT_SUB_WINDOW_POINT);
             if shutdown.is_triggered() {
                 break;
             }
@@ -2804,11 +2787,22 @@ mod tests {
                 blocks.iter().cloned().map(BlockImage::from_local).collect();
             let payloads: Vec<&BlockImage> = images.iter().collect();
             let durable_before = handles.durable_commit_id();
-            let gated = Arc::clone(&handles);
-            crate::sync::gate_connect_sub_windows(move || gated.request_shutdown());
-            let applied = adapter
-                .connect_and_close_epoch(&payloads)
-                .map_err(|error| TestError::message(error.to_string()))?;
+            let applied = std::thread::scope(|scope| {
+                let gate =
+                    bitcoin_rs_consensus::test_gate::arm(crate::sync::CONNECT_SUB_WINDOW_POINT);
+                let gated = &handles;
+                let shutdown = scope.spawn(move || {
+                    gate.wait_reached(std::time::Duration::from_secs(30))?;
+                    gated.request_shutdown();
+                    Ok::<_, bitcoin_rs_consensus::test_gate::WaitError>(())
+                });
+                let applied = adapter.connect_and_close_epoch(&payloads);
+                shutdown
+                    .join()
+                    .map_err(|_| TestError::ThreadPanicked)?
+                    .map_err(std::io::Error::other)?;
+                applied.map_err(|error| TestError::message(error.to_string()))
+            })?;
             assert_eq!(
                 applied, 0,
                 "a shutdown-stopped window must not report applied blocks"

@@ -2074,15 +2074,24 @@ mod tests {
             node.chain_followers(),
             node.budget(),
         );
-        let gated = node.chainstate();
-        crate::sync::gate_connect_sub_windows(move || gated.request_shutdown());
         let mut batch: Vec<_> = blocks
             .iter()
             .cloned()
             .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
             .collect();
-        let error = connect_batch(&chain, &mut batch)
-            .expect_err("a shutdown-truncated window must not clear");
+        let error = std::thread::scope(|scope| {
+            let gate = bitcoin_rs_consensus::test_gate::arm(crate::sync::CONNECT_SUB_WINDOW_POINT);
+            let gated = node.chainstate();
+            let shutdown = scope.spawn(move || {
+                gate.wait_reached(std::time::Duration::from_secs(30))
+                    .expect("the import reached the first sub-window");
+                gated.request_shutdown();
+            });
+            let result = connect_batch(&chain, &mut batch);
+            shutdown.join().expect("shutdown controller");
+            result
+        })
+        .expect_err("a shutdown-truncated window must not clear");
         let OfflineImportError::ConnectFailed { connect_error, .. } = error else {
             panic!(
                 "a shutdown-truncated window must point at the first unapplied block: {error:?}"
