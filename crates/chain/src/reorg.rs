@@ -9,6 +9,7 @@ use bitcoin_rs_storage::StorageError;
 /// during the streaming execution pass.
 const DISCONNECT_STREAM_WINDOW: usize = 8;
 const CONNECT_STREAM_WINDOW: usize = DISCONNECT_STREAM_WINDOW;
+const STORELESS_MAX_CONNECT_BODIES: usize = 2 * CONNECT_STREAM_WINDOW;
 
 pub trait ReorgObserver {
     fn begin(&mut self) -> Result<(), ApplyError> {
@@ -360,10 +361,9 @@ pub enum ReorgError {
 impl ReorgError {
     pub fn requires_recovery(&self) -> bool {
         match self {
-            Self::Fatal(_)
-            | Self::RestorationFailed { .. }
-            | Self::TransitionSettlement { .. }
-            | Self::BodyPersist { .. } => true,
+            Self::Fatal(_) | Self::RestorationFailed { .. } | Self::TransitionSettlement { .. } => {
+                true
+            }
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
@@ -374,6 +374,7 @@ impl ReorgError {
             | Self::Plan(_)
             | Self::MissingBody { .. }
             | Self::BodyStore { .. }
+            | Self::BodyPersist { .. }
             | Self::BodyDecode { .. }
             | Self::BodyHashMismatch { .. }
             | Self::BodyBytesMismatch { .. }
@@ -541,6 +542,10 @@ where
     };
     let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
     let connect_nodes = branch_nodes(handles, &plan.connect)?;
+    if connect_nodes.len() > STORELESS_MAX_CONNECT_BODIES && handles.block_body_store().is_none() {
+        let (hash, height) = connect_nodes[STORELESS_MAX_CONNECT_BODIES];
+        return Err(ReorgError::MissingBody { hash, height });
+    }
     let retention = retention_lease_for(handles, &disconnect_nodes, &connect_nodes)?;
     let (mut connect, missing_connect) =
         load_available_branch_prefix(handles, &connect_nodes, staged_body)?;
@@ -1705,6 +1710,65 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn storeless_branch_beyond_the_retain_window_refuses_before_mutation() -> TestResult {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        let applied_hash = Hash256::from(applied.block_hash());
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=20u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let target_hash = Hash256::from(
+            fork.last()
+                .ok_or(TestError::Missing("fork tip"))?
+                .block_hash(),
+        );
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(target_hash)
+            .ok_or(TestError::Missing("fork tip node"))?;
+        let mut bodies = HashMap::new();
+        bodies.insert(applied_hash, BlockImage::from_local(applied.clone()));
+        for block in &fork {
+            bodies.insert(
+                Hash256::from(block.block_hash()),
+                BlockImage::from_local(block.clone()),
+            );
+        }
+        let mut observer = CountingObserver {
+            disconnected: 0,
+            connected: 0,
+        };
+        let result = switch_to_branch(
+            &chain,
+            target,
+            |hash| bodies.get(&hash).cloned(),
+            &mut observer,
+            |_, outcome| outcome,
+        );
+        assert!(
+            matches!(result, Err(ReorgError::MissingBody { .. })),
+            "a storeless branch beyond the retain window must refuse: {result:?}"
+        );
+        assert_eq!(observer.disconnected, 0);
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(applied_hash)
+        );
+        Ok(())
+    }
     struct FailingBodyStore;
 
     impl BlockBodyStore for FailingBodyStore {
@@ -1734,7 +1798,7 @@ mod tests {
 
     // SYNC-04
     #[test]
-    fn failed_body_persist_closes_admission_for_recovery() -> TestResult {
+    fn failed_body_persist_stays_retryable_before_mutation() -> TestResult {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         let genesis = Network::Regtest.genesis_block();
         let genesis_time = genesis.header.time;
@@ -1791,12 +1855,17 @@ mod tests {
             "a failed body persist must surface as a persist error, not a read error: {error:?}"
         );
         assert!(
-            error.requires_recovery(),
-            "a failed body persist must close admission: {error:?}"
+            !error.requires_recovery(),
+            "a pre-mutation persist failure must stay retryable: {error:?}"
         );
         assert!(
-            chain.is_closed_for_recovery(),
-            "a failed body persist must leave the chainstate closed for recovery"
+            !chain.is_closed_for_recovery(),
+            "a pre-mutation persist failure must leave admission open"
+        );
+        assert_eq!(observer.disconnected, 0);
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(applied_hash)
         );
         Ok(())
     }
