@@ -8159,10 +8159,11 @@ mod sync_smoke {
             inbound_blocks_rx,
             ibd,
         );
+        sync.tick();
 
         inbound_headers_tx
             .send(bitcoin_rs_p2p::InboundHeaders {
-                headers: vec![genesis.header, block_one.header, block_two.header],
+                headers: vec![block_one.header, block_two.header],
                 source: None,
                 wire_response: true,
             })
@@ -8377,10 +8378,16 @@ mod sync_smoke {
             inbound_blocks_rx,
             ibd,
         );
+        sync.tick();
 
         inbound_headers_tx
             .send(bitcoin_rs_p2p::InboundHeaders {
-                headers: fixture.blocks.iter().map(|block| block.header).collect(),
+                headers: fixture
+                    .blocks
+                    .iter()
+                    .skip(1)
+                    .map(|block| block.header)
+                    .collect(),
                 source: None,
                 wire_response: true,
             })
