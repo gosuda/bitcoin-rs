@@ -996,6 +996,7 @@ _BZ2_MAX_BYTES = 256 * 1024 * 1024
 
 def _bz2(path: Path) -> bytes:
     out = bytearray()
+    completed = 0
     streams = 0
     decoder = bz2.BZ2Decompressor()
     started = False
@@ -1008,13 +1009,14 @@ def _bz2(path: Path) -> bytes:
                     out += decoder.decompress(data, _BZ2_MAX_BYTES + 1 - len(out))
                 except OSError:
                     if streams:
-                        return bytes(out)
+                        return bytes(out[:completed])
                     raise
                 if len(out) > _BZ2_MAX_BYTES:
                     raise Bz2LimitError(f"refusing to expand {path} past {_BZ2_MAX_BYTES} bytes")
                 data = b""
                 if decoder.eof:
                     streams += 1
+                    completed = len(out)
                     data = decoder.unused_data
                     decoder = bz2.BZ2Decompressor()
                     started = False

@@ -108,6 +108,16 @@ class Bz2CapTests(unittest.TestCase):
         self.assertEqual(corpora._bz2(path), first + second)
         self.assertEqual(corpora._bz2(path), bz2.decompress(raw))
 
+    def test_corrupt_trailing_stream_discards_partial_output(self):
+        first = b"first-stream-payload" * 100
+        second = os.urandom(2 * 1024 * 1024)
+        corrupt = bytearray(bz2.compress(second))
+        corrupt[-1] ^= 0xFF
+        raw = bz2.compress(first) + bytes(corrupt)
+        path = self.root / "corrupt-trailer.bz2"
+        path.write_bytes(raw)
+        self.assertEqual(corpora._bz2(path), first)
+
     def test_large_compressed_input_is_streamed_not_read_whole(self):
         payload = os.urandom(2 * 1024 * 1024)
         path = self._write_bz2("incompressible.bz2", payload)
