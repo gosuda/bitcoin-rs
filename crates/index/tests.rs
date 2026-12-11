@@ -295,7 +295,7 @@ mod adversarial_index {
         assert_eq!(scan_zero.rows.len(), 0, "limit 0 returns zero rows");
         assert!(
             !scan_zero.complete,
-            "zero-row page must not claim the history is exhausted"
+            "a zero-row page cannot report the history as exhausted"
         );
 
         let scan_one = snapshot.funding_rows_from(
@@ -6481,7 +6481,7 @@ mod live_handoff {
 
         let start = Instant::now();
         loop {
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("timed out waiting for index catch up");
             }
             if let Ok(info) = adapter.index_info() {

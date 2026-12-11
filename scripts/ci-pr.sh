@@ -490,6 +490,16 @@ case "$1" in
     cargo deny \
       --workspace --features "kernel" \
       check
+    cargo deny \
+      --locked \
+      --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \
+      --config tools/stratum-sv2/template-provider/deny.toml \
+      check advisories
+    cargo deny \
+      --locked \
+      --manifest-path tools/compact-filter-interop/Cargo.toml \
+      --config tools/compact-filter-interop/deny.toml \
+      check advisories
     ;;
 
   contracts)

@@ -480,10 +480,13 @@ fn decode_tx_dir_row(
     if !scope.covers(height) {
         return Ok(None);
     }
+    let Some(position) = TxPosition::try_new(offset, len) else {
+        return Err(malformed("tx_dir value"));
+    };
     Ok(Some(TxCandidate {
         ordinal,
         height,
-        position: TxPosition::new(offset, len),
+        position,
     }))
 }
 
@@ -497,8 +500,10 @@ fn funding_identity(
     let Some(row) = read_tx_ordinal(kv, scope, candidate.ordinal)? else {
         return Err(malformed("tx_dir ordinal absent from tx directory"));
     };
-    if row.height != candidate.height || TxPosition::new(row.offset, row.len) != candidate.position
-    {
+    let Some(row_position) = TxPosition::try_new(row.offset, row.len) else {
+        return Err(malformed("tx_dir row disagrees with its ordinal row"));
+    };
+    if row.height != candidate.height || row_position != candidate.position {
         return Err(malformed("tx_dir row disagrees with its ordinal row"));
     }
     Ok(FundingTransaction {
@@ -568,13 +573,17 @@ impl<'a> SegmentSnapshot<'a> {
     }
 
     fn resolve_ordinal(&self, scope: Scope, ordinal: u32) -> Result<Option<TxRef>, IndexError> {
-        Ok(
-            read_tx_ordinal(self.kv.as_ref(), scope, ordinal)?.map(|row| TxRef {
-                txid: row.txid,
-                height: row.height,
-                position: TxPosition::new(row.offset, row.len),
-            }),
-        )
+        let Some(row) = read_tx_ordinal(self.kv.as_ref(), scope, ordinal)? else {
+            return Ok(None);
+        };
+        let Some(position) = TxPosition::try_new(row.offset, row.len) else {
+            return Err(malformed("tx ordinal value"));
+        };
+        Ok(Some(TxRef {
+            txid: row.txid,
+            height: row.height,
+            position,
+        }))
     }
 
     fn transaction_entries(
@@ -2602,5 +2611,81 @@ mod tests {
                     && prefix.starts_with(&newer)),
             "the newer sealed generation must not be rescanned below the cursor"
         );
+    }
+
+    // PRJ-07
+    #[test]
+    fn oversized_tx_dir_offset_returns_malformed_storage_error() {
+        let tx = txid(11);
+        let cap = u32::try_from(crate::types::MAX_POSITION_END_BYTES).unwrap_or(0);
+        let cases = [(crate::types::U24_MAX + 1, 100), (cap - 100, 200)];
+        for (offset, len) in cases {
+            let mut directory = BTreeMap::new();
+            directory.insert(
+                format::encode_tx_dir_key(0, &tx, 0).to_vec(),
+                format::encode_tx_dir_value(3, offset, len).to_vec(),
+            );
+            let mut published = std::array::from_fn(|_| None);
+            published[IndexCapability::TxLookup.index()] = Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
+            let snapshot = SegmentSnapshot {
+                kv: Box::new(CountingSnapshot {
+                    rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
+                    scans: Arc::new(AtomicUsize::new(0)),
+                    reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }),
+                published,
+            };
+            let err = snapshot
+                .transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
+                .expect_err("an unaddressable tx_dir position must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "an unaddressable tx_dir position is a malformed row (offset={offset}, len={len}), got {err:?}"
+            );
+        }
+    }
+
+    // PRJ-06, PRJ-07
+    #[test]
+    fn oversized_ordinal_offset_returns_malformed_storage_error() {
+        let tx = txid(12);
+        let cap = u32::try_from(crate::types::MAX_POSITION_END_BYTES).unwrap_or(0);
+        let cases = [(crate::types::U24_MAX + 1, 100), (cap - 100, 200)];
+        for (offset, len) in cases {
+            let mut directory = BTreeMap::new();
+            directory.insert(
+                format::encode_tx_dir_key(0, &tx, 0).to_vec(),
+                format::encode_tx_dir_value(3, 81, 100).to_vec(),
+            );
+            directory.insert(
+                format::encode_tx_ordinal_key(0, 0).to_vec(),
+                ordinal_value(&tx, 3, offset, len),
+            );
+            let mut published = std::array::from_fn(|_| None);
+            published[IndexCapability::ScriptHistory.index()] =
+                Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
+            let snapshot = SegmentSnapshot {
+                kv: Box::new(CountingSnapshot {
+                    rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
+                    scans: Arc::new(AtomicUsize::new(0)),
+                    reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }),
+                published,
+            };
+            let err = snapshot
+                .resolve_ordinal(Scope::Tail { lo: 3, hi: 3 }, 0)
+                .expect_err("an unaddressable ordinal must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "an unaddressable ordinal is a malformed row (offset={offset}, len={len}), got {err:?}"
+            );
+            let err = snapshot
+                .funding_transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
+                .expect_err("funding identity over an unaddressable ordinal must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "funding identity over an unaddressable ordinal is malformed (offset={offset}, len={len}), got {err:?}"
+            );
+        }
     }
 }
