@@ -2731,6 +2731,7 @@ mod tests {
             Ok(())
         }
 
+        // API-08
         #[test]
         fn broadcast_head_over_limit_refuses_without_reading_body() -> io::Result<()> {
             let context = Arc::new(Context::new());
@@ -2750,6 +2751,7 @@ mod tests {
             Ok(())
         }
 
+        // API-08
         #[test]
         fn broadcast_body_at_limit_reaches_handler() -> io::Result<()> {
             let context = Arc::new(Context::new());
@@ -2770,6 +2772,7 @@ mod tests {
             Ok(())
         }
 
+        // API-08
         #[test]
         fn exhausted_body_budget_refuses_without_reading() -> io::Result<()> {
             let context = Arc::new(Context::new());
