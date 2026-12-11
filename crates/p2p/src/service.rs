@@ -1,4 +1,5 @@
 use bitcoin_rs_consensus::primitives::PeerEndpoint;
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io;
 #[cfg(test)]
@@ -423,6 +424,18 @@ impl From<Arc<RwLock<Vec<crate::BannedSubnet>>>> for BannedReader {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedNodeRecord {
+    pub endpoint: PeerEndpoint,
+    pub name: String,
+}
+
+impl Borrow<PeerEndpoint> for AddedNodeRecord {
+    fn borrow(&self) -> &PeerEndpoint {
+        &self.endpoint
+    }
+}
+
 pub struct P2pService {
     overlay: Arc<crate::overlay::OverlayTransport>,
     config: P2pServiceConfig,
@@ -433,7 +446,7 @@ pub struct P2pService {
     peer_table: Arc<crate::PeerTable>,
     banned: BannedReader,
     address_book: Arc<crate::addrman::AddressBook>,
-    added_nodes: Arc<RwLock<Vec<PeerEndpoint>>>,
+    added_nodes: Arc<RwLock<Vec<AddedNodeRecord>>>,
     fixed_destinations: Arc<RwLock<Vec<PeerEndpoint>>>,
     outbound_tx: Sender<OutboundDial>,
     outbound_rx: Arc<Mutex<Receiver<OutboundDial>>>,
@@ -745,7 +758,7 @@ impl P2pService {
                     {
                         let manual = manual_nodes.read();
                         let fixed = fixed_destinations.read();
-                        let mut configured = manual.clone();
+                        let mut configured: Vec<PeerEndpoint> = manual.iter().map(|node| node.endpoint).collect();
                         configured.extend_from_slice(&fixed);
                         for endpoint in pinned.due(&configured, &active, &peer_table, now) {
                             spawn_outbound_dial(&OutboundDial::pinned(endpoint), &shared, &mut active, &mut handles,
@@ -1091,21 +1104,22 @@ impl P2pService {
     }
 
     #[must_use]
-    pub fn added_nodes(&self) -> Vec<PeerEndpoint> {
+    pub fn added_nodes(&self) -> Vec<AddedNodeRecord> {
         self.added_nodes.read().clone()
     }
 
-    pub fn add_node(&self, addr: PeerEndpoint) -> Result<(), P2pControlError> {
-        self.add_node_with_persistence(addr, true)
+    pub fn add_node(&self, addr: PeerEndpoint, name: &str) -> Result<(), P2pControlError> {
+        self.add_node_with_persistence(addr, name, true)
     }
 
-    pub fn add_node_onetry(&self, addr: PeerEndpoint) -> Result<(), P2pControlError> {
-        self.add_node_with_persistence(addr, false)
+    pub fn add_node_onetry(&self, addr: PeerEndpoint, name: &str) -> Result<(), P2pControlError> {
+        self.add_node_with_persistence(addr, name, false)
     }
 
     fn add_node_with_persistence(
         &self,
         addr: PeerEndpoint,
+        name: &str,
         persist: bool,
     ) -> Result<(), P2pControlError> {
         if !self.overlay.config.allows(addr.address().network()) {
@@ -1116,8 +1130,12 @@ impl P2pService {
         }
         if persist {
             let mut added = self.added_nodes.write();
-            if !added.contains(&addr) {
-                added.push(addr);
+            let record = AddedNodeRecord {
+                endpoint: addr,
+                name: name.to_owned(),
+            };
+            if !added.contains(&record) {
+                added.push(record);
             }
         }
         if !self.network_active() {
@@ -1132,7 +1150,9 @@ impl P2pService {
     }
 
     pub fn remove_node(&self, addr: PeerEndpoint) {
-        self.added_nodes.write().retain(|current| *current != addr);
+        self.added_nodes
+            .write()
+            .retain(|node| node.endpoint != addr);
     }
 
     pub fn disconnect(&self, addr: impl Into<crate::PeerRemote>) -> bool {
@@ -1251,7 +1271,7 @@ fn reap_finished_outbound_connections(
 fn spawn_feeler(
     shared: &crate::listener::ConnectionShared,
     book: &crate::addrman::AddressBook,
-    manual: &[PeerEndpoint],
+    manual: &[AddedNodeRecord],
     active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
     handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     max_peer_connections: usize,
@@ -1299,11 +1319,11 @@ fn spawn_feeler(
     );
 }
 
-fn is_manual_endpoint(manual: &[PeerEndpoint], addr: PeerEndpoint) -> bool {
+fn is_manual_endpoint(manual: &[impl Borrow<PeerEndpoint>], addr: PeerEndpoint) -> bool {
     let addr = crate::addrman::canonical(addr);
     manual
         .iter()
-        .any(|pin| crate::addrman::canonical(*pin) == addr)
+        .any(|pin| crate::addrman::canonical(*pin.borrow()) == addr)
 }
 
 fn wait_for_shutdown(shutdown: &bitcoin_rs_consensus::latch::LatchReader, delay: Duration) -> bool {
@@ -1731,7 +1751,7 @@ struct AddressMaintenance {
     chain_query: Option<Arc<dyn crate::ChainQuery>>,
     address_book: Arc<crate::addrman::AddressBook>,
     banned: BannedReader,
-    manual_nodes: Arc<RwLock<Vec<crate::PeerEndpoint>>>,
+    manual_nodes: Arc<RwLock<Vec<crate::AddedNodeRecord>>>,
     routes: crate::RouteTable,
 }
 
@@ -2725,8 +2745,14 @@ mod tests {
         let addr1: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
         let addr2: PeerEndpoint = "127.0.0.2:8333".parse().expect("addr");
 
-        assert!(service.add_node(addr1).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr1]);
+        assert!(service.add_node(addr1, "127.0.0.1:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint: addr1,
+                name: "127.0.0.1:8333".to_owned()
+            }]
+        );
         let dial = service.outbound_rx.lock().try_recv().expect("recv");
         assert_eq!(dial, OutboundDial::pinned(addr1));
 
@@ -2736,12 +2762,24 @@ mod tests {
             .expect("send");
 
         assert_eq!(
-            service.add_node_onetry(addr2),
+            service.add_node_onetry(addr2, "127.0.0.2:8333"),
             Err(P2pControlError::QueueFull)
         );
 
-        assert!(service.add_node(addr2).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr1, addr2]);
+        assert!(service.add_node(addr2, "127.0.0.2:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[
+                AddedNodeRecord {
+                    endpoint: addr1,
+                    name: "127.0.0.1:8333".to_owned()
+                },
+                AddedNodeRecord {
+                    endpoint: addr2,
+                    name: "127.0.0.2:8333".to_owned()
+                }
+            ]
+        );
     }
 
     #[test]
@@ -2752,8 +2790,14 @@ mod tests {
         );
         service.set_network_active(false);
         let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
-        assert!(service.add_node(addr).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr]);
+        assert!(service.add_node(addr, "127.0.0.1:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint: addr,
+                name: "127.0.0.1:8333".to_owned()
+            }]
+        );
         assert!(service.outbound_rx.lock().try_recv().is_err());
     }
 
@@ -2771,10 +2815,48 @@ mod tests {
             reason: String::new(),
         });
         let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
-        assert_eq!(service.add_node(addr), Err(P2pControlError::Banned));
+        assert_eq!(
+            service.add_node(addr, "127.0.0.1:8333"),
+            Err(P2pControlError::Banned)
+        );
         assert_eq!(service.added_nodes().as_slice(), &[]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
     }
+    #[test]
+    fn add_node_retains_the_accepted_name_beside_the_endpoint() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                overlay: crate::overlay::OverlayConfig {
+                    i2p_sam: Some("127.0.0.1:7656".parse().expect("loopback SAM endpoint")),
+                    ..crate::overlay::OverlayConfig::default()
+                },
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let endpoint = PeerEndpoint::new(crate::PeerAddress::I2p([7; 32]), 8333);
+        service
+            .add_node(endpoint, "peername.i2p:8333")
+            .expect("named addnode");
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint,
+                name: "peername.i2p:8333".to_owned(),
+            }]
+        );
+        service
+            .add_node(endpoint, "peername.i2p:8333")
+            .expect("repeated addnode");
+        assert_eq!(service.added_nodes().len(), 1);
+        service
+            .add_node(endpoint, "other.i2p:8333")
+            .expect("second name");
+        assert_eq!(service.added_nodes().len(), 2);
+        service.remove_node(endpoint);
+        assert!(service.added_nodes().is_empty());
+    }
+
     #[test]
     fn parked_overflow_releases_the_address_for_another_selection() {
         let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
@@ -3552,7 +3634,10 @@ mod tests {
         book.defer_anchor(other);
         book.return_restart_anchors(10_004);
         assert_eq!(book.take_restart_anchors(10_004), vec![other]);
-        maintenance.manual_nodes.write().push(other);
+        maintenance.manual_nodes.write().push(AddedNodeRecord {
+            endpoint: other,
+            name: other.to_string(),
+        });
         let mut pinned = VecDeque::from(vec![other]);
         queue_restart_anchors(
             &maintenance,
@@ -3641,10 +3726,14 @@ mod tests {
             "unproven probe candidates exist"
         );
         for n in 1..100 {
-            maintenance.manual_nodes.write().push(PeerEndpoint::new(
+            let endpoint = PeerEndpoint::new(
                 std::net::IpAddr::V6(Ipv4Addr::new(8, n, 1, 1).to_ipv6_mapped()),
                 8333,
-            ));
+            );
+            maintenance.manual_nodes.write().push(AddedNodeRecord {
+                endpoint,
+                name: endpoint.to_string(),
+            });
         }
         queue_address_candidates(&maintenance, now, SystemTime::now(), 0);
         assert!(
@@ -3698,7 +3787,7 @@ mod tests {
                 .manual_nodes
                 .read()
                 .iter()
-                .all(PeerEndpoint::is_ipv6),
+                .all(|node: &AddedNodeRecord| node.endpoint.is_ipv6()),
             "operator spelling is retained"
         );
         assert!(
