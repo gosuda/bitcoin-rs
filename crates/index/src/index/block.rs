@@ -240,21 +240,33 @@ fn output_value_at(tx: &TransactionView<'_>, vout: usize) -> u64 {
 /// the block's own outputs never produce a delete for themselves.
 fn push_live_ops(
     rows: &mut PendingRows,
-    created: Vec<LiveCreation>,
+    mut created: Vec<LiveCreation>,
     spent: Vec<([u8; 32], u32, Option<[u8; 32]>)>,
     height: u32,
     spent_coins: &dyn SpentCoins,
     created_lookup: &dyn SpentCoins,
 ) -> Result<(), IndexError> {
-    let created_keys: hashbrown::HashSet<([u8; 32], u32)> = created
-        .iter()
-        .map(|creation| (creation.txid, creation.vout))
-        .collect();
-    let mut cancelled = hashbrown::HashSet::new();
+    let mut created_index: hashbrown::HashMap<([u8; 32], u32), usize> =
+        hashbrown::HashMap::with_capacity(created.len());
+    let mut duplicates: Vec<(([u8; 32], u32), usize)> = Vec::new();
+    for (index, creation) in created.iter().enumerate() {
+        let key = (creation.txid, creation.vout);
+        match created_index.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(_) => duplicates.push((key, index)),
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                slot.insert(index);
+            }
+        }
+    }
     let mut deletes = Vec::new();
     for (txid, vout, digest) in spent {
-        if created_keys.contains(&(txid, vout)) {
-            cancelled.insert((txid, vout));
+        if let Some(&first) = created_index.get(&(txid, vout)) {
+            created[first].scripthash = None;
+            for (key, index) in &duplicates {
+                if *key == (txid, vout) {
+                    created[*index].scripthash = None;
+                }
+            }
             continue;
         }
         let coin = spent_coins
@@ -275,9 +287,6 @@ fn push_live_ops(
         });
     }
     for creation in created {
-        if cancelled.contains(&(creation.txid, creation.vout)) {
-            continue;
-        }
         let Some(scripthash) = creation.scripthash else {
             continue;
         };

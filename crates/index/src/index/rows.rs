@@ -927,7 +927,9 @@ mod tests {
         .to_vec()
     }
 
-    fn opt2_oracle(block: &CommittedBlock) -> Vec<(bool, Vec<u8>, [u8; 32], u64, u32, bool)> {
+    type Opt2LiveOp = (bool, Vec<u8>, [u8; 32], u64, u32, bool);
+
+    fn opt2_oracle(block: &CommittedBlock) -> Vec<Opt2LiveOp> {
         let mut created = Vec::new();
         let live = crate::types::encode_height(block.height) != [0u8; crate::types::HEIGHT_SIZE];
         for tx in &block.txs {
@@ -993,7 +995,7 @@ mod tests {
         ops
     }
 
-    fn opt2_actual(rows: &PendingRows) -> Vec<(bool, Vec<u8>, [u8; 32], u64, u32, bool)> {
+    fn opt2_actual(rows: &PendingRows) -> Vec<Opt2LiveOp> {
         rows.live_ops
             .iter()
             .map(|op| {
@@ -1095,5 +1097,4 @@ mod tests {
         }
         Ok(())
     }
-
 }
