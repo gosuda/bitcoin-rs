@@ -41,6 +41,17 @@ url="${!#}"
 printf '%s\n' "$url" >> "$REQUEST_LOG"
 mode="${CURL_MODE:-ok}"
 [[ "$mode" != offline ]] || exit 7
+out_file=""
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
+        out_file="$arg"
+    fi
+    prev="$arg"
+done
+truncate_out() { [[ -z "$out_file" ]] || : > "$out_file"; }
+truncate_out
+[[ -z "$out_file" ]] || exec 1>>"$out_file"
 case "$url" in
     */block-height/*)
         if [[ "$mode" == invalid_hash ]]; then
@@ -50,6 +61,12 @@ case "$url" in
         fi
         ;;
     */raw)
+        if [[ "$mode" == partial_retry ]]; then
+            printf 'partial'
+            truncate_out
+            printf 'block bytes'
+            exit 0
+        fi
         [[ "$mode" == empty_raw ]] || printf 'block bytes'
         [[ "$mode" != partial_raw ]] || exit 18
         ;;
@@ -182,6 +199,12 @@ class FetchGoldenTests(unittest.TestCase):
         retry = self.run_fetch()
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(self.block_path.read_bytes(), b"block bytes")
+
+    def test_retried_raw_transfer_publishes_only_the_complete_body(self):
+        result = self.run_fetch("partial_retry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for height in HEIGHTS:
+            self.assertEqual((self.output / f"{height}.bin").read_bytes(), b"block bytes")
 
     def test_invalid_raw_and_hash_are_not_published(self):
         for mode in ("empty_raw", "invalid_hash"):

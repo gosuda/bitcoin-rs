@@ -25,18 +25,19 @@ for height in "${heights[@]}"; do
     continue
   fi
 
-  hash="$(curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block-height/${height}")"
+  if [[ -z "${tmp_dir}" ]]; then
+    tmp_dir="$(mktemp -d "${out_dir}/.fetch-golden.XXXXXX")"
+  fi
+
+  curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 -o "${tmp_dir}/hash" "https://blockstream.info/api/block-height/${height}"
+  hash="$(<"${tmp_dir}/hash")"
   if [[ ! "${hash}" =~ ^[0-9a-fA-F]{64}$ ]]; then
     printf 'Invalid block hash for height %s\n' "${height}" >&2
     exit 1
   fi
 
-  if [[ -z "${tmp_dir}" ]]; then
-    tmp_dir="$(mktemp -d "${out_dir}/.fetch-golden.XXXXXX")"
-  fi
-
   if [[ ! -s "${bin_path}" ]]; then
-    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block/${hash}/raw" > "${tmp_dir}/block.bin"
+    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 -o "${tmp_dir}/block.bin" "https://blockstream.info/api/block/${hash}/raw"
     if [[ ! -s "${tmp_dir}/block.bin" ]]; then
       printf 'Empty block response for height %s\n' "${height}" >&2
       exit 1
@@ -45,8 +46,8 @@ for height in "${heights[@]}"; do
   fi
 
   if [[ ! -s "${txids_path}" ]]; then
-    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 "https://blockstream.info/api/block/${hash}/txids" \
-      | python3 -c '
+    curl -fsSL --retry 4 --retry-delay 4 --connect-timeout 10 --max-time 120 -o "${tmp_dir}/txids.json" "https://blockstream.info/api/block/${hash}/txids"
+    python3 -c '
 import json
 import re
 import sys
@@ -58,7 +59,7 @@ if not isinstance(txids, list) or not txids or any(
 ):
     sys.exit("Expected a non-empty array of 64-character hexadecimal txids")
 print("\n".join(txids))
-' > "${tmp_dir}/txids.txt"
+' < "${tmp_dir}/txids.json" > "${tmp_dir}/txids.txt"
     mv -- "${tmp_dir}/txids.txt" "${txids_path}"
   fi
 done
