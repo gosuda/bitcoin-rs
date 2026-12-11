@@ -454,6 +454,7 @@ pub(crate) fn listbanned(ctx: &Arc<Context>, params: &Value) -> Result<Value, Rp
 }
 
 pub(crate) fn setban(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 4)?;
     let subnet_str = required_str(params, 0, "subnet is required")?;
     let command = required_str(params, 1, "command is required")?;
     let subnet = parse_setban_target(subnet_str)?;
@@ -492,6 +493,7 @@ pub(crate) fn setnetworkactive(ctx: &Arc<Context>, params: &Value) -> Result<Val
     const SET_NETWORK_ACTIVE_ARGUMENTS: &[&str] = &["state"];
     let bound = super::bind_named_params(params, SET_NETWORK_ACTIVE_ARGUMENTS)?;
     let params = bound.as_ref();
+    super::ensure_at_most_params(params, SET_NETWORK_ACTIVE_ARGUMENTS.len())?;
     let array = params_array(params)?;
     let state = array
         .first()
@@ -612,6 +614,7 @@ fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcErro
 }
 
 pub(crate) fn disconnectnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let array = params_array(params)?;
     let address = if array.first().is_some_and(|value| !value.is_null()) {
         Some(required_str(params, 0, "address is required")?)
@@ -687,6 +690,7 @@ pub(crate) fn getnettotals(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 }
 
 pub(crate) fn getnodeaddresses(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let count = optional_u64(params, 0, 1)?;
 
     let now = unix_time_secs();

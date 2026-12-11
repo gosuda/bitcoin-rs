@@ -5817,12 +5817,14 @@ mod tests {
             .expect("spawn depth proof thread");
         let [at_limit, past_limit] = worker.join().expect("depth proof thread");
         assert_eq!(at_limit.status, 200);
-        assert!(
+        assert_eq!(
             at_limit
                 .body
                 .expect("limit response body")
-                .to_string()
-                .contains("-32602"),
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_i64),
+            Some(-1),
             "a request nested to the parser limit must reach dispatch"
         );
         assert_eq!(past_limit.status, 500);

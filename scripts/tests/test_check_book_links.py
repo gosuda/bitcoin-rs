@@ -501,12 +501,64 @@ class ActionCreditTests(unittest.TestCase):
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
-    def test_suffixed_action_reference_credits_exact_path(self) -> None:
-        _, visible = checker.visible_lines(
-            "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
-        )
+    def test_file_path_use_does_not_credit_the_parent_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(visible, ("uses: .github/actions/test-deps/action.yml",))
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_commented_out_use_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("uses: .github/actions/test-deps/action.yml",)
+            visible, ("# uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_nested_action_use_does_not_credit_its_parent(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("uses: .github/actions/test-deps/extra",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_use_inside_a_run_command_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("run: |\n  echo uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_bare_use_inside_a_run_block_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("run: |\n  uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_use_inside_a_with_block_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("steps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_live_use_after_run_and_with_blocks_still_credits(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("run: |\n  uses: .github/actions/evil\nsteps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/evil2\n- uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [])
+
+    def test_inline_comment_after_use_keeps_the_credit(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("uses: .github/actions/test-deps # pinned by dependabot",)
+        )
+        self.assertEqual(findings, [])
+
+    def test_dotted_local_use_credits_the_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("- uses: ./.github/actions/test-deps\n",)
         )
         self.assertEqual(findings, [])
 
