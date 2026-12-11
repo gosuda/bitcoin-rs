@@ -746,22 +746,24 @@ impl DisconnectWatch {
         socket: &TcpStream,
         disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
         shutdown: bitcoin_rs_consensus::latch::LatchReader,
-    ) -> Self {
-        let peek = socket.try_clone().ok();
-        let waker = peek.as_ref().and_then(|peek| peek.try_clone().ok());
-        let handle = peek.and_then(|peek| {
+    ) -> Option<Self> {
+        let peek = socket.try_clone().ok()?;
+        #[cfg(windows)]
+        peek.set_read_timeout(Some(CANCEL_POLL)).ok()?;
+        let waker = peek.try_clone().ok()?;
+        let handle = {
             let disconnect = Arc::clone(&disconnect);
             thread::Builder::new()
                 .name("rpc-conn-watch".to_owned())
                 .stack_size(DISCONNECT_WATCH_STACK_BYTES)
                 .spawn(move || disconnect_watch(peek, disconnect, shutdown))
-                .ok()
-        });
-        Self {
+                .ok()?
+        };
+        Some(Self {
             disconnect,
-            socket: waker,
-            handle,
-        }
+            socket: Some(waker),
+            handle: Some(handle),
+        })
     }
 }
 
@@ -793,9 +795,7 @@ fn disconnect_watch(
             disconnect.trigger();
             return;
         }
-        if probed.is_ok() {
-            thread::sleep(Duration::from_millis(5));
-        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -833,7 +833,8 @@ fn serve_connection_with_policy(
         reader.get_mut().socket_mut(),
         Arc::clone(&disconnect),
         shutdown_watch,
-    );
+    )
+    .ok_or_else(|| io::Error::other("disconnect watch unavailable"))?;
     let cancel = disconnect.reader();
     let born = Instant::now();
     let mut served = 0_usize;
