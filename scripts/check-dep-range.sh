@@ -68,7 +68,7 @@ fi
 log() { printf '[dep-range %s] %s\n' "${RANGE}" "$*"; }
 
 if [[ "${RANGE}" == "minimal" ]]; then
-  NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash "$(dirname -- "$0")/ci-setup.sh" nightly-pin)}"
+  NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash "${ROOT}/scripts/ci-setup.sh" nightly-pin)}"
   CARGO=(cargo +"${NIGHTLY_TOOLCHAIN}")
 else
   CARGO=(cargo)
