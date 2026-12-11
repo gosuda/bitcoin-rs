@@ -73,6 +73,11 @@ Proof: `scripts/check-dep-range.sh minimal` resolves the lower endpoint and chec
 - The root workspace graph is the ban scope.
 - The spike workspaces under `tools/ldk` and `tools/stratum-sv2/template-provider` are separate cargo workspaces with their own lockfiles.
 - `deny.toml` does not cover those spike workspaces.
+- Side workspaces under `tools/stratum-sv2/template-provider` and `tools/compact-filter-interop` enforce `cargo deny check advisories` through scoped configs.
+- Each scoped config sets `yanked` to `deny`.
+- Their bans and sources sections document the forced-external splits only.
+- Bans and sources stay root-scoped.
+- `tools/ldk` has no deny coverage; only `--locked` checks apply to its lockfile.
 - Their only `serde_json` edges are third-party: `corepc-types`, `tracing-subscriber`, and `config` in the template provider.
 - No first-party crate in those workspaces names `serde_json`.
 - Wall-clock time MUST come from `std::time`.
@@ -92,6 +97,7 @@ Proof: `scripts/check-dep-range.sh minimal` resolves the lower endpoint and chec
 - Sources for the root workspace lockfile are restricted to the crates.io registry by `deny.toml` `[sources]`.
 - Unknown registries and git sources are denied.
 - The `deny` job in `ci.yml` owns the full `cargo deny check` (advisories, bans, licenses, sources).
+- The `deny` job in `ci.yml` also owns side-workspace `advisories` through each workspace scoped config.
 - The DEP-01 lanes run `check bans` only.
 
 ## Selected range prerequisites
