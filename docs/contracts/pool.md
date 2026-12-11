@@ -22,8 +22,8 @@ Source owners in the table use repository-relative paths.
 - SV2 additionally requires `pool-sv2`.
 - Enabling MUST require a nonempty pool datadir and at least one explicit listener.
 - Enabling MUST require an exact plain-decimal share difficulty and a positive work window.
-- Enabling MUST require a reward script plus a node mining payout address.
-- The node payout address and ledger reward script MUST be consistent.
+- Enabling MUST require a reward script.
+- When a node mining payout address is present with the pool enabled, its scriptPubKey and the ledger reward script MUST be consistent.
 - The ledger MUST NOT infer ownership or redirect a coinbase.
 - Ports MUST be nonzero.
 - SV1 and SV2 addresses MUST differ.

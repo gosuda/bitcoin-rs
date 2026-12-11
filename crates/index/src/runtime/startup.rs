@@ -122,7 +122,6 @@ fn finish_worker(
             return;
         }
     }
-    registry.reclaim(namespace_key, generation.id());
     registry.release(namespace_key, generation.id());
 }
 
@@ -458,19 +457,18 @@ pub(super) fn open_derived_index_with_timeout(
             drop(tx);
             if waiter_rx.recv().is_err() {
                 if let Some(key) = &reclaim_key {
-                    NAMESPACE_REGISTRY.poison(key, namespace_owner);
-                    NAMESPACE_REGISTRY.reclaim(key, namespace_owner);
+                    NAMESPACE_REGISTRY.release(key, namespace_owner);
                 }
             }
         })
         .map_err(|e| DerivedIndexWorkerError::Storage(bitcoin_rs_storage::StorageError::Io(e)))?;
 
-    let result = wait_for_open_result(&rx, open_timeout, shutdown, || should_stop());
-    if result.is_err() {
+    let outcome = wait_for_open_result(&rx, open_timeout, shutdown, || should_stop());
+    if !matches!(outcome, OpenWaitOutcome::Result(Ok(_))) {
         stop_open.trigger();
     }
-    match result {
-        Err(DerivedIndexWorkerError::OpenTimeout { secs }) => {
+    match outcome {
+        OpenWaitOutcome::Timeout { secs } => {
             tracing::error!(
                 timeout_secs = open_timeout.as_secs(),
                 backend = %spec.storage_backend,
@@ -479,7 +477,7 @@ pub(super) fn open_derived_index_with_timeout(
             );
             Err(DerivedIndexWorkerError::OpenTimeout { secs })
         }
-        Err(DerivedIndexWorkerError::OpenStopped) => {
+        OpenWaitOutcome::Stopped => {
             let grace = Instant::now() + Duration::from_secs(5);
             while rx.is_empty() && !open_thread.is_finished() && Instant::now() < grace {
                 thread::sleep(Duration::from_millis(5));
@@ -501,24 +499,22 @@ pub(super) fn open_derived_index_with_timeout(
                 )),
             }
         }
-        Ok(open) => {
+        OpenWaitOutcome::Result(result) => {
             let _ = waiter_tx.send(());
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
             }
-            if shutdown.is_triggered() || should_stop() {
-                drop(open);
-                Err(DerivedIndexWorkerError::Stopped)
-            } else {
-                Ok(open)
+            match result {
+                Ok(open) => {
+                    if shutdown.is_triggered() || should_stop() {
+                        drop(open);
+                        Err(DerivedIndexWorkerError::Stopped)
+                    } else {
+                        Ok(open)
+                    }
+                }
+                Err(err) => Err(err),
             }
-        }
-        Err(err) => {
-            let _ = waiter_tx.send(());
-            if let Err(payload) = open_thread.join() {
-                std::panic::resume_unwind(payload);
-            }
-            Err(err)
         }
     }
 }
@@ -628,41 +624,62 @@ impl Drop for Heartbeat {
     }
 }
 
+pub(super) enum OpenWaitOutcome {
+    Result(Result<OpenDerivedIndex, DerivedIndexWorkerError>),
+    Stopped,
+    Timeout { secs: u64 },
+}
+
 pub(super) fn wait_for_open_result(
     receiver: &crossbeam_channel::Receiver<Result<OpenDerivedIndex, DerivedIndexWorkerError>>,
     timeout: Duration,
     shutdown: &bitcoin_rs_consensus::latch::LatchReader,
     should_stop: impl Fn() -> bool,
-) -> Result<OpenDerivedIndex, DerivedIndexWorkerError> {
+) -> OpenWaitOutcome {
+    let disconnected = || {
+        OpenWaitOutcome::Result(Err(DerivedIndexWorkerError::Storage(
+            bitcoin_rs_storage::StorageError::Backend(
+                "txindex open thread exited without result".to_owned(),
+            ),
+        )))
+    };
     if shutdown.is_triggered() || should_stop() {
-        if let Ok(result) = receiver.try_recv() {
-            return result;
-        }
-        return Err(DerivedIndexWorkerError::OpenStopped);
+        return match receiver.try_recv() {
+            Ok(result) => OpenWaitOutcome::Result(result),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => disconnected(),
+            Err(crossbeam_channel::TryRecvError::Empty) => OpenWaitOutcome::Stopped,
+        };
     }
     if timeout.is_zero() {
-        return Err(DerivedIndexWorkerError::OpenTimeout { secs: 0 });
+        return match receiver.try_recv() {
+            Ok(result) => OpenWaitOutcome::Result(result),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => disconnected(),
+            Err(crossbeam_channel::TryRecvError::Empty) => OpenWaitOutcome::Timeout { secs: 0 },
+        };
     }
     crossbeam_channel::select! {
         recv(shutdown.closed()) -> _ => match receiver.try_recv() {
-            Ok(result) => result,
-            Err(_) => Err(DerivedIndexWorkerError::OpenStopped),
+            Ok(result) => OpenWaitOutcome::Result(result),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => disconnected(),
+            Err(crossbeam_channel::TryRecvError::Empty) => OpenWaitOutcome::Stopped,
         },
         recv(receiver) -> result => match result {
-            Ok(result) => result,
-            Err(_) => Err(DerivedIndexWorkerError::Storage(
-                bitcoin_rs_storage::StorageError::Backend(
-                    "txindex open thread exited without result".to_owned(),
-                ),
-            )),
+            Ok(result) => OpenWaitOutcome::Result(result),
+            Err(_) => disconnected(),
         },
         recv(crossbeam_channel::after(timeout)) -> _ => {
-            if shutdown.is_triggered() || should_stop() {
-                Err(DerivedIndexWorkerError::OpenStopped)
-            } else {
-                Err(DerivedIndexWorkerError::OpenTimeout {
-                    secs: timeout.as_secs(),
-                })
+            match receiver.try_recv() {
+                Ok(result) => OpenWaitOutcome::Result(result),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => disconnected(),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    if shutdown.is_triggered() || should_stop() {
+                        OpenWaitOutcome::Stopped
+                    } else {
+                        OpenWaitOutcome::Timeout {
+                            secs: timeout.as_secs(),
+                        }
+                    }
+                }
             }
         }
     }
@@ -672,6 +689,73 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+
+    // EMB-01
+    #[test]
+    fn helper_open_stopped_result_is_acknowledged_and_joined_without_detach() -> std::io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("txindex");
+        let generation = Generation::new(1);
+        let runtime = DerivedIndexRuntime::new(crossbeam_channel::bounded(1).0);
+        let lifecycle = Arc::new(ArcSwap::from_pointee(DerivedIndexLifecycle::Opening));
+        assert!(NAMESPACE_REGISTRY.claim(key.clone(), generation.id()));
+
+        let mut spec = recovery_open_spec(dir.path());
+        spec.open_store = Arc::new(|_| Err(DerivedIndexWorkerError::OpenStopped));
+        let shutdown_reader = LatchWriter::new().reader();
+        let result = open_derived_index_with_timeout(
+            &spec,
+            &spec.data_dir.join("txindex"),
+            Duration::from_secs(30),
+            &shutdown_reader,
+            || false,
+            generation.id(),
+        );
+        assert!(
+            matches!(result, Err(DerivedIndexWorkerError::OpenStopped)),
+            "received OpenStopped from open_store must not become OpenStoppedDetached; got {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(
+            Arc::strong_count(&spec.open_store),
+            1,
+            "open helper must be acknowledged and joined before open_derived_index_with_timeout returns"
+        );
+        finish_worker(
+            &runtime,
+            &lifecycle,
+            &generation,
+            &key,
+            result.map(drop),
+            &LatchWriter::new(),
+        );
+        assert!(NAMESPACE_REGISTRY.claim(key.clone(), 999));
+        NAMESPACE_REGISTRY.release(&key, 999);
+        spec.open_store = Arc::new(|_| Err(DerivedIndexWorkerError::OpenTimeout { secs: 1 }));
+        let timeout_result = open_derived_index_with_timeout(
+            &spec,
+            &spec.data_dir.join("txindex"),
+            Duration::from_secs(30),
+            &shutdown_reader,
+            || false,
+            generation.id(),
+        );
+        assert!(
+            matches!(
+                timeout_result,
+                Err(DerivedIndexWorkerError::OpenTimeout { secs: 1 })
+            ),
+            "received OpenTimeout from open_store must be preserved; got {:?}",
+            timeout_result.as_ref().err()
+        );
+        assert_eq!(
+            Arc::strong_count(&spec.open_store),
+            1,
+            "open helper must be acknowledged and joined when returning OpenTimeout"
+        );
+        Ok(())
+    }
 
     mod namespace_reset {
         use super::*;
@@ -1247,7 +1331,7 @@ mod tests {
         assert!(open_abandoned.reader().is_triggered());
         assert!(NAMESPACE_REGISTRY.is_poisoned(&key));
         assert!(!NAMESPACE_REGISTRY.claim(key.clone(), 2));
-        assert!(NAMESPACE_REGISTRY.reclaim(&key, generation.id()));
+        NAMESPACE_REGISTRY.release(&key, generation.id());
         assert!(NAMESPACE_REGISTRY.claim(key, 2));
         Ok(())
     }
@@ -1520,7 +1604,7 @@ mod tests {
             panic!("must exit within 5 s deadline");
         };
         assert!(worker.join().is_ok());
-        assert!(matches!(result, Err(DerivedIndexWorkerError::OpenStopped)));
+        assert!(matches!(result, OpenWaitOutcome::Stopped));
     }
 
     #[test]
@@ -1530,7 +1614,7 @@ mod tests {
         shutdown.trigger();
         assert!(matches!(
             wait_for_open_result(&rx, Duration::ZERO, &shutdown.reader(), || false),
-            Err(DerivedIndexWorkerError::OpenStopped)
+            OpenWaitOutcome::Stopped
         ));
     }
 
@@ -1540,7 +1624,7 @@ mod tests {
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         assert!(matches!(
             wait_for_open_result(&rx, Duration::ZERO, &shutdown.reader(), || false),
-            Err(DerivedIndexWorkerError::OpenTimeout { secs: 0 })
+            OpenWaitOutcome::Timeout { secs: 0 }
         ));
     }
 
@@ -1551,9 +1635,9 @@ mod tests {
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         assert!(matches!(
             wait_for_open_result(&rx, Duration::from_secs(1), &shutdown.reader(), || false),
-            Err(DerivedIndexWorkerError::Storage(
+            OpenWaitOutcome::Result(Err(DerivedIndexWorkerError::Storage(
                 bitcoin_rs_storage::StorageError::Backend(_)
-            ))
+            )))
         ));
     }
 
@@ -1569,9 +1653,9 @@ mod tests {
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         assert!(matches!(
             wait_for_open_result(&rx, Duration::from_secs(1), &shutdown.reader(), || false),
-            Err(DerivedIndexWorkerError::Storage(
+            OpenWaitOutcome::Result(Err(DerivedIndexWorkerError::Storage(
                 bitcoin_rs_storage::StorageError::InvalidOperation("backend sentinel")
-            ))
+            )))
         ));
     }
 

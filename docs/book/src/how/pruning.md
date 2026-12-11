@@ -74,8 +74,9 @@ The node refuses deletion when:
 
 The node refuses reads that need a deleted body with distinct messages:
 
-- `getblock` with verbosity 0 returns `not found: block data pruned` (`crates/wire/src/handlers/chain.rs`).
-- `getblock` with verbosity 2 returns `Block not available (pruned data)` when the undo-backed spend list is requested (`crates/wire/src/handlers/chain.rs`). A pruned spend list alone degrades to no `spent` list while the block still renders.
+- `getblock` returns `-1` with `Block not available (pruned data)` at every verbosity, and `getblockstats` answers the same error (`crates/wire/src/handlers/chain.rs`). A node that does not prune answers `Block not available (not fully downloaded)` for a block whose body it does not have. Both are Core's messages.
+- A retained body whose undo data was pruned still renders at verbosity 2, without a `spent` list (`crates/wire/src/handlers/chain.rs`).
+- `getrawtransaction` with a `blockhash` returns `not found: block data pruned` for a deleted body (`crates/wire/src/handlers/tx.rs`).
 - The embedding API returns `block body pruned for {hash}` (`crates/node/src/embed.rs:80-89`).
 - Historical reads return `HistoryUnavailable::Pruned { below }`, displayed as `history below height {below} is pruned`.
 
@@ -119,7 +120,7 @@ A clean `SIGTERM` then published checkpoint generation 1 at height 300; after a 
 $ rpc pruneblockchain '[5]'
 {"error":null,"id":"1","result":5}
 $ rpc getblock '["<hash at height 4>",0]'
-{"error":{"code":-5,"message":"not found: block data pruned"},...}
+{"error":{"code":-1,"message":"Block not available (pruned data)"},...}
 $ rpc getblock '["<hash at height 4>",2]'
 {"error":{"code":-1,"message":"Block not available (pruned data)"},...}
 $ rpc getblock '["<hash at height 5>",0]'
@@ -135,7 +136,7 @@ Height 4 is gone, height 5 is the first retained block, and `size_on_disk` staye
 - Ambiguous `write_durable`: the pass proves success from the three keys or fails closed. It never treats an unreadable frontier as empty.
 - Missing executed frontier with other prune metadata: open fails with `missing executed prune frontier; preserve this store and replay into a separately named datadir`.
 - Deep reorg whose disconnected body was pruned: planning returns `no stored body for block {hash} at height {height}`, and a boot rewind with a disconnect marker reports `a rewound block body is missing` inside `DurableHeadGapUnrecoverable`. Neither path substitutes a different block at the same height. [`RCV-07`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-07-missing-disconnected-body-routes-to-canonical-rebuild) routes retained history to a canonical rebuild and a pruned node to unavailable.
-- Read below the line: `not found: block data pruned`, `Block not available (pruned data)`, or `history below height {below} is pruned`, depending on the surface. None returns empty success.
+- Read below the line: `Block not available (pruned data)` from `getblock` and `getblockstats`, `not found: block data pruned` from `getrawtransaction` with a `blockhash`, or `history below height {below} is pruned` from embedding reads, depending on the surface. None returns empty success.
 
 > **Warning** A successful `pruneblockchain` call reports the requested line, not the executed one. Compare `getblock` results, or inspect `node:prune_executed`, when the datadir has no recent checkpoint.
 
