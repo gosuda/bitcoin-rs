@@ -283,6 +283,26 @@ impl PoolService {
         }
     }
 
+    pub(crate) fn abandon(&mut self) {
+        self.request_shutdown();
+        self.abandoned.store(true, Ordering::Release);
+        if let Some(server) = self.v1.as_mut() {
+            server.abandon();
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_mut() {
+            server.abandon();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            drop(worker);
+        }
+    }
+
+    pub(crate) fn terminate_on_producer_timeout(&mut self) {
+        self.abandon();
+    }
+
     pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
         if self.abandoned.load(Ordering::Acquire) {
             return Err(RunError::PoolShutdownDeadlineExceeded);
@@ -297,7 +317,11 @@ impl PoolService {
                     }
                     self.v1.take();
                 }
-                Err(error) => failure = Some(error.into()),
+                Err(_) => {
+                    server.abandon();
+                    self.abandoned.store(true, Ordering::Release);
+                    failure = Some(RunError::PoolShutdownDeadlineExceeded);
+                }
             }
         }
         #[cfg(feature = "pool-sv2")]
@@ -306,7 +330,13 @@ impl PoolService {
                 Ok(()) => {
                     self.v2.take();
                 }
-                Err(error) => failure = Some(error),
+                Err(_) => {
+                    server.abandon();
+                    self.abandoned.store(true, Ordering::Release);
+                    if failure.is_none() {
+                        failure = Some(RunError::PoolShutdownDeadlineExceeded);
+                    }
+                }
             }
         }
         if let Some(worker) = self.worker.take() {
@@ -321,6 +351,13 @@ impl PoolService {
             } else {
                 log::error!("pool reconciliation worker still blocked; abandoning join");
                 self.abandoned.store(true, Ordering::Release);
+                if let Some(server) = self.v1.as_mut() {
+                    server.abandon();
+                }
+                #[cfg(feature = "pool-sv2")]
+                if let Some(server) = self.v2.as_mut() {
+                    server.abandon();
+                }
                 drop(worker);
                 failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
@@ -358,22 +395,25 @@ impl PoolService {
 impl Drop for PoolService {
     fn drop(&mut self) {
         if self.abandoned.load(Ordering::Acquire) {
+            let _ = self.v1.as_mut().map(|server| server.abandon());
+            #[cfg(feature = "pool-sv2")]
+            let _ = self.v2.as_mut().map(|server| server.abandon());
+            let _ = self.worker.take().map(|worker| {
+                worker.thread().unpark();
+            });
             return;
         }
-        if let Err(error) = self.shutdown(Instant::now() + Duration::from_secs(10)) {
-            log::error!("pool shutdown failed: {error}");
+        let _ = self.shutdown(Instant::now() + Duration::from_secs(10));
+        if let Some(server) = self.v1.as_mut() {
+            server.abandon();
         }
-        if let Some(worker) = self.worker.take() {
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_mut() {
+            server.abandon();
+        }
+        let _ = self.worker.take().map(|worker| {
             worker.thread().unpark();
-            if worker.is_finished() {
-                if worker.join().is_err() {
-                    log::error!("pool reconciliation worker panicked during final join");
-                }
-            } else {
-                self.abandoned.store(true, Ordering::Release);
-                drop(worker);
-            }
-        }
+        });
     }
 }
 

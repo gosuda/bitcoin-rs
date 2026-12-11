@@ -486,9 +486,13 @@ impl NodeServices {
         }
         let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
         #[cfg(feature = "pool")]
-        if producers_quiescent && let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(teardown_deadline) {
-                set_first_error(&mut first_error, error);
+        if let Some(mut pool) = self.pool.take() {
+            if producers_quiescent {
+                if let Err(error) = pool.shutdown(teardown_deadline) {
+                    set_first_error(&mut first_error, error);
+                }
+            } else {
+                pool.terminate_on_producer_timeout();
             }
         }
         let state = state.map(|state| {
@@ -3062,6 +3066,68 @@ mod tests {
             assert!(
                 elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
                 "teardown spent {elapsed:?} before the core joins after a producer join that took three seconds"
+            );
+            Ok(())
+        }
+
+        // POOL-09
+        #[test]
+        fn producer_timeout_abandons_a_blocked_pool_worker() -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (pool_release_tx, pool_release_rx) = mpsc::channel::<()>();
+            pool.test_install_worker(
+                thread::Builder::new()
+                    .name("pool-reconcile-blocked".into())
+                    .spawn(move || {
+                        let _ = entered_tx.send(());
+                        let _ = pool_release_rx.recv();
+                    })?,
+            );
+            entered_rx
+                .recv_timeout(WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("the synthetic pool worker never blocked"))?;
+            let (event_loop_release_tx, event_loop_release_rx) = mpsc::channel::<()>();
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(move || {
+                        let _ = event_loop_release_rx.recv();
+                    })?,
+            );
+            services.pool = Some(pool);
+            let started = std::time::Instant::now();
+            let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+            let pool_detached = services.pool.is_none();
+            drop(services);
+            let elapsed = started.elapsed();
+            let _ = pool_release_tx.send(());
+            let _ = event_loop_release_tx.send(());
+            assert!(
+                matches!(
+                    result,
+                    Err(RunError::ShutdownJoinTimeout {
+                        worker: "event loop"
+                    })
+                ),
+                "teardown with a blocked event loop must report the event loop timeout, not {result:?}"
+            );
+            assert!(
+                elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
+                "teardown and drop spent {elapsed:?} with the pool worker and event loop still blocked"
+            );
+            assert!(
+                pool_detached,
+                "teardown must detach the pool from services when it abandons the pool after a producer timeout"
             );
             Ok(())
         }
