@@ -103,6 +103,10 @@ Before each timed run, the runner asks the benchmark-enabled executable for its 
 
 Use a new report filename. The runner creates missing output directories and checks the destination before timing either arm.
 
+### Child-process timeouts
+
+`run` stops the harness command, including the cargo build, after `--timeout-s` seconds. The default is 3600 seconds. `run-binary` stops each offline import and bounds each loopback readiness wait after `--timeout-s` seconds. The default is 300 seconds. On expiry the runner stops the whole child process group and exits with status 2. The runner publishes no report for an expired run.
+
 ### Compare two revisions
 
 ```bash

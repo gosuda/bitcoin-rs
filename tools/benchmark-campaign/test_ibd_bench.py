@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -143,6 +147,119 @@ def _read_p2p_msg(sock: socket.socket, magic: bytes) -> tuple[str, bytes]:
         assert chunk
         payload += chunk
     return cmd, payload
+
+
+def _sh_quote(path: Path) -> str:
+    return "'" + str(path).replace("'", "'\\''") + "'"
+
+
+def _hanging_harness_source(own_pid_file: Path, child_pid_file: Path) -> str:
+    return (
+        "#!/bin/sh\n"
+        f"echo $$ > {_sh_quote(own_pid_file)}\n"
+        "sleep 600 &\n"
+        f"echo $! > {_sh_quote(child_pid_file)}\n"
+        "wait\n"
+    )
+
+
+def _hanging_harness_argv(root: Path) -> tuple[list[str], Path, Path]:
+    harness = root / "hanging-harness"
+    own_pid_file = root / "harness.pid"
+    child_pid_file = root / "grandchild.pid"
+    harness.write_text(
+        _hanging_harness_source(own_pid_file, child_pid_file), encoding="utf-8"
+    )
+    harness.chmod(0o700)
+    return [str(harness)], own_pid_file, child_pid_file
+
+
+def _hanging_binary_source(pid_file: Path) -> str:
+    return (
+        f"#!{sys.executable}\n"
+        "import hashlib, json, os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"PID_FILE = {str(pid_file)!r}\n"
+        "if '--benchmark-identity' in sys.argv:\n"
+        "    print(json.dumps({\n"
+        "        'identity': {\n"
+        "            'binary_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),\n"
+        "            'config_sha256': 'ab' * 32, 'hardware': 'fixture CPU', 'durability': 'atomic',\n"
+        "        },\n"
+        "        'revision': {'source': 'binary-build', 'commit': '12' * 20, 'dirty': False},\n"
+        "        'toolchain': dict.fromkeys(('profile', 'opt_level', 'rustc_version',\n"
+        "            'features', 'allocator', 'os', 'arch'), 'fixture'),\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+        "Path(PID_FILE).write_text(f'{os.getpid()}\\n{child.pid}\\n', encoding='utf-8')\n"
+        "time.sleep(600)\n"
+    )
+
+
+def _pid_dead(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[2]
+    except (OSError, IndexError):
+        return True
+    return state in ("Z", "X")
+
+
+def _wait_pid_dead(pid: int, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _pid_dead(pid):
+            return True
+        time.sleep(0.05)
+    return _pid_dead(pid)
+
+
+def _silent_kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _silent_killpg(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_cli(argv: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+    proc = subprocess.Popen(
+        [sys.executable, *argv],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _silent_killpg(proc.pid)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _read_stub_pids(
+    case: unittest.TestCase, own_pid_file: Path, child_pid_file: Path
+) -> tuple[int, int]:
+    case.assertTrue(own_pid_file.exists(), "stub did not start before the timeout")
+    case.assertTrue(child_pid_file.exists(), "stub did not spawn before the timeout")
+    harness_pid = int(own_pid_file.read_text(encoding="utf-8").strip())
+    grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    case.addCleanup(_silent_kill, harness_pid)
+    case.addCleanup(_silent_kill, grandchild_pid)
+    return harness_pid, grandchild_pid
 
 
 class IbdBenchTests(unittest.TestCase):
@@ -957,6 +1074,175 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 timeout_s=20.0,
             )
         self.assertIsInstance(run["tip_wall_ns"], int)
+
+    def test_bounded_command_stops_the_process_group_on_timeout(self) -> None:
+        from ibd_bench import _run_bounded
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv, own_pid_file, child_pid_file = _hanging_harness_argv(root)
+
+            def _expired(_signum: int, _frame: object) -> None:
+                raise AssertionError("bounded command ignored its timeout")
+
+            previous = signal.signal(signal.SIGALRM, _expired)
+            signal.alarm(120)
+            try:
+                started = time.monotonic()
+                with self.assertRaisesRegex(ContractError, "timed out"):
+                    _run_bounded(argv, label="test command", timeout_s=5)
+                elapsed = time.monotonic() - started
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+            self.assertLess(elapsed, 60)
+            harness_pid, grandchild_pid = _read_stub_pids(self, own_pid_file, child_pid_file)
+            self.assertTrue(_pid_dead(harness_pid))
+            self.assertTrue(_wait_pid_dead(grandchild_pid))
+
+    def test_run_command_times_out_a_hung_harness_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv, own_pid_file, child_pid_file = _hanging_harness_argv(root)
+            output = root / "result.json"
+            completed = _run_cli(
+                [
+                    str(HERE / "ibd_bench.py"),
+                    "run",
+                    "--harness-bin",
+                    argv[0],
+                    "--timeout-s",
+                    "3",
+                    "--output",
+                    str(output),
+                ],
+                timeout=90,
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn(b"timed out", completed.stderr)
+            self.assertIn(b"harness command", completed.stderr)
+            self.assertFalse(output.exists())
+            harness_pid, grandchild_pid = _read_stub_pids(self, own_pid_file, child_pid_file)
+            self.assertTrue(_pid_dead(harness_pid))
+            self.assertTrue(_wait_pid_dead(grandchild_pid))
+
+    def test_run_binary_offline_import_times_out_a_hung_binary(self) -> None:
+        skip_unless_tempdir_publishable(self)
+        magic = bytes.fromhex("fabfb5da")
+        genesis = bytes(80) + b"\x01"
+        second = bytes(79) + b"\x01\x02"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "binary"
+            pid_file = root / "binary.pid"
+            binary.write_text(_hanging_binary_source(pid_file), encoding="utf-8")
+            binary.chmod(0o700)
+            archive = root / "archive"
+            archive.write_bytes(
+                b"".join(
+                    magic + struct.pack("<I", len(block)) + block for block in (genesis, second)
+                )
+            )
+            manifest = root / "manifest"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "network": "regtest",
+                        "network_magic": magic.hex(),
+                        "blocks": [
+                            {"height": 0, "offset": 0},
+                            {"height": 1, "offset": 8 + len(genesis)},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            output = root / "result.json"
+            completed = _run_cli(
+                [
+                    str(HERE / "ibd_bench.py"),
+                    "run-binary",
+                    "--binary",
+                    str(binary),
+                    "--archive",
+                    str(archive),
+                    "--manifest",
+                    str(manifest),
+                    "--runs",
+                    "1",
+                    "--timeout-s",
+                    "3",
+                    "--allow-volatile-tmp",
+                    "--output",
+                    str(output),
+                ],
+                timeout=90,
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn(b"timed out", completed.stderr)
+            self.assertIn(b"offline import", completed.stderr)
+            self.assertFalse(output.exists())
+            pids = pid_file.read_text(encoding="utf-8").split()
+            self.assertEqual(len(pids), 2, "stub did not spawn before the timeout")
+            binary_pid, grandchild_pid = int(pids[0]), int(pids[1])
+            self.addCleanup(_silent_kill, binary_pid)
+            self.addCleanup(_silent_kill, grandchild_pid)
+            self.assertTrue(_pid_dead(binary_pid))
+            self.assertTrue(_wait_pid_dead(grandchild_pid))
+
+    def test_terminating_the_runner_stops_the_harness_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv, own_pid_file, child_pid_file = _hanging_harness_argv(root)
+            output = root / "result.json"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(HERE / "ibd_bench.py"),
+                    "run",
+                    "--harness-bin",
+                    argv[0],
+                    "--timeout-s",
+                    "600",
+                    "--output",
+                    str(output),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while not (own_pid_file.exists() and child_pid_file.exists()):
+                    if proc.poll() is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("stub did not start: cannot test termination forwarding")
+                    time.sleep(0.05)
+                self.assertIsNone(proc.poll(), "runner exited before the termination signal")
+                os.kill(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.fail("runner ignored SIGTERM")
+                self.assertEqual(proc.returncode, -signal.SIGTERM)
+                harness_pid, grandchild_pid = _read_stub_pids(
+                    self, own_pid_file, child_pid_file
+                )
+            finally:
+                _silent_killpg(proc.pid)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                for pid_file in (own_pid_file, child_pid_file):
+                    try:
+                        _silent_kill(int(pid_file.read_text(encoding="utf-8").strip()))
+                    except (OSError, ValueError):
+                        pass
+            self.assertTrue(_pid_dead(harness_pid))
+            self.assertTrue(_wait_pid_dead(grandchild_pid))
+            self.assertFalse(output.exists())
 
     def test_compare_cli_publishes_json_and_markdown(self) -> None:
         skip_unless_tempdir_publishable(self)
