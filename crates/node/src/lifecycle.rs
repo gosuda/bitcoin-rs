@@ -480,7 +480,17 @@ impl NodeServices {
             state.request_shutdown();
             state.p2p().shutdown();
         }
+        #[cfg(feature = "pool")]
+        if let Some(pool) = self.pool.as_ref() {
+            pool.request_shutdown();
+        }
         let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
+        #[cfg(feature = "pool")]
+        if producers_quiescent && let Some(mut pool) = self.pool.take() {
+            if let Err(error) = pool.shutdown(teardown_deadline) {
+                set_first_error(&mut first_error, error);
+            }
+        }
         let state = state.map(|state| {
             if producers_quiescent {
                 run_before_index_shutdown_hook();
@@ -495,12 +505,6 @@ impl NodeServices {
             &*state
         });
         shutdown::mark_shutdown_stage();
-        #[cfg(feature = "pool")]
-        if producers_quiescent && let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
-                set_first_error(&mut first_error, error);
-            }
-        }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         if let Some(state) = state {
             if let Err(error) = state.shutdown_prune_worker(join_deadline) {
@@ -2984,15 +2988,14 @@ mod tests {
             }
         }
 
-        fn require_initial_template_before_shutdown(
-            timing: ShutdownTiming,
-        ) -> Result<(), TestError> {
-            let temp = tempfile::tempdir()?;
-            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let mut config = isolated_config(&temp.path().join("node"));
+        fn pooled_config(
+            data_dir: &Path,
+            pool_listener: &std::net::TcpListener,
+        ) -> Result<NodeConfig, TestError> {
+            let mut config = isolated_config(data_dir);
             config.mining.payout_script = vec![0x51];
             config.pool = Some(crate::config::PoolConfig {
-                datadir: temp.path().join("pool"),
+                datadir: data_dir.with_file_name("pool"),
                 v1_bind: Some(pool_listener.local_addr()?),
                 sv2_bind: None,
                 sv2_authority_key: None,
@@ -3010,6 +3013,128 @@ mod tests {
                 min_payout_sat: 1_000,
                 max_payout_outputs: 10,
             });
+            Ok(config)
+        }
+
+        // POOL-09
+        #[test]
+        fn pool_drain_ends_at_the_shared_teardown_deadline() -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            pool.test_install_worker(
+                thread::Builder::new()
+                    .name("pool-reconcile-blocked".into())
+                    .spawn(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    })?,
+            );
+            entered_rx
+                .recv_timeout(WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("the synthetic pool worker never blocked"))?;
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(|| std::thread::sleep(Duration::from_secs(3)))?,
+            );
+            services.pool = Some(pool);
+            let started = std::time::Instant::now();
+            let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            let error = result.err().ok_or(TestError::UnexpectedSuccess(
+                "teardown with a pool worker blocked past the deadline succeeded",
+            ))?;
+            assert!(
+                matches!(error, RunError::PoolShutdownDeadlineExceeded),
+                "the pool must report its own deadline miss, not {error:?}"
+            );
+            assert!(
+                elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
+                "teardown spent {elapsed:?} before the core joins after a producer join that took three seconds"
+            );
+            Ok(())
+        }
+
+        // POOL-09
+        #[test]
+        fn pool_cancels_before_producer_joins_and_drains_within_shared_deadline()
+        -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let (current, previous) = seed_checkpoint(&state)?;
+            let control: Arc<dyn MiningControl> = Arc::new(crate::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.mining_block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![0x51],
+                bitcoin_rs_wire::mining::CoinbaseReserve::external(0),
+            ));
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            pool.test_install_v1_listener(pool_listener);
+            pool.start()?;
+            let pool_cancel = pool.cancel_reader();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(move || {
+                        let _ = release_rx.recv();
+                    })?,
+            );
+            services.pool = Some(pool);
+            let (result_tx, result_rx) = mpsc::channel();
+            let teardown = thread::Builder::new()
+                .name("teardown-witness".into())
+                .spawn(move || {
+                    let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                    let _ = result_tx.send(result);
+                })?;
+            let cancelled_before_producer = pool_cancel
+                .closed()
+                .recv_timeout(DRAIN_DEADLINE.saturating_sub(Duration::from_secs(1)));
+            let _ = release_tx.send(());
+            let result = result_rx
+                .recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("teardown with healthy pool did not finish"))?;
+            teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+            assert_eq!(
+                cancelled_before_producer,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                "pool cancellation must fire before waiting for commit producers to join"
+            );
+            result?;
+            assert_ne!(
+                std::fs::read(&current)?,
+                previous,
+                "a healthy pool that drained during producer join must allow the clean checkpoint"
+            );
+            Ok(())
+        }
+
+        fn require_initial_template_before_shutdown(
+            timing: ShutdownTiming,
+        ) -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
             let genesis = config.network.genesis_block_hash();
             let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
             let send_at_witness = match timing {

@@ -153,6 +153,21 @@ impl PoolService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_install_worker(&mut self, worker: JoinHandle<()>) {
+        self.worker = Some(worker);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_v1_listener(&mut self, listener: std::net::TcpListener) {
+        self.v1_listener = Some(listener);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.cancel.reader()
+    }
+
     pub(crate) fn start(&mut self) -> Result<(), RunError> {
         let mut refused_by_quarantine = false;
         match self.core.refresh(None, Vec::new()) {
@@ -254,11 +269,25 @@ impl PoolService {
         Ok(())
     }
 
+    pub(crate) fn request_shutdown(&self) {
+        self.cancel.trigger();
+        if let Some(server) = self.v1.as_ref() {
+            server.cancel_writer().trigger();
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_ref() {
+            server.stop();
+        }
+        if let Some(worker) = self.worker.as_ref() {
+            worker.thread().unpark();
+        }
+    }
+
     pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
         if self.abandoned.load(Ordering::Acquire) {
             return Err(RunError::PoolShutdownDeadlineExceeded);
         }
-        self.cancel.trigger();
+        self.request_shutdown();
         let mut failure = None;
         if let Some(server) = self.v1.as_mut() {
             match server.shutdown_until(deadline) {
