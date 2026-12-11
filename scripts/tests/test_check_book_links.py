@@ -68,10 +68,39 @@ class FixtureBook:
         self.book = self.root / "docs/book"
         self.src = self.book / "src"
         self.src.mkdir(parents=True)
-        self.write("SUMMARY.md", GOOD_SUMMARY)
+        self.write("SUMMARY.md", GOOD_SUMMARY + "\n- [Build](contribute/build-and-test.md)\n")
         self.write("intro.md", GOOD_INTRO)
         self.write("chapter.md", GOOD_CHAPTER)
+        self.write(
+            "contribute/build-and-test.md",
+            "The clippy profiles are not one command. They can be run as a whole "
+            "or split into lanes: `services` and `node-runtime`. The `services` "
+            "lane runs clippy over the workspace except `excluded`, and the "
+            "`node-runtime` lane checks `foo`.\n",
+        )
         self.tracked("crates/foo/src/lib.rs")
+        self.repo_write("Cargo.toml", '[workspace]\nmembers = ["crates/foo", "crates/excluded"]\n')
+        self.repo_write("crates/foo/Cargo.toml", '[package]\nname = "foo"\nversion = "0.1.0"\n')
+        self.repo_write("crates/excluded/Cargo.toml", '[package]\nname = "excluded"\nversion = "0.1.0"\n')
+        self.repo_write(
+            "docs/contracts/evidence-index.md",
+            "10 clauses, 8 with proof artifacts, 2 gaps.\n",
+        )
+        self.repo_write(
+            "scripts/ci-pr.sh",
+            "clippy_lane_services() {\n"
+            "  cargo clippy --locked --workspace --exclude excluded -- -D warnings\n"
+            "}\n"
+            "clippy_lane_node_runtime() {\n"
+            "  cargo clippy --locked -p foo --all-targets -- -D warnings\n"
+            "}\n",
+        )
+
+    def repo_write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
 
     def write(self, rel: str, text: str) -> Path:
         path = self.src / rel
@@ -139,7 +168,10 @@ class CheckBookLinksTests(unittest.TestCase):
         )
         self.assertEqual(
             self.book.lines(),
-            ["/src/SUMMARY.md:6: link target not found: missing.md"],
+            [
+                "/src/SUMMARY.md:6: link target not found: missing.md",
+                "/src/contribute/build-and-test.md:1: chapter not listed in SUMMARY.md",
+            ],
         )
 
     def test_dead_blob_path(self) -> None:
@@ -261,7 +293,7 @@ The clippy profiles are not one command. They can be run as a whole or split int
 """
 
 NEW_LANE_BLOCK = """\
-The clippy profiles are not one command. They can be run as a whole or split into lanes: `services` and `node-runtime`. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, then checks `bitcoin-rs-consensus`, `bitcoin-rs-chain`, and `bitcoin-rs-node` each with its native feature combination, and adds a production check of the `bitcoin-rs` binary.\
+The clippy profiles are not one command. They can be run as a whole or split into lanes: `services` and `node-runtime`. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary.\
 """
 
 LANE_FULL_NAMES = frozenset({
@@ -277,7 +309,7 @@ LANE_FULL_NAMES = frozenset({
     "bitcoin-rs-e2e",
 })
 
-LANE_FEATURES = frozenset({"silent-payments", "zmq"})
+LANE_FEATURES = frozenset({"silent-payments", "zmq", "p2mr-pqsig", "test-seam"})
 
 SERVICES_BODY = (
     "cargo clippy --locked --workspace --all-targets"
@@ -363,6 +395,43 @@ class ClippyLaneTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertIn("wire", findings[0])
 
+    def test_deleted_lane_label_is_reported(self) -> None:
+        block = NEW_LANE_BLOCK.replace("`node-runtime`", "the other lane")
+        self.assertNotIn("`node-runtime`", block)
+        findings = checker.clippy_lane_findings(
+            block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+        )
+        self.assertTrue(any("`node-runtime`" in finding for finding in findings))
+
+    def test_workspace_selected_package_passes(self) -> None:
+        block = "split into lanes: `services` checks `storage` and `node-runtime` checks `node`."
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            [],
+        )
+
+    def test_excluded_package_cannot_pose_as_checked(self) -> None:
+        block = "split into lanes: `services` checks `node` and `node-runtime` checks `node`."
+        findings = checker.clippy_lane_findings(
+            block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertIn("node", findings[0])
+
+    def test_except_list_documents_excludes(self) -> None:
+        block = (
+            "split into lanes: `services` runs clippy over the workspace except `node`, "
+            "with `wire` enabled, and `node-runtime` checks `node`."
+        )
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            [],
+        )
+
 
 class ActionCreditTests(unittest.TestCase):
     def test_uncredited_action_is_reported(self) -> None:
@@ -384,6 +453,60 @@ class ActionCreditTests(unittest.TestCase):
     def test_no_action_mention_is_clean(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `scripts/ci-setup.sh`.\n")
         self.assertEqual(checker.uncredited_action_findings(visible, ("lane",)), [])
+
+    def test_renamed_action_does_not_credit_stale_path(self) -> None:
+        _, visible = checker.visible_lines(
+            "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
+        )
+        findings = checker.uncredited_action_findings(
+            visible, ("uses: .github/actions/test-deps-v2",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_suffixed_action_reference_credits_exact_path(self) -> None:
+        _, visible = checker.visible_lines(
+            "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
+        )
+        findings = checker.uncredited_action_findings(
+            visible, ("uses: .github/actions/test-deps/action.yml",)
+        )
+        self.assertEqual(findings, [])
+
+
+class FailOpenTests(unittest.TestCase):
+    def make_book(self, root: Path) -> checker.Book:
+        src = root / "docs" / "book" / "src"
+        src.mkdir(parents=True)
+        (src / "SUMMARY.md").write_text(
+            "# Summary\n\n- [Chapter](chapter.md)\n", encoding="utf-8"
+        )
+        (src / "chapter.md").write_text("# Chapter\n", encoding="utf-8")
+        return checker.Book(str(root / "docs" / "book"))
+
+    def test_missing_inputs_are_reported_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            messages = [finding.message for finding in findings]
+            self.assertTrue(any("evidence index" in message for message in messages))
+            self.assertTrue(
+                any("clippy lane drift is unverifiable" in message for message in messages)
+            )
+
+    def test_unparseable_evidence_index_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            index = root / "docs" / "contracts"
+            index.mkdir(parents=True)
+            (index / "evidence-index.md").write_text("no counts here\n", encoding="utf-8")
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertTrue(
+                any("no clause counts" in finding.message for finding in findings)
+            )
 
 
 class LiveDocLintTests(unittest.TestCase):
