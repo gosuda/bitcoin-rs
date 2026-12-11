@@ -94,7 +94,7 @@ esac
                        "    mkdir -p \"$out/$t\"; printf 's' > \"$out/$t/seed\"\n"
                        "done",
             "cargo": '''
-[[ "${RUSTUP_TOOLCHAIN:-}" == nightly ]] || exit 98
+[[ "${RUSTUP_TOOLCHAIN:-}" == nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]] || exit 98
 [[ ! -v RUSTC_WRAPPER && ! -v CARGO_BUILD_BUILD_DIR ]] || exit 97
 # Preflight runs `cargo fuzz --version`; only cmin invocations are logged.
 [[ "$1" == fuzz && "$2" == cmin ]] || exit 0

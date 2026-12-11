@@ -49,6 +49,19 @@ sha256_check() {
   [[ "$got" == "$1" ]] || { printf 'sha256 mismatch for %s\n' "$2" >&2; exit 1; }
 }
 
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep "${CI_RETRY_DELAY:-2}"
+    fi
+  done
+  return 1
+}
+
 # resolve_reference_identity.py is the single owner of the fixture identity
 # tuple. Capturing stdout propagates the interpreter's exit status; the
 # while-read keeps this working under the bash 3.2 that still ships with
@@ -108,7 +121,7 @@ else
   fi
 fi
 
-curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --output "$download" "$url"
+retry curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 4 --retry-delay 4 --retry-max-time 600 --max-time 600 --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$download" "$url"
 sha256_check "$archive_hash" "$download"
 # Only the named, ignored fixture install is replaced, after archive custody.
 rm -rf -- "$install"

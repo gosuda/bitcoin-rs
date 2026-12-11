@@ -465,7 +465,11 @@ mod config_layered {
             ["hashblock", "rawblock", "sequence"]
         );
         assert_eq!(endpoints[0].hwm, None);
-        assert_eq!(endpoints[0].effective_hwm(), 1_000);
+        assert_eq!(
+            endpoints[0].effective_hwm(),
+            16,
+            "a default rawblock endpoint is capped by the byte budget"
+        );
         assert_eq!(endpoints[1].endpoint, "tcp://127.0.0.1:28333");
         assert_eq!(endpoints[1].effective_hwm(), 5_000);
         Ok(())

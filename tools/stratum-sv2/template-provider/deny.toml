@@ -1,0 +1,43 @@
+# cargo-deny config for the Stratum V2 template-provider spike.
+# Scope: `cargo deny check advisories` only. The root `deny.toml` owns bans,
+# licenses, and sources for the root workspace graph; this file documents the
+# forced-external splits of this side workspace and enforces yanked/advisory
+# screening on its own lockfile. CI runs this file through `scripts/ci-pr.sh
+# deny`. A full `cargo deny check` with this file is not a merge gate.
+
+[graph]
+all-features = true
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+# Audited, third-party-only splits forced by external consumers. The workspace
+# anchor of each family stays unskipped, so a new version of a skipped crate
+# fails. Every other duplicate in this graph is out of scope: only
+# `advisories` is enforced here.
+skip = [
+    # stratum-apps 0.8 wraps secp256k1 0.28 for its Noise_XX authority keys,
+    # while its rust-bitcoin re-export uses 0.29; the workspace anchor is 0.33.
+    { crate = "secp256k1@0.28.2", reason = "stratum-apps 0.8 upstream SV2 authority-key chain" },
+    { crate = "secp256k1@0.29.100", reason = "bitcoin 0.32.102 reference implementation" },
+    { crate = "secp256k1-sys@0.9.2", reason = "secp256k1 0.28.2 via stratum-apps 0.8" },
+    { crate = "secp256k1-sys@0.10.1", reason = "secp256k1 0.29.100 via bitcoin 0.32.102" },
+    # The same SV2 chain carries its own bitcoin_hashes 0.13.1 transport line
+    # beside the bitcoin 0.32 reference line; the workspace anchor is 1.2.0.
+    { crate = "bitcoin_hashes@0.13.1", reason = "stratum-apps 0.8 upstream SV2 transport chain" },
+    { crate = "bitcoin_hashes@0.14.101", reason = "bitcoin 0.32.102 reference implementation" },
+    { crate = "hex-conservative@0.1.2", reason = "bitcoin_hashes 0.13.1 via stratum-apps 0.8" },
+    { crate = "hex-conservative@0.2.3", reason = "bitcoin 0.32.102 reference implementation" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
