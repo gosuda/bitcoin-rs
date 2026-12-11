@@ -4559,9 +4559,11 @@ mod mining {
             released: bool,
         }
 
+        type AfterBodySync = Box<dyn FnOnce(BodyExtent) -> Result<(), StorageError> + Send>;
         pub(crate) struct SyncGate {
             state: Mutex<GateState>,
             cvar: Condvar,
+            after_sync: Mutex<Option<AfterBodySync>>,
         }
 
         impl SyncGate {
@@ -4573,6 +4575,7 @@ mod mining {
                         released: false,
                     }),
                     cvar: Condvar::new(),
+                    after_sync: Mutex::new(None),
                 })
             }
 
@@ -4778,7 +4781,21 @@ mod mining {
 
             fn sync(&self) -> Result<(), StorageError> {
                 self.gate.hold();
-                self.inner.sync()
+                self.inner.sync()?;
+                let callback = self
+                    .gate
+                    .after_sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(callback) = callback {
+                    let cursor = self
+                        .inner
+                        .append_cursor()
+                        .ok_or(StorageError::InvalidOperation("missing synced cursor"))?;
+                    callback(cursor)?;
+                }
+                Ok(())
             }
 
             fn flush_index(&self) -> Result<(), StorageError> {
@@ -4811,6 +4828,61 @@ mod mining {
                 gate,
                 _dir: dir,
             })
+        }
+
+        // CMT-02, RCV-03
+        #[test]
+        fn reorg_pin_after_body_sync_cannot_extend_the_committed_extent() -> Result<()> {
+            use bitcoin_rs_consensus::primitives::BlockImage;
+            let node = open_barrier_node()?;
+            let genesis = Network::Regtest.genesis_block();
+            let child = BlockImage::from_local(regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?);
+            let orphan = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
+                genesis.block_hash(),
+                genesis.header.time + 20,
+                1,
+            )?);
+            node.state.apply_block(&BlockImage::from_local(genesis))?;
+            let store = node
+                .state
+                .chainstate()
+                .block_body_store_handle()
+                .ok_or(TestError::Missing("body store"))?;
+            let certified = Arc::new(Mutex::new(None));
+            let observed = Arc::clone(&certified);
+            *node
+                .gate
+                .after_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Box::new(move |synced| {
+                    *observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(synced);
+                    store.persist_block_body(1, orphan.block_hash().0, orphan.bytes())
+                }));
+            node.state.apply_block(&child)?;
+            let head = node
+                .state
+                .durable_head()
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.tip, child.block_hash().0);
+            let expected = *certified
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                expected.is_some(),
+                "the side body must append after the sync"
+            );
+            assert_eq!(
+                head.body_extent, expected,
+                "the committed extent may name only bytes covered by fsync"
+            );
+            Ok(())
         }
 
         pub(crate) fn fresh_child(

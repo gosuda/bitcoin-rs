@@ -152,7 +152,7 @@ impl EpochState {
             hook(&last.outcome.tip, newest);
         }
         let sync_started = quanta::Instant::now();
-        sync_appended_blocks(handles)?;
+        let body_extent = sync_appended_blocks(handles)?;
         let sync_us = sync_started.elapsed().as_micros();
 
         let mut body_rows = Vec::with_capacity(self.pending.len());
@@ -181,10 +181,7 @@ impl EpochState {
             height: last.outcome.height,
             tip: last.outcome.hash,
             chain_tx_count: last.outcome.tip.chain_tx_count.to_wire(),
-            body_extent: handles
-                .block_body_store
-                .as_ref()
-                .and_then(|store| store.append_cursor()),
+            body_extent,
             undo_extent: Some((last.outcome.height, last.outcome.hash)),
         };
         let attestation = self

@@ -368,13 +368,15 @@ impl ReorgError {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
             Self::InvalidatedCleanup { source, .. } => source.requires_recovery(),
+            Self::BodyPersist { source, .. } => {
+                matches!(source, StorageError::BodyAppendRecovery(_))
+            }
             Self::UnknownBlock(_)
             | Self::CannotInvalidateGenesis
             | Self::NoValidTip
             | Self::Plan(_)
             | Self::MissingBody { .. }
             | Self::BodyStore { .. }
-            | Self::BodyPersist { .. }
             | Self::BodyDecode { .. }
             | Self::BodyHashMismatch { .. }
             | Self::BodyBytesMismatch { .. }

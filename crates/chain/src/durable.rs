@@ -44,11 +44,13 @@ impl DurableReceipt {
     }
 }
 
-pub(super) fn sync_appended_blocks(handles: &Chainstate) -> Result<(), ApplyError> {
+pub(super) fn sync_appended_blocks(
+    handles: &Chainstate,
+) -> Result<Option<bitcoin_rs_storage::BodyExtent>, ApplyError> {
     let Some(store) = handles.block_body_store.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
-    store.sync().map_err(ApplyError::DurableHeadCommit)
+    store.sync_extent().map_err(ApplyError::DurableHeadCommit)
 }
 
 pub(super) fn stored_body_row(
