@@ -30,7 +30,7 @@ def _pid_dead(pid: int) -> bool:
     except PermissionError:
         return False
     try:
-        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[2]
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
         return True
     return state in ("Z", "X")

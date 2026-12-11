@@ -3,12 +3,14 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 _SAMPLE_INTERVAL_S = 0.05
+_POST_KILL_WAIT_S = 30.0
 
 
 def allocated_bytes(directory):
@@ -51,7 +53,7 @@ def main():
         peak_scratch = 0
         start = time.monotonic()
         deadline = start + args.timeout_seconds
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True) as child:
             while True:
                 peak_scratch = max(peak_scratch, allocated_bytes(scratch))
                 try:
@@ -59,8 +61,18 @@ def main():
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
-                        child.kill()
-                        child.communicate()
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            child.communicate(timeout=_POST_KILL_WAIT_S)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            child.communicate()
                         print(
                             f"census child exceeded the {args.timeout_seconds:g}s timeout",
                             file=sys.stderr,
