@@ -720,8 +720,8 @@ mod tests {
     };
     use bitcoin_rs_consensus::header_rules::ChainWork;
     use bitcoin_rs_consensus::primitives::{
-        Block, BlockHash, BlockImage, Hash256, Header, Network, OutPoint, Tx, TxIn, TxOut, Txid,
-        consensus_bytes,
+        Block, BlockHash, BlockImage, Hash256, Header, Network, OutPoint, Sequence, Tx, TxIn,
+        TxOut, Txid, consensus_bytes,
     };
     use bitcoin_rs_storage::split_chainstate_cache_budget;
     use crossbeam_channel::unbounded;
@@ -17464,6 +17464,128 @@ mod tests {
             .unwrap_or_else(|| panic!("a purged pin must be requested again"));
         let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
         assert_eq!(heights, vec![1]);
+        Ok(())
+    }
+
+    // SYNC-04
+    #[test]
+    fn mutated_pinned_body_is_requested_again_after_rejection() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let diverged = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        state.apply_block(&BlockImage::from_local(diverged.clone()))?;
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=2u32 {
+            let block = regtest_fixture::mined_block_with_prev_hash(
+                prev,
+                height,
+                vec![regtest_fixture::coinbase(height + 100)],
+            )?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let headers: Vec<Header> = fork.iter().map(|block| block.header).collect();
+        chain
+            .admit_headers(&headers)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        let peers = state.peer_table();
+        let addr = test_addr(9_205, 0)?;
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 100));
+        let source = current_source(&peers, addr);
+        let first_hash = Hash256::from_le_bytes(fork[0].block_hash().as_bytes());
+        {
+            let mut scheduler = sync.scheduler.lock();
+            match scheduler.stager.insert(
+                first_hash,
+                None,
+                BlockImage::from_local(fork[0].clone()),
+                Some(source),
+                Instant::now(),
+            ) {
+                crate::p2p::block_stager::StagedBlock::Memory { .. } => {}
+                other => panic!("stage attributed body: {other:?}"),
+            }
+        }
+        assert!(sync.outweighed_branch_target().is_some());
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            !sync.scheduler.lock().stager.contains(&first_hash),
+            "a pinned body must leave the stager so the missing tail can be requested"
+        );
+        let mut tampered = regtest_fixture::coinbase(101);
+        tampered.inputs[0].sequence = Sequence::ZERO;
+        let mutated = Block {
+            header: fork[0].header,
+            txs: vec![tampered],
+        };
+        assert_eq!(mutated.block_hash(), fork[0].block_hash());
+        let store = chain
+            .block_body_store_handle()
+            .ok_or_else(|| TestError::message("missing body store"))?;
+        store.persist_block_body(1, first_hash, &consensus_bytes(&mutated))?;
+        let reloaded = store
+            .load_block_body(1, first_hash)?
+            .ok_or_else(|| TestError::message("missing overwritten body"))?;
+        assert_eq!(
+            reloaded,
+            consensus_bytes(&mutated),
+            "the store must hold the mutated bytes for the rejection path"
+        );
+        let second_hash = Hash256::from_le_bytes(fork[1].block_hash().as_bytes());
+        {
+            let mut scheduler = sync.scheduler.lock();
+            match scheduler.stager.insert(
+                second_hash,
+                None,
+                BlockImage::from_local(fork[1].clone()),
+                Some(source),
+                Instant::now(),
+            ) {
+                crate::p2p::block_stager::StagedBlock::Memory { .. } => {}
+                other => panic!("stage attributed body: {other:?}"),
+            }
+        }
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            peers.is_current(source),
+            "a mutated body must not punish its source as consensus-invalid"
+        );
+        let tip = sync
+            .chain
+            .chain_tip()
+            .ok_or_else(|| TestError::message("missing chain tip"))?;
+        let tree = sync.chain.block_tree();
+        let never_refused = |_: Hash256| false;
+        let mut refusals = crate::p2p::download_window::RefusalFilter::new(&never_refused);
+        let mut scheduler = sync.scheduler.lock();
+        let super::SchedulerState { window, stager, .. } = &mut *scheduler;
+        let request = window
+            .next_peer_request(
+                stager,
+                source,
+                &tip,
+                1,
+                100,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a rejected pin must be requested again"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert!(heights.contains(&1));
         Ok(())
     }
 

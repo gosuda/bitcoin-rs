@@ -87,6 +87,7 @@ impl BlockSync {
                     };
                     let mut scheduler = self.scheduler.lock();
                     scheduler.stager.retire_applied(&hash);
+                    scheduler.window.forget_stored_body(hash);
                     scheduler
                         .window
                         .requeue_for_retry(&hash, height, Instant::now());
