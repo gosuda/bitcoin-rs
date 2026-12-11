@@ -36,6 +36,7 @@ pub struct Handler {
     ctx: Arc<Context>,
     stop: bitcoin_rs_consensus::latch::LatchWriter,
     blocking_requests: parking_lot::Mutex<(usize, usize)>,
+    blocking_requests_changed: parking_lot::Condvar,
 }
 
 impl Handler {
@@ -45,6 +46,7 @@ impl Handler {
             ctx,
             stop: bitcoin_rs_consensus::latch::LatchWriter::new(),
             blocking_requests: parking_lot::Mutex::new((0, 16)),
+            blocking_requests_changed: parking_lot::Condvar::new(),
         }
     }
 
@@ -60,6 +62,7 @@ impl Handler {
             ));
         }
         budget.0 += 1;
+        self.blocking_requests_changed.notify_all();
         Ok(BlockingRequest(self))
     }
 
@@ -744,17 +747,9 @@ mod registry_tests {
     }
 
     fn await_waiter(handler: &Handler) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            let active = handler.blocking_requests.lock().0;
-            if active != 0 {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "request must enter the bounded wait quota"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut budget = handler.blocking_requests.lock();
+        while budget.0 == 0 {
+            handler.blocking_requests_changed.wait(&mut budget);
         }
     }
 

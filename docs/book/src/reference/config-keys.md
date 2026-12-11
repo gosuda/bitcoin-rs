@@ -156,6 +156,8 @@ topics = ["hashblock", "hashtx", "rawblock", "rawtx", "sequence"]
 hwm = 1000
 ```
 
+`hwm` defaults to 1,000; a `rawblock` endpoint without an explicit `hwm` uses 16 messages, and `getzmqnotifications` reports 16 for every topic on that socket.
+
 ## A complete regtest file
 
 This file starts a regtest node with the same settings as the examples. `$DATA` stands for the data directory you pass to `--data-dir` or the `data_dir` key:

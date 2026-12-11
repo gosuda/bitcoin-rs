@@ -586,7 +586,7 @@ impl Mempool {
             .map(|insert| insert.entry.txid)
             .filter(|_| prepared.fee_estimation == FeeEstimation::Estimate);
         if let Some(entry) = prepared.entry {
-            changes.extend(self.commit_insert(entry).changes);
+            changes.extend(self.commit_insert(entry, None).changes);
         }
         if let Some(txid) = arrival {
             self.record_entry_arrival(txid);

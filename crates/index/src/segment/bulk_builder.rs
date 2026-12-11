@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 #[cfg(test)]
 use bitcoin_rs_storage::budget::UnboundedBudget;
@@ -192,9 +192,10 @@ pub struct StreamingSegmentBuilder {
 fn next_builder_serial() -> u64 {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
-        live.insert(serial);
-    }
+    LIVE_BUILDER_SERIALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(serial);
     serial
 }
 
@@ -214,8 +215,8 @@ fn serial_of_run_file(name: &str) -> Option<u64> {
 fn sweep_stale_runs(scratch_dir: &Path) {
     let live = LIVE_BUILDER_SERIALS
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let Ok(entries) = std::fs::read_dir(scratch_dir) else {
         return;
     };
@@ -615,9 +616,10 @@ impl StreamingSegmentBuilder {
 impl Drop for StreamingSegmentBuilder {
     fn drop(&mut self) {
         self.release_all();
-        if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
-            live.remove(&self.builder_serial);
-        }
+        LIVE_BUILDER_SERIALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.builder_serial);
     }
 }
 
@@ -1810,6 +1812,37 @@ mod tests {
                 (2, POSTING_FLAG_FUNDING),
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_live_registry_keeps_live_run_files() -> Result<(), BulkBuilderError> {
+        let dir = tempfile::tempdir()?;
+        let serial = next_builder_serial();
+        let name = format!("{RUN_FILE_PREFIX}{serial:016x}-txdir-000000");
+        std::fs::write(dir.path().join(&name), b"live")?;
+        let poison = std::thread::spawn(|| {
+            let _guard = LIVE_BUILDER_SERIALS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            panic!("poison sentinel");
+        });
+        let _ = poison.join();
+        assert!(LIVE_BUILDER_SERIALS.is_poisoned());
+        sweep_stale_runs(dir.path());
+        assert!(
+            dir.path().join(&name).is_file(),
+            "a poisoned registry must still protect a live builder file"
+        );
+        let _ = next_builder_serial();
+        assert!(
+            dir.path().join(&name).is_file(),
+            "registering after poison must not sweep a live builder file"
+        );
+        LIVE_BUILDER_SERIALS.clear_poison();
+        if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
+            live.remove(&serial);
+        }
         Ok(())
     }
 }

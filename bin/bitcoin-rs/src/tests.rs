@@ -568,7 +568,11 @@ hwm = 5000
     let endpoints = &config.notifications.zmq;
     assert_eq!(endpoints.len(), 2);
     assert_eq!(endpoints[0].endpoint, "tcp://127.0.0.1:28332");
-    assert_eq!(endpoints[0].effective_hwm(), 1_000);
+    assert_eq!(
+        endpoints[0].effective_hwm(),
+        16,
+        "a default rawblock endpoint is capped by the byte budget"
+    );
     assert_eq!(endpoints[1].effective_hwm(), 5_000);
 }
 

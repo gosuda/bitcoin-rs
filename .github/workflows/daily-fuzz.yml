@@ -32,6 +32,7 @@ jobs:
   fuzz-matrix:
     name: Discover fuzz targets
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
     steps:
@@ -75,9 +76,8 @@ jobs:
           path: .fuzz-corpus
           persist-credentials: false
       - uses: ./.github/actions/native-deps
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          components: llvm-tools-preview
+      - name: Install the pinned nightly
+        run: bash scripts/ci-setup.sh nightly
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-fuzz
         with:
           tool: cargo-fuzz@0.13.2

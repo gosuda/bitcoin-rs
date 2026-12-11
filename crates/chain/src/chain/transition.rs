@@ -74,7 +74,18 @@ impl TransitionAuthority {
         }
     }
 
+    #[cfg(not(any(test, feature = "test-seam")))]
     pub(crate) fn contended(&self) -> bool {
+        self.waiting_lanes()
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[must_use]
+    pub fn contended(&self) -> bool {
+        self.waiting_lanes()
+    }
+
+    fn waiting_lanes(&self) -> bool {
         self.stable
             .gate
             .state

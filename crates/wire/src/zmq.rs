@@ -1,4 +1,5 @@
 use bitcoin_rs_consensus::primitives::{Hash256, Txid};
+use bitcoin_rs_consensus::verify_block::MAX_BLOCK_SERIALIZED_SIZE;
 
 #[cfg(test)]
 use bitcoin_rs_consensus::primitives::{Amount, LockTime, Script, Sequence, Witness};
@@ -24,6 +25,13 @@ pub enum ZmqTopic {
 
 const DEFAULT_ZMQ_HWM: u32 = 1_000;
 
+const RAW_BLOCK_QUEUE_BYTE_BUDGET: u64 = 64 * 1024 * 1024;
+
+fn raw_block_hwm_cap() -> u32 {
+    let messages = RAW_BLOCK_QUEUE_BYTE_BUDGET / MAX_BLOCK_SERIALIZED_SIZE;
+    u32::try_from(messages).unwrap_or_else(|err| panic!("queue cap fits: {err}"))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ZmqEndpointConfig {
@@ -36,7 +44,12 @@ pub struct ZmqEndpointConfig {
 impl ZmqEndpointConfig {
     #[must_use]
     pub fn effective_hwm(&self) -> u32 {
-        self.hwm.unwrap_or(DEFAULT_ZMQ_HWM)
+        let hwm = self.hwm.unwrap_or(DEFAULT_ZMQ_HWM);
+        if self.hwm.is_none() && self.topics.contains(&ZmqTopic::RawBlock) {
+            hwm.min(raw_block_hwm_cap())
+        } else {
+            hwm
+        }
     }
 }
 
@@ -757,23 +770,30 @@ mod tests {
         subscriber.connect(&endpoint)?;
 
         let hash = Hash256::from_le_bytes(&[0x22_u8; 32]);
-        thread::sleep(Duration::from_millis(100));
-        publisher.publish_sequence(SequenceEvent::Connected(hash));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            publisher.publish_sequence(SequenceEvent::Connected(hash));
+            if subscriber.poll(zmq::POLLIN, 25)? != 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ZMQ subscription timed out");
+        }
+        let mut connected = subscriber.recv_multipart(0)?;
+        while subscriber.poll(zmq::POLLIN, 50)? != 0 {
+            connected = subscriber.recv_multipart(0)?;
+        }
         publisher.publish_sequence(SequenceEvent::Disconnected(hash));
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut received = Vec::new();
-        while Instant::now() < deadline && received.len() < 2 {
+        let disconnected = loop {
             match subscriber.recv_multipart(zmq::DONTWAIT) {
-                Ok(frames) => received.push(frames),
-                Err(zmq::Error::EAGAIN) if Instant::now() < deadline => {
+                Ok(frames) => break frames,
+                Err(zmq::Error::EAGAIN) => {
+                    assert!(Instant::now() < deadline, "ZMQ disconnect frame timed out");
                     thread::sleep(Duration::from_millis(25));
                 }
                 Err(error) => return Err(error.into()),
             }
-        }
-        assert_eq!(received.len(), 2);
-        let connected = &received[0];
-        let disconnected = &received[1];
+        };
         assert_eq!(connected[0], b"sequence");
         assert_eq!(connected[1].len(), 33);
         assert_eq!(connected[1][..32], reversed_hash_body(hash.to_le_bytes()));
@@ -827,6 +847,33 @@ mod tests {
             ],
             "enumeration must report every bound publication in bind order with its own hwm"
         );
+        Ok(())
+    }
+
+    // API-04
+    #[cfg(feature = "zmq")]
+    #[test]
+    fn rawblock_default_hwm_is_capped_by_byte_budget() -> TestResult {
+        let rawblock = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-rawblock-default-hwm".to_owned(),
+            topics: vec![ZmqTopic::RawBlock],
+            hwm: None,
+        }])?;
+        assert_eq!(rawblock.active_notifiers()[0].hwm, 16);
+
+        let hashblock = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-hashblock-default-hwm".to_owned(),
+            topics: vec![ZmqTopic::HashBlock],
+            hwm: None,
+        }])?;
+        assert_eq!(hashblock.active_notifiers()[0].hwm, 1_000);
+
+        let explicit = SocketZmqPublisher::bind(&[ZmqEndpointConfig {
+            endpoint: "inproc://bitcoin-rs-zmq-rawblock-explicit-hwm".to_owned(),
+            topics: vec![ZmqTopic::RawBlock],
+            hwm: Some(100),
+        }])?;
+        assert_eq!(explicit.active_notifiers()[0].hwm, 100);
         Ok(())
     }
 

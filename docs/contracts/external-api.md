@@ -285,6 +285,9 @@ wallet interoperability remain unverified.
 - Delivery is bounded and optional.
 - Queue overflow records a sticky gap plus reconcile signal instead of growing memory.
 - High-water marks stay per endpoint (`DEFAULT_ZMQ_HWM = 1_000`).
+- A `rawblock` endpoint without an explicit `hwm` uses a 16-message cap.
+  This is a 64 MiB queue budget divided by `MAX_BLOCK_SERIALIZED_SIZE` (4_000_000 bytes).
+  An explicit `hwm` overrides this cap.
 - Canonical estimator and relay accounting is never dropped (`MPL-04`).
 
 ### `API-05`: Solo-mining generate path

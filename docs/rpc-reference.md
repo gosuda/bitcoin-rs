@@ -83,7 +83,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `getmempoolancestors` | 0.4.0 |  |
 | `getmempooldescendants` | 0.4.0 |  |
 | `uptime` | 0.4.0 |  |
-| `getzmqnotifications` | 0.4.0 | Requires the zmq feature and --enablezmq* startup flags. |
+| `getzmqnotifications` | 0.4.0 | Requires the zmq feature and --enablezmq* startup flags. Reports the live socket high-water mark; an endpoint whose topics include `rawblock` and that does not set `hwm` reports 16 for every topic on that socket. |
 | `getdescriptorinfo` | 0.4.0 |  |
 | `deriveaddresses` | 0.4.0 |  |
 | `getnetworkinfo` | 0.4.0 |  |

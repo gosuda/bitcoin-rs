@@ -151,6 +151,20 @@ pub struct ChainEventPublisher {
     snapshot: RwLock<ChainSnapshot>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_PAUSE: std::cell::RefCell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pause_next_record(entered: std::sync::mpsc::Sender<()>, release: std::sync::mpsc::Receiver<()>) {
+    RECORD_PAUSE.with(|cell| {
+        *cell.borrow_mut() = Some((entered, release));
+    });
+}
+
 impl ChainEventPublisher {
     pub fn new(initial: ChainSnapshot) -> Self {
         Self {
@@ -181,8 +195,14 @@ impl ChainEventPublisher {
     }
 
     pub fn record(&self, kind: HintKind, height: u32, hash: Hash256) -> ChainEventHint {
+        let mut snapshot = self.snapshot.write();
+        #[cfg(test)]
+        if let Some((entered, release)) = RECORD_PAUSE.with(|cell| cell.take()) {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.snapshot.write() = ChainSnapshot {
+        *snapshot = ChainSnapshot {
             epoch: self.epoch,
             sequence,
             tip_hash: hash,
@@ -460,5 +480,67 @@ mod tests {
         assert_eq!(event.epoch, 7);
         assert_eq!(event.sequence, 42);
         assert_eq!(publisher.snapshot().sequence, 42);
+    }
+
+    // EVT-01
+    #[expect(clippy::expect_used)]
+    #[test]
+    fn concurrent_records_allocate_sequences_in_write_order() {
+        let publisher = ChainEventPublisher::detached(7);
+        let hash_a = Hash256::from_le_bytes(&[1; 32]);
+        let hash_b = Hash256::from_le_bytes(&[2; 32]);
+        let initial = publisher.snapshot();
+        assert_eq!(initial.sequence, 0);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        std::thread::scope(|scope| {
+            let _release_on_panic = ReleaseOnDrop(Some(release_tx.clone()));
+            scope.spawn(|| {
+                pause_next_record(entered_tx, release_rx);
+                let _ = publisher.record(HintKind::Connected, 10, hash_a);
+            });
+            entered_rx
+                .recv()
+                .expect("A must pause inside record holding the publish lock");
+            assert!(
+                publisher.snapshot.try_read().is_none(),
+                "A holds the publish write lock while paused inside record"
+            );
+            assert_eq!(
+                publisher.sequence.load(Ordering::SeqCst),
+                0,
+                "sequence allocation waits for the lock"
+            );
+            let second = scope.spawn(|| publisher.record(HintKind::Connected, 11, hash_b).sequence);
+            let _ = release_tx.send(());
+            let middle = publisher.snapshot();
+            assert!(
+                middle.sequence == 1 || middle.sequence == 2,
+                "an intermediate read must observe a published record"
+            );
+            if middle.sequence == 1 {
+                assert_eq!(middle.tip_hash, hash_a);
+                assert_eq!(middle.tip_height, 10);
+            } else {
+                assert_eq!(middle.tip_hash, hash_b);
+                assert_eq!(middle.tip_height, 11);
+            }
+            let seq_b = second.join().expect("B must publish after A releases");
+            assert_eq!(seq_b, 2);
+        });
+        let final_ = publisher.snapshot();
+        assert_eq!(final_.sequence, 2);
+        assert_eq!(final_.tip_hash, hash_b);
+        assert_eq!(final_.tip_height, 11);
+        assert!(final_.sequence > initial.sequence);
     }
 }

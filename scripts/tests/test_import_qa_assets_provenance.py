@@ -99,7 +99,7 @@ esac
             "mv": f"[[ \"${{FAIL_STAGE:-}}\" != provenance_publish ]] || exit {PROVENANCE_PUBLISH_STATUS}\n"
                   "exec /usr/bin/mv \"$@\"",
             "cargo": f'''
-[[ "${{RUSTUP_TOOLCHAIN:-}}" == nightly ]] || exit 98
+[[ "${{RUSTUP_TOOLCHAIN:-}}" == nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]] || exit 98
 [[ ! -v RUSTC_WRAPPER && ! -v CARGO_BUILD_BUILD_DIR ]] || exit 97
 printf '%s\\n' "${{!#}}" >> "$TEST_ROOT/cmin.log"
 [[ "${{FAIL_STAGE:-}}" != cmin ]] || exit {CMIN_STATUS}

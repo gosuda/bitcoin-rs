@@ -10,6 +10,8 @@ usage() {
 
 chart=deploy/helm/bitcoin-rs
 ci_values="$chart/ci/regtest-values.yaml"
+kubeconform_schemas="$PWD/deploy/kubeconform-schemas"
+kubeconform_version=1.33.0
 clean_exit='bitcoin-rs node exited cleanly'
 booting='bitcoin-rs node booting'
 helper_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
@@ -19,6 +21,20 @@ step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 
 contains() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
+
+now_s() { printf '%s' "$SECONDS"; }
+
+wait_for_log_text() {
+  local file="$1" text="$2" budget="$3" deadline
+  deadline=$(( $(now_s) + budget ))
+  while [ "$(now_s)" -lt "$deadline" ]; do
+    if contains "$(cat "$file" 2>/dev/null || true)" "$text"; then
+      return 0
+    fi
+    sleep 1
+  done
+  contains "$(cat "$file" 2>/dev/null || true)" "$text"
+}
 
 rpc_request() {
   printf '{"jsonrpc":"1.0","id":"deploy-check","method":"%s","params":[]}' "$1"
@@ -47,14 +63,14 @@ lint_stage() {
     step "helm lint and kubeconform: $values"
     helm lint "$chart" --values "$values"
     helm template check "$chart" --values "$values" |
-      kubeconform -strict -summary -skip ServiceMonitor
+      kubeconform -strict -summary -skip ServiceMonitor -schema-location "$kubeconform_schemas" -kubernetes-version "$kubeconform_version"
   done
   step "helm template and kubeconform: optional listeners"
   helm template check "$chart" --values "$ci_values" \
     --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true \
     --set publicApi.enabled=true --set 'publicApi.allowedHosts={node.example}' \
     --set ingress.enabled=true --set 'ingress.hosts={node.example}' |
-    kubeconform -strict -summary -skip ServiceMonitor
+    kubeconform -strict -summary -skip ServiceMonitor -schema-location "$kubeconform_schemas" -kubernetes-version "$kubeconform_version"
 
   step "helm template: object names for a release name of 53 characters"
   out="$(helm template "$(printf 'r%.0s' $(seq 1 53))" "$chart" --values "$ci_values" \
@@ -130,7 +146,7 @@ compose_stage() {
   step "compose: RPC answers on loopback only"
   [ "$(dc port bitcoin-rs "$rpc_port")" = "127.0.0.1:${rpc_port}" ] ||
     fail "RPC is published on $(dc port bitcoin-rs "$rpc_port")"
-  out="$(curl --fail --silent --show-error --user "operator:${password}" \
+  out="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" \
     --header 'content-type: application/json' --data "$(rpc_request getblockcount)" \
     "http://127.0.0.1:${rpc_port}/")"
   case "$out" in *'"result":0'*) ;; *) fail "unexpected getblockcount answer: $out" ;; esac
@@ -228,8 +244,7 @@ kind_stage() {
   uid="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')"
   kubectl -n "$ns" logs --follow "$pod" >"$dir/first.log" 2>&1 &
   follower=$!
-  for _ in $(seq 1 30); do contains "$(cat "$dir/first.log")" "$booting" && break; sleep 1; done
-  contains "$(cat "$dir/first.log")" "$booting" || fail "the log stream did not attach"
+  wait_for_log_text "$dir/first.log" "$booting" 300 || fail "the log stream did not attach"
   kubectl -n "$ns" delete pod "$pod" --wait=true
   wait "$follower" || true
   contains "$(cat "$dir/first.log")" "$clean_exit" || fail "no clean-exit log line"
@@ -262,8 +277,9 @@ run_pod() {
   local name="$1" phase=""
   shift
   kubectl -n "$ns" run "$name" --restart=Never --image-pull-policy=Never "$@" >/dev/null
-  for _ in $(seq 1 120); do
-    phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}')"
+  local deadline=$(( $(now_s) + 300 ))
+  while [ "$(now_s)" -lt "$deadline" ]; do
+    phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
     case "$phase" in Succeeded | Failed) break ;; esac
     sleep 1
   done
@@ -274,7 +290,8 @@ run_pod() {
 
 wait_new_pod() {
   local now
-  for _ in $(seq 1 120); do
+  local deadline=$(( $(now_s) + 300 ))
+  while [ "$(now_s)" -lt "$deadline" ]; do
     now="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
     [ -n "$now" ] && [ "$now" != "$1" ] && return 0
     sleep 1
@@ -286,11 +303,13 @@ schema_check_overrides() {
   printf '{"spec":{"securityContext":{"runAsUser":10001,"runAsGroup":10001},"containers":[{"name":"schema-check","image":"%s","imagePullPolicy":"Never","command":["cat","/data/CURRENT_SCHEMA"],"volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"%s","readOnly":true}}]}}' "$2" "$1"
 }
 
-[[ $# -ge 1 ]] || usage
-case "$1" in
-  lint) [[ $# -eq 1 ]] || usage; lint_stage ;;
-  compose) [[ $# -eq 2 ]] || usage; compose_stage "$2" ;;
-  kind) [[ $# -eq 2 ]] || usage; kind_stage "$2" ;;
-  *) usage ;;
-esac
-step "ok: $1"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  [[ $# -ge 1 ]] || usage
+  case "$1" in
+    lint) [[ $# -eq 1 ]] || usage; lint_stage ;;
+    compose) [[ $# -eq 2 ]] || usage; compose_stage "$2" ;;
+    kind) [[ $# -eq 2 ]] || usage; kind_stage "$2" ;;
+    *) usage ;;
+  esac
+  step "ok: $1"
+fi

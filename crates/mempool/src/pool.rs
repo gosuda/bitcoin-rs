@@ -2597,7 +2597,11 @@ impl Mempool {
         Ok(PreparedInsert { entry })
     }
 
-    pub(crate) fn commit_insert(&mut self, prepared: PreparedInsert) -> MutationResult {
+    pub(crate) fn commit_insert(
+        &mut self,
+        prepared: PreparedInsert,
+        defer: Option<&mut Vec<EntryId>>,
+    ) -> MutationResult {
         let entry = prepared.entry;
         let txid = entry.txid;
         if let Some(capture) = &mut self.accepted_capture {
@@ -2652,7 +2656,10 @@ impl Mempool {
         } else {
             self.refresh_insert_metadata(id, added_vsize, added_fee, added_fee_delta);
         }
-        self.relinearize_from_seed(component, id);
+        match defer {
+            Some(deferred) => deferred.push(id),
+            None => self.relinearize_from_seed(component, id),
+        }
         bitcoin_rs_consensus::trace::added(|| {
             (
                 txid.as_bytes().as_ptr(),
@@ -2661,6 +2668,23 @@ impl Mempool {
             )
         });
         self.finish_mutation(changes)
+    }
+
+    pub(crate) fn flush_relinearize(&mut self, dirty: &[EntryId]) {
+        let mut seeds = dirty.to_vec();
+        seeds.sort_unstable();
+        seeds.dedup();
+        let mut flushed: Vec<u32> = Vec::new();
+        for seed in seeds {
+            let Some(component) = self.component_id(seed) else {
+                continue;
+            };
+            if flushed.contains(&component) {
+                continue;
+            }
+            flushed.push(component);
+            self.relinearize_from_seed(component, seed);
+        }
     }
 
     fn account_insert(&mut self, id: EntryId, admitted_sequence: u64) {
@@ -4573,13 +4597,177 @@ mod tests {
     use alloc::vec::Vec;
     use hashbrown::HashSet;
 
-    use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Tx, TxIn, TxOut};
+    use bitcoin_rs_consensus::primitives::{
+        Amount, Hash256, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Witness,
+    };
 
     use super::*;
     use crate::rbf::LimitEnforcement;
 
     fn change_txids(result: &crate::mutation::MutationResult) -> Vec<Hash256> {
         result.changes.iter().map(|change| change.txid).collect()
+    }
+
+    mod opt_linearize_harness {
+        use super::*;
+
+        fn next(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *state = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+
+        fn tx(counter: u64, parents: &[Txid]) -> Tx {
+            Tx {
+                version: 2,
+                lock_time: LockTime::ZERO,
+                inputs: parents
+                    .iter()
+                    .map(|parent_txid| TxIn {
+                        previous_output: OutPoint::new(*parent_txid, 0),
+                        script_sig: Script::new(),
+                        sequence: Sequence::MAX,
+                        witness: Witness::new(),
+                    })
+                    .collect(),
+                outputs: alloc::vec![TxOut {
+                    value: Amount::from_sat(5_000 + counter),
+                    script_pubkey: counter.to_le_bytes().to_vec().into(),
+                }],
+            }
+        }
+
+        fn entry(counter: u64, parents: &[Txid], fee: u64) -> MempoolEntry {
+            MempoolEntry::new(Arc::new(tx(counter, parents)), 100, fee, 1, 0, 0)
+        }
+
+        fn fingerprint(pool: &Mempool) -> Vec<(Vec<Txid>, i128, u64)> {
+            pool.derived
+                .chunks
+                .chunks_descending(pool)
+                .map(|view| (view.txids.to_vec(), view.modified_fee, view.charged_weight))
+                .collect()
+        }
+
+        fn pick(state: &mut u64, live: &[Txid]) -> Txid {
+            let len = u64::try_from(live.len()).expect("live pool length fits in u64");
+            let at = usize::try_from(next(state) % len).expect("picked index fits in usize");
+            live[at]
+        }
+
+        fn op_insert(pool: &mut Mempool, state: &mut u64, live: &mut Vec<Txid>, counter: &mut u64) {
+            *counter += 1;
+            let fee = 1_000 + next(state) % 50_000;
+            let mut parents: Vec<Txid> = Vec::new();
+            for _ in 0..2 {
+                if live.is_empty() {
+                    break;
+                }
+                let candidate = pick(state, live);
+                if parents.contains(&candidate) {
+                    continue;
+                }
+                let Some(parent_id) = pool.entry_id_by_txid(&candidate) else {
+                    continue;
+                };
+                if pool.ancestor_ids_for_entry(parent_id).len() > 60 {
+                    continue;
+                }
+                parents.push(candidate);
+            }
+            let new_entry = entry(*counter, &parents, fee);
+            let txid = new_entry.txid;
+            let prepared = pool
+                .prepare_insert(
+                    new_entry,
+                    &hashbrown::HashSet::new(),
+                    crate::rbf::LimitEnforcement::Deferred,
+                )
+                .expect("harness insert must prepare");
+            pool.commit_insert(prepared, None);
+            live.push(txid);
+        }
+
+        fn op_prioritise(pool: &mut Mempool, state: &mut u64, live: &[Txid]) {
+            if live.is_empty() {
+                return;
+            }
+            let target = pick(state, live);
+            let delta = i64::try_from(next(state) % 9_001).expect("bounded") - 1_000;
+            let _applied = pool.prioritise(target, delta);
+        }
+
+        fn op_remove(pool: &mut Mempool, state: &mut u64, live: &mut Vec<Txid>) {
+            if live.is_empty() {
+                return;
+            }
+            let target = pick(state, live);
+            if let Some(id) = pool.entry_id_by_txid(&target) {
+                let mut changes = Vec::new();
+                pool.remove_entry_and_descendants_into(id, RemovalReason::Reorg, &mut changes);
+            }
+            live.retain(|txid| pool.entry_id_by_txid(txid).is_some());
+        }
+
+        fn op_package(
+            pool: &mut Mempool,
+            state: &mut u64,
+            live: &mut Vec<Txid>,
+            counter: &mut u64,
+        ) {
+            let package_len = usize::try_from(2 + next(state) % 7).expect("bounded package");
+            let mut entries = Vec::new();
+            let mut tip = if live.is_empty() || next(state) % 100 < 50 {
+                None
+            } else {
+                Some(pick(state, live))
+            };
+            for _ in 0..package_len {
+                *counter += 1;
+                let fee = 10_000 + (*counter % 11) * 750;
+                let parents = tip.into_iter().collect::<Vec<_>>();
+                let built = entry(*counter, &parents, fee);
+                tip = Some(built.txid);
+                entries.push(built);
+            }
+            let package_txids: Vec<Txid> = entries.iter().map(|built| built.txid).collect();
+            if let Ok(prepared) = pool.prepare_package(entries, 1) {
+                if pool.commit_package(prepared).is_ok() {
+                    live.extend(package_txids);
+                }
+            }
+        }
+
+        fn check(pool: &mut Mempool, step: u32) {
+            let incremental = fingerprint(pool);
+            pool.recompute_all_metadata();
+            let rebuilt = fingerprint(pool);
+            assert_eq!(incremental, rebuilt, "linearization drifted at step {step}");
+        }
+
+        // POL-05
+        #[test]
+        fn matches_full_rebuild_on_random_sequences() {
+            let mut pool = Mempool::new(MempoolLimits::default());
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut live: Vec<Txid> = Vec::new();
+            let mut counter = 0u64;
+            for step in 0..2000u32 {
+                match next(&mut state) % 100 {
+                    0..55 => op_insert(&mut pool, &mut state, &mut live, &mut counter),
+                    55..70 => op_prioritise(&mut pool, &mut state, &live),
+                    70..85 => op_remove(&mut pool, &mut state, &mut live),
+                    _ => op_package(&mut pool, &mut state, &mut live, &mut counter),
+                }
+                if live.len() > 600 {
+                    op_remove(&mut pool, &mut state, &mut live);
+                }
+                check(&mut pool, step);
+            }
+        }
     }
 
     // MPL-02
@@ -6107,7 +6295,7 @@ mod tests {
                     let entry = MempoolEntry::new(Arc::clone(&fresh), 100, 2_000, 1, 7, 0);
                     let prepared =
                         pool.prepare_insert(entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-                    pool.commit_insert(prepared);
+                    pool.commit_insert(prepared, None);
                     live.push((fresh_txid, fresh));
                 }
             } else if step % 8 == 7 && !live.is_empty() {
@@ -6152,7 +6340,7 @@ mod tests {
                 let entry = MempoolEntry::new(Arc::clone(&tx), 100, fee, 1, 7, 0);
                 let prepared =
                     pool.prepare_insert(entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-                pool.commit_insert(prepared);
+                pool.commit_insert(prepared, None);
                 live.push((txid, tx));
             }
             check_totals(&mut pool);
@@ -6171,7 +6359,7 @@ mod tests {
             let entry = MempoolEntry::new(tx, 100, 2_000, 1, 7, 0);
             let prepared =
                 pool.prepare_insert(entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-            pool.commit_insert(prepared);
+            pool.commit_insert(prepared, None);
             Ok(txid)
         };
         let mut pool = Mempool::new(MempoolLimits::default());
@@ -6190,7 +6378,7 @@ mod tests {
         check_totals(&mut pool);
         let x_entry = MempoolEntry::new(Arc::new(x), 100, 2_000, 1, 7, 0);
         let prepared = pool.prepare_insert(x_entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-        pool.commit_insert(prepared);
+        pool.commit_insert(prepared, None);
         check_totals(&mut pool);
         let mut second = Mempool::new(MempoolLimits::default());
         let p2 = admit(&mut second, 10_001, Vec::new())?;
@@ -6201,7 +6389,7 @@ mod tests {
         let x2_entry = MempoolEntry::new(Arc::new(x2), 100, 2_000, 1, 7, 0);
         let prepared =
             second.prepare_insert(x2_entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-        second.commit_insert(prepared);
+        second.commit_insert(prepared, None);
         check_totals(&mut second);
         Ok(())
     }
@@ -6659,7 +6847,7 @@ mod tests {
         fn seed(pool: &mut Mempool, entry: MempoolEntry) -> Result<(), MempoolError> {
             let prepared =
                 pool.prepare_insert(entry, &HashSet::new(), LimitEnforcement::Deferred)?;
-            pool.commit_insert(prepared);
+            pool.commit_insert(prepared, None);
             Ok(())
         }
         fn package_pool(

@@ -79,7 +79,8 @@ change. A transaction mined in a connected block emits no `R`: the block's `C`
 event covers it, matching Core. Every event concludes with a topic-local
 little-endian `u32` sequence counter frame. Reorg disconnects are emitted
 tip-first before connects on the replacement branch. Each socket owns
-`DEFAULT_ZMQ_HWM = 1_000`.
+`DEFAULT_ZMQ_HWM = 1_000`, except a `rawblock` socket without an explicit
+`hwm`, which owns a capped HWM of 16 messages.
 `bitcoin_rs_wire::zmq` owns the compatibility payload and transport;
 `ChainFollowers` owns emission timing relative to committed
 chain transitions.
@@ -247,7 +248,8 @@ one endpoint group contains its endpoint, all topics published by that socket,
 and an optional socket HWM override. Topics that share an endpoint therefore
 cannot claim different HWM values. The ZMQ publisher owns the default HWM of
 1,000; configuration mentions HWM only when an endpoint needs an operational
-override.
+override. A `rawblock` endpoint without an explicit HWM uses the capped HWM
+of 16 messages (64 MiB budget for 4 MB maximum blocks).
 
 The supported file form is `[[notifications.zmq]]` with `endpoint`, `topics`,
 and optional `hwm`. The former topic-specific `zmqpub*` endpoint and HWM fields

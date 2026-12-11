@@ -119,7 +119,7 @@ windows-sys = { version = "=0.61.2", features = [
 
 # Miniscript supplies the key-free PSBT finalizer retained by the RPC crate.
 miniscript = { version = ">=13, <14", default-features = false, features = ["std"] }
-corepc-types = { version = "0.16.0", default-features = false, features = [
+corepc-types = { version = "0.17.0", default-features = false, features = [
     "std", "serde-deny-unknown-fields",
 ] }
 
@@ -191,7 +191,7 @@ rust-rocksdb = { version = ">=0.54, <0.55", default-features = false, features =
 fjall = { version = ">=3.1.4, <4", default-features = false, features = ["lz4"] }
 
 # redb: converter-only, same rule as fjall above.
-redb = { version = ">=4.1, <5", default-features = false }
+redb = { version = ">=5.0.1, <6", default-features = false, features = ["std"] }
 
 # Optional storage backends (R4): SurrealKV and libmdbx
 surrealkv      = { version = ">=1.2.0, <2", default-features = false }
@@ -238,7 +238,7 @@ quanta                      = { version = ">=0.13.0, <0.14", default-features = 
 
 # --- Signals ------------------------------------------------------------------
 signal-hook = { version = ">=0.4.4, <0.5", default-features = false }
-getrandom = { version = ">=0.3.4, <0.4" }
+getrandom = { version = ">=0.4.3, <0.5" }
 
 # --- Errors -------------------------------------------------------------------
 thiserror = { version = ">=2.0.18, <3",       default-features = false, features = ["std"] }
