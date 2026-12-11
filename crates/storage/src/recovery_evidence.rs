@@ -178,10 +178,23 @@ impl ChainRollbackEvent {
     }
 }
 
-fn read_sidecar<T>(dir: &Path, name: &str, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
-    [name.to_owned(), format!("{name}.prev")]
-        .iter()
-        .find_map(|n| decode(&std::fs::read(dir.join(n)).ok()?))
+fn read_sidecar<T>(
+    dir: &Path,
+    name: &str,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Result<Option<T>, EvidenceError> {
+    for n in [name.to_owned(), format!("{name}.prev")] {
+        match std::fs::read(dir.join(&n)) {
+            Ok(data) => {
+                if let Some(value) = decode(&data) {
+                    return Ok(Some(value));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
 }
 
 fn write_sidecar(
@@ -250,7 +263,15 @@ fn write_sidecar_with_sync(
     result
 }
 
-pub fn read_witness(dir: &Path, genesis_hash: &str) -> Option<AppliedTipWitness> {
+#[must_use]
+pub fn witness_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WITNESS_FILE)
+}
+
+pub fn read_witness(
+    dir: &Path,
+    genesis_hash: &str,
+) -> Result<Option<AppliedTipWitness>, EvidenceError> {
     read_sidecar(dir, WITNESS_FILE, |data| {
         AppliedTipWitness::decode(data, genesis_hash)
     })
@@ -595,7 +616,10 @@ mod tests {
         dir.join(MARKER_FILE)
     }
 
-    fn read_marker(dir: &Path, genesis_hash: &str) -> Option<ChainRollbackEvent> {
+    fn read_marker(
+        dir: &Path,
+        genesis_hash: &str,
+    ) -> Result<Option<ChainRollbackEvent>, EvidenceError> {
         read_sidecar(dir, MARKER_FILE, |data| {
             ChainRollbackEvent::decode(data, genesis_hash)
         })
@@ -624,14 +648,20 @@ mod tests {
         let w2 = AppliedTipWitness::new(genesis, 2, 200, "bbb", 2000);
 
         write_witness(dir.path(), &w1).expect("write w1");
-        assert_eq!(read_witness(dir.path(), genesis), Some(w1.clone()));
+        assert_eq!(
+            read_witness(dir.path(), genesis).expect("witness read"),
+            Some(w1.clone())
+        );
 
         write_witness(dir.path(), &w2).expect("write w2");
-        assert_eq!(read_witness(dir.path(), genesis), Some(w2));
+        assert_eq!(
+            read_witness(dir.path(), genesis).expect("witness read"),
+            Some(w2)
+        );
 
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), genesis),
+            read_witness(dir.path(), genesis).expect("witness read"),
             Some(w1),
             "falls back to .prev when current is missing"
         );
@@ -646,10 +676,35 @@ mod tests {
         write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
         std::fs::write(witness_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "malformed current falls back to valid .prev"
         );
+    }
+
+    // RCV-12
+    #[test]
+    fn unreadable_current_surfaces_an_error_instead_of_falling_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w1 = AppliedTipWitness::new(G, 1, 100, "aaa", 1000);
+        let w2 = AppliedTipWitness::new(G, 2, 200, "bbb", 2000);
+        write_witness(dir.path(), &w1).expect("write w1");
+        write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
+
+        std::fs::remove_file(witness_file(dir.path())).expect("remove current");
+        std::fs::create_dir(witness_file(dir.path())).expect("replace current with directory");
+
+        let result = read_witness(dir.path(), G);
+        assert!(
+            matches!(result, Err(EvidenceError::Io(_))),
+            "an unreadable current must surface an error instead of falling back to .prev, \
+             got {result:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_marker_current_falls_back_to_valid_prev() {
+        let dir = tempfile::tempdir().expect("tempdir");
 
         let e1 = fallback_event(G, 1, 1000);
         let e2 = fallback_event(G, 2, 2000);
@@ -657,7 +712,7 @@ mod tests {
         write_marker(dir.path(), &e2).expect("write e2 -> e1 to .prev");
         std::fs::write(marker_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(e1),
             "malformed marker current falls back to valid .prev"
         );
@@ -670,7 +725,7 @@ mod tests {
         let w = AppliedTipWitness::new("bbbb", 1, 100, "aaa", 1000);
         write_witness(dir.path(), &w).expect("write");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             None,
             "foreign genesis witness is ignored"
         );
@@ -678,7 +733,10 @@ mod tests {
         let dir2 = tempfile::tempdir().expect("tempdir");
         let w2 = AppliedTipWitness::new(G, 10, 100, "aaa", 1000);
         write_witness(dir2.path(), &w2).expect("write");
-        assert_eq!(read_witness(dir2.path(), G), Some(w2.clone()));
+        assert_eq!(
+            read_witness(dir2.path(), G).expect("witness read"),
+            Some(w2.clone())
+        );
         assert!(
             !checkpoint_fallback(&w2, 5, 50),
             "future-epoch witness is not eligible for detection"
@@ -702,7 +760,7 @@ mod tests {
             "returned failure must remove staged temp"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "failed rotation keeps the current witness readable"
         );
@@ -720,7 +778,7 @@ mod tests {
         write_witness(dir.path(), &w2).expect("write w2 after stale temp");
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1.clone()),
             ".prev preserved after successful write"
         );
@@ -730,10 +788,10 @@ mod tests {
         std::fs::write(witness_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         let w3 = AppliedTipWitness::new(G, 3, 300, "ccc", 3000);
         write_witness(dir.path(), &w3).expect("write w3 over corrupt current");
-        assert_eq!(read_witness(dir.path(), G), Some(w3));
+        assert_eq!(read_witness(dir.path(), G).expect("witness read"), Some(w3));
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             ".prev preserves last valid .prev, not corrupt garbage"
         );
@@ -779,7 +837,7 @@ mod tests {
                 .any(|(current, prev)| current.is_none() && prev.as_ref() == Some(&w1_bytes)),
             "rotation must sync the directory between the two renames, recorded: {recorded:?}"
         );
-        assert_eq!(read_witness(dir.path(), G), Some(w2));
+        assert_eq!(read_witness(dir.path(), G).expect("witness read"), Some(w2));
     }
 
     #[test]
@@ -875,11 +933,11 @@ mod tests {
 
         write_marker(dir.path(), &e1).expect("write e1");
         write_marker(dir.path(), &e2).expect("write e2");
-        assert_eq!(read_marker(dir.path(), G), Some(e2));
+        assert_eq!(read_marker(dir.path(), G).expect("marker read"), Some(e2));
 
         std::fs::remove_file(marker_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(e1),
             ".prev preserves prior event"
         );
@@ -892,7 +950,9 @@ mod tests {
 
         let witness = AppliedTipWitness::new(G, 1, 200, "bbb", 1000);
         write_witness(dir.path(), &witness).expect("write witness");
-        let read_back = read_witness(dir.path(), G).expect("witness loads");
+        let read_back = read_witness(dir.path(), G)
+            .expect("witness read")
+            .expect("witness loads");
         assert!(checkpoint_fallback(&read_back, 5, 100));
 
         let publisher = RecoveryEvidencePublisher::new(dir.path().to_path_buf(), G.to_owned(), 5);
@@ -907,7 +967,7 @@ mod tests {
         assert_eq!(warnings.len(), 2, "both warning classes present");
         assert!(warnings[0].contains("height 200"));
         assert!(warnings[1].contains("txindex"));
-        assert!(read_marker(dir.path(), G).is_some());
+        assert!(read_marker(dir.path(), G).expect("marker read").is_some());
     }
 
     // RCV-12
@@ -940,7 +1000,7 @@ mod tests {
         std::fs::write(witness_file(dir.path()), "x".repeat(MAX_FILE_BYTES + 1))
             .expect("overwrite");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             None,
             "oversized file is ignored"
         );
@@ -959,7 +1019,7 @@ mod tests {
             "oversized write is rejected, got {error:?}"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "rejected write leaves current untouched"
         );
@@ -990,7 +1050,7 @@ mod tests {
             "oversized marker is rejected"
         );
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(event),
             "rejected marker leaves current untouched"
         );
@@ -1010,7 +1070,7 @@ mod tests {
             "unwritable record is rejected, got {error:?}"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "rejected write leaves current untouched"
         );
@@ -1028,7 +1088,10 @@ mod tests {
 
         write_witness(dir.path(), &w1).expect("write w1");
         write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
-        assert_eq!(read_witness(dir.path(), G), Some(w2.clone()));
+        assert_eq!(
+            read_witness(dir.path(), G).expect("witness read"),
+            Some(w2.clone())
+        );
 
         let foreign = AppliedTipWitness::new("bbbb", 3, 300, "ccc", 3000);
         let foreign_bytes = format!("{}\n", sonic_rs::to_string(&foreign).unwrap());
@@ -1044,11 +1107,14 @@ mod tests {
 
         let w3 = AppliedTipWitness::new(G, 4, 400, "ddd", 4000);
         write_witness(dir.path(), &w3).expect("write w3 over foreign current");
-        assert_eq!(read_witness(dir.path(), G), Some(w3.clone()));
+        assert_eq!(
+            read_witness(dir.path(), G).expect("witness read"),
+            Some(w3.clone())
+        );
 
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1.clone()),
             "valid .prev survives; foreign current never displaced it"
         );
@@ -1072,7 +1138,7 @@ mod tests {
         write_witness(dir2.path(), &w3).expect("write w3 over wrong-format current");
         std::fs::remove_file(witness_file(dir2.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir2.path(), G),
+            read_witness(dir2.path(), G).expect("witness read"),
             Some(w1),
             "valid .prev survives a wrong-format current"
         );
