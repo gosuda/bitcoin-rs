@@ -4112,6 +4112,7 @@ mod mining {
             )
         }
 
+        // MPL-04
         #[test]
         fn reorg_settlement_refuses_only_unreadable_coin_rows_it_needs() -> Result<()> {
             let (state, _guard) = open_regtest()?;

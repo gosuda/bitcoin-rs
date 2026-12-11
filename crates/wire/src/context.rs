@@ -2289,6 +2289,7 @@ mod tests {
         );
     }
 
+    // MPL-04
     #[test]
     fn unreadable_confirmation_row_is_reported_without_withholding_the_snapshot()
     -> Result<(), crate::test_error::TestError> {

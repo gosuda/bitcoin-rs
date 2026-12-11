@@ -2104,6 +2104,7 @@ mod tests {
         }
     }
 
+    // MPL-04
     #[test]
     fn confirmed_lookup_suppresses_peers_but_is_not_rpc_membership() {
         let gateway = gateway();
@@ -2140,6 +2141,7 @@ mod tests {
         }
     }
 
+    // MPL-04
     #[test]
     fn unreadable_confirmation_blocks_peers_but_not_rpc() {
         let gateway = gateway();

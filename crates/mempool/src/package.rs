@@ -651,6 +651,7 @@ mod tests {
         Ok(())
     }
 
+    // MPL-04
     #[test]
     fn native_package_uses_confirmed_parent_coins_without_readmitting_parent() -> TestResult {
         struct ConfirmedParent {
@@ -688,6 +689,43 @@ mod tests {
         assert_eq!(result.changes[0].txid, Hash256::from(child.txid()));
         assert!(!gateway.read().contains_txid(&parent.txid()));
         assert!(gateway.read().contains_txid(&child.txid()));
+        Ok(())
+    }
+
+    // MPL-04
+    #[test]
+    fn unreadable_confirmation_aborts_native_package_preparation() -> TestResult {
+        struct UnreadableConfirmation(Coins);
+        impl AdmissionChain for UnreadableConfirmation {
+            fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+                self.0.snapshot(tx)
+            }
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                None
+            }
+        }
+        let gateway = gateway();
+        let parent = spend(&[coin(806)], &[100_000], false);
+        let child = spend(&[OutPoint::new(parent.txid(), 0)], &[98_000], true);
+        let chain = UnreadableConfirmation(Coins(vec![(
+            coin(806),
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(p2sh_true_script()),
+            },
+        )]));
+        assert_eq!(
+            gateway.submit_local_package(
+                vec![parent, child],
+                crate::LocalOrigin::Rpc,
+                None,
+                0,
+                &chain
+            ),
+            Err(SubmitError::RetryExhausted)
+        );
+        assert!(gateway.read().is_empty());
+        assert_eq!(gateway.read().sequence_number(), 0);
         Ok(())
     }
 

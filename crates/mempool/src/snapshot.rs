@@ -2564,6 +2564,7 @@ mod tests {
         }
     }
 
+    // MPL-04
     #[test]
     fn graph_build_reports_unavailable_confirmation_as_would_block() -> TestResult {
         let snapshot = Snapshot {
