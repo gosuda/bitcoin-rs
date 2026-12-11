@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bitcoin_rs_chain::chain::{BlockTree, TipSnapshot};
@@ -303,6 +304,7 @@ pub(crate) struct DownloadWindow {
     recent_stallers: HashMap<StallerKey, Instant>,
     staller_strikes: HashMap<StallerKey, StallerStrikes>,
     unanswered_stalls: HashMap<(PeerSource, Hash256), UnansweredStall>,
+    stored_bodies: HashMap<Hash256, Option<PeerSource>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -391,6 +393,7 @@ impl DownloadWindow {
             recent_stallers: HashMap::new(),
             staller_strikes: HashMap::new(),
             unanswered_stalls: HashMap::new(),
+            stored_bodies: HashMap::new(),
         }
     }
 
@@ -1494,6 +1497,19 @@ impl DownloadWindow {
         for hash in stale_staged {
             stager.discard(&hash);
         }
+        let stale_stored: Vec<Hash256> = self
+            .stored_bodies
+            .keys()
+            .copied()
+            .filter(|hash| {
+                let on_branch = tree
+                    .lookup(*hash)
+                    .and_then(|node_id| tree.node(node_id).ok())
+                    .map(|node| is_on_request_branch(node.hash, node.height));
+                on_branch != Some(true)
+            })
+            .collect();
+        self.forget_stored_bodies(&stale_stored);
 
         self.next_request_height = request_start_height;
         self.stall = None;
@@ -1567,7 +1583,8 @@ impl DownloadWindow {
             .pending
             .len()
             .saturating_add(stager.received_len())
-            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len));
+            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len))
+            .saturating_add(self.stored_bodies.len());
         let scan_limit = scan.remaining_limit.saturating_add(skipped_hashes);
         let scan_span = u32::try_from(scan_limit.saturating_sub(1)).unwrap_or(u32::MAX);
         let request_end_height = scan
@@ -1578,7 +1595,8 @@ impl DownloadWindow {
         else {
             return scan.next_request_height;
         };
-        let mut candidates = Vec::with_capacity(scan_limit);
+        let mut candidates: VecDeque<PeerRequestEntry> = VecDeque::new();
+        let mut eligible_total = 0_usize;
         while let Ok(node) = tree.node(cursor) {
             if node.height < scan.height {
                 break;
@@ -1586,9 +1604,14 @@ impl DownloadWindow {
             if !self.pending.contains_key(&node.hash)
                 && !stager.contains(&node.hash)
                 && selected_hashes.is_none_or(|hashes| !hashes.contains(&node.hash))
+                && !self.stored_bodies.contains_key(&node.hash)
             {
                 if refusals.keep(node.hash, node.height) {
-                    candidates.push(PeerRequestEntry {
+                    eligible_total += 1;
+                    if candidates.len() == scan.remaining_limit {
+                        candidates.pop_front();
+                    }
+                    candidates.push_back(PeerRequestEntry {
                         hash: node.hash,
                         height: node.height,
                     });
@@ -1599,9 +1622,8 @@ impl DownloadWindow {
             };
             cursor = parent;
         }
-        let scanned_all_eligible = candidates.len() < scan.remaining_limit;
-        let first_selected = candidates.len().saturating_sub(scan.remaining_limit);
-        for entry in candidates[first_selected..].iter().rev().copied() {
+        let scanned_all_eligible = eligible_total < scan.remaining_limit;
+        for entry in candidates.iter().rev().copied() {
             next_request_height = next_request_height.max(entry.height.saturating_add(1));
             entries.push(entry);
         }
@@ -1610,6 +1632,36 @@ impl DownloadWindow {
                 next_request_height.max(scan.request_tip_height.saturating_add(1));
         }
         next_request_height
+    }
+
+    pub(crate) fn note_stored_bodies(
+        &mut self,
+        bodies: impl IntoIterator<Item = (Hash256, Option<PeerSource>)>,
+    ) {
+        self.stored_bodies.extend(bodies);
+    }
+
+    pub(crate) fn stored_source(&self, hash: &Hash256) -> Option<PeerSource> {
+        self.stored_bodies.get(hash).copied().flatten()
+    }
+
+    pub(crate) fn forget_stored_bodies(&mut self, hashes: &[Hash256]) {
+        for hash in hashes {
+            self.stored_bodies.remove(hash);
+        }
+    }
+
+    pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
+        self.stored_bodies.remove(&hash);
+    }
+
+    pub(crate) fn clear_stored_bodies(&mut self) {
+        self.stored_bodies.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_body_count(&self) -> usize {
+        self.stored_bodies.len()
     }
 
     fn expired_request_entries(
@@ -1632,6 +1684,7 @@ impl DownloadWindow {
             if entry.height < request_floor
                 || stager.contains(&entry.hash)
                 || self.pending.contains_key(&entry.hash)
+                || self.stored_bodies.contains_key(&entry.hash)
             {
                 continue;
             }
@@ -1663,6 +1716,12 @@ impl DownloadWindow {
         let mut has_refused = false;
         for entry in &entries {
             has_refused |= !refusals.keep(entry.hash, entry.height);
+        }
+        if entries
+            .iter()
+            .any(|entry| self.stored_bodies.contains_key(&entry.hash))
+        {
+            return None;
         }
         if has_refused {
             return None;
@@ -6001,6 +6060,132 @@ mod tests {
             repeated.is_empty(),
             "heights requested more than once: {repeated:?}"
         );
+    }
+
+    // SYNC-06
+    #[test]
+    fn stored_prefix_is_skipped_so_the_missing_tail_is_requested() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 12);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=8u8).map(|height| (hash(height), None)));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                12,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the missing tail must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert!(
+            heights.iter().all(|height| *height >= 9),
+            "a stored prefix must not be requested again: {heights:?}"
+        );
+        assert!(
+            heights.contains(&9),
+            "the missing tail must be requested: {heights:?}"
+        );
+    }
+
+    // SYNC-06
+    #[test]
+    fn forgotten_stored_body_is_requested_again() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 9);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies([(hash(9), None)]);
+        window.forget_stored_body(hash(9));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                9,
+                9,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a forgotten body must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![9]);
+    }
+
+    #[test]
+    fn retarget_drops_pins_off_the_request_branch() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let mut tree = test_tree();
+        let fork_parent = tree
+            .lookup(hash(100))
+            .unwrap_or_else(|| panic!("main chain holds height 100"));
+        let mut fork_header = TEST_CHAIN[101];
+        fork_header.merkle_root = Hash256::from_le_bytes(&[7u8; 32]);
+        let fork_id = tree
+            .insert_node(
+                Some(fork_parent),
+                fork_header,
+                bitcoin_rs_chain::chain::NodeStatus::HeaderValid,
+            )
+            .unwrap_or_else(|error| panic!("fork header: {error}"));
+        let fork_hash = Hash256::from(fork_header.compute_hash());
+        let tip_main = tip_at(&tree, 200);
+        let tip_fork = super::TipSnapshot {
+            tip_id: fork_id,
+            hash: fork_hash,
+            height: 101,
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::from(102u64),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::UNKNOWN,
+        };
+        let now = Instant::now();
+        window.retarget_request_branch(&mut stager, &tip_main, 90, &tree, now);
+        window.note_stored_bodies([(hash(200), None), (fork_hash, None), (hash(95), None)]);
+        assert_eq!(window.stored_body_count(), 3);
+        window.retarget_request_branch(&mut stager, &tip_fork, 90, &tree, now);
+        assert_eq!(window.stored_body_count(), 2);
+    }
+
+    // SYNC-06
+    #[test]
+    fn scan_spans_past_stored_prefix_to_the_missing_tail() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 17);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=16u8).map(|height| (hash(height), None)));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                17,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the scan must span past the stored prefix"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![17]);
     }
 
     // SYNC-04

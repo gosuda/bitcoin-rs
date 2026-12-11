@@ -416,6 +416,7 @@ dependencies = [
  "crossbeam-channel",
  "framing_sv2",
  "hashbrown 0.17.2",
+ "log",
  "metrics",
  "mining_sv2",
  "miniscript",

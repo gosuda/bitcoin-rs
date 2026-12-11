@@ -200,7 +200,9 @@ mod tests {
                 bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
             );
             if !fixed {
-                service.add_node(endpoint).expect("persistent addnode");
+                service
+                    .add_node(endpoint, &endpoint.to_string())
+                    .expect("persistent addnode");
             }
             let ready: Arc<dyn Fn(crate::PeerSource) + Send + Sync> = Arc::new(|_| {});
             service
