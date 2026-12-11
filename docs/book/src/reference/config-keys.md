@@ -114,7 +114,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 
 `bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. It also enforces post-quantum signature checks in P2MR leaves from a third-party draft. The node refuses it on any network other than regtest, with the `kernel` engine, in a binary built without the `p2mr-pqsig` feature, and on a data directory that was created without it. The `RULE_PROFILE` file records the profile name `bip360-p2mr-pqsig`. The node refuses a data directory that records the earlier name `bip360-p2mr`, with or without this key. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
 
-`mining_payout_address` is required when `pool` is true. It sets the pool payout script; solo generation takes its address in the RPC call.
+`mining_payout_address` is required when `pool` is true. With `pool` enabled, its scriptPubKey MUST equal `pool_reward_script`; resolution refuses a mismatch. Solo generation takes its address in the RPC call.
 
 `block_reserved_weight` reserves weight units for the block header, transaction count, and external coinbase. The CLI flag is `--block-reserved-weight`. Values are clamped to 2,000 through 4,000,000 weight units. Ordinary templates also reserve at least 400 sigop cost for the coinbase. An explicit typed coinbase budget uses its own size and sigop limits.
 

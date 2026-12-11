@@ -107,6 +107,8 @@ pub enum ConfigError {
     PoolShareDifficultyMissing,
     #[error("--pool requires --mining-payout-address")]
     PoolPayoutAddressMissing,
+    #[error("--mining-payout-address must encode the --pool-reward-script scriptPubKey")]
+    PoolPayoutScriptMismatch,
     #[error("invalid mining payout address: {parse_error}")]
     PayoutAddressInvalid {
         parse_error: Box<bitcoin::address::ParseError>,
@@ -711,6 +713,9 @@ impl NodeConfig {
             pool.validate()?;
             if self.mining.payout_script.is_empty() {
                 return Err(ConfigError::PoolPayoutAddressMissing);
+            }
+            if self.mining.payout_script != pool.reward_script {
+                return Err(ConfigError::PoolPayoutScriptMismatch);
             }
         }
         if !(self.mempool_snapshot_max_bytes >= 1024 * 1024
@@ -1317,7 +1322,9 @@ mod tests {
                 v1_bind: Some(SocketAddr::from(([127, 0, 0, 1], 3333))),
                 share_difficulty: Some("1".to_owned()),
                 window_work: Some(1000),
-                reward_script: Some("51".to_owned()),
+                reward_script: Some(
+                    "76a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac".to_owned(),
+                ),
                 ..Default::default()
             },
             mining: crate::options::MiningOverrides {
@@ -1403,6 +1410,25 @@ mod tests {
                 "missing explicit input {missing}"
             );
         }
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn pool_payout_address_must_encode_the_reward_script() -> Result<(), TestError> {
+        let mut layer = pool_layer();
+        layer.pool.reward_script = Some("51".to_owned());
+        assert!(
+            super::resolve(&[&layer]).is_err(),
+            "payout address and reward script must match"
+        );
+
+        let matching = pool_layer();
+        let config = super::resolve(&[&matching])?;
+        let pool = config
+            .pool
+            .ok_or(TestError::Missing("pool configuration"))?;
+        assert_eq!(config.mining.payout_script, pool.reward_script);
+        Ok(())
     }
 
     #[cfg(feature = "pool")]
