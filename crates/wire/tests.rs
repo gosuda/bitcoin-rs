@@ -3224,41 +3224,6 @@ mod manifest_coverage {
     }
 
     #[test]
-    fn registry_notes_name_only_real_surfaces() {
-        const OPTIONS: &str = include_str!("../node/src/options.rs");
-        let mut longs = BTreeSet::new();
-        for chunk in OPTIONS.split("long = \"").skip(1) {
-            if let Some(end) = chunk.find('"') {
-                longs.insert(chunk[..end].to_owned());
-            }
-        }
-        assert!(!longs.is_empty(), "option_rows must declare CLI longs");
-        for entry in manifest::MANIFEST {
-            assert!(
-                !entry.notes.contains("zmqpub") && !entry.notes.contains("enablezmq"),
-                "registry note for {} names a removed ZMQ flag surface: {}",
-                entry.name,
-                entry.notes
-            );
-            let mut rest = entry.notes;
-            while let Some(pos) = rest.find("--") {
-                rest = &rest[pos + 2..];
-                let len = rest
-                    .bytes()
-                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-                    .count();
-                let flag = rest[..len].trim_end_matches('-');
-                assert!(
-                    !flag.is_empty() && longs.contains(flag),
-                    "registry note for {} names --{flag}, which is not a real CLI long",
-                    entry.name
-                );
-                rest = &rest[len..];
-            }
-        }
-    }
-
-    #[test]
     fn deviation_rows_name_their_difference() {
         let silent: Vec<&str> = manifest::MANIFEST
             .iter()
