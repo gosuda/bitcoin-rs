@@ -394,6 +394,7 @@ pub(crate) struct PendingReorg {
     predecessor: Option<bitcoin_rs_storage::DurableHead>,
     target: NodeId,
     applied: Hash256,
+    chain_tip: Option<NodeId>,
     plan: ReorgPlan,
     branches: PreparedBranches,
     pinned: usize,
@@ -405,6 +406,7 @@ impl PendingReorg {
         predecessor: Option<bitcoin_rs_storage::DurableHead>,
         target: NodeId,
         applied: Hash256,
+        chain_tip: Option<NodeId>,
         plan: ReorgPlan,
     ) -> Result<Self, ReorgError> {
         let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
@@ -426,23 +428,24 @@ impl PendingReorg {
             predecessor,
             target,
             applied,
+            chain_tip,
             plan,
             branches,
             pinned: 0,
         })
     }
 
-    fn matches_tips(&self, handles: &Chainstate) -> bool {
-        handles
-            .chain_tip
-            .load()
-            .as_ref()
-            .is_some_and(|tip| tip.tip_id == self.target)
+    fn matches_tips(&self, handles: &Chainstate, tree: Option<&crate::chain::BlockTree>) -> bool {
+        handles.chain_tip.load().as_ref().map(|tip| tip.tip_id) == self.chain_tip
             && handles
                 .applied_tip
                 .load()
                 .as_ref()
                 .is_some_and(|tip| tip.hash == self.applied)
+            && tree.is_none_or(|tree| {
+                tree.node(self.target)
+                    .is_ok_and(|node| node.status != crate::chain::NodeStatus::Invalid)
+            })
     }
 
     fn prepare<F: FnMut(Hash256) -> Option<BlockImage>>(
@@ -465,16 +468,24 @@ impl PendingReorg {
 
 impl Chainstate {
     pub(crate) fn retire_stale_reorg_preflight(&self) {
-        let mut pending = self.pending_reorg.lock();
-        let retired = if pending
+        self.retire_stale_reorg_preflight_inner(None);
+    }
+
+    pub(crate) fn retire_stale_reorg_preflight_with(&self, tree: &crate::chain::BlockTree) {
+        self.retire_stale_reorg_preflight_inner(Some(tree));
+    }
+
+    fn retire_stale_reorg_preflight_inner(&self, tree: Option<&crate::chain::BlockTree>) {
+        let mut slot = self.pending_reorg.lock();
+        let retired = if slot
             .as_ref()
-            .is_some_and(|preflight| !preflight.matches_tips(self))
+            .is_some_and(|preflight| !preflight.matches_tips(self, tree))
         {
-            pending.take()
+            slot.take()
         } else {
             None
         };
-        drop(pending);
+        drop(slot);
         drop(retired);
     }
 }
@@ -496,18 +507,27 @@ where
             ReorgError::Unavailable(Box::new(ApplyError::CoinStoreRead(source)))
         })?;
         let applied = handles.applied_tip_snapshot().map(|tip| tip.hash);
-        let cached = handles.pending_reorg.lock().take().filter(|pending| {
-            pending.target == target
-                && pending.predecessor == predecessor
-                && Some(pending.applied) == applied
-                && pending.matches_tips(handles)
-        });
+        let chain_tip = handles.chain_tip.load().as_ref().map(|tip| tip.tip_id);
+        let cached = {
+            let tree = handles.block_tree.read();
+            let mut slot = handles.pending_reorg.lock();
+            let taken = slot.take();
+            let matches = taken.as_ref().is_some_and(|pending| {
+                pending.target == target
+                    && pending.predecessor == predecessor
+                    && Some(pending.applied) == applied
+                    && pending.matches_tips(handles, Some(&tree))
+            });
+            drop(slot);
+            drop(tree);
+            if matches { taken } else { None }
+        };
         let mut pending = match cached {
             Some(pending) => pending,
             None => {
                 let result = current_reorg_plan(handles, target).and_then(|plan| {
                     let applied = applied.ok_or(ReorgError::NoAppliedTip)?;
-                    PendingReorg::new(handles, predecessor, target, applied, plan)
+                    PendingReorg::new(handles, predecessor, target, applied, chain_tip, plan)
                 });
                 match result {
                     Ok(pending) => pending,
@@ -528,14 +548,17 @@ where
             if matches!(settled, Err(ReorgError::MissingBody { .. }))
                 && handles.block_body_store.is_some()
             {
+                let tree = handles.block_tree.read();
                 let mut slot = handles.pending_reorg.lock();
-                let retired =
-                    if !handles.shutdown_reader().is_triggered() && pending.matches_tips(handles) {
-                        slot.replace(pending)
-                    } else {
-                        None
-                    };
+                let retired = if !handles.shutdown_reader().is_triggered()
+                    && pending.matches_tips(handles, Some(&tree))
+                {
+                    slot.replace(pending)
+                } else {
+                    None
+                };
                 drop(slot);
+                drop(tree);
                 drop(retired);
             }
             return settled;
@@ -1349,6 +1372,85 @@ mod tests {
             assert!(
                 store.reads.load(Ordering::Relaxed) <= 1,
                 "only the still-missing body needs a store read"
+            );
+        }
+        let last = fork.pop().ok_or(TestError::Missing("final fork body"))?;
+        let body = BlockImage::from_local(last);
+        switch_to_branch(
+            &chain,
+            target,
+            |hash| (hash == prev.0).then(|| body.clone()),
+            &mut observer,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(prev.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn side_branch_preflight_reuses_pinned_prefix_when_best_header_tip_differs() -> TestResult {
+        use std::sync::atomic::Ordering;
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.chain_tip = chain.block_tree.write().tip_handle();
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, time + 1, 1)?;
+        let applied_hash = applied.block_hash().0;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+
+        let mut heaviest = Vec::new();
+        let mut heaviest_prev = genesis_hash;
+        for height in 1..=14 {
+            let block = mined_regtest_child_at_time(heaviest_prev, time + 100 + height, height)?;
+            heaviest_prev = block.block_hash();
+            heaviest.push(block);
+        }
+        apply_headers(&chain, &heaviest.iter().collect::<Vec<_>>())?;
+
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=12 {
+            let block = mined_regtest_child_at_time(prev, time + 20 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        apply_headers(&chain, &fork.iter().collect::<Vec<_>>())?;
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(prev.0)
+            .ok_or(TestError::Missing("side fork tip"))?;
+        assert_ne!(
+            chain.chain_tip.load().as_ref().map(|tip| tip.tip_id),
+            Some(target)
+        );
+        let mut observer = NoopObserver;
+        for pair in fork.windows(2) {
+            let body = BlockImage::from_local(pair[0].clone());
+            let next = pair[1].block_hash().0;
+            store.reads.store(0, Ordering::Relaxed);
+            let result = switch_to_branch(
+                &chain,
+                target,
+                |hash| (hash == body.block_hash().0).then(|| body.clone()),
+                &mut observer,
+                |_, outcome| outcome,
+            );
+            assert!(matches!(result, Err(ReorgError::MissingBody { hash, .. }) if hash == next));
+            assert_eq!(
+                chain.applied_tip_snapshot().map(|tip| tip.hash),
+                Some(applied_hash)
+            );
+            assert!(
+                store.reads.load(Ordering::Relaxed) <= 1,
+                "only the still-missing side-branch body needs a store read"
             );
         }
         let last = fork.pop().ok_or(TestError::Missing("final fork body"))?;

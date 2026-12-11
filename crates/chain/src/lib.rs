@@ -1312,7 +1312,7 @@ impl Chainstate {
             crate::chain::HeaderValidationMode::LiveAdmission,
         );
         self.assume_valid_gate.evaluate(&tree);
-        self.retire_stale_reorg_preflight();
+        self.retire_stale_reorg_preflight_with(&tree);
         let crate::chain::AcceptHeaders { ids, demoted_tip } =
             acceptance.map_err(HeaderAdmissionError::Rejected)?;
         let announced_tip = ids
@@ -1364,7 +1364,7 @@ impl Chainstate {
 
     pub(crate) fn publish_chain_tip(&self, tip: Option<Arc<TipSnapshot>>, tree: &BlockTree) {
         self.chain_tip.store(tip);
-        self.retire_stale_reorg_preflight();
+        self.retire_stale_reorg_preflight_with(tree);
         self.reevaluate_assume_valid_with(tree);
     }
 
