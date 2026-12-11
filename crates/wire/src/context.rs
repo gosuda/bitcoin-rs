@@ -1130,6 +1130,15 @@ impl ChainHandles {
     }
 
     #[must_use]
+    pub(crate) fn block_unavailable_reason(&self) -> &'static str {
+        if self.prune_status().pruned {
+            "Block not available (pruned data)"
+        } else {
+            "Block not available (not fully downloaded)"
+        }
+    }
+
+    #[must_use]
     pub fn sync_progress(&self) -> SyncProgress {
         let applied = self.applied_view();
         self.sync_progress_at(&applied)
@@ -1285,13 +1294,14 @@ impl ChainHandles {
         record_at_height(&self.blocks.read(), height).cloned()
     }
 
-    #[must_use]
-    pub fn block_body_bytes(&self, record: &BlockRecord) -> Option<Vec<u8>> {
-        self.block_body_source
-            .as_ref()?
-            .block_body(record.height, record.hash)
-            .ok()
-            .flatten()
+    pub fn block_body_bytes(
+        &self,
+        record: &BlockRecord,
+    ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+        match self.block_body_source.as_ref() {
+            Some(source) => source.block_body(record.height, record.hash),
+            None => Ok(None),
+        }
     }
 
     #[must_use]
@@ -1299,9 +1309,13 @@ impl ChainHandles {
         self.block_body_source.as_ref()?.disk_usage()
     }
 
-    #[must_use]
-    pub(crate) fn block_body_hex(&self, record: &BlockRecord) -> Option<String> {
-        Some(self.block_body_bytes(record)?.to_lower_hex_string())
+    pub(crate) fn block_body_hex(
+        &self,
+        record: &BlockRecord,
+    ) -> Result<Option<String>, BlockBodyReadError> {
+        Ok(self
+            .block_body_bytes(record)?
+            .map(|bytes| bytes.to_lower_hex_string()))
     }
 
     #[must_use]

@@ -481,8 +481,17 @@ pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
     }
     .ok_or(RpcError::NotFound("block not found"))?;
     if verbosity == 0 {
-        let Some(block_payload_hex) = ctx.chain.block_body_hex(&record) else {
-            return Err(RpcError::NotFound("block data pruned"));
+        let block_payload_hex = match ctx.chain.block_body_hex(&record) {
+            Ok(Some(hex)) => hex,
+            Ok(None) => {
+                return Err(RpcError::Misc(
+                    ctx.chain.block_unavailable_reason().to_owned(),
+                ));
+            }
+            Err(error) => {
+                log::warn!("block body read failed for {}: {error}", record.hash);
+                return Err(RpcError::Misc("Block not found on disk".to_owned()));
+            }
         };
         return typed_to_sonic(&v31::GetBlockVerboseZero(block_payload_hex));
     }
@@ -1904,6 +1913,85 @@ fn block_spends_error(error: bitcoin_rs_storage::utxo::contract::BlockSpendsErro
     }
 }
 
+pub(super) fn block_with_spends_for_transaction(
+    ctx: &Context,
+    record: &BlockRecord,
+    view: &AppliedView,
+) -> Result<(Block, Option<SpentCoins>), RpcError> {
+    if let Some(source) = &ctx.chain.block_undo_source {
+        let result = source
+            .block_spends(record.hash.into(), view.hash(ctx.chain.chain_network))
+            .map_err(|error| {
+                if matches!(
+                    &error,
+                    bitcoin_rs_storage::utxo::contract::BlockSpendsError::BodyRead(_)
+                ) {
+                    log::error!("block body read failed for {}: {error}", record.hash);
+                    RpcError::CoreInternal(
+                        "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                            .to_owned(),
+                    )
+                } else {
+                    block_spends_error(error)
+                }
+            })?;
+        let spent = match result.spent {
+            Ok(spent) => Some(spent),
+            Err(
+                bitcoin_rs_storage::utxo::contract::HistoryUnavailable::Missing
+                | bitcoin_rs_storage::utxo::contract::HistoryUnavailable::Pruned { .. },
+            ) => None,
+            Err(reason) => {
+                return Err(block_spends_error(
+                    bitcoin_rs_storage::utxo::contract::BlockSpendsError::History(reason),
+                ));
+            }
+        };
+        if spent
+            .as_ref()
+            .is_some_and(|rows| rows.len() != result.block.txs.len())
+        {
+            return Err(RpcError::CoreInternal(
+                "block undo transaction count differs".to_owned(),
+            ));
+        }
+        return Ok((result.block, spent));
+    }
+    let (_, block) = decode_block_for_transaction(ctx, record)?;
+    Ok((block, None))
+}
+
+fn decode_block_for_transaction(
+    ctx: &Context,
+    record: &BlockRecord,
+) -> Result<(Vec<u8>, Block), RpcError> {
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(RpcError::Misc(
+                ctx.chain.block_unavailable_reason().to_owned(),
+            ));
+        }
+        Err(error) => {
+            log::error!("block body read failed for {}: {error}", record.hash);
+            return Err(RpcError::CoreInternal(
+                "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                    .to_owned(),
+            ));
+        }
+    };
+    deserialize(bytes.as_slice())
+        .map(|block| (bytes, block))
+        .map_err(|error| {
+            tracing::warn!(
+                block_hash = %record.hash,
+                %error,
+                "stored block bytes are invalid"
+            );
+            RpcError::Internal("stored block body is corrupt".to_owned())
+        })
+}
+
 fn render_detailed_block(
     base: &v31::GetBlockVerboseTwo,
     block: &Block,
@@ -1942,8 +2030,17 @@ fn decode_header(record: &BlockRecord) -> Result<Header, RpcError> {
 }
 
 fn decode_block(ctx: &Context, record: &BlockRecord) -> Result<(Vec<u8>, Block), RpcError> {
-    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
-        return Err(RpcError::NotFound("block data pruned"));
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(RpcError::Misc(
+                ctx.chain.block_unavailable_reason().to_owned(),
+            ));
+        }
+        Err(error) => {
+            log::warn!("block body read failed for {}: {error}", record.hash);
+            return Err(RpcError::Misc("Block not found on disk".to_owned()));
+        }
     };
     deserialize(bytes.as_slice())
         .map(|block| (bytes, block))
@@ -2346,6 +2443,39 @@ mod tests {
             getblock(&ctx, &json!([hash.as_str(), 1])),
             Err(RpcError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn getblock_reports_unreadable_stored_body_as_misc_not_found() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let record = BlockRecord::from_block(0, &genesis);
+        let hash = record.hash.to_string();
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        let ctx = Arc::new(ctx);
+        seed_block(&ctx, &genesis, record);
+
+        for verbosity in [0, 1] {
+            assert!(matches!(
+                getblock(&ctx, &json!([hash.as_str(), verbosity])),
+                Err(RpcError::Misc(message)) if message == "Block not found on disk"
+            ));
+        }
     }
 
     #[test]
@@ -3117,7 +3247,7 @@ mod tests {
             for hash in [applied_hash, fork_hash] {
                 assert!(matches!(
                     handler.dispatch("getblock", &json!([hash.to_string_be(), true])),
-                    Err(RpcError::NotFound("block data pruned"))
+                    Err(RpcError::Misc(reason)) if reason == "Block not available (not fully downloaded)"
                 ));
             }
         }
@@ -3966,61 +4096,81 @@ mod pruneblockchain_tests {
         );
     }
 
-    #[test]
-    fn getblock_returns_pruned_error_for_a_header_only_block() {
-        let ctx = Arc::new(Context::new());
+    fn insert_header_only_genesis(ctx: &Context) -> Hash256 {
         let genesis = fixture_genesis_header();
-        let hash = {
-            let mut tree = ctx.chain.block_tree.write();
-            let id = tree
-                .insert_node(None, genesis, NodeStatus::Active)
-                .unwrap_or_else(|err| panic!("genesis header must insert: {err}"));
-            tree.node(id)
-                .unwrap_or_else(|err| panic!("inserted header must resolve: {err}"))
-                .hash
-        };
+        let mut tree = ctx.chain.block_tree.write();
+        let id = tree
+            .insert_node(None, genesis, NodeStatus::Active)
+            .unwrap_or_else(|err| panic!("genesis header must insert: {err}"));
+        tree.node(id)
+            .unwrap_or_else(|err| panic!("inserted header must resolve: {err}"))
+            .hash
+    }
 
-        for verbosity in [0, 1] {
-            assert!(matches!(
-                getblock(&ctx, &json!([hash.to_string_be(), verbosity])),
-                Err(RpcError::NotFound("block data pruned"))
-            ));
+    // API-02
+    #[test]
+    fn getblock_answers_core_block_availability_for_a_missing_body() {
+        for (ctx, reason) in [
+            (
+                Arc::new(Context::new()),
+                "Block not available (not fully downloaded)",
+            ),
+            (pruning_context(), "Block not available (pruned data)"),
+        ] {
+            let hash = insert_header_only_genesis(&ctx);
+            for verbosity in [0, 1, 2] {
+                assert!(
+                    matches!(
+                        getblock(&ctx, &json!([hash.to_string_be(), verbosity])),
+                        Err(RpcError::Misc(message)) if message == reason
+                    ),
+                    "pruned {} at verbosity {verbosity} must answer {reason}",
+                    ctx.chain.prune_status().pruned
+                );
+            }
         }
     }
 
+    // API-02
     #[test]
-    fn getblockstats_reports_pruned_error_for_a_header_only_block() {
-        let ctx = Arc::new(Context::new());
-        let applied_tip = {
-            let mut tree = ctx.chain.block_tree.write();
-            let genesis = fixture_genesis_header();
-            let genesis_id = tree
-                .insert_node(None, genesis, NodeStatus::Active)
-                .unwrap_or_else(|err| panic!("genesis header must insert: {err}"));
-            let child = Header {
-                version: 1,
-                prev_blockhash: genesis.compute_hash(),
-                merkle_root: Hash256::default(),
-                time: genesis.time.saturating_add(1),
-                bits: genesis.bits,
-                nonce: genesis.nonce.saturating_add(1),
+    fn getblockstats_answers_core_block_availability_for_a_missing_body() {
+        for (ctx, reason) in [
+            (
+                Arc::new(Context::new()),
+                "Block not available (not fully downloaded)",
+            ),
+            (pruning_context(), "Block not available (pruned data)"),
+        ] {
+            let applied_tip = {
+                let mut tree = ctx.chain.block_tree.write();
+                let genesis = fixture_genesis_header();
+                let genesis_id = tree
+                    .insert_node(None, genesis, NodeStatus::Active)
+                    .unwrap_or_else(|err| panic!("genesis header must insert: {err}"));
+                let child = Header {
+                    version: 1,
+                    prev_blockhash: genesis.compute_hash(),
+                    merkle_root: Hash256::default(),
+                    time: genesis.time.saturating_add(1),
+                    bits: genesis.bits,
+                    nonce: genesis.nonce.saturating_add(1),
+                };
+                let _ = tree
+                    .insert_node(Some(genesis_id), child, NodeStatus::Active)
+                    .unwrap_or_else(|err| panic!("child header must insert: {err}"));
+                tree.tip()
+                    .unwrap_or_else(|| panic!("inserted child must publish a tip"))
             };
-            let _ = tree
-                .insert_node(Some(genesis_id), child, NodeStatus::Active)
-                .unwrap_or_else(|err| panic!("child header must insert: {err}"));
-            tree.tip()
-                .unwrap_or_else(|| panic!("inserted child must publish a tip"))
-        };
-        ctx.chain
-            .applied_tip
-            .store(Some(Arc::new((*applied_tip).clone())));
+            ctx.chain
+                .applied_tip
+                .store(Some(Arc::new((*applied_tip).clone())));
 
-        let result = getblockstats(&ctx, &json!([1]));
-
-        assert!(matches!(
-            result,
-            Err(RpcError::NotFound("block data pruned"))
-        ));
+            assert!(
+                matches!(getblockstats(&ctx, &json!([1])), Err(RpcError::Misc(message)) if message == reason),
+                "pruned {} must answer {reason}",
+                ctx.chain.prune_status().pruned
+            );
+        }
     }
 }
 #[cfg(test)]
