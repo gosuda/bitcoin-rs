@@ -144,6 +144,8 @@ pub mod test_support {
         ExpectationFailed(&'static str),
         #[error("timeout: {0}")]
         Timeout(&'static str),
+        #[error("crash worker for {scenario} did not become ready: {stderr}")]
+        WorkerReadinessTimeout { scenario: String, stderr: String },
         #[error("unexpected success: {0}")]
         UnexpectedSuccess(&'static str),
         #[error("thread panicked")]
@@ -257,7 +259,9 @@ pub mod test_support {
     #[cfg(test)]
     const PARK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
     #[cfg(test)]
-    const SET_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+    const PARK_CLASSIFY_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+    #[cfg(test)]
+    static SET_WHILE_PARKED_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[cfg(test)]
     pub(crate) struct ParkPoint {
@@ -314,20 +318,47 @@ pub mod test_support {
             guarded: impl FnOnce() -> Guarded + Send,
             set: impl FnOnce() -> Set + Send,
         ) -> Result<SetWhileParked<Guarded, Set>, TestError> {
+            let _parked = SET_WHILE_PARKED_LOCK.lock();
             std::thread::scope(|scope| {
                 let guarded = scope.spawn(guarded);
                 let staged: Result<_, TestError> = (|| {
                     self.entered.recv_timeout(PARK_WAIT)?;
-                    let set = scope.spawn(set);
+                    let (blocked_tx, blocked_rx) = crossbeam_channel::unbounded();
+                    let (returned_tx, returned_rx) = crossbeam_channel::unbounded();
+                    let set = scope.spawn(move || {
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(
+                            blocked_tx,
+                        ));
+                        let outcome = set();
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
+                        let _ = returned_tx.send(());
+                        outcome
+                    });
                     let deadline = std::time::Instant::now() + PARK_WAIT;
                     while !quarantined() {
                         if std::time::Instant::now() >= deadline {
+                            bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                             return Err(TestError::Timeout("the set did not start"));
                         }
                         std::thread::yield_now();
                     }
-                    std::thread::sleep(SET_SETTLE);
-                    let returned_while_parked = set.is_finished();
+                    let returned_while_parked = loop {
+                        if returned_rx.try_recv().is_ok() {
+                            break true;
+                        }
+                        if blocked_rx.try_recv().is_ok() {
+                            let grace = deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(PARK_CLASSIFY_GRACE);
+                            break returned_rx.recv_timeout(grace).is_ok();
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
+                            return Err(TestError::Timeout("the set neither blocked nor returned"));
+                        }
+                        std::thread::yield_now();
+                    };
+                    bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                     Ok((set, returned_while_parked))
                 })();
                 self.release.send(()).ok();
