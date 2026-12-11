@@ -19,6 +19,13 @@ pub(crate) enum Dispatch {
             &bitcoin_rs_consensus::latch::LatchReader,
         ) -> Result<Value, RpcError>,
     ),
+    LongPoll(
+        fn(
+            &Arc<Context>,
+            &Value,
+            &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<Value, RpcError>,
+    ),
 }
 
 pub(crate) struct Row {
@@ -110,7 +117,7 @@ macro_rules! declare_rows {
         match $handler { Some(handler) => Some(Dispatch::Cancellable(handler)), None => None }
     };
     (@handler $handler:expr, LongPoll) => {
-        match $handler { Some(handler) => Some(Dispatch::Immediate(handler)), None => None }
+        match $handler { Some(handler) => Some(Dispatch::LongPoll(handler)), None => None }
     };
     (@handler $handler:expr $(, $execution:ident)?) => {
         match $handler { Some(handler) => Some(Dispatch::Immediate(handler)), None => None }
