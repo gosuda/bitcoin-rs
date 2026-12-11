@@ -595,9 +595,12 @@ mod config_layered {
 
     #[test]
     fn assume_valid_height_override_has_precedence() -> Result<()> {
+        let anchor_height = Network::Mainnet
+            .assume_valid_anchor()
+            .map_or(0, |(height, _)| height);
         let low = UserConfig {
             validation: ValidationOverrides {
-                assume_valid_height: Some(10_000),
+                assume_valid_height: Some(anchor_height),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -606,7 +609,7 @@ mod config_layered {
         };
         let high = UserConfig {
             validation: ValidationOverrides {
-                assume_valid_height: Some(30_000),
+                assume_valid_height: Some(0),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -614,7 +617,7 @@ mod config_layered {
             ..Default::default()
         };
         let config = resolve(&[&low, &high])?;
-        assert_eq!(config.validation.assume_valid_height, 30_000);
+        assert_eq!(config.validation.assume_valid_height, 0);
         Ok(())
     }
 

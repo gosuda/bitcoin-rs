@@ -97,7 +97,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | --- | --- | --- | --- |
 | `--log-level` | level | `info` | Sets the tracing filter. |
 | `--metrics-bind` | socket address | unset | Exposes the metrics listener. |
-| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. |
+| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. |
 | `--validation-mode` | `full`, `assume-valid` | `assume-valid` | Chooses full or assume-valid validation. |
 | `--validation-engine` | `native`, `kernel` | `native` | Selects the engine; `kernel` needs a build with the `kernel` feature, and the default binary is kernel-free. |
 | `--bip360-p2mr-experiment` | bare, `true`, or `false` | `false` | Enforces the proposed BIP360 P2MR rule and draft post-quantum signature checks on regtest only; needs the native engine, a build with the `p2mr-pqsig` feature, and a new data directory. |

@@ -150,6 +150,14 @@ pub enum ConfigError {
     ExperimentRequiresNativeEngine { engine: ValidationEngine },
     #[error(transparent)]
     ExperimentProfile(#[from] ExperimentProfileError),
+    #[error(
+        "--assume-valid-height {height} requires --validation-mode assume-valid; full mode executes every script"
+    )]
+    AssumeValidHeightWithFullMode { height: u32 },
+    #[error(
+        "--assume-valid-height {height} is not pinned for {network}; only the network assume-valid anchor height skips scripts"
+    )]
+    AssumeValidHeightNotAnchor { height: u32, network: &'static str },
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
     #[error(transparent)]
@@ -593,6 +601,17 @@ impl NodeConfig {
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".bitcoin-rs"));
+        let validation_mode = settings
+            .validation
+            .mode
+            .unwrap_or(ValidationMode::AssumeValid);
+        let assume_valid_height = settings.validation.assume_valid_height.unwrap_or(
+            if matches!(validation_mode, ValidationMode::Full) {
+                0
+            } else {
+                profile.assume_valid_height
+            },
+        );
         Self {
             network: selection.consensus_network(),
             persist_mempool: settings.persist_mempool.unwrap_or(true),
@@ -630,14 +649,8 @@ impl NodeConfig {
             },
             notifications: settings.notifications.clone().unwrap_or_default(),
             validation: ValidationConfig {
-                assume_valid_height: settings
-                    .validation
-                    .assume_valid_height
-                    .unwrap_or(profile.assume_valid_height),
-                mode: settings
-                    .validation
-                    .mode
-                    .unwrap_or(ValidationMode::AssumeValid),
+                assume_valid_height,
+                mode: validation_mode,
                 engine: settings
                     .validation
                     .engine
@@ -729,6 +742,24 @@ impl NodeConfig {
             return Err(ConfigError::ValidationEngineUnsupported {
                 engine: self.validation.engine,
             });
+        }
+        if self.validation.assume_valid_height != 0 {
+            if matches!(self.validation.mode, ValidationMode::Full) {
+                return Err(ConfigError::AssumeValidHeightWithFullMode {
+                    height: self.validation.assume_valid_height,
+                });
+            }
+            if self
+                .network
+                .assume_valid_anchor()
+                .map_or(0, |(anchor_height, _)| anchor_height)
+                != self.validation.assume_valid_height
+            {
+                return Err(ConfigError::AssumeValidHeightNotAnchor {
+                    height: self.validation.assume_valid_height,
+                    network: self.network.identity_name(),
+                });
+            }
         }
         if self.p2p.relay_offers.stale_tip_prefers_blocks && !self.p2p.relay_offers.stale_tip_relay
         {
@@ -1231,6 +1262,7 @@ mod tests {
 
     use super::{
         Auth, ConfigError, NetworkSelection, NodeConfig, ScriptIndexMode, ValidationEngine,
+        ValidationMode,
     };
     use crate::options::{
         P2pOverrides, RpcOverrides, StorageOverrides, UserConfig, ValidationOverrides,
@@ -2659,7 +2691,7 @@ mod tests {
                 ..P2pOverrides::default()
             },
             validation: ValidationOverrides {
-                assume_valid_height: Some(7),
+                assume_valid_height: Some(0),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -2685,13 +2717,83 @@ mod tests {
             "a later bare network selection keeps the seed choice an operator set"
         );
         assert_eq!(
-            config.validation.assume_valid_height, 7,
+            config.validation.assume_valid_height, 0,
             "a later bare network selection keeps the height an operator pinned"
         );
         assert_eq!(
             config.p2p.magic,
             bitcoin_rs_consensus::primitives::Network::Regtest.magic(),
             "a field no layer set still fills from the winning profile"
+        );
+    }
+
+    #[test]
+    fn assume_valid_height_rejects_unpinned_heights_and_full_mode() {
+        let anchor_height = bitcoin_rs_consensus::primitives::Network::Mainnet
+            .assume_valid_anchor()
+            .map_or(0, |(height, _)| height);
+
+        for (network, height) in [
+            (NetworkSelection::Mainnet, 900_000),
+            (NetworkSelection::Regtest, 10),
+        ] {
+            let layer = UserConfig {
+                network: Some(network),
+                validation: ValidationOverrides {
+                    assume_valid_height: Some(height),
+                    ..ValidationOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("{network:?} height {height} is not an assume-valid anchor");
+            };
+            assert!(
+                matches!(error, ConfigError::AssumeValidHeightNotAnchor { .. }),
+                "{network:?} height {height}: {error:?}"
+            );
+        }
+
+        let anchored = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&anchored])
+            .unwrap_or_else(|error| panic!("the mainnet anchor height must resolve: {error}"));
+        assert_eq!(config.validation.assume_valid_height, anchor_height);
+
+        let bare_full = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&bare_full])
+            .unwrap_or_else(|error| panic!("bare full validation must resolve: {error}"));
+        assert!(matches!(config.validation.mode, ValidationMode::Full));
+        assert_eq!(config.validation.assume_valid_height, 0);
+
+        let full_with_anchor = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_anchor]) else {
+            panic!("an explicit assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
         );
     }
 
