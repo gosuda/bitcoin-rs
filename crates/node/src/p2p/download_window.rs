@@ -2109,6 +2109,9 @@ impl DownloadWindow {
                 .checked_sub(elapsed)
                 .unwrap_or(episode.silence_since);
         }
+        if let Some(ColdFrontState::Waiting { since, .. }) = self.cold_front.as_mut() {
+            *since = since.checked_sub(elapsed).unwrap_or(*since);
+        }
         for since in self.owner_downloading_since.values_mut() {
             *since = since.checked_sub(elapsed).unwrap_or(*since);
         }

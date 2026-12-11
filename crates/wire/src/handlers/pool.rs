@@ -1009,6 +1009,8 @@ mod tests {
             &self,
             call: impl FnOnce(&Arc<Context>) -> Result<Value, RpcError> + Send,
         ) -> Result<(), crate::test_error::TestError> {
+            static SET_WHILE_PARKED_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+            let _parked = SET_WHILE_PARKED_LOCK.lock();
             use std::sync::atomic::Ordering;
             use std::sync::mpsc;
             use std::time::{Duration, Instant};
@@ -1026,21 +1028,45 @@ mod tests {
                     entered_rx
                         .recv_timeout(Duration::from_secs(10))
                         .map_err(|_| "the payout call never reached the ledger")?;
-                    let set = scope.spawn(|| {
-                        self.quarantine
+                    let (blocked_tx, blocked_rx) = crossbeam_channel::unbounded();
+                    let (returned_tx, returned_rx) = crossbeam_channel::unbounded();
+                    let set = scope.spawn(move || {
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(Some(
+                            blocked_tx,
+                        ));
+                        let outcome = self
+                            .quarantine
                             .set(quarantine_evidence(), 1)
-                            .map_err(|error| error.to_string())?;
-                        Ok::<_, String>(self.ledger.call_ended.load(Ordering::SeqCst))
+                            .map_err(|error| error.to_string());
+                        bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
+                        let _ = returned_tx.send(());
+                        outcome.map(|_| self.ledger.call_ended.load(Ordering::SeqCst))
                     });
                     let deadline = Instant::now() + Duration::from_secs(10);
                     while !reader.is_quarantined() {
                         if Instant::now() >= deadline {
+                            bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                             return Err("the set did not start".into());
                         }
                         std::thread::yield_now();
                     }
-                    std::thread::sleep(Duration::from_millis(100));
-                    let returned_while_parked = set.is_finished();
+                    let returned_while_parked = loop {
+                        if returned_rx.try_recv().is_ok() {
+                            break true;
+                        }
+                        if blocked_rx.try_recv().is_ok() {
+                            let grace = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(100));
+                            break returned_rx.recv_timeout(grace).is_ok();
+                        }
+                        if Instant::now() >= deadline {
+                            bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
+                            return Err("the set neither blocked nor returned".into());
+                        }
+                        std::thread::yield_now();
+                    };
+                    bitcoin_rs_chain::quarantine::set_gate_blocked_hook_for_test(None);
                     Ok((set, returned_while_parked))
                 })();
                 release_tx.send(()).ok();

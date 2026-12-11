@@ -1237,6 +1237,18 @@ impl Server {
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let listener = TcpListener::bind(addr)?;
+        Self::bind_with_limiter_on_listener(listener, config, deps, limiter)
+    }
+
+    pub fn bind_with_limiter_on_listener(
+        listener: TcpListener,
+        config: ServerConfig,
+        deps: ServerDeps,
+        limiter: Arc<ConnectionLimiter>,
+    ) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         listener.set_nonblocking(false)?;
         let local_addr = listener.local_addr()?;
         let cancel = LatchWriter::new();
