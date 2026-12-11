@@ -1506,6 +1506,51 @@ mod tests {
         assert!(!wrapped.requires_recovery());
     }
 
+    #[test]
+    fn reconsidering_a_child_preserves_the_invalidity_of_its_sibling_branch() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let parent = mined_regtest_child_at_time(genesis.block_hash(), time + 1, 1)?;
+        let left = mined_regtest_child_at_time(parent.block_hash(), time + 2, 2)?;
+        let right = mined_regtest_child_at_time(parent.block_hash(), time + 20, 2)?;
+        let right_child = mined_regtest_child_at_time(right.block_hash(), time + 21, 3)?;
+        for block in [&genesis, &parent, &left] {
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+        }
+        apply_headers(&chain, &[&right, &right_child])?;
+        for (height, block) in [(2, &right), (3, &right_child)] {
+            let image = BlockImage::from_local(block.clone());
+            store.persist_block_body(height, block.block_hash().0, image.bytes())?;
+        }
+        invalidate_block(
+            &chain,
+            &mut NoopObserver,
+            parent.block_hash().0,
+            |_, outcome| outcome,
+        )?;
+        super::reconsider_block(
+            &chain,
+            &mut NoopObserver,
+            left.block_hash().0,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(left.block_hash().0)
+        );
+        let tree = chain.block_tree.read();
+        for hash in [right.block_hash().0, right_child.block_hash().0] {
+            assert_eq!(
+                tree.node_by_hash(hash).map(|node| node.status),
+                Some(crate::chain::NodeStatus::Invalid)
+            );
+        }
+        Ok(())
+    }
+
     struct CountingObserver {
         disconnected: usize,
         connected: usize,

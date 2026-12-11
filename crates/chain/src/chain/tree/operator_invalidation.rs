@@ -4,6 +4,11 @@ use hashbrown::HashSet;
 
 use super::{BlockTree, ChainError, Hash256, InvalidationOutcome, NodeId, NodeStatus};
 
+pub(crate) struct OperatorReconsideration {
+    pub(crate) cleared: Vec<Hash256>,
+    pub(crate) retained: Vec<OperatorHeader>,
+}
+
 impl BlockTree {
     pub(crate) fn is_operator_invalid_root(&self, hash: Hash256) -> bool {
         self.operator_roots.contains(&hash)
@@ -81,32 +86,69 @@ impl BlockTree {
         Ok(())
     }
 
-    pub(crate) fn operator_roots_to_reconsider(&self, hash: Hash256) -> Option<Vec<Hash256>> {
+    pub(crate) fn operator_reconsideration(
+        &self,
+        hash: Hash256,
+    ) -> Result<Option<OperatorReconsideration>, ChainError> {
         let Some(target) = self.lookup(hash) else {
-            return self.operator_roots.contains(&hash).then(|| vec![hash]);
+            return Ok(self
+                .operator_roots
+                .contains(&hash)
+                .then(|| OperatorReconsideration {
+                    cleared: vec![hash],
+                    retained: Vec::new(),
+                }));
         };
-        Some(
-            self.operator_roots
-                .iter()
-                .copied()
-                .filter(|root| {
-                    *root == hash
-                        || self.lookup(*root).is_some_and(|id| {
-                            self.find_common_ancestor(id, target)
-                                .is_some_and(|ancestor| ancestor == id || ancestor == target)
-                        })
-                })
-                .collect(),
-        )
+        let cleared: Vec<Hash256> = self
+            .operator_roots
+            .iter()
+            .copied()
+            .filter(|root| {
+                *root == hash
+                    || self.lookup(*root).is_some_and(|id| {
+                        self.find_common_ancestor(id, target)
+                            .is_some_and(|ancestor| ancestor == id || ancestor == target)
+                    })
+            })
+            .collect();
+        if cleared.is_empty() {
+            return Ok(Some(OperatorReconsideration {
+                cleared,
+                retained: Vec::new(),
+            }));
+        }
+        let path: HashSet<_> = self.ancestor_chain(target)?.into_iter().collect();
+        let mut retained = Vec::new();
+        for (index, node) in &self.nodes {
+            let Some(parent) = node.parent else {
+                continue;
+            };
+            if parent == target
+                || !path.contains(&parent)
+                || !self.operator_invalid.contains(&parent)
+                || self.operator_roots.contains(&node.hash)
+            {
+                continue;
+            }
+            let id = NodeId::new(
+                u32::try_from(index).map_err(|_| ChainError::NodeIdOverflow { index })?,
+            );
+            if !path.contains(&id) && self.operator_invalid.contains(&id) {
+                retained.push((node.hash, node.header.to_bytes()));
+            }
+        }
+        Ok(Some(OperatorReconsideration { cleared, retained }))
     }
 
     pub(crate) fn reconsider_operator_roots(
         &mut self,
-        roots: &[Hash256],
+        plan: &OperatorReconsideration,
     ) -> Result<(), ChainError> {
-        for root in roots {
-            self.operator_roots.remove(root);
+        for hash in &plan.cleared {
+            self.operator_roots.remove(hash);
         }
+        self.operator_roots
+            .extend(plan.retained.iter().map(|(hash, _)| *hash));
         self.refresh_operator_invalidations()?;
         Ok(())
     }

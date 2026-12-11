@@ -119,18 +119,19 @@ where
     S: FnMut(&mut O, Result<(), ReorgError>) -> Result<(), ReorgError>,
 {
     operator_transition(handles, observer, &mut settle, |transition, observer| {
-        let roots = handles
+        let plan = handles
             .block_tree
             .read()
-            .operator_roots_to_reconsider(hash)
+            .operator_reconsideration(hash)
+            .map_err(ReorgError::Plan)?
             .ok_or(ReorgError::UnknownBlock(hash))?;
-        if !roots.is_empty() {
+        if !plan.cleared.is_empty() {
             handles
                 .commit_authority
-                .reconsider_blocks(&roots)
+                .reconsider_blocks(&plan.cleared, &plan.retained)
                 .map_err(ReorgError::OperatorInvalidation)?;
             let mut tree = handles.block_tree.write();
-            tree.reconsider_operator_roots(&roots)
+            tree.reconsider_operator_roots(&plan)
                 .map_err(ReorgError::OperatorPublication)?;
             handles.publish_chain_tip(tree.tip(), &tree);
         }

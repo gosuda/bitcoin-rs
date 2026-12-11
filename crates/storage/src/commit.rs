@@ -426,13 +426,20 @@ impl CommitAuthority {
         self.commit_operator_invalidations(batch)
     }
 
-    pub fn reconsider_blocks(&self, roots: &[Hash256]) -> Result<(), CommitError> {
+    pub fn reconsider_blocks(
+        &self,
+        cleared: &[Hash256],
+        retained: &[OperatorHeader],
+    ) -> Result<(), CommitError> {
         let mut batch = self.store.new_batch();
-        for &root in roots {
+        for &root in cleared {
             batch.delete(
                 ColumnFamily::UtxoMeta,
                 &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, root),
             );
+        }
+        for (hash, header) in retained {
+            stage_operator_invalidation(&mut batch, *hash, header);
         }
         self.commit_operator_invalidations(batch)
     }
