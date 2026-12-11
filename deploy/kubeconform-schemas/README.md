@@ -3,14 +3,17 @@ This directory vendors the Kubernetes schemas that
 lint does not depend on the schema CDN. Only the kinds the chart renders
 are stored, in kubeconform strict layout:
 
-    v1.33.0-standalone-strict/<kind>-<group>-<version>.json
+    v1.33.0-standalone-strict/<kind>-<version>.json         (core group)
+    v1.33.0-standalone-strict/<kind>-<group>-<version>.json (named groups)
 
 ServiceMonitor is not stored: lint skips that kind because it is a
 CustomResourceDefinition without a upstream standalone schema.
 
-Refresh procedure. When the pinned Kubernetes version in
-`scripts/deploy-check.sh` (`kubeconform_version`) changes, replace every
-file in the versioned directory with the same names from
+Refresh procedure. Kubeconform derives the schema subdirectory from the
+`-kubernetes-version` value. When the pinned version in
+`scripts/deploy-check.sh` (`kubeconform_version`) changes, rename or
+recreate the versioned directory to match the new version, and remove
+the old directory. Replace every file in it with the same names from
 
     https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/<version>-standalone-strict/
 
