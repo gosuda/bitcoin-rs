@@ -2448,7 +2448,7 @@ mod mining {
             atomic::{AtomicBool, Ordering},
         };
         use std::thread;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use bitcoin_rs_node::test_support::TestError;
 
@@ -2655,7 +2655,22 @@ mod mining {
                 mining_wait.get_block_template(template_request(Some(long_poll_id)))
             });
             started_rx.recv_timeout(Duration::from_secs(2))?;
-            thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while mining.parked_long_poll_waiters() == 0 {
+                assert!(
+                    !waiter.is_finished(),
+                    "the long poll returned without ever waiting"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the long poll did not register as a waiter within 10s"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the long poll returned without ever waiting"
+            );
             let genesis = Network::Regtest.genesis_block();
             let child = mined_child(genesis.block_hash())?;
             let _ = state.apply_block(
@@ -2701,7 +2716,22 @@ mod mining {
                 mining_wait.get_block_template(template_request(Some(long_poll_id)))
             });
             started_rx.recv_timeout(Duration::from_secs(2))?;
-            thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while mining.parked_long_poll_waiters() == 0 {
+                assert!(
+                    !waiter.is_finished(),
+                    "the long poll returned without ever waiting"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the long poll did not register as a waiter within 10s"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the long poll returned without ever waiting"
+            );
             advance_mempool_sequence(&state)?;
             mining.publish_generation();
             let result = waiter
@@ -2740,7 +2770,22 @@ mod mining {
             let waiter = thread::spawn(move || {
                 mining_wait.get_block_template(template_request(Some(long_poll_id)))
             });
-            thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while mining.parked_long_poll_waiters() == 0 {
+                assert!(
+                    !waiter.is_finished(),
+                    "the long poll returned without ever waiting"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the long poll did not register as a waiter within 10s"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the long poll returned without ever waiting"
+            );
             state.chainstate().request_shutdown();
             let outcome = waiter
                 .join()

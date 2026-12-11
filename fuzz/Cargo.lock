@@ -265,7 +265,6 @@ dependencies = [
  "bitcoin-rs-consensus",
  "bytemuck",
  "hashbrown",
- "log",
  "metrics",
  "parking_lot 0.13.0",
  "sha2",
