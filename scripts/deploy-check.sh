@@ -279,7 +279,7 @@ run_pod() {
   kubectl -n "$ns" run "$name" --restart=Never --image-pull-policy=Never "$@" >/dev/null
   local deadline=$(( $(now_s) + 300 ))
   while [ "$(now_s)" -lt "$deadline" ]; do
-    phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}')"
+    phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
     case "$phase" in Succeeded | Failed) break ;; esac
     sleep 1
   done
