@@ -1,7 +1,10 @@
 use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
 use bitcoin_rs_wire::context::PruneService;
 use parking_lot::{Condvar, Mutex};
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -27,6 +30,7 @@ pub(crate) enum PruneWorkerError {
 pub(in crate::state) struct AutomaticPruneTrigger {
     signal: Arc<Signal>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    timed_out: AtomicBool,
 }
 
 impl AutomaticPruneTrigger {
@@ -39,6 +43,7 @@ impl AutomaticPruneTrigger {
         Ok(Self {
             signal,
             worker: Mutex::new(Some(worker)),
+            timed_out: AtomicBool::new(false),
         })
     }
 
@@ -57,6 +62,9 @@ impl AutomaticPruneTrigger {
             pending.closed = true;
             self.signal.wake.notify_one();
         }
+        if self.timed_out.load(Ordering::SeqCst) {
+            return Err(PruneWorkerError::JoinTimeout);
+        }
         let worker = self.worker.lock().take();
         let Some(worker) = worker else {
             return Ok(());
@@ -64,7 +72,10 @@ impl AutomaticPruneTrigger {
         match join_with_deadline(worker, deadline, "automatic prune worker") {
             JoinOutcome::Joined(Ok(())) => Ok(()),
             JoinOutcome::Joined(Err(_)) => Err(PruneWorkerError::Panicked),
-            JoinOutcome::TimedOut => Err(PruneWorkerError::JoinTimeout),
+            JoinOutcome::TimedOut => {
+                self.timed_out.store(true, Ordering::SeqCst);
+                Err(PruneWorkerError::JoinTimeout)
+            }
         }
     }
 }
@@ -288,6 +299,44 @@ mod tests {
                 ),
             })?;
         assert!(matches!(result, Ok(())));
+        assert_eq!(service.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn timed_out_join_stays_an_error_for_later_callers() -> TestResult {
+        let (entered_tx, entered_rx) = crossbeam_channel::unbounded::<()>();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
+        let service = Arc::new(BlockingPruneService {
+            calls: AtomicUsize::new(0),
+            entered_tx,
+            release_rx,
+        });
+        let service_dyn: Arc<dyn PruneService> = service.clone();
+        let trigger = AutomaticPruneTrigger::spawn(Arc::downgrade(&service_dyn))?;
+        trigger.request();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| match error {
+                crossbeam_channel::RecvTimeoutError::Timeout => {
+                    TestError::Timeout("prune pass did not start")
+                }
+                crossbeam_channel::RecvTimeoutError::Disconnected => {
+                    TestError::Missing("prune pass did not start")
+                }
+            })?;
+        assert!(matches!(
+            trigger.close_and_join(Instant::now()),
+            Err(PruneWorkerError::JoinTimeout)
+        ));
+        assert!(matches!(
+            trigger.close_and_join(Instant::now() + Duration::from_secs(5)),
+            Err(PruneWorkerError::JoinTimeout)
+        ));
+        release_tx
+            .send(())
+            .map_err(|_| TestError::message("prune pass is not blocked"))?;
+        drop(trigger);
         assert_eq!(service.calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
