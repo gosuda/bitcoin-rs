@@ -1000,7 +1000,11 @@ impl Chainstate {
     }
 
     pub fn request_shutdown(&self) {
-        self.shutdown.trigger();
+        let wake = {
+            let _publication = self.admission.publication.lock();
+            self.shutdown.trigger_deferred()
+        };
+        wake();
         crate::chain::ActiveTipWait::wake_waiters(self);
     }
 

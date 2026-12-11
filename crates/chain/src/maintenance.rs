@@ -82,6 +82,10 @@ fn maintenance_step(
             );
             return true;
         }
+        Err(CheckpointError::ShutdownRequested) => {
+            log::debug!("maintenance settlement skipped: shutdown was requested");
+            return true;
+        }
         Err(error) => {
             log::warn!(
                 "maintenance disconnect settlement failed; will retry on a later cadence tick: {error}"
@@ -101,7 +105,7 @@ fn maintenance_step(
     if !should_publish_checkpoint(elapsed, applied_height, published_height) {
         return false;
     }
-    match publisher.publish() {
+    match publisher.publish_unless_shutdown(shutdown) {
         Ok(CheckpointWrite::Published { reference }) => log::info!(
             "maintenance published a chainstate checkpoint generation {} at applied height {applied_height}",
             reference.generation
@@ -113,6 +117,9 @@ fn maintenance_step(
             log::debug!(
                 "maintenance publication deferred: disconnect in flight at {hash} height {height}"
             );
+        }
+        Err(CheckpointError::ShutdownRequested) => {
+            log::debug!("maintenance publication skipped: shutdown was requested");
         }
         Err(error) => {
             log::warn!(
@@ -152,6 +159,7 @@ mod tests {
 
     use crate::chain::regtest_fixture::mined_regtest_child_at;
     use crate::checkpoint::publisher::CheckpointPublisher;
+    use crate::checkpoint::{CheckpointError, CheckpointWrite};
     use crate::test_fixtures::{TestError, TestResult};
     use bitcoin_rs_consensus::latch::LatchWriter;
 
@@ -547,6 +555,32 @@ mod tests {
         Ok(())
     }
 
+    fn gated_publisher(
+        base: &CheckpointPublisher,
+        undo_store: Arc<dyn UndoStore>,
+        dir: &std::path::Path,
+    ) -> Result<CheckpointPublisher, std::io::Error> {
+        Ok(CheckpointPublisher {
+            admission: Arc::clone(&base.admission),
+            undo_store,
+            durable_head: Arc::clone(&base.durable_head),
+            block_body_store: Arc::clone(&base.block_body_store),
+            applied_tip: Arc::clone(&base.applied_tip),
+            checkpoint_data_dir: cap_std::fs::Dir::open_ambient_dir(
+                dir,
+                cap_std::ambient_authority(),
+            )?,
+            network: base.network,
+            genesis_hash: base.genesis_hash,
+            block_tree: Arc::clone(&base.block_tree),
+            coin_stats: Arc::clone(&base.coin_stats),
+            data_dir: base.data_dir.clone(),
+            chain_events: Arc::clone(&base.chain_events),
+            durable_tip_height: Arc::clone(&base.durable_tip_height),
+            store: Arc::clone(&base.store),
+        })
+    }
+
     struct GatedUndoStore {
         inner: Arc<dyn UndoStore>,
         entered: crossbeam_channel::Sender<()>,
@@ -630,26 +664,7 @@ mod tests {
             armed: AtomicBool::new(true),
             loads: AtomicUsize::new(0),
         });
-        let undo_store: Arc<dyn UndoStore> = gate.clone();
-        let gated = CheckpointPublisher {
-            admission: Arc::clone(&base.admission),
-            undo_store,
-            durable_head: Arc::clone(&base.durable_head),
-            block_body_store: Arc::clone(&base.block_body_store),
-            applied_tip: Arc::clone(&base.applied_tip),
-            checkpoint_data_dir: cap_std::fs::Dir::open_ambient_dir(
-                dir.path(),
-                cap_std::ambient_authority(),
-            )?,
-            network: base.network,
-            genesis_hash: base.genesis_hash,
-            block_tree: Arc::clone(&base.block_tree),
-            coin_stats: Arc::clone(&base.coin_stats),
-            data_dir: base.data_dir.clone(),
-            chain_events: Arc::clone(&base.chain_events),
-            durable_tip_height: Arc::clone(&base.durable_tip_height),
-            store: Arc::clone(&base.store),
-        };
+        let gated = gated_publisher(base, gate.clone(), dir.path())?;
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let reader = chain.shutdown_reader();
         let worker = std::thread::spawn(move || {
@@ -684,6 +699,79 @@ mod tests {
             base.durable_tip_height.load(Ordering::Acquire),
             0,
             "no checkpoint height may advance after shutdown"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_request_waits_for_an_admitted_publication_and_refuses_later_ones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let network = Network::Regtest;
+        let mut chain = crate::test_fixtures::handles(network, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        let genesis = network.genesis_block();
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        chain.configure_checkpointing(dir.path(), Arc::new(AtomicU32::new(0)))?;
+        let base = chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let gate = Arc::new(GatedUndoStore {
+            inner: Arc::clone(&base.undo_store),
+            entered: entered_tx,
+            release: release_rx,
+            armed: AtomicBool::new(true),
+            loads: AtomicUsize::new(0),
+        });
+        let gated = Arc::new(gated_publisher(base, gate.clone(), dir.path())?);
+        let publisher = Arc::clone(&gated);
+        let publishing_reader = chain.shutdown_reader();
+        let publishing =
+            std::thread::spawn(move || publisher.publish_unless_shutdown(&publishing_reader));
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| TestError::Missing("publication did not start"))?;
+        let observer = chain.shutdown_reader();
+        let (triggered_during_publication, finished_during_publication) =
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| chain.request_shutdown());
+                std::thread::sleep(Duration::from_millis(50));
+                let snapshot = (observer.is_triggered(), request.is_finished());
+                let _ = release_tx.send(());
+                let _ = request.join();
+                snapshot
+            });
+        assert!(
+            !triggered_during_publication,
+            "shutdown must not trigger while a publication is admitted"
+        );
+        assert!(
+            !finished_during_publication,
+            "shutdown request must wait for an admitted publication"
+        );
+        let first = publishing
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("publication panicked"))??;
+        assert!(matches!(first, CheckpointWrite::Published { .. }));
+        assert!(observer.is_triggered());
+        let root = dir.path().join(CHECKPOINT_ROOT);
+        let current = std::fs::read(root.join("CURRENT"))?;
+        let refused = gated.publish_unless_shutdown(&observer);
+        assert!(
+            matches!(refused, Err(CheckpointError::ShutdownRequested)),
+            "expected a shutdown refusal, got {refused:?}"
+        );
+        assert_eq!(
+            gate.loads.load(Ordering::SeqCst),
+            1,
+            "a publication after shutdown must not start"
+        );
+        assert_eq!(
+            std::fs::read(root.join("CURRENT"))?,
+            current,
+            "CURRENT must not flip after shutdown"
         );
         Ok(())
     }
