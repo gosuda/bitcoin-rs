@@ -73,7 +73,7 @@ pub(super) fn commit_disconnect_head(
     disconnected_hash: Hash256,
     chain_tx_count_after: u64,
     coin_delta: bitcoin_rs_storage::WindowDelta,
-    mode: bitcoin_rs_storage::commit::DisconnectMode,
+    mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
 ) -> Result<DurableReceipt, ApplyError> {
     let prior = handles
         .durable_head

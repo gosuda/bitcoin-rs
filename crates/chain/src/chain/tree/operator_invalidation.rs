@@ -1,4 +1,5 @@
 use bitcoin_rs_consensus::header_rules::ChainWork;
+use bitcoin_rs_storage::commit::OperatorHeader;
 use hashbrown::HashSet;
 
 use super::{BlockTree, ChainError, Hash256, InvalidationOutcome, NodeId, NodeStatus};
@@ -13,6 +14,52 @@ impl BlockTree {
             || self
                 .node_by_hash(hash)
                 .is_some_and(|node| node.status == NodeStatus::Invalid)
+    }
+
+    pub(crate) fn operator_header_archive(
+        &self,
+        root: Hash256,
+        applied_tip: Option<NodeId>,
+    ) -> Result<Vec<OperatorHeader>, ChainError> {
+        let root = self
+            .lookup(root)
+            .ok_or(ChainError::KnownInvalidHeader { hash: root })?;
+        let root_node = self.node(root)?;
+        let fork = applied_tip.and_then(|tip| self.find_common_ancestor(tip, root));
+        let fork = if fork == Some(root) {
+            root_node.parent
+        } else {
+            fork
+        };
+        let mut headers = Vec::new();
+        let mut cursor = root_node.parent;
+        while let Some(id) = cursor {
+            if Some(id) == fork {
+                break;
+            }
+            let node = self.node(id)?;
+            if node.parent.is_some() {
+                headers.push((node.hash, node.header.to_bytes()));
+            }
+            cursor = node.parent;
+        }
+        let mut descendants = HashSet::new();
+        for (index, node) in &self.nodes {
+            if node.height < root_node.height {
+                continue;
+            }
+            let id = NodeId::new(
+                u32::try_from(index).map_err(|_| ChainError::NodeIdOverflow { index })?,
+            );
+            if node.status == NodeStatus::Invalid && !self.operator_invalid.contains(&id) {
+                continue;
+            }
+            if id == root || node.parent.is_some_and(|id| descendants.contains(&id)) {
+                descendants.insert(id);
+                headers.push((node.hash, node.header.to_bytes()));
+            }
+        }
+        Ok(headers)
     }
 
     pub(crate) fn operator_invalidate(

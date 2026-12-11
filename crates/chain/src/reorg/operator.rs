@@ -22,12 +22,16 @@ where
     let mut invalidated = InvalidationOutcome::default();
     let result = operator_transition(handles, observer, &mut settle, |transition, observer| {
         let disconnect = applied_invalidation_suffix(handles, hash)?;
-        let header = {
+        let applied_tip = handles.applied_tip_snapshot().map(|tip| tip.tip_id);
+        let (header, archive) = {
             let tree = handles.block_tree.read();
             let node = tree
                 .node_by_hash(hash)
                 .ok_or(ReorgError::UnknownBlock(hash))?;
-            node.header.to_bytes()
+            let archive = tree
+                .operator_header_archive(hash, applied_tip)
+                .map_err(ReorgError::Plan)?;
+            (node.header.to_bytes(), archive)
         };
         let _retention = retention_lease_for(handles, &disconnect, &[])?;
         let mut no_staged = |_| None;
@@ -39,7 +43,7 @@ where
         let outcome = if disconnect.is_empty() {
             handles
                 .commit_authority
-                .invalidate_side_branch(hash, &header)
+                .invalidate_side_branch(hash, &header, &archive)
                 .map_err(ReorgError::OperatorInvalidation)
         } else {
             execute_disconnect_stream(
@@ -47,7 +51,10 @@ where
                 observer,
                 &disconnect,
                 &mut no_staged,
-                DisconnectMode::Invalidate(header),
+                DisconnectMode::Invalidate {
+                    root_header: &header,
+                    headers: &archive,
+                },
                 &mut progress,
             )
         };
@@ -132,18 +139,25 @@ where
 }
 
 pub fn restore_operator_invalidations(handles: &Chainstate) -> Result<(), ApplyError> {
+    use bitcoin_rs_consensus::primitives::Header;
+
     let roots = handles
         .commit_authority
         .operator_invalid_roots()
         .map_err(ApplyError::DurableHeadCommit)?;
-    if roots.is_empty() {
+    let archive = handles
+        .commit_authority
+        .operator_headers()
+        .map_err(ApplyError::DurableHeadCommit)?;
+    if roots.is_empty() && archive.is_empty() {
         return Ok(());
     }
     let mut tree = handles.block_tree.write();
-    let mut headers = roots
+    let headers = archive
         .iter()
+        .chain(&roots)
         .map(|(hash, bytes)| {
-            let header: bitcoin_rs_consensus::primitives::Header =
+            let header: Header =
                 bitcoin_rs_consensus::primitives::deserialize(bytes).map_err(|_| {
                     ApplyError::DurableHeadCommit(
                         bitcoin_rs_storage::StorageError::InvalidOperation(
@@ -164,21 +178,30 @@ pub fn restore_operator_invalidations(handles: &Chainstate) -> Result<(), ApplyE
         })
         .collect::<Result<Vec<_>, ApplyError>>()?;
     tree.restore_operator_invalidations(roots.into_iter().map(|(hash, _)| hash).collect())?;
-    let mut previous_len = usize::MAX;
-    while !headers.is_empty() && headers.len() < previous_len {
-        previous_len = headers.len();
-        let mut remaining = Vec::new();
-        for (hash, header) in headers {
-            if tree.lookup(hash).is_some() {
-                continue;
-            }
-            if let Some(parent) = tree.lookup(header.prev_blockhash.0) {
-                tree.insert_node(Some(parent), header, crate::chain::NodeStatus::HeaderValid)?;
-            } else {
-                remaining.push((hash, header));
-            }
+    let mut waiting = std::collections::HashMap::<Hash256, Vec<(Hash256, Header)>>::new();
+    let mut ready = Vec::new();
+    for (hash, header) in headers {
+        if tree.lookup(hash).is_some() {
+            continue;
         }
-        headers = remaining;
+        if let Some(parent) = tree.lookup(header.prev_blockhash.0) {
+            ready.push((parent, hash, header));
+        } else {
+            waiting.entry(header.prev_blockhash.0).or_default().push((hash, header));
+        }
+    }
+    while let Some((parent, hash, header)) = ready.pop() {
+        if tree.lookup(hash).is_some() {
+            continue;
+        }
+        let id = tree.insert_node(Some(parent), header, crate::chain::NodeStatus::HeaderValid)?;
+        if let Some(children) = waiting.remove(&hash) {
+            ready.extend(
+                children
+                    .into_iter()
+                    .map(|(child_hash, child_header)| (id, child_hash, child_header)),
+            );
+        }
     }
     if handles
         .applied_tip_snapshot()

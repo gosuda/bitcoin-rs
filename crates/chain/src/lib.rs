@@ -842,7 +842,7 @@ impl<'a> ChainTransition<'a> {
     fn disconnect(
         &self,
         block: &Block,
-        mode: bitcoin_rs_storage::commit::DisconnectMode,
+        mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
     ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
         let result = disconnect_block_admitted(self.chainstate, block, mode);
         if matches!(

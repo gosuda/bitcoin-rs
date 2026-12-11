@@ -14,12 +14,19 @@ use crate::undo::block_undo_key;
 use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
 
-const OPERATOR_INVALID_ROOT_PREFIX: &[u8] = b"operator-invalid-root:";
+const OPERATOR_KEY_PREFIX_LEN: usize = b"operator-invalid-root:".len();
+const OPERATOR_INVALID_ROOT_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-invalid-root:";
+const OPERATOR_HEADER_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-saved-header:";
 
-fn operator_invalid_root_key(hash: Hash256) -> [u8; OPERATOR_INVALID_ROOT_PREFIX.len() + 32] {
-    let mut key = [0; OPERATOR_INVALID_ROOT_PREFIX.len() + 32];
-    key[..OPERATOR_INVALID_ROOT_PREFIX.len()].copy_from_slice(OPERATOR_INVALID_ROOT_PREFIX);
-    key[OPERATOR_INVALID_ROOT_PREFIX.len()..].copy_from_slice(hash.as_byte_array());
+pub type OperatorHeader = (Hash256, [u8; Header::LEN]);
+
+fn operator_header_key(
+    prefix: &[u8; OPERATOR_KEY_PREFIX_LEN],
+    hash: Hash256,
+) -> [u8; OPERATOR_KEY_PREFIX_LEN + 32] {
+    let mut key = [0; OPERATOR_KEY_PREFIX_LEN + 32];
+    key[..prefix.len()].copy_from_slice(prefix);
+    key[prefix.len()..].copy_from_slice(hash.as_byte_array());
     key
 }
 
@@ -30,15 +37,28 @@ fn stage_operator_invalidation(
 ) {
     batch.put(
         ColumnFamily::UtxoMeta,
-        &operator_invalid_root_key(hash),
+        &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, hash),
         header,
     );
 }
 
+fn stage_operator_headers(batch: &mut crate::BufferedWriteBatch, headers: &[OperatorHeader]) {
+    for (hash, header) in headers {
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            header,
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
-pub enum DisconnectMode {
+pub enum DisconnectMode<'a> {
     Ordinary,
-    Invalidate([u8; Header::LEN]),
+    Invalidate {
+        root_header: &'a [u8; Header::LEN],
+        headers: &'a [OperatorHeader],
+    },
 }
 
 /// Receipt certifying that an accepted prefix has committed durably.
@@ -370,18 +390,22 @@ impl CommitAuthority {
             fault.after_commit(prefix, &receipt);
         }
     }
-    pub fn operator_invalid_roots(
-        &self,
-    ) -> Result<Vec<(Hash256, [u8; Header::LEN])>, StorageError> {
+    pub fn operator_invalid_roots(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_INVALID_ROOT_PREFIX)
+    }
+
+    pub fn operator_headers(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_HEADER_PREFIX)
+    }
+
+    fn operator_header_rows(&self, prefix: &[u8]) -> Result<Vec<OperatorHeader>, StorageError> {
         self.store
-            .iter_prefix(ColumnFamily::UtxoMeta, OPERATOR_INVALID_ROOT_PREFIX)?
+            .iter_prefix(ColumnFamily::UtxoMeta, prefix)?
             .map(|row| {
                 let (key, value) = row?;
-                let hash: &[u8; 32] = key[OPERATOR_INVALID_ROOT_PREFIX.len()..]
-                    .try_into()
-                    .map_err(|_| {
-                        StorageError::InvalidOperation("invalid operator invalidation key")
-                    })?;
+                let hash: &[u8; 32] = key[prefix.len()..].try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation key")
+                })?;
                 let header = value.as_slice().try_into().map_err(|_| {
                     StorageError::InvalidOperation("invalid operator invalidation value")
                 })?;
@@ -394,16 +418,21 @@ impl CommitAuthority {
         &self,
         root: Hash256,
         header: &[u8; Header::LEN],
+        headers: &[OperatorHeader],
     ) -> Result<(), CommitError> {
         let mut batch = self.store.new_batch();
         stage_operator_invalidation(&mut batch, root, header);
+        stage_operator_headers(&mut batch, headers);
         self.commit_operator_invalidations(batch)
     }
 
     pub fn reconsider_blocks(&self, roots: &[Hash256]) -> Result<(), CommitError> {
         let mut batch = self.store.new_batch();
         for &root in roots {
-            batch.delete(ColumnFamily::UtxoMeta, &operator_invalid_root_key(root));
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, root),
+            );
         }
         self.commit_operator_invalidations(batch)
     }
@@ -427,7 +456,7 @@ impl CommitAuthority {
         expected_head: &DurableHead,
         next_head: &DurableHead,
         coin_delta: WindowDelta,
-        mode: DisconnectMode,
+        mode: DisconnectMode<'_>,
     ) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
@@ -459,8 +488,13 @@ impl CommitAuthority {
             DURABLE_HEAD_KEY,
             &next_head.encode(),
         );
-        if let DisconnectMode::Invalidate(header) = mode {
-            stage_operator_invalidation(&mut batch, expected_head.tip, &header);
+        if let DisconnectMode::Invalidate {
+            root_header,
+            headers,
+        } = mode
+        {
+            stage_operator_invalidation(&mut batch, expected_head.tip, root_header);
+            stage_operator_headers(&mut batch, headers);
         }
         self.coins.append_window(&mut batch, &coin_delta)?;
         let stats = self.batch_stats(&coin_delta)?;

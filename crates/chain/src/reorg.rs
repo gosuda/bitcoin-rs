@@ -883,7 +883,7 @@ fn execute_disconnect_stream<F, O>(
     observer: &mut O,
     disconnect_nodes: &[(Hash256, u32)],
     staged_body: &mut F,
-    final_mode: bitcoin_rs_storage::commit::DisconnectMode,
+    final_mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
     progress: &mut LoadedPlanProgress,
 ) -> Result<(), ReorgError>
 where

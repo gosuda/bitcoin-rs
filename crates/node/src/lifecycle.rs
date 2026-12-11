@@ -1174,6 +1174,8 @@ pub(crate) fn cap_global_thread_pool() {
 
 #[cfg(test)]
 mod tests {
+    mod operator_regressions;
+
     use bitcoin_rs_consensus::ValidationEngine;
     use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, BlockImage, Hash256};
     use bitcoin_rs_storage::block_body::{BlockBodyReader, BlockBodyStore};
