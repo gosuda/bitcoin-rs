@@ -59,6 +59,7 @@ TRIPLE_COUNT = re.compile(r"(\d+)\s+clauses?,\s*(\d+)\s+with\s+(?:tagged\s+)?pro
 LONE_GAP_COUNT = re.compile(r"(\d+)\s+gap clauses?")
 LANE_LABELS = frozenset({"services", "node-runtime"})
 ACTION_PATH = re.compile(r"\.github/actions/[A-Za-z0-9_.\-/]+")
+ACTION_USE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?([^'\"\s#]+)")
 FEATURE_VALUE = re.compile(r"--features\s+([^\s]+)")
 PACKAGE_SELECT = re.compile(r"(?:^|\s)(?:-p|--package)\s+([A-Za-z0-9_.\-]+)")
 PACKAGE_EXCLUDE = re.compile(r"(?:^|\s)--exclude\s+([A-Za-z0-9_.\-]+)")
@@ -309,22 +310,28 @@ def clippy_lane_findings(
     return findings
 
 
+def workflow_action_uses(lane_text: str) -> frozenset[str]:
+    """Return the action paths that a workflow's live `uses:` fields name."""
+    uses: set[str] = set()
+    for line in lane_text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = ACTION_USE.match(line)
+        if match:
+            uses.add(match.group(1).removeprefix("./"))
+    return frozenset(uses)
+
+
 def uncredited_action_findings(
     visible: list[tuple[int, str]], lane_texts: tuple[str, ...]
 ) -> list[tuple[int, str]]:
-    """Flag .github/actions paths that no main CI lane references."""
+    """Flag .github/actions paths that no main CI workflow `uses:` field names."""
     findings: list[tuple[int, str]] = []
+    used = frozenset().union(*(workflow_action_uses(lane) for lane in lane_texts))
     for line_no, line in visible:
         for match in ACTION_PATH.finditer(line):
             action = match.group(0)
-            credited = any(
-                re.search(
-                    rf"(?<![A-Za-z0-9_.\-]){re.escape(action)}(?![A-Za-z0-9_.\-])",
-                    lane,
-                )
-                for lane in lane_texts
-            )
-            if not credited:
+            if action not in used:
                 findings.append((line_no, action))
     return findings
 
