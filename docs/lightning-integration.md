@@ -23,7 +23,7 @@ the production `Node` embedding contract (`crates/node/src/embed.rs`,
 [`docs/contracts/embedding.md`](contracts/embedding.md)) can satisfy the
 low-level trait requirements of `rust-lightning`. Those traits are
 `BroadcasterInterface`, `FeeEstimator`, and `BlockSource` from
-`lightning = "=0.2.7"` and `lightning-block-sync = "=0.2.0"`.
+`lightning = "=0.2.9"` and `lightning-block-sync = "=0.2.0"`.
 
 `tools/ldk` lives in an independent Cargo workspace with its own `Cargo.lock`,
 keeping LDK dependencies entirely out of the authoritative `bitcoin-rs` workspace
@@ -33,7 +33,7 @@ dependency graph and default CI.
 - It does not manage Lightning channels, peer sessions, or `ChannelMonitor`
   state.
 - It does not host an LDK Server daemon, gRPC service, or macaroon store.
-- Its pinned `lightning = "=0.2.7"` dependency from crates.io cannot be assumed
+- Its pinned `lightning = "=0.2.9"` dependency from crates.io cannot be assumed
   type-compatible with upstream `ldk-node` or `ldk-server` git revisions.
 
 ### Boundary with issue #1488 (transport interoperability)
@@ -210,11 +210,11 @@ defined across distinct crate sources, git revisions, or disparate builds cannot
 
 | Target | Declared `lightning` dependency | Resolved version | Compatibility with `tools/ldk` |
 | :--- | :--- | :--- | :--- |
-| Git commit `179b4b2` | `rev = "d7a980641c6325ddda5072a0f470ef8392676cf5"` in [`ldk-node/Cargo.toml:86-97`](https://github.com/lightningdevkit/ldk-node/blob/179b4b263762155a7ff515ddad7e757a80807fd5/Cargo.toml#L86-L97) | Resolves to `0.3.0-rc3` in `ldk-server` lockfile | Incompatible with crates.io `0.2.7` |
+| Git commit `179b4b2` | `rev = "d7a980641c6325ddda5072a0f470ef8392676cf5"` in [`ldk-node/Cargo.toml:86-97`](https://github.com/lightningdevkit/ldk-node/blob/179b4b263762155a7ff515ddad7e757a80807fd5/Cargo.toml#L86-L97) | Resolves to `0.3.0-rc3` in `ldk-server` lockfile | Incompatible with crates.io `0.2.9` |
 | Release tag `v0.7.1` | `version = "0.2.0"` in [`ldk-node/Cargo.toml:34`](https://github.com/lightningdevkit/ldk-node/blob/edc8916e289d39a4135b6eda66978a9f765396bb/Cargo.toml#L34) | SemVer range `>= 0.2.0, < 0.3.0` (capable of resolving `0.2.7`) | Nominal identity unproven without compiling consumer proof |
-| Local `tools/ldk` | `version = "=0.2.7"` in [`tools/ldk/Cargo.toml:12`](../tools/ldk/Cargo.toml) | Exact crates.io `0.2.7` | Self-contained |
+| Local `tools/ldk` | `version = "=0.2.9"` in [`tools/ldk/Cargo.toml:16`](../tools/ldk/Cargo.toml) | Exact crates.io `0.2.9` | Self-contained |
 
-Under Cargo SemVer rules, the declaration `version = "0.2.0"` in `v0.7.1` can resolve to crates.io `0.2.7`. However, SemVer compatibility alone does not establish nominal type identity: in Rust, types from two independently resolved crates or different crate sources cannot be unified without a compiling consumer proof. For commit `179b4b2`, the explicit git pin resolves to `0.3.0-rc3`, which is definitively incompatible with `tools/ldk`'s crates.io `0.2.7`. In accordance with plan Step 29, `tools/ldk` must not be assumed identical to `ldk-node`'s source until an actual compiling consumer proof is established.
+Under Cargo SemVer rules, the declaration `version = "0.2.0"` in `v0.7.1` can resolve to crates.io `0.2.7`. However, SemVer compatibility alone does not establish nominal type identity: in Rust, types from two independently resolved crates or different crate sources cannot be unified without a compiling consumer proof. For commit `179b4b2`, the explicit git pin resolves to `0.3.0-rc3`, which is definitively incompatible with `tools/ldk`'s crates.io `0.2.9`. In accordance with plan Step 29, `tools/ldk` must not be assumed identical to `ldk-node`'s source until an actual compiling consumer proof is established.
 
 ### Upstream prerequisite for Phase B
 Phase B is blocked on an accepted upstream `ldk-node` custom chain source
