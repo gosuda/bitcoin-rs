@@ -2,22 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-use bitcoin_rs_chain::chain::regtest_fixture::{
-    coinbase, mined_block_with_prev_hash, script_num_push,
-};
-use bitcoin_rs_chain::chain::{NodeStatus, TransitionDomain};
-use bitcoin_rs_chain::events::{ChainEventPublisher, initialize_data_dir};
-use bitcoin_rs_chain::quarantine::ConsensusQuarantine;
-use bitcoin_rs_chain::recovery::{
-    ResumeSource, install_engine_checkpoint, prepare_initial_state_with_engine,
-};
-use bitcoin_rs_chain::reorg::{
+use crate::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash, script_num_push};
+use crate::chain::{NodeStatus, TransitionDomain};
+use crate::events::{ChainEventPublisher, initialize_data_dir};
+use crate::quarantine::ConsensusQuarantine;
+use crate::recovery::{ResumeSource, install_engine_checkpoint, prepare_initial_state_with_engine};
+use crate::reorg::{
     ReorgObserver, invalidate_block, reconsider_block, restore_operator_invalidations,
     switch_to_branch,
 };
-use bitcoin_rs_chain::{
-    Chainstate, ChainstateParts, ConnectOutcome, DisconnectOutcome, ValidationMode,
-};
+use crate::{Chainstate, ChainstateParts, ConnectOutcome, DisconnectOutcome, ValidationMode};
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use bitcoin_rs_consensus::primitives::{Block, BlockHash, BlockImage, Hash256, Network, Script};

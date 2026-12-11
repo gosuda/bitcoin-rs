@@ -2197,6 +2197,8 @@ impl UtxoView for BlockLocalUtxoView<'_> {
 
 #[cfg(any(test, verification, kani))]
 pub(crate) mod admission_model;
+#[cfg(test)]
+mod chainstate_model;
 
 #[cfg(any(test, feature = "test-seam"))]
 pub(crate) mod test_support {

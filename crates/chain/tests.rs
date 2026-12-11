@@ -1000,8 +1000,6 @@ mod chain_reorg_deep {
     }
 }
 
-mod chainstate_model;
-
 mod support {
     pub(crate) mod chain {
         pub(crate) mod error {
