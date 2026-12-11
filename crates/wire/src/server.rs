@@ -1606,6 +1606,7 @@ fn check_json_depth(body: &[u8]) -> Result<(), RpcError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-seam"))]
 pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
     handle_json_with_cancel(
         handler,
