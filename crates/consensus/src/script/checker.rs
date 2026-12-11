@@ -87,8 +87,9 @@ impl<'a> TxSignatureChecker<'a> {
             SigVersion::Base => {
                 let raw_hashtype = u32::from(*hashtype_byte);
                 let cleaned = remove_all(script_code, &[OP_CODESEPARATOR]).0;
+                let code = cleaned.as_deref().unwrap_or(script_code);
                 self.cache
-                    .legacy_signature_hash(self.input_index, &cleaned, raw_hashtype)
+                    .legacy_signature_hash(self.input_index, code, raw_hashtype)
                     .map_err(|e| ScriptError::Verification(e.to_string()))?
             }
             SigVersion::WitnessV0 => self
@@ -779,7 +780,10 @@ mod tests {
             let tx = deserialize::<Tx>(&tx_bytes)
                 .unwrap_or_else(|e| panic!("tx decode at row {tested}: {e}"));
 
-            let script_code = remove_all(&hex_decode(script_hex), &[OP_CODESEPARATOR]).0;
+            let script_bytes = hex_decode(script_hex);
+            let script_code = remove_all(&script_bytes, &[OP_CODESEPARATOR])
+                .0
+                .unwrap_or(script_bytes);
 
             let mut raw_bytes = [0_u8; 4];
             raw_bytes.copy_from_slice(&hashtype_raw.to_le_bytes()[..4]);
