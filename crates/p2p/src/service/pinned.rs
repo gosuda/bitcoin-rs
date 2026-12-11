@@ -221,7 +221,9 @@ mod tests {
                 }
             }
             service.shutdown();
-            service.join().expect("join");
+            service
+                .join(Instant::now() + Duration::from_secs(10))
+                .expect("join");
             assert_eq!(
                 attempts, 2,
                 "fixed={fixed}: a failed handshake must permit a new dial"
