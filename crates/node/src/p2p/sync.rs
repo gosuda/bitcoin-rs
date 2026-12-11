@@ -16762,7 +16762,9 @@ mod tests {
             drop(held);
             drop(listeners);
             service.shutdown();
-            service.join().expect("clean join");
+            service
+                .join(Instant::now() + Duration::from_secs(10))
+                .expect("clean join");
         }
 
         #[test]
