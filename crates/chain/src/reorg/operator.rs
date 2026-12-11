@@ -87,25 +87,7 @@ where
             ),
         )
     });
-    match result {
-        Ok(()) => Ok(invalidated),
-        Err(error) if invalidated.invalid.is_empty() && invalidated.demoted_tip.is_none() => {
-            Err(error)
-        }
-        Err(error) => {
-            let (also_invalid, demoted) = error.invalidated_cleanup();
-            for hash in also_invalid {
-                if !invalidated.invalid.contains(&hash) {
-                    invalidated.invalid.push(hash);
-                }
-            }
-            Err(embed_cleanup(
-                error,
-                invalidated.invalid,
-                invalidated.demoted_tip.or(demoted),
-            ))
-        }
-    }
+    finish_operator_outcome(result, invalidated)
 }
 
 pub fn reconsider_block<O, S>(
@@ -113,12 +95,13 @@ pub fn reconsider_block<O, S>(
     observer: &mut O,
     hash: Hash256,
     mut settle: S,
-) -> Result<(), ReorgError>
+) -> Result<InvalidationOutcome, ReorgError>
 where
     O: ReorgObserver + ?Sized,
     S: FnMut(&mut O, Result<(), ReorgError>) -> Result<(), ReorgError>,
 {
-    operator_transition(handles, observer, &mut settle, |transition, observer| {
+    let mut outcome = InvalidationOutcome::default();
+    let result = operator_transition(handles, observer, &mut settle, |transition, observer| {
         let plan = handles
             .block_tree
             .read()
@@ -131,12 +114,14 @@ where
                 .reconsider_blocks(&plan.cleared, &plan.retained)
                 .map_err(ReorgError::OperatorInvalidation)?;
             let mut tree = handles.block_tree.write();
-            tree.reconsider_operator_roots(&plan)
+            outcome = tree
+                .reconsider_operator_roots(&plan)
                 .map_err(ReorgError::OperatorPublication)?;
             handles.publish_chain_tip(tree.tip(), &tree);
         }
         activate_available_branch(transition, observer)
-    })
+    });
+    finish_operator_outcome(result, outcome)
 }
 
 pub fn restore_operator_invalidations(handles: &Chainstate) -> Result<(), ApplyError> {
@@ -219,6 +204,29 @@ pub fn restore_operator_invalidations(handles: &Chainstate) -> Result<(), ApplyE
     }
     handles.publish_chain_tip(tree.tip(), &tree);
     Ok(())
+}
+
+fn finish_operator_outcome(
+    result: Result<(), ReorgError>,
+    mut outcome: InvalidationOutcome,
+) -> Result<InvalidationOutcome, ReorgError> {
+    match result {
+        Ok(()) => Ok(outcome),
+        Err(error) if outcome.invalid.is_empty() && outcome.demoted_tip.is_none() => Err(error),
+        Err(error) => {
+            let (also_invalid, demoted) = error.invalidated_cleanup();
+            for hash in also_invalid {
+                if !outcome.invalid.contains(&hash) {
+                    outcome.invalid.push(hash);
+                }
+            }
+            Err(embed_cleanup(
+                error,
+                outcome.invalid,
+                outcome.demoted_tip.or(demoted),
+            ))
+        }
+    }
 }
 
 fn operator_transition<O, S>(

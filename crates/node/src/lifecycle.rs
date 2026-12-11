@@ -84,6 +84,32 @@ fn quarantine_control_error(
     }
 }
 
+impl RpcChainControl {
+    fn apply_reorg_cleanup(
+        &self,
+        result: &core::result::Result<
+            bitcoin_rs_chain::chain::InvalidationOutcome,
+            crate::reorg::ReorgError,
+        >,
+    ) {
+        match result {
+            Ok(outcome) => {
+                self.sync.purge_invalidated(&outcome.invalid);
+                if let Some(demoted) = outcome.demoted_tip {
+                    self.sync.record_demoted_tip(demoted);
+                }
+            }
+            Err(error) => {
+                let (invalid, demoted) = error.invalidated_cleanup();
+                self.sync.purge_invalidated(&invalid);
+                if let Some(demoted) = demoted {
+                    self.sync.record_demoted_tip(demoted);
+                }
+            }
+        }
+    }
+}
+
 impl ChainControl for RpcChainControl {
     fn dump_txoutset(
         &self,
@@ -112,21 +138,7 @@ impl ChainControl for RpcChainControl {
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> core::result::Result<(), ChainControlError> {
         let result = crate::reorg::invalidate_block(&self.handles, &self.followers, hash);
-        match &result {
-            Ok(outcome) => {
-                self.sync.purge_invalidated(&outcome.invalid);
-                if let Some(demoted) = outcome.demoted_tip {
-                    self.sync.record_demoted_tip(demoted);
-                }
-            }
-            Err(error) => {
-                let (invalid, demoted) = error.invalidated_cleanup();
-                self.sync.purge_invalidated(&invalid);
-                if let Some(demoted) = demoted {
-                    self.sync.record_demoted_tip(demoted);
-                }
-            }
-        }
+        self.apply_reorg_cleanup(&result);
         result.map(|_| ()).map_err(|error| match error {
             crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
             crate::reorg::ReorgError::CannotInvalidateGenesis => ChainControlError::Genesis,
@@ -138,16 +150,11 @@ impl ChainControl for RpcChainControl {
         &self,
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<(), ChainControlError> {
-        crate::reorg::reconsider_block(&self.handles, &self.followers, hash).map_err(|error| {
-            let (invalid, demoted) = error.invalidated_cleanup();
-            self.sync.purge_invalidated(&invalid);
-            if let Some(demoted) = demoted {
-                self.sync.record_demoted_tip(demoted);
-            }
-            match error {
-                crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
-                other => ChainControlError::Failed(other.to_string()),
-            }
+        let result = crate::reorg::reconsider_block(&self.handles, &self.followers, hash);
+        self.apply_reorg_cleanup(&result);
+        result.map(|_| ()).map_err(|error| match error {
+            crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
+            other => ChainControlError::Failed(other.to_string()),
         })
     }
 

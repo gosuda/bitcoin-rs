@@ -1569,13 +1569,24 @@ mod tests {
         *store.fail_read.lock() = Some(b1_hash);
         let first =
             super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome);
-        assert!(matches!(first, Err(ReorgError::BodyStore { hash, .. }) if hash == b1_hash));
+        assert!(matches!(
+            &first,
+            Err(ReorgError::InvalidatedCleanup {
+                source,
+                invalidated,
+                demoted_tip,
+            }) if invalidated.is_empty()
+                && *demoted_tip == Some(applied_hash)
+                && matches!(source.as_ref(), ReorgError::BodyStore { hash, .. } if *hash == b1_hash)
+        ));
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(applied_hash)
         );
         *store.fail_read.lock() = None;
-        super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        let second =
+            super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        assert_eq!(second.demoted_tip, None);
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(b2.block_hash().0)

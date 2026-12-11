@@ -187,6 +187,22 @@ fn settle_checkpoint_debt<T>(
     }
 }
 
+fn settle_operator_outcome(
+    handles: &Chainstate,
+    outcome: core::result::Result<InvalidationOutcome, ReorgError>,
+) -> core::result::Result<InvalidationOutcome, ReorgError> {
+    let fallback = match &outcome {
+        Ok(outcome) => Some((outcome.invalid.clone(), outcome.demoted_tip)),
+        Err(_) => None,
+    };
+    match (settle_checkpoint_debt(handles, outcome), fallback) {
+        (Err(error), Some((invalid, demoted_tip))) => {
+            Err(error.with_fallback_cleanup(invalid, demoted_tip))
+        }
+        (outcome, _) => outcome,
+    }
+}
+
 pub fn invalidate_block(
     handles: &Chainstate,
     followers: &ChainFollowers,
@@ -200,23 +216,14 @@ pub fn invalidate_block(
         hash,
         |observer, outcome| settle_node_reorg(handles, observer, outcome),
     );
-    let fallback = match &outcome {
-        Ok(invalidated) => Some((invalidated.invalid.clone(), invalidated.demoted_tip)),
-        Err(_) => None,
-    };
-    match (settle_checkpoint_debt(handles, outcome), fallback) {
-        (Err(error), Some((invalid, demoted_tip))) => {
-            Err(error.with_fallback_cleanup(invalid, demoted_tip))
-        }
-        (outcome, _) => outcome,
-    }
+    settle_operator_outcome(handles, outcome)
 }
 
 pub fn reconsider_block(
     handles: &Chainstate,
     followers: &ChainFollowers,
     hash: Hash256,
-) -> Result<(), ReorgError> {
+) -> core::result::Result<InvalidationOutcome, ReorgError> {
     let mut connected_body = |_| {};
     let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::reconsider_block(
@@ -225,7 +232,7 @@ pub fn reconsider_block(
         hash,
         |observer, outcome| settle_node_reorg(handles, observer, outcome),
     );
-    settle_checkpoint_debt(handles, outcome)
+    settle_operator_outcome(handles, outcome)
 }
 
 pub fn switch_to_branch<F, G>(

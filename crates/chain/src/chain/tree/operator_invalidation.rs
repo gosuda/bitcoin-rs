@@ -143,14 +143,13 @@ impl BlockTree {
     pub(crate) fn reconsider_operator_roots(
         &mut self,
         plan: &OperatorReconsideration,
-    ) -> Result<(), ChainError> {
+    ) -> Result<InvalidationOutcome, ChainError> {
         for hash in &plan.cleared {
             self.operator_roots.remove(hash);
         }
         self.operator_roots
             .extend(plan.retained.iter().map(|(hash, _)| *hash));
-        self.refresh_operator_invalidations()?;
-        Ok(())
+        self.refresh_operator_invalidations()
     }
 
     fn refresh_operator_invalidations(&mut self) -> Result<InvalidationOutcome, ChainError> {
