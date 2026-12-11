@@ -114,7 +114,11 @@ fn finish_worker(
         }
         tracing::error!(%error, "txindex worker open or run failed");
         fail_worker(runtime, lifecycle, generation, &error.to_string());
-        if matches!(error, DerivedIndexWorkerError::OpenTimeout { .. } | DerivedIndexWorkerError::OpenStoppedDetached) {
+        if matches!(
+            error,
+            DerivedIndexWorkerError::OpenTimeout { .. }
+                | DerivedIndexWorkerError::OpenStoppedDetached
+        ) {
             return;
         }
     }
@@ -451,6 +455,7 @@ pub(super) fn open_derived_index_with_timeout(
                 |path| open_store(path),
             );
             let _ = tx.send(result);
+            drop(tx);
             if waiter_rx.recv().is_err() {
                 if let Some(key) = &reclaim_key {
                     NAMESPACE_REGISTRY.poison(key, namespace_owner);
@@ -476,10 +481,10 @@ pub(super) fn open_derived_index_with_timeout(
         }
         Err(DerivedIndexWorkerError::OpenStopped) => {
             let grace = Instant::now() + Duration::from_secs(5);
-            while rx.is_empty() && Instant::now() < grace {
+            while rx.is_empty() && !open_thread.is_finished() && Instant::now() < grace {
                 thread::sleep(Duration::from_millis(5));
             }
-            if rx.is_empty() {
+            if rx.is_empty() && !open_thread.is_finished() {
                 return Err(DerivedIndexWorkerError::OpenStoppedDetached);
             }
             let _ = waiter_tx.send(());
@@ -1370,8 +1375,7 @@ mod tests {
 
     // EMB-01
     #[test]
-    fn open_stopped_detach_keeps_the_namespace_poisoned_until_helper_exit()
-    -> std::io::Result<()> {
+    fn open_stopped_detach_keeps_the_namespace_poisoned_until_helper_exit() -> std::io::Result<()> {
         struct DropProbe(crossbeam_channel::Sender<()>);
         impl Drop for DropProbe {
             fn drop(&mut self) {
@@ -2041,7 +2045,9 @@ mod tests {
         );
         shutdown.trigger();
         let Ok(result) = result_rx.recv_timeout(Duration::from_secs(10)) else {
-            panic!("OpenStoppedDetached must return while the helper is still blocked in open_store");
+            panic!(
+                "OpenStoppedDetached must return while the helper is still blocked in open_store"
+            );
         };
         assert!(
             matches!(result, Err(DerivedIndexWorkerError::OpenStoppedDetached)),

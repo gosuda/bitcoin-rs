@@ -1022,7 +1022,10 @@ pub enum DerivedIndexWorkerError {
 
 impl DerivedIndexWorkerError {
     fn abandoned_open(&self) -> bool {
-        matches!(self, Self::OpenStopped | Self::OpenStoppedDetached | Self::OpenTimeout { .. })
+        matches!(
+            self,
+            Self::OpenStopped | Self::OpenStoppedDetached | Self::OpenTimeout { .. }
+        )
     }
 
     fn requires_capability_rebuild(&self) -> bool {
