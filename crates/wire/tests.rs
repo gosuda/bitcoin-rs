@@ -2148,6 +2148,41 @@ mod handler_smoke {
     }
 
     #[test]
+    fn excess_and_wrong_typed_params_are_rejected() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let assert_err = |method: &str, params: sonic_rs::Value, code: i64| {
+            match handler.dispatch(method, &params) {
+                Err(err) => assert_eq!(
+                    err.code(),
+                    code,
+                    "{method} {params:?} must fail with {code}"
+                ),
+                Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
+            }
+        };
+        assert_err("getmemoryinfo", json!([123]), -3);
+        assert_err("getmemoryinfo", json!(["stats", "x"]), -32602);
+        assert_err("getblockhash", json!([0, 1]), -32602);
+        let genesis = Network::Mainnet.genesis_block_hash().to_string();
+        assert_err("getblock", json!([genesis.clone(), 1, "x"]), -32602);
+        let txid = "00".repeat(32);
+        assert_err(
+            "getrawtransaction",
+            json!([txid.clone(), 0, null, "x"]),
+            -32602,
+        );
+        assert_err("estimaterawfee", json!([2, 3]), -32602);
+        handler.dispatch("getmemoryinfo", &json!([]))?;
+        handler.dispatch("getmemoryinfo", &json!(["stats"]))?;
+        handler.dispatch("getblockhash", &json!([0]))?;
+        handler.dispatch("estimaterawfee", &json!([2]))?;
+        assert_err("getblock", json!([genesis, 1]), -5);
+        assert_err("getrawtransaction", json!([txid, 0, null]), -5);
+        Ok(())
+    }
+
+    #[test]
     fn getblockchaininfo_reports_the_apply_halt_fact() -> Result<(), TestError> {
         let mut ctx = Context::new();
         let closed = bitcoin_rs_consensus::latch::LatchWriter::new();

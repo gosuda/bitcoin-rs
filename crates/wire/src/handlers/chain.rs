@@ -443,6 +443,7 @@ pub(crate) fn getblockcount(ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn getblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let height = required_i64(params, 0, "height is required")?;
     let height = u32::try_from(height)
         .map_err(|_| RpcError::InvalidParameter("Block height out of range".to_owned()))?;
@@ -461,6 +462,7 @@ pub(crate) fn getbestblockhash(ctx: &Arc<Context>, params: &Value) -> Result<Val
 }
 
 pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let verbosity = getblock_verbosity(params)?;
     let _render = if verbosity >= 2 {

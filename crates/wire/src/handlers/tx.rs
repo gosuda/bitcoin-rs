@@ -54,6 +54,7 @@ fn block_hash_param_error(value: &str, label: &str) -> RpcError {
 }
 
 pub(crate) fn getrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "parameter 1")?;
     let verbose = raw_transaction_verbosity(params)?;
     let view = ctx.chain.applied_view();

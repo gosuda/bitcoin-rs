@@ -92,11 +92,14 @@ pub(crate) fn stop(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError
 }
 
 pub(crate) fn getmemoryinfo(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 1)?;
     let array = params_array(params)?;
-    let mode = array
-        .first()
-        .and_then(JsonValueTrait::as_str)
-        .unwrap_or("stats");
+    let mode = match array.first().filter(|value| !value.is_null()) {
+        None => "stats",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| super::wrong_type_plain(value, "string"))?,
+    };
     if mode != "stats" {
         return Err(RpcError::InvalidParams(
             "only mode=stats is supported in this implementation",
@@ -205,6 +208,7 @@ fn is_core_fee_estimate_mode(mode: &str) -> bool {
 }
 
 pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 1)?;
     let conf_target = required_u64(params, 0, "conf_target is required")?;
     let pool = ctx.mempool.gateway.read();
     let Some(rate) = pool.estimate_fee_rate(conf_target_blocks(conf_target)) else {
