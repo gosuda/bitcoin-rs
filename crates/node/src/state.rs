@@ -3152,7 +3152,7 @@ mod tests {
             store.write(seed)?;
             let service = Arc::new(super::super::storage::NodePruneService::new(
                 Arc::clone(&store),
-                block_files,
+                Arc::clone(&block_files),
                 authority_state.chainstate(),
                 Arc::new(AtomicU32::new(11 + CORE_REORG_SAFETY_MARGIN)),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
@@ -3169,6 +3169,14 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
+            let reopened = super::super::storage::NodePruneService::new(
+                store,
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(11 + CORE_REORG_SAFETY_MARGIN)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+            )?;
+            assert_eq!(reopened.status().pruneheight, Some(12));
             Ok(())
         }
 
@@ -3226,6 +3234,7 @@ mod tests {
                 .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?
                 .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
             assert_eq!(automatic.pruneheight, 52);
+            assert_eq!(service.status().pruneheight, Some(52));
             let body_key = |height| bitcoin_rs_storage::pruning::block_body_key(height, hash);
             assert!(
                 store

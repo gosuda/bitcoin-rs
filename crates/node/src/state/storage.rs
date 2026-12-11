@@ -326,7 +326,7 @@ enum PruneSelection {
 
 struct PruneHeights {
     requested: Option<u32>,
-    published: Option<u32>,
+    executed: u32,
 }
 
 pub(super) struct NodePruneService<S: KvStore> {
@@ -371,14 +371,13 @@ impl<S: KvStore> NodePruneService<S> {
         let requested = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
         let executed =
             bitcoin_rs_storage::pruning::ExecutedFrontier::reconstruct(&*store)?.height();
-        let published = (executed > 0).then_some(executed);
         Ok(Self {
             store,
             block_files,
             authority,
             heights: Mutex::new(PruneHeights {
                 requested,
-                published,
+                executed,
             }),
             durable_tip_height,
             retention,
@@ -437,35 +436,15 @@ impl<S: KvStore> NodePruneService<S> {
                         "failed to reclaim staged flat block files after prune commit; files remain queued: {error}"
                     );
                 }
-                let reported = {
-                    let mut heights = self.heights.lock();
-                    heights.requested =
-                        Some(heights.requested.map_or(height, |stored| stored.max(height)));
-                    match selection {
-                        PruneSelection::Manual(_) => {
-                            heights.published = Some(
-                                heights
-                                    .published
-                                    .map_or(height, |stored| stored.max(height)),
-                            );
-                            height
-                        }
-                        PruneSelection::Automatic(_) => {
-                            let executed = self.retention.pruned_below();
-                            if executed > 0 {
-                                heights.published = Some(
-                                    heights
-                                        .published
-                                        .map_or(executed, |stored| stored.max(executed)),
-                                );
-                            }
-                            executed
-                        }
-                    }
+                let mut heights = self.heights.lock();
+                heights.requested =
+                    Some(heights.requested.map_or(height, |stored| stored.max(height)));
+                heights.executed = heights.executed.max(self.retention.pruned_below());
+                let pruneheight = match selection {
+                    PruneSelection::Manual(_) => height,
+                    PruneSelection::Automatic(_) => heights.executed,
                 };
-                Ok(PruneResult {
-                    pruneheight: reported,
-                })
+                Ok(PruneResult { pruneheight })
             })
             .map_err(|error| PruneServiceError::failed(error.to_string()))?
     }
@@ -523,9 +502,14 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
     }
 
     fn status(&self) -> PruneStatus {
+        let heights = self.heights.lock();
         PruneStatus {
             pruned: true,
-            pruneheight: self.heights.lock().published,
+            pruneheight: if self.automatic_target_bytes.is_some() {
+                (heights.executed > 0).then_some(heights.executed)
+            } else {
+                heights.requested
+            },
             automatic_pruning: Some(self.automatic_target_bytes.is_some()),
             prune_target_size: self.automatic_target_bytes,
         }
