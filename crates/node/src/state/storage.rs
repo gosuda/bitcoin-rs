@@ -78,9 +78,11 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         let prune_height = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
         let block_files = Arc::new(
             match committed {
-                Some(extent) => {
-                    FlatFileBlockStore::open_with_committed_extent(&self.config.data_dir, extent)?
-                }
+                Some(extent) => FlatFileBlockStore::open_with_committed_extent(
+                    &self.config.data_dir,
+                    extent,
+                    &*store,
+                )?,
                 None => FlatFileBlockStore::open(&self.config.data_dir)?,
             }
             .guarded_by(Arc::clone(self.guard)),
