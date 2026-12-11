@@ -1386,7 +1386,12 @@ mod tests {
             let image = BlockImage::from_local(block.clone());
             store.persist_block_body(height, block.block_hash().0, image.bytes())?;
         }
-        invalidate_block(&chain, &mut NoopObserver, b3.block_hash().0, |_, outcome| outcome)?;
+        invalidate_block(
+            &chain,
+            &mut NoopObserver,
+            b3.block_hash().0,
+            |_, outcome| outcome,
+        )?;
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(b2.block_hash().0)
@@ -1460,12 +1465,8 @@ mod tests {
         store.persist_block_body(1, b1_hash, b1.bytes())?;
         store.persist_block_body(2, b2.block_hash().0, b2.bytes())?;
         *store.fail_read.lock() = Some(b1_hash);
-        let first = super::reconsider_block(
-            &chain,
-            &mut NoopObserver,
-            b1_hash,
-            |_, outcome| outcome,
-        );
+        let first =
+            super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome);
         assert!(matches!(first, Err(ReorgError::BodyStore { hash, .. }) if hash == b1_hash));
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),

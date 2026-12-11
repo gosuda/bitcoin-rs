@@ -188,7 +188,10 @@ pub fn restore_operator_invalidations(handles: &Chainstate) -> Result<(), ApplyE
         if let Some(parent) = tree.lookup(header.prev_blockhash.0) {
             ready.push((parent, hash, header));
         } else {
-            waiting.entry(header.prev_blockhash.0).or_default().push((hash, header));
+            waiting
+                .entry(header.prev_blockhash.0)
+                .or_default()
+                .push((hash, header));
         }
     }
     while let Some((parent, hash, header)) = ready.pop() {

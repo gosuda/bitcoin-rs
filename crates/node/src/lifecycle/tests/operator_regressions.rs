@@ -53,10 +53,16 @@ fn reconsiderblock_knows_invalidated_descendants_after_a_post_rollback_checkpoin
     context.chain.chain_control = Some(Arc::new(control));
     let handler = Handler::new(Arc::new(context));
     handler
-        .dispatch("reconsiderblock", &sonic_rs::json!([a3.block_hash().to_string()]))
+        .dispatch(
+            "reconsiderblock",
+            &sonic_rs::json!([a3.block_hash().to_string()]),
+        )
         .map_err(|error| TestError::message(error.to_string()))?;
     assert_eq!(
-        state.chainstate().applied_tip_snapshot().map(|tip| tip.hash),
+        state
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash),
         Some(a3.block_hash().0)
     );
     Ok(())
