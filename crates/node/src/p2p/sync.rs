@@ -17051,6 +17051,122 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_branch_switch_disconnects_invalid_body_source() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let main = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let bad = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1), regtest_fixture::coinbase(2)],
+        )?;
+        let child = regtest_fixture::mined_block_with_prev_hash(
+            bad.block_hash(),
+            2,
+            vec![regtest_fixture::coinbase(2)],
+        )?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(main.clone()))?;
+        chain
+            .admit_headers(&[bad.header, child.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        let peers = state.peer_table();
+        let addr = test_addr(9_201, 0)?;
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 100));
+        let source = current_source(&peers, addr);
+        {
+            let mut scheduler = sync.scheduler.lock();
+            for block in [&bad, &child] {
+                let hash = Hash256::from_le_bytes(block.block_hash().as_bytes());
+                match scheduler.stager.insert(
+                    hash,
+                    None,
+                    BlockImage::from_local(block.clone()),
+                    Some(source),
+                    Instant::now(),
+                ) {
+                    crate::p2p::block_stager::StagedBlock::Memory { .. } => {}
+                    other => panic!("stage attributed body: {other:?}"),
+                }
+            }
+        }
+        assert!(sync.outweighed_branch_target().is_some());
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            !peers.is_current(source),
+            "the connection that delivered a consensus-invalid block must be disconnected"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(main.block_hash().0)
+        );
+        assert!(!sync.scheduler.lock().stager.contains(&bad.block_hash().0));
+        assert!(!sync.scheduler.lock().stager.contains(&child.block_hash().0));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_tail_retires_pinned_prefix_for_redownload() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let diverged = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=12u32 {
+            let block = regtest_fixture::mined_block_with_prev_hash(
+                prev,
+                height,
+                vec![regtest_fixture::coinbase(height + 100)],
+            )?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        state.apply_block(&BlockImage::from_local(diverged.clone()))?;
+        let headers: Vec<Header> = fork.iter().map(|block| block.header).collect();
+        chain
+            .admit_headers(&headers)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        sync.install_budget(super::SyncBudget {
+            max_received_blocks: 9,
+            ..super::default_sync_budget(Network::Regtest)
+        });
+        stage_body(&sync, &diverged);
+        for block in fork.iter().take(8) {
+            stage_body(&sync, block);
+        }
+        assert!(sync.outweighed_branch_target().is_some());
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        for block in fork.iter().take(8) {
+            let hash = Hash256::from_le_bytes(block.block_hash().as_bytes());
+            assert!(
+                !sync.scheduler.lock().stager.contains(&hash),
+                "a pinned prefix must leave the stager so the missing tail can be requested"
+            );
+        }
+        Ok(())
+    }
+
     struct PunishmentFixture {
         sync: Arc<BlockSync>,
         peers: Arc<PeerTable>,

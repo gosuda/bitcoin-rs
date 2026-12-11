@@ -11,22 +11,34 @@ impl BlockSync {
         if !self.close_open_epoch(&mut self.open_epoch.lock(), "branch switch") {
             return None;
         }
+        let mut served = Vec::new();
         let outcome = self.chain.switch_to_branch(
             target,
-            &mut |hash| self.scheduler.lock().stager.staged_body(hash),
+            &mut |hash| {
+                let body = self.scheduler.lock().stager.staged_body(hash);
+                if body.is_some() {
+                    served.push(hash);
+                }
+                body
+            },
             &mut |hash| self.retire_applied_reorg_body(hash),
         );
         let mut displaced = None;
         if let Err(error) = &outcome {
-            let (invalid, demoted) = error.invalidated_cleanup();
-            self.purge_invalidated(&invalid);
-            if let Some(hash) = demoted {
-                self.record_demoted_tip(hash);
-                displaced = Some(hash);
+            if matches!(error, ReorgError::MissingBody { .. }) {
+                self.release_pinned_bodies(&served);
+                if let ReorgError::MissingBody { hash, .. } = error {
+                    self.scheduler.lock().window.forget_stored_body(*hash);
+                }
+            } else if !matches!(error, ReorgError::ConnectFailed { .. }) {
+                let (invalid, demoted) = error.invalidated_cleanup();
+                self.purge_invalidated(&invalid);
+                displaced = demoted;
             }
         }
         match outcome {
             Ok(()) => {
+                self.scheduler.lock().window.clear_stored_bodies();
                 let height = self.chain.connected_tip().map_or(0, |tip| tip.height);
                 tracing::info!(height, "block sync: switched to the heavier branch");
             }
@@ -119,6 +131,17 @@ impl BlockSync {
         if let Some(source) = source {
             self.peer_table.note_useful_block(source);
         }
+    }
+
+    fn release_pinned_bodies(&self, served: &[Hash256]) {
+        if !self.chain.has_block_body_store() {
+            return;
+        }
+        let mut scheduler = self.scheduler.lock();
+        for hash in served {
+            scheduler.stager.retire_applied(hash);
+        }
+        scheduler.window.note_stored_bodies(served.iter().copied());
     }
 
     #[doc(hidden)]

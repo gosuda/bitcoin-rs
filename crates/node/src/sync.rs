@@ -286,6 +286,11 @@ impl SyncEndpoint {
             }
         })
     }
+
+    #[must_use]
+    pub(crate) fn has_block_body_store(&self) -> bool {
+        self.handles.block_body_store().is_some()
+    }
 }
 
 #[cfg(test)]
