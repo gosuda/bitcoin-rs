@@ -603,6 +603,40 @@ class FailOpenTests(unittest.TestCase):
                 [(checker.CONTRIBUTING_REL, 1)],
             )
 
+    def test_invalid_utf8_action_input_is_reported_not_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            (root / "CONTRIBUTING.md").write_bytes(b"# Contributing\xff\n")
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertTrue(
+                any(
+                    finding.path == checker.CONTRIBUTING_REL
+                    and finding.line == 1
+                    and "action credits are unverifiable" in finding.message
+                    for finding in findings
+                )
+            )
+
+    def test_whitespace_only_action_input_is_reported_as_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text("  \n\n\t\n", encoding="utf-8")
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertTrue(
+                any(
+                    finding.path == checker.GITHUB_CI_REL
+                    and finding.line == 1
+                    and "action credits are unverifiable" in finding.message
+                    for finding in findings
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

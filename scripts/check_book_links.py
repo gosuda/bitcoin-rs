@@ -333,9 +333,9 @@ def read_optional_text(path: Path) -> str | None:
     """Return a file's text, or None when it is unreadable or empty."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return None
-    return text or None
+    return text if text.strip() else None
 
 
 class BookError(Exception):
