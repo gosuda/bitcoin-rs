@@ -2617,67 +2617,75 @@ mod tests {
     #[test]
     fn oversized_tx_dir_offset_returns_malformed_storage_error() {
         let tx = txid(11);
-        let mut directory = BTreeMap::new();
-        directory.insert(
-            format::encode_tx_dir_key(0, &tx, 0).to_vec(),
-            format::encode_tx_dir_value(3, crate::types::U24_MAX + 1, 100).to_vec(),
-        );
-        let mut published = std::array::from_fn(|_| None);
-        published[IndexCapability::TxLookup.index()] = Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
-        let snapshot = SegmentSnapshot {
-            kv: Box::new(CountingSnapshot {
-                rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
-                scans: Arc::new(AtomicUsize::new(0)),
-                reads: Arc::new(std::sync::Mutex::new(Vec::new())),
-            }),
-            published,
-        };
-        let err = snapshot
-            .transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
-            .expect_err("an offset outside u24 must not decode");
-        assert!(
-            matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
-            "an offset outside u24 is a malformed row, got {err:?}"
-        );
+        let cap = u32::try_from(crate::types::MAX_POSITION_END_BYTES).unwrap_or(0);
+        let cases = [(crate::types::U24_MAX + 1, 100), (cap - 100, 200)];
+        for (offset, len) in cases {
+            let mut directory = BTreeMap::new();
+            directory.insert(
+                format::encode_tx_dir_key(0, &tx, 0).to_vec(),
+                format::encode_tx_dir_value(3, offset, len).to_vec(),
+            );
+            let mut published = std::array::from_fn(|_| None);
+            published[IndexCapability::TxLookup.index()] = Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
+            let snapshot = SegmentSnapshot {
+                kv: Box::new(CountingSnapshot {
+                    rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
+                    scans: Arc::new(AtomicUsize::new(0)),
+                    reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }),
+                published,
+            };
+            let err = snapshot
+                .transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
+                .expect_err("an unaddressable tx_dir position must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "an unaddressable tx_dir position is a malformed row (offset={offset}, len={len}), got {err:?}"
+            );
+        }
     }
 
     // PRJ-06, PRJ-07
     #[test]
     fn oversized_ordinal_offset_returns_malformed_storage_error() {
         let tx = txid(12);
-        let mut directory = BTreeMap::new();
-        directory.insert(
-            format::encode_tx_dir_key(0, &tx, 0).to_vec(),
-            format::encode_tx_dir_value(3, 81, 100).to_vec(),
-        );
-        directory.insert(
-            format::encode_tx_ordinal_key(0, 0).to_vec(),
-            ordinal_value(&tx, 3, crate::types::U24_MAX + 1, 100),
-        );
-        let mut published = std::array::from_fn(|_| None);
-        published[IndexCapability::ScriptHistory.index()] =
-            Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
-        let snapshot = SegmentSnapshot {
-            kv: Box::new(CountingSnapshot {
-                rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
-                scans: Arc::new(AtomicUsize::new(0)),
-                reads: Arc::new(std::sync::Mutex::new(Vec::new())),
-            }),
-            published,
-        };
-        let err = snapshot
-            .resolve_ordinal(Scope::Tail { lo: 3, hi: 3 }, 0)
-            .expect_err("an ordinal offset outside u24 must not decode");
-        assert!(
-            matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
-            "an ordinal offset outside u24 is a malformed row, got {err:?}"
-        );
-        let err = snapshot
-            .funding_transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
-            .expect_err("funding identity over an oversized ordinal must not decode");
-        assert!(
-            matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
-            "funding identity over an oversized ordinal is malformed, got {err:?}"
-        );
+        let cap = u32::try_from(crate::types::MAX_POSITION_END_BYTES).unwrap_or(0);
+        let cases = [(crate::types::U24_MAX + 1, 100), (cap - 100, 200)];
+        for (offset, len) in cases {
+            let mut directory = BTreeMap::new();
+            directory.insert(
+                format::encode_tx_dir_key(0, &tx, 0).to_vec(),
+                format::encode_tx_dir_value(3, 81, 100).to_vec(),
+            );
+            directory.insert(
+                format::encode_tx_ordinal_key(0, 0).to_vec(),
+                ordinal_value(&tx, 3, offset, len),
+            );
+            let mut published = std::array::from_fn(|_| None);
+            published[IndexCapability::ScriptHistory.index()] =
+                Some(vec![Scope::Tail { lo: 3, hi: 3 }]);
+            let snapshot = SegmentSnapshot {
+                kv: Box::new(CountingSnapshot {
+                    rows: BTreeMap::from([(ColumnFamily::TxDir.index(), directory)]),
+                    scans: Arc::new(AtomicUsize::new(0)),
+                    reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                }),
+                published,
+            };
+            let err = snapshot
+                .resolve_ordinal(Scope::Tail { lo: 3, hi: 3 }, 0)
+                .expect_err("an unaddressable ordinal must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "an unaddressable ordinal is a malformed row (offset={offset}, len={len}), got {err:?}"
+            );
+            let err = snapshot
+                .funding_transaction_rows(&Txid(Hash256::from_le_bytes(&tx)), unlimited_scan())
+                .expect_err("funding identity over an unaddressable ordinal must not decode");
+            assert!(
+                matches!(err, IndexError::Storage(StorageError::IncompatibleData(_))),
+                "funding identity over an unaddressable ordinal is malformed (offset={offset}, len={len}), got {err:?}"
+            );
+        }
     }
 }
