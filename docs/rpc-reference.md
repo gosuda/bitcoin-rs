@@ -71,6 +71,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `getindexinfo` | 0.4.0 |  |
 | `pruneblockchain` | 0.4.0 |  |
 | `invalidateblock` | 0.4.0 |  |
+| `reconsiderblock` | 0.15.0 |  |
 | `getrawtransaction` | 0.4.0 |  |
 | `gettxout` | 0.4.0 |  |
 | `gettxoutproof` | 0.4.0 |  |
@@ -135,7 +136,6 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `importmempool` | n/a | Mempool import not implemented. |
 | `loadtxoutset` | n/a | UTXO-only snapshot activation is not supported. |
 | `preciousblock` | n/a | No manual block-preference surface. |
-| `reconsiderblock` | n/a | No manual reorg-control surface. |
 | `savemempool` | n/a | Mempool dump/reload persistence not implemented. |
 | `scanblocks` | n/a | Scanning is not implemented; optional basic filters are available through getblockfilter. |
 | `help` | n/a | No per-method help text renderer. |
@@ -255,4 +255,4 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | `rawtx` | 0.4.0 | Requires the zmq feature and a --zmqpubrawtx endpoint. |
 | `sequence` | 0.4.0 | Requires the zmq feature and a --zmqpubsequence endpoint. Publishes C/D block events and A/R mempool events; A/R carry reversed txid, the label byte, and the mempool sequence as u64 LE (crates/wire/src/zmq.rs). |
 
-Row counts: Supported 0, Deviation 36, Implemented (unverified) 55, Extension 17, Disabled 0, Unimplemented 83 - total 191.
+Row counts: Supported 0, Deviation 36, Implemented (unverified) 56, Extension 17, Disabled 0, Unimplemented 82 - total 191.
