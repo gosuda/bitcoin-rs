@@ -9,9 +9,11 @@ Both tests drive the script through a stubbed git binary.
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -92,10 +94,21 @@ class CiSetupTests(unittest.TestCase):
 
     def _drop_shared_changed(self):
         if self.shared_original is None:
-            if SHARED_CHANGED.exists():
+            if SHARED_CHANGED.is_symlink() or SHARED_CHANGED.exists():
                 SHARED_CHANGED.unlink()
         else:
-            SHARED_CHANGED.write_bytes(self.shared_original)
+            if SHARED_CHANGED.is_symlink():
+                SHARED_CHANGED.unlink()
+            try:
+                fd = os.open(
+                    SHARED_CHANGED,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                    0o666,
+                )
+            except OSError:
+                return
+            with os.fdopen(fd, "wb") as f:
+                f.write(self.shared_original)
 
     def _popen_changed(self, role, diff_path):
         env = dict(self.base_env)
@@ -159,6 +172,41 @@ class CiSetupTests(unittest.TestCase):
         self.assertTrue((checkout / "corpus" / "seed-a").is_file())
         self.assertTrue((checkout / ".fetch-done").is_file())
         self.assertTrue((checkout / ".reset-done").is_file())
+
+    def test_drop_shared_changed_replaces_symlink_without_touching_target(self):
+        setup_original = self.shared_original
+        try:
+            probe = self.root / "probe"
+            probe.write_text("victim", encoding="utf-8")
+            link = self.root / "link"
+            link.symlink_to(probe)
+            self.shared_original = b"original"
+            with unittest.mock.patch.object(sys.modules[__name__], "SHARED_CHANGED", link):
+                self._drop_shared_changed()
+            self.assertEqual(probe.read_text(encoding="utf-8"), "victim")
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"original")
+            link.unlink()
+            link.symlink_to(probe)
+            recorded_flags = []
+            real_open = os.open
+
+            def swap_then_open(path, flags, *args):
+                recorded_flags.append(flags)
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                link.symlink_to(probe)
+                return real_open(path, flags, *args)
+
+            with unittest.mock.patch.object(
+                sys.modules[__name__], "SHARED_CHANGED", link
+            ), unittest.mock.patch.object(os, "open", side_effect=swap_then_open):
+                self._drop_shared_changed()
+            self.assertTrue(recorded_flags)
+            self.assertTrue(any(flags & os.O_NOFOLLOW for flags in recorded_flags))
+            self.assertEqual(probe.read_text(encoding="utf-8"), "victim")
+        finally:
+            self.shared_original = setup_original
 
 
 if __name__ == "__main__":
