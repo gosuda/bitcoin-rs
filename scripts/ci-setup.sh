@@ -73,7 +73,7 @@ for t in "$@"; do
     corpus) retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" /tmp/fuzz-corpus ;;
     nightly)
       pin="${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
-      retry rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
+      retry timeout 600 rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
       if [ -n "${GITHUB_ENV:-}" ]; then
         printf 'BITCOIN_RS_NIGHTLY=%s\n' "$pin" >> "$GITHUB_ENV"
       fi
