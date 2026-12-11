@@ -247,6 +247,24 @@ impl FlatFileBlockStore {
         Ok(position)
     }
 
+    /// Removes a record that was just appended but never indexed, restoring
+    /// the file end to `offset`. Only the current tail can be truncated, so a
+    /// stale position fails instead of deleting committed bytes.
+    pub(crate) fn truncate_record(&self, file_no: u32, offset: u64) -> Result<(), StorageError> {
+        let mut writer = self.writer.lock();
+        if writer.file_no != file_no || writer.append_offset < offset {
+            return Err(StorageError::InvalidOperation(
+                "block file rollback target is no longer the tail",
+            ));
+        }
+        let dropped = writer.append_offset.saturating_sub(offset);
+        writer.file.set_len(offset)?;
+        writer.file.seek(SeekFrom::Start(offset)).map(drop)?;
+        writer.append_offset = offset;
+        self.usage.fetch_sub(dropped, Ordering::Relaxed);
+        Ok(())
+    }
+
     #[must_use]
     pub(crate) fn disk_usage(&self) -> u64 {
         if self.usage_dirty.load(Ordering::Acquire) {
