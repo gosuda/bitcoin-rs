@@ -303,7 +303,7 @@ pub(crate) struct DownloadWindow {
     recent_stallers: HashMap<StallerKey, Instant>,
     staller_strikes: HashMap<StallerKey, StallerStrikes>,
     unanswered_stalls: HashMap<(PeerSource, Hash256), UnansweredStall>,
-    stored_bodies: HashSet<Hash256>,
+    stored_bodies: HashMap<Hash256, Option<PeerSource>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -392,7 +392,7 @@ impl DownloadWindow {
             recent_stallers: HashMap::new(),
             staller_strikes: HashMap::new(),
             unanswered_stalls: HashMap::new(),
-            stored_bodies: HashSet::new(),
+            stored_bodies: HashMap::new(),
         }
     }
 
@@ -1569,7 +1569,8 @@ impl DownloadWindow {
             .pending
             .len()
             .saturating_add(stager.received_len())
-            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len));
+            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len))
+            .saturating_add(self.stored_bodies.len());
         let scan_limit = scan.remaining_limit.saturating_add(skipped_hashes);
         let scan_span = u32::try_from(scan_limit.saturating_sub(1)).unwrap_or(u32::MAX);
         let request_end_height = scan
@@ -1588,7 +1589,7 @@ impl DownloadWindow {
             if !self.pending.contains_key(&node.hash)
                 && !stager.contains(&node.hash)
                 && selected_hashes.is_none_or(|hashes| !hashes.contains(&node.hash))
-                && !self.stored_bodies.contains(&node.hash)
+                && !self.stored_bodies.contains_key(&node.hash)
             {
                 if refusals.keep(node.hash, node.height) {
                     candidates.push(PeerRequestEntry {
@@ -1615,12 +1616,25 @@ impl DownloadWindow {
         next_request_height
     }
 
-    pub(crate) fn note_stored_bodies(&mut self, hashes: impl IntoIterator<Item = Hash256>) {
-        self.stored_bodies.extend(hashes);
+    pub(crate) fn note_stored_bodies(
+        &mut self,
+        bodies: impl IntoIterator<Item = (Hash256, Option<PeerSource>)>,
+    ) {
+        self.stored_bodies.extend(bodies);
+    }
+
+    pub(crate) fn stored_source(&self, hash: &Hash256) -> Option<PeerSource> {
+        self.stored_bodies.get(hash).copied().flatten()
     }
 
     pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
         self.stored_bodies.remove(&hash);
+    }
+
+    pub(crate) fn forget_stored_bodies(&mut self, hashes: &[Hash256]) {
+        for hash in hashes {
+            self.stored_bodies.remove(hash);
+        }
     }
 
     pub(crate) fn clear_stored_bodies(&mut self) {
@@ -1647,7 +1661,7 @@ impl DownloadWindow {
             if entry.height < request_floor
                 || stager.contains(&entry.hash)
                 || self.pending.contains_key(&entry.hash)
-                || self.stored_bodies.contains(&entry.hash)
+                || self.stored_bodies.contains_key(&entry.hash)
             {
                 continue;
             }
@@ -1682,7 +1696,7 @@ impl DownloadWindow {
         }
         if entries
             .iter()
-            .any(|entry| self.stored_bodies.contains(&entry.hash))
+            .any(|entry| self.stored_bodies.contains_key(&entry.hash))
         {
             return None;
         }
@@ -6030,7 +6044,7 @@ mod tests {
         let tree = test_tree();
         let tip = tip_at(&tree, 12);
         let owner = test_source(healthy_addr());
-        window.note_stored_bodies((1..=8u8).map(hash));
+        window.note_stored_bodies((1..=8u8).map(|height| (hash(height), None)));
         let never_refused = |_: Hash256| false;
         let mut refusals = super::RefusalFilter::new(&never_refused);
         let request = window
@@ -6065,7 +6079,7 @@ mod tests {
         let tree = test_tree();
         let tip = tip_at(&tree, 9);
         let owner = test_source(healthy_addr());
-        window.note_stored_bodies([hash(9)]);
+        window.note_stored_bodies([(hash(9), None)]);
         window.forget_stored_body(hash(9));
         let never_refused = |_: Hash256| false;
         let mut refusals = super::RefusalFilter::new(&never_refused);
@@ -6084,6 +6098,34 @@ mod tests {
             .unwrap_or_else(|| panic!("a forgotten body must be requested"));
         let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
         assert_eq!(heights, vec![9]);
+    }
+
+    // SYNC-06
+    #[test]
+    fn scan_spans_past_stored_prefix_to_the_missing_tail() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 17);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=16u8).map(|height| (hash(height), None)));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                17,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the scan must span past the stored prefix"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![17]);
     }
 
     // SYNC-04
