@@ -12,9 +12,9 @@ Pruning deletes block-body locator rows and undo rows below a requested height, 
 - undo rows under the `UndoData` prefix, keyed by the same pair;
 - block files whose `blkfile<file_no>` maximum-height row is below the line and which are not the current append file (`crates/storage/src/pruning/block_pruner.rs:72-99`).
 
-`stage_block_and_undo_prune` returns `StagedPrune { blocks, undo, file_numbers, pruned_below }` (`crates/storage/src/pruning.rs:214-247`). `pruned_below` is the highest removed height plus one, across both families. The line is exclusive: `pruneblockchain 5` removes heights 0 through 4 and keeps height 5. The live trace below confirms that boundary.
+`stage_block_and_undo_prune` returns `StagedPrune { blocks, undo, file_numbers, pruned_below }` (`crates/storage/src/pruning.rs:224-257`). `pruned_below` is the highest removed height plus one, across both families. The line is exclusive: `pruneblockchain 5` removes heights 0 through 4 and keeps height 5. The live trace below confirms that boundary.
 
-File removal happens after the metadata commit. `reclaim_staged_flat_block_files` skips the current file, unlinks each selected file, and deletes its maximum-height row (`crates/storage/src/pruning.rs:249-271`). Because the current file is never unlinked, `size_on_disk` can stay flat after a successful prune when all bodies live in the active file. The rows are what readers consult, so a removed locator is enough to make the body unavailable.
+File removal happens after the metadata commit. `reclaim_staged_flat_block_files` skips the current file, unlinks each selected file, and deletes its maximum-height row (`crates/storage/src/pruning.rs:259-281`). Because the current file is never unlinked, `size_on_disk` can stay flat after a successful prune when all bodies live in the active file. The rows are what readers consult, so a removed locator is enough to make the body unavailable.
 
 The unit is the locator row, not the byte range. The same line prunes undo rows because a disconnect below the line cannot be served anyway. The retention registry keeps a row that an in-flight consumer still needs.
 
@@ -22,7 +22,7 @@ The unit is the locator row, not the byte range. The same line prunes undo rows 
 
 The RPC bound comes first. `pruneblockchain` refuses when pruning is disabled with `pruning is disabled`, refuses a height above the applied tip with `prune height cannot exceed applied tip`, and refuses a height above `applied - 288` with `prune height is within reorg safety margin` (`crates/wire/src/handlers/chain.rs`). The constant is `CORE_REORG_SAFETY_MARGIN = 288` (`crates/consensus/src/primitives.rs:7`).
 
-The storage bound is separate and can be tighter. `prune_to_height` recomputes `safe_prune_height = applied_tip_height - 288` and refuses again, then builds the policy line (`crates/storage/src/pruning.rs:150-164`):
+The storage bound is separate and can be tighter. `prune_to_height` recomputes `safe_prune_height = applied_tip_height - 288` and refuses again, then builds the policy line (`crates/storage/src/pruning.rs:158-171`):
 
 ```text
 pruner_tip  = pruneheight + 288
@@ -46,7 +46,7 @@ node:prune_batch    pass receipt, big-endian u64, monotonic per pass
 
 `NodePruneService` loads `node:pruneheight` at open, returns it from `pruneblockchain`, and reports it as `pruneheight` in `getblockchaininfo` (`crates/node/src/state/storage.rs:346`, `crates/wire/src/handlers/chain.rs`). It is the request, not proof of deletion.
 
-`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs:120-132`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs:79-80`).
+`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs:128-138`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs:79-80`).
 
 `node:prune_batch` exists for one narrow case: proving whether *this* pass applied when `write_durable` returns an error after the batch may or may not have landed. The receipt is the previous value plus one, wrapping at `u64` (`crates/storage/src/pruning.rs:191`).
 
@@ -54,7 +54,7 @@ A wrong row length is corruption, not absence: `invalid persisted pruneheight le
 
 ## Crash safety of a prune
 
-A prune pass stages every deletion into a batch, calls the `before_commit` hook with `pruned_below`, puts all three metadata keys, then calls `write_durable`. The pass commits the reservation only after the batch returns. On an error, the pass reloads the three keys and decides from what is on disk (`crates/storage/src/pruning.rs:187-209`):
+A prune pass stages every deletion into a batch, calls the `before_commit` hook with `pruned_below`, puts all three metadata keys, then calls `write_durable`. The pass commits the reservation only after the batch returns. On an error, the pass reloads the three keys and decides from what is on disk (`crates/storage/src/pruning.rs:197-219`):
 
 - If the stored frontier is at least the intended frontier, the stored prune height equals the request, and the stored receipt equals the receipt this pass wrote, the batch applied. The pass commits the reservation, reclaims the staged files, and returns success.
 - If the keys are readable but do not match, the batch did not apply; the error is returned and the reservation is released.
