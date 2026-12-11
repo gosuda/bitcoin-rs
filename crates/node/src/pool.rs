@@ -1376,6 +1376,7 @@ mod tests {
         Ok(())
     }
 
+    // POOL-09
     #[test]
     fn shutdown_detaches_a_blocked_reconcile_worker() -> TestResult {
         let directory = tempfile::tempdir()?;
