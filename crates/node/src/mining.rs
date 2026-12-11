@@ -496,32 +496,52 @@ impl MempoolSequenceWake for MiningCoordinator {
     }
 }
 
+fn get_block_template_inner(
+    coordinator: &MiningCoordinator,
+    request: BlockTemplateRequest,
+    cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
+) -> Result<BlockTemplateResult, MiningControlError> {
+    match request.mode {
+        BlockTemplateMode::Proposal(block) => {
+            if let Some(known) = coordinator.known_block_result(block.block_hash().into()) {
+                return Ok(BlockTemplateResult::Proposal(known));
+            }
+            let _materialization = coordinator
+                .block_memory
+                .try_reserve(block.retained_heap_bytes())
+                .map_err(mining_memory_refusal)?;
+            let payload = AccountedBlock::encode(&coordinator.block_memory, block)?;
+            Ok(BlockTemplateResult::Proposal(
+                coordinator.propose(&payload.image)?,
+            ))
+        }
+        BlockTemplateMode::Template => {
+            coordinator.refuse_while_quarantined()?;
+            let template = coordinator.service.get_block_template_cancel(
+                request.long_poll_id.as_deref(),
+                request.coinbase_budget,
+                cancel,
+            )?;
+            coordinator.refuse_while_quarantined()?;
+            Ok(BlockTemplateResult::Template(template))
+        }
+    }
+}
+
 impl MiningControl for MiningCoordinator {
     fn get_block_template(
         &self,
         request: BlockTemplateRequest,
     ) -> Result<BlockTemplateResult, MiningControlError> {
-        match request.mode {
-            BlockTemplateMode::Proposal(block) => {
-                if let Some(known) = self.known_block_result(block.block_hash().into()) {
-                    return Ok(BlockTemplateResult::Proposal(known));
-                }
-                let _materialization = self
-                    .block_memory
-                    .try_reserve(block.retained_heap_bytes())
-                    .map_err(mining_memory_refusal)?;
-                let payload = AccountedBlock::encode(&self.block_memory, block)?;
-                Ok(BlockTemplateResult::Proposal(self.propose(&payload.image)?))
-            }
-            BlockTemplateMode::Template => {
-                self.refuse_while_quarantined()?;
-                let template = self
-                    .service
-                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)?;
-                self.refuse_while_quarantined()?;
-                Ok(BlockTemplateResult::Template(template))
-            }
-        }
+        get_block_template_inner(self, request, None)
+    }
+
+    fn get_block_template_cancel(
+        &self,
+        request: BlockTemplateRequest,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<BlockTemplateResult, MiningControlError> {
+        get_block_template_inner(self, request, Some(cancel))
     }
 
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
