@@ -664,6 +664,182 @@ mod tests {
     use crate::test_support::MemoryBodies;
     use crate::{ApplyError, Chainstate};
 
+    mod power_loss {
+        use std::io::ErrorKind;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
+        use bitcoin_rs_storage::block_body::{BlockBodyStore, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::commit::CommitFault;
+        use bitcoin_rs_storage::utxo::UtxoSet;
+        use bitcoin_rs_storage::{
+            AcceptedPrefix, BodyExtent, CommitError, FlatFileBlockStore, MemoryKvStore,
+            StorageError,
+        };
+
+        use crate::chain::regtest_fixture::mined_regtest_child_at;
+        use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+        use crate::{ApplyError, Chainstate};
+
+        fn flat_chain(
+            dir: &Path,
+        ) -> TestResult<(Chainstate, Arc<FlatFileBlockStore>, Arc<MemoryKvStore>)> {
+            let index = Arc::new(MemoryKvStore::new());
+            let files = Arc::new(FlatFileBlockStore::open_with_file_limit_for_test(dir, 320)?);
+            let mut chain =
+                handles_with_store(Network::Regtest, Arc::new(UtxoSet::new()), index.clone());
+            chain.block_body_store = Some(Arc::new(IndexedBlockBodyStore::new(
+                index.clone(),
+                files.clone(),
+            )));
+            Ok((chain, files, index))
+        }
+
+        fn extent_path(dir: &Path, extent: BodyExtent) -> std::path::PathBuf {
+            dir.join("blocks")
+                .join(format!("blk{:05}.dat", extent.file_no))
+        }
+
+        struct CutBeforeHeadBatch;
+
+        impl CommitFault for CutBeforeHeadBatch {
+            fn before_commit(&self, _: &AcceptedPrefix) -> Result<(), CommitError> {
+                Err(CommitError::Storage(StorageError::Io(
+                    ErrorKind::Interrupted.into(),
+                )))
+            }
+        }
+
+        // CMT-02, RCV-03
+        #[test]
+        fn durable_head_never_certifies_bytes_lost_at_a_sync_boundary() -> TestResult {
+            enum Cut {
+                AfterHeadBatch,
+                BeforeSync { completed: usize },
+                BeforeHeadBatch,
+            }
+
+            let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
+            let child = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);
+            for cut in [
+                Cut::AfterHeadBatch,
+                Cut::BeforeSync { completed: 0 },
+                Cut::BeforeSync { completed: 1 },
+                Cut::BeforeSync { completed: 2 },
+                Cut::BeforeHeadBatch,
+            ] {
+                let dir = tempfile::tempdir()?;
+                let (chain, files, index) = flat_chain(dir.path())?;
+                chain.apply_block(&genesis)?;
+
+                match cut {
+                    Cut::AfterHeadBatch => {
+                        chain.apply_block(&child)?;
+                    }
+                    Cut::BeforeSync { completed } => files.interrupt_after_syncs(completed),
+                    Cut::BeforeHeadBatch => chain.set_commit_fault(Arc::new(CutBeforeHeadBatch)),
+                }
+                if !matches!(cut, Cut::AfterHeadBatch) {
+                    let result = chain.apply_block(&child);
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ApplyError::BlockBodyPersistence(StorageError::Io(ref error))
+                                | ApplyError::DurableHeadCommit(StorageError::Io(ref error)))
+                                if error.kind() == ErrorKind::Interrupted
+                        ),
+                        "the requested cut must interrupt the apply: {result:?}"
+                    );
+                }
+
+                let head = chain
+                    .durable_head
+                    .load()?
+                    .ok_or(TestError::Missing("head"))?;
+                let expected_tip = if matches!(cut, Cut::AfterHeadBatch) {
+                    child.block_hash()
+                } else {
+                    genesis.block_hash()
+                };
+                assert_eq!(head.tip, expected_tip.0);
+                let extent = head.body_extent.ok_or(TestError::Missing("body extent"))?;
+                drop(chain);
+                Arc::try_unwrap(files)
+                    .map_err(|_| TestError::Missing("exclusive block files"))?
+                    .simulate_power_loss(dir.path())?;
+                let durable_bytes = std::fs::metadata(extent_path(dir.path(), extent))?.len();
+                assert!(
+                    extent.offset <= durable_bytes,
+                    "head certifies {}:{} but only {durable_bytes} bytes survived",
+                    extent.file_no,
+                    extent.offset
+                );
+                FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, index.as_ref())?;
+            }
+            Ok(())
+        }
+
+        // RCV-03
+        #[test]
+        fn committed_locators_read_original_bodies_across_rotated_files_after_power_loss()
+        -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let (chain, files, index) = flat_chain(dir.path())?;
+            let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
+            let first = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);
+            let second = BlockImage::from_local(mined_regtest_child_at(first.block_hash(), 2)?);
+            chain.apply_block(&genesis)?;
+            chain.apply_window(&[&first, &second])?;
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("head"))?;
+            assert_eq!(head.tip, second.block_hash().0);
+            let extent = head.body_extent.ok_or(TestError::Missing("body extent"))?;
+            let bodies = chain
+                .block_body_store()
+                .ok_or(TestError::Missing("body store"))?;
+            let first_position = bodies
+                .block_position(1, first.block_hash().0)?
+                .ok_or(TestError::Missing("first committed locator"))?;
+            assert!(first_position.file_no < extent.file_no);
+
+            let orphan_hash = Hash256::from_le_bytes(&[0x73; 32]);
+            let orphan = files.append(3, *orphan_hash.as_byte_array(), b"uncommitted body")?;
+            assert_eq!(
+                (orphan.file_no, orphan.offset),
+                (extent.file_no, extent.offset)
+            );
+            drop(chain);
+            Arc::try_unwrap(files)
+                .map_err(|_| TestError::Missing("exclusive block files"))?
+                .simulate_power_loss_with_garbage_tail(dir.path(), b"torn frame")?;
+            let opened = Arc::new(FlatFileBlockStore::open_with_committed_extent(
+                dir.path(),
+                extent,
+                index.as_ref(),
+            )?);
+            let bodies = IndexedBlockBodyStore::new(index, opened.clone());
+            for (height, block) in [(0, genesis), (1, first), (2, second)] {
+                assert_eq!(
+                    bodies
+                        .load_block_body(height, block.block_hash().0)?
+                        .as_deref(),
+                    Some(block.bytes().as_ref()),
+                    "committed locator at height {height} lost its body"
+                );
+            }
+            assert_eq!(opened.load(orphan, 3, *orphan_hash.as_byte_array())?, None);
+            assert_eq!(
+                std::fs::metadata(extent_path(dir.path(), extent))?.len(),
+                extent.offset,
+                "reopen must discard the torn tail"
+            );
+            Ok(())
+        }
+    }
+
     mod revalidation {
         use std::path::Path;
         use std::sync::Arc;
