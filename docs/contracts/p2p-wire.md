@@ -454,7 +454,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 - **Owner**: `HeadersSyncState` (`sync/headers_presync.rs`) is the sole admission decider for a page that continues a live presync state. `BlockSync::presync_fork` (`sync/headers.rs`) is the sole admission decider for all other pages.
 - `BlockSync::route_headers_batch` (`sync/headers.rs`) is the only P2P caller of chain header admission.
-- The P2P caller sends an empty page, a self-valid page at or above the threshold, a page with an `Invalid` first parent, local input with no source, or headers from presync. It sends no collected page before presync verifies it.
+- The P2P caller sends an empty page, a self-valid page at or above the threshold, a page with an `Invalid` first parent, or headers from presync. It sends no collected page before presync verifies it.
 - Authority: Core `HeadersSync` (`headerssync.h`, `headerssync.cpp`, wired at `net_processing.cpp`).
 - Page self-validity: `BlockSync::presync_fork` owns this precondition for every page from a peer that does not continue a live presync state, on the `headers` route and on the body-carried and stale-tip route.
 - A page that continues a live presync state does not go through `presync_fork`. `HeadersSyncState::process` checks each header. It submits only the headers that its redownload pass verified to chainstate. A continuity break in this page is not a peer fault. Core checks the full message with `CheckHeadersPoW` before the continuation check.
