@@ -1,6 +1,6 @@
 use bitcoin::{BlockHash, Transaction, consensus, hashes::Hash};
-use bitcoin_rs_node::{Node, NodeError};
 use bitcoin_rs_consensus::primitives::{BlockHash as NativeBlockHash, Hash256, Tx, deserialize};
+use bitcoin_rs_node::{Node, NodeError};
 use lightning::chain::chaininterface::{
     BroadcasterInterface, ConfirmationTarget, FEERATE_FLOOR_SATS_PER_KW, FeeEstimator,
 };
