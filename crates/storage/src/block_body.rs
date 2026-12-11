@@ -245,6 +245,7 @@ pub trait BlockBodyStore: Send + Sync {
 pub struct IndexedBlockBodyStore<S: KvStore> {
     index: Arc<S>,
     files: Arc<FlatFileBlockStore>,
+    persist_lock: parking_lot::Mutex<()>,
 }
 type PrefetchedPositions = hashbrown::HashMap<(u32, Hash256), Option<BlockFilePosition>>;
 
@@ -440,7 +441,11 @@ impl BlockBodyReader for IndexedBlockBodyReader<'_> {
 impl<S: KvStore> IndexedBlockBodyStore<S> {
     #[must_use]
     pub fn new(index: Arc<S>, files: Arc<FlatFileBlockStore>) -> Self {
-        Self { index, files }
+        Self {
+            index,
+            files,
+            persist_lock: parking_lot::Mutex::new(()),
+        }
     }
     /// Resolves the flat-file position of a block body, or `None` when the block is
     /// unknown.
@@ -593,6 +598,7 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         hash: bitcoin_rs_consensus::primitives::Hash256,
         body: &[u8],
     ) -> Result<(), StorageError> {
+        let _persist = self.persist_lock.lock();
         let key = crate::pruning::block_body_key(height, hash);
         let existing = decode_body_position(
             height,
@@ -606,14 +612,19 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         if existing == Some(position) {
             return Ok(());
         }
-
         let max_height_key = block_file_max_height_key(position.file_no);
-        let max_height = self
+        let max_height = match self
             .index
-            .get(crate::pruning::BLOCK_DATA_CF, &max_height_key)?
-            .as_deref()
-            .and_then(decode_block_file_max_height)
-            .map_or(height, |previous| previous.max(height));
+            .get(crate::pruning::BLOCK_DATA_CF, &max_height_key)
+        {
+            Ok(value) => value
+                .as_deref()
+                .and_then(decode_block_file_max_height)
+                .map_or(height, |previous| previous.max(height)),
+            Err(source) => {
+                return Err(rollback_on_index_error(&self.files, &position, source));
+            }
+        };
         let mut batch = self.index.new_batch();
         batch.put(crate::pruning::BLOCK_DATA_CF, &key, &position.encode());
         batch.put(
@@ -621,7 +632,10 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
             &max_height_key,
             &encode_block_file_max_height(max_height),
         );
-        self.index.write_deferred(batch)
+        match self.index.write_deferred(batch) {
+            Ok(()) => Ok(()),
+            Err(source) => Err(rollback_on_index_error(&self.files, &position, source)),
+        }
     }
 
     fn reader(&self) -> Result<Box<dyn BlockBodyReader + '_>, StorageError> {
@@ -730,6 +744,19 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
     fn flush_index(&self) -> Result<(), StorageError> {
         self.index.flush()
     }
+}
+
+fn rollback_on_index_error(
+    files: &FlatFileBlockStore,
+    position: &BlockFilePosition,
+    source: StorageError,
+) -> StorageError {
+    if let Err(rollback) = files.truncate_record(position.file_no, position.offset) {
+        return StorageError::Backend(format!(
+            "failed to roll back block body after index failure ({source}): {rollback}"
+        ));
+    }
+    source
 }
 
 #[cfg(test)]
@@ -1368,6 +1395,89 @@ mod body_position_prefetch_tests {
         Ok(())
     }
 }
+#[cfg(test)]
+mod persist_atomicity_tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult};
+    use crate::{PersistFault, RocksDbStore};
+
+    #[test]
+    fn failed_index_write_rolls_back_the_append() -> TestResult {
+        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(Arc::clone(&index), Arc::clone(&files));
+        let block = Network::Regtest.genesis_block();
+        let hash = block.block_hash().0;
+        let body = consensus_bytes(&block);
+        let before = files.disk_usage();
+        index.arm_persist_fault(PersistFault::FailApply);
+        let failed = store.persist_block_body(0, hash, &body);
+        assert!(
+            failed.is_err(),
+            "an injected index failure must surface from persist"
+        );
+        assert_eq!(
+            files.disk_usage(),
+            before,
+            "a failed index write must not leave bytes behind"
+        );
+        store.persist_block_body(0, hash, &body)?;
+        assert_eq!(
+            store.load_block_body(0, hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_persists_keep_the_file_height_maximum() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = Arc::new(IndexedBlockBodyStore::new(
+            Arc::clone(&index),
+            Arc::clone(&files),
+        ));
+        std::thread::scope(|scope| {
+            for lane in 0..8u32 {
+                let store = Arc::clone(&store);
+                scope.spawn(move || {
+                    for step in 0..200u32 {
+                        let height = lane * 200 + step;
+                        let mut raw = [0u8; 32];
+                        raw[..4].copy_from_slice(&height.to_le_bytes());
+                        let hash = Hash256::from_le_bytes(&raw);
+                        let body = height.to_le_bytes().to_vec();
+                        store
+                            .persist_block_body(height, hash, &body)
+                            .unwrap_or_else(|error| panic!("concurrent persist: {error:?}"));
+                    }
+                });
+            }
+        });
+        let max_key = crate::block_file::block_file_max_height_key(0);
+        let max = index
+            .get(crate::pruning::BLOCK_DATA_CF, &max_key)?
+            .as_deref()
+            .and_then(crate::block_file::decode_block_file_max_height)
+            .ok_or(TestError::Missing("file height maximum"))?;
+        assert_eq!(max, 1599);
+        for height in 0..1600u32 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&height.to_le_bytes());
+            let hash = Hash256::from_le_bytes(&raw);
+            let body = store
+                .load_block_body(height, hash)?
+                .ok_or(TestError::Missing("persisted body"))?;
+            assert_eq!(body, height.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod metadata_tests {
     use super::*;

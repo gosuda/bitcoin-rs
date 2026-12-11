@@ -290,6 +290,26 @@ impl CoinStore {
         }
     }
 
+    pub fn append_stats_at(
+        &self,
+        batch: &mut BufferedWriteBatch,
+        stats: &StatsDelta,
+        head: &DurableHead,
+        height: u32,
+        tx_count: u64,
+    ) {
+        if let Some(listener) = self.coin_stats.read().as_ref() {
+            let mut snapped = listener.snapshot().with_delta(stats);
+            snapped.height = height;
+            snapped.tx_count = tx_count;
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                COIN_STATS_KEY,
+                &snapped.row(head.commit_id),
+            );
+        }
+    }
+
     pub fn committed_stats(&self, head: &DurableHead) -> Result<Option<CoinStats>, StorageError> {
         Ok(self
             .store

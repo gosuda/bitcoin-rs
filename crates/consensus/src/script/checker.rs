@@ -405,36 +405,29 @@ fn is_low_der_signature(sig: &[u8]) -> bool {
         0x20, 0xa0,
     ];
 
-    if !is_valid_der_encoding(sig) {
-        return false;
-    }
-
     let Some((_, der)) = sig.split_last() else {
         return false;
     };
-
-    let len_r = usize::from(der[3]);
-    let s_start = 6 + len_r;
-    let s_bytes = &der[s_start..];
-
-    let s_stripped = s_bytes
-        .iter()
-        .copied()
-        .skip_while(|&b| b == 0x00)
-        .collect::<Vec<_>>();
-
-    if s_stripped.is_empty() {
-        return true;
-    }
-
-    if s_stripped.len() > 32 {
+    if der.len() < 8 {
         return false;
     }
-    if s_stripped.len() < 32 {
+    let len_r = usize::from(der[3]);
+    let s_start = 6 + len_r;
+    if s_start > der.len() {
+        return false;
+    }
+    let s_bytes = &der[s_start..];
+    let Some(first) = s_bytes.iter().position(|&b| b != 0x00) else {
+        return true;
+    };
+    let stripped = &s_bytes[first..];
+    if stripped.len() > 32 {
+        return false;
+    }
+    if stripped.len() < 32 {
         return true;
     }
-
-    s_stripped.as_slice() <= HALF_ORDER.as_slice()
+    stripped <= HALF_ORDER.as_slice()
 }
 
 fn is_defined_hashtype(sig: &[u8]) -> bool {
