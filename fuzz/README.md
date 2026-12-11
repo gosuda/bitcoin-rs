@@ -1,6 +1,6 @@
 # Fuzz targets
 
-Harnesses for untrusted input surfaces: P2P wire framing, v2 transport, block/transaction validation, differential execution against rust-bitcoin, script execution, snapshot and storage decoding, and RPC/REST parsing. Seeds live in [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/`, imported from rust-bitcoin/qa-assets by `scripts/import-qa-assets.sh` and from Core/btcd vectors by `scripts/import-reference-corpora.sh`. Provenance: [CORPUS_PROVENANCE.md](CORPUS_PROVENANCE.md).
+Harnesses for untrusted input surfaces: P2P wire framing, v2 transport, block/transaction validation, differential execution against rust-bitcoin, script execution, snapshot and storage decoding, and RPC/REST parsing. The companion repository [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/` is the primary seed home, imported from rust-bitcoin/qa-assets by `scripts/import-qa-assets.sh` and from Core/btcd vectors by `scripts/import-reference-corpora.sh`. In-repo starter seeds under `fuzz/seeds/<target>/` cover targets the companion corpus does not supply. Provenance: [CORPUS_PROVENANCE.md](CORPUS_PROVENANCE.md).
 ## Prerequisites
 
 ```sh
@@ -16,11 +16,18 @@ Run this from the repository root. The example shows `p2p_message`, and any targ
 cargo +nightly fuzz run p2p_message
 ```
 
+In-repo starter seeds live under `fuzz/seeds/<target>/`. `scripts/run-fuzz-campaign.sh` copies a starter set when the companion corpus has no seed for that target. A manual run must copy the directory first, because libFuzzer writes new inputs back into the corpus directory it is given.
+
+```sh
+cp -a fuzz/seeds/pkgtxns_plan ../pkgtxns_plan-corpus
+cargo +nightly fuzz run pkgtxns_plan ../pkgtxns_plan-corpus
+```
+
 | Target                      | Surface                                                                 |
 |-----------------------------|-------------------------------------------------------------------------|
 | `p2p_message`               | P2P wire message decoder (`read_message`)                               |
 | `p2p_message_structured`    | Structured P2P wire message parser and state handling                   |
-| `bip324_transport`          | BIP324 v2 encrypted transport framing, packet headers, and AEAD tags     |
+| `bip324_transport`          | BIP324 v2 transport framing, packet headers, and handshake advance      |
 | `addrman_load`              | Address manager (`peers.dat`) deserialization and network addresses     |
 | `compact_block_reconstruct` | BIP152 compact block reconstruction and short transaction ID decoding   |
 | `socks_sam_reply`           | SOCKS5 and I2P SAM proxy handshake and command reply parsing            |
@@ -41,6 +48,14 @@ cargo +nightly fuzz run p2p_message
 | `block_decode_roundtrip`    | Structured block generation, byte mutation, canonical re-encoding       |
 | `header_sync_sequence`      | Header batches, alternative-branch reorgs, and tip selection by work    |
 | `chainstate_reorg_model`    | Connect, disconnect, flush, and reopen against an in-memory model       |
+| `pkgtxns_plan`              | Package (pkgtxns) charge scanner vs typed decoding                       |
+| `stratum_sv1`               | Stratum SV1 JSON-RPC line decoding and request parsing                   |
+| `stratum_sv2`               | Stratum SV2 session frame handling and channel open decoding             |
+| `pool_ledger_tx`            | Pool ledger transaction parser vs consensus decoding                    |
+| `pool_payout_codec`         | Pool payout request and receipt codec round-trip                        |
+| `compressed_tx_decompress`  | Compressed transaction bit-parser and signature recovery                |
+| `signet_solution`           | Signet coinbase solution wrapping and block solution check              |
+| `storage_framing`           | Durable head, checkpoint, block file, and kv framing                    |
 
 The snapshot target also embeds the [independent Core regtest-200 fixture](../testdata/storage/fixtures/core-v2/README.md). The fixture keeps its 51-byte pinned header. It yields at most 256 input triples as little-endian body-offset/XOR-byte mutations. Empty and no-op inputs exercise the complete positive fixture and reach coin decoding with no foreign-format seed. The fixture is compiled in. That arm needs no companion-corpus import.
 
