@@ -20,18 +20,25 @@ pub const PENDING_DEADLINE: Duration = Duration::from_mins(1);
 pub const MAX_REQUESTED_MISSING: usize = 128;
 pub const MAX_RECENT_COMPACT_BLOCKS: usize = 256;
 
+/// Staged wire upper bound: retained-byte bound plus count and length prefix expansion.
+const STAGED_WIRE_BYTES: usize =
+    MAX_PENDING_RETAINED_BYTES.saturating_add(MAX_PENDING_RETAINED_BYTES / 4);
+
 /// Peak bytes a reconstruction allocates for a message that carries `incoming_bytes` of transaction
 /// wire bytes. The staged transactions and their `filled` slots stay inside
 /// `MAX_PENDING_RETAINED_BYTES`, which the caller reserves separately. The fill scratch
 /// below is dead before the completion twin below is collected, and the single-body
-/// transient of the fill rides inside the twin allowance.
+/// transient of the fill rides inside the twin allowance. The staged wire bound covers
+/// the final image raw bytes for staged transactions (live together with the staged trees
+/// during `from_raw`, so both reservations stay live at the peak), plus a quarter for
+/// count and length prefix expansion (about 21 bytes per slot at `MAX_BLOCK_TX_COUNT`).
 #[must_use]
 pub const fn materialization_reservation(incoming_bytes: usize) -> usize {
     use bitcoin_rs_consensus::primitives::layout::{
         block_tx_reservation, image_body_reservation, transaction_tree_reservation,
     };
 
-    let staged_wire = MAX_PENDING_RETAINED_BYTES.saturating_add(MAX_PENDING_RETAINED_BYTES / 4);
+    let staged_wire = STAGED_WIRE_BYTES;
     let wire_bytes = 80_usize
         .saturating_add(9)
         .saturating_add(staged_wire)
@@ -44,11 +51,16 @@ pub const fn materialization_reservation(incoming_bytes: usize) -> usize {
         .saturating_add(block_tx_reservation(MAX_BLOCK_TX_COUNT))
 }
 
+/// Live-bucket bound per slot: two tables at 7/8 load stay below 8 entries per slot.
+const WANTED_BUCKETS_PER_SLOT: usize = 8;
+
 /// `fill_from_hints` scratch: a short id index, a claim and a retired mark for every slot.
 /// Each slot count stays below `MAX_BLOCK_TX_COUNT`. The index holds two live tables
-/// at 7/8 load while it grows, with control bytes beside each entry.
+/// at 7/8 load while it grows, with control bytes beside each entry. Two tables at 7/8
+/// load hold at most 16/7 entries per slot, so 8 entries per slot bounds buckets plus
+/// control, group and allocator headroom.
 const fn slot_scratch_bytes() -> usize {
-    let per_slot = 8 * core::mem::size_of::<(ShortId, usize)>()
+    let per_slot = WANTED_BUCKETS_PER_SLOT * core::mem::size_of::<(ShortId, usize)>()
         + core::mem::size_of::<Option<(Txid, Wtxid)>>()
         + core::mem::size_of::<u64>();
     MAX_BLOCK_TX_COUNT
