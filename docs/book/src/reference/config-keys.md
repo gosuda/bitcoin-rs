@@ -62,7 +62,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `p2p_stale_tip_relay` | `BITCOIN_RS_P2P_STALE_TIP_RELAY` | no | `false` |
 | `p2p_stale_tip_prefers_blocks` | `BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS` | no | `false` |
 
-`p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
+`p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. A blank `BITCOIN_RS_ONLYNET` value is an error; unset it to keep the file value. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
 
 ### RPC, REST, and features
 
@@ -114,7 +114,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 
 `bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. It also enforces post-quantum signature checks in P2MR leaves from a third-party draft. The node refuses it on any network other than regtest, with the `kernel` engine, in a binary built without the `p2mr-pqsig` feature, and on a data directory that was created without it. The `RULE_PROFILE` file records the profile name `bip360-p2mr-pqsig`. The node refuses a data directory that records the earlier name `bip360-p2mr`, with or without this key. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
 
-`mining_payout_address` is required when `pool` is true. It sets the pool payout script; solo generation takes its address in the RPC call.
+`mining_payout_address` is required when `pool` is true. With `pool` enabled, its scriptPubKey MUST equal `pool_reward_script`; resolution refuses a mismatch. Solo generation takes its address in the RPC call.
 
 `block_reserved_weight` reserves weight units for the block header, transaction count, and external coinbase. The CLI flag is `--block-reserved-weight`. Values are clamped to 2,000 through 4,000,000 weight units. Ordinary templates also reserve at least 400 sigop cost for the coinbase. An explicit typed coinbase budget uses its own size and sigop limits.
 
@@ -155,6 +155,8 @@ endpoint = "tcp://127.0.0.1:55555"
 topics = ["hashblock", "hashtx", "rawblock", "rawtx", "sequence"]
 hwm = 1000
 ```
+
+`hwm` defaults to 1,000; a `rawblock` endpoint without an explicit `hwm` uses 16 messages, and `getzmqnotifications` reports 16 for every topic on that socket.
 
 ## A complete regtest file
 

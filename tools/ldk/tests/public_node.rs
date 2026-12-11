@@ -66,8 +66,9 @@ fn probe() -> TestResult {
             panic!("Node supplies full blocks");
         };
         let native_genesis = Network::Regtest.genesis_block();
-        let expected: Block =
-            consensus::deserialize(&bitcoin_rs_consensus::primitives::consensus_bytes(&native_genesis))?;
+        let expected: Block = consensus::deserialize(
+            &bitcoin_rs_consensus::primitives::consensus_bytes(&native_genesis),
+        )?;
         assert_eq!(block, expected);
         assert_eq!(block.block_hash(), hash);
         assert_eq!(
@@ -120,9 +121,9 @@ fn probe() -> TestResult {
         assert_eq!(validated.height, 0);
 
         let tx = orphan_transaction();
-        let native_tx = bitcoin_rs_consensus::primitives::deserialize::<bitcoin_rs_consensus::primitives::Tx>(
-            &consensus::serialize(&tx),
-        )?;
+        let native_tx = bitcoin_rs_consensus::primitives::deserialize::<
+            bitcoin_rs_consensus::primitives::Tx,
+        >(&consensus::serialize(&tx))?;
         assert_eq!(
             tx.compute_txid().to_byte_array(),
             *native_tx.txid().as_bytes()

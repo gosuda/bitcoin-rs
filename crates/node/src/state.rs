@@ -1455,6 +1455,15 @@ mod tests {
         #[test]
         fn idle_keepalive_rpc_connection_releases_the_directory_lock_at_shutdown()
         -> Result<(), TestError> {
+            use std::io::Read as _;
+
+            const SHUTDOWN_TRIGGER_HANG_GUARD: std::time::Duration =
+                std::time::Duration::from_secs(60);
+            const SHUTDOWN_FINISH_HANG_GUARD: std::time::Duration =
+                std::time::Duration::from_secs(60);
+            const IDLE_CONNECTION_RELEASE_BOUND: std::time::Duration =
+                std::time::Duration::from_secs(5);
+
             let dir = tempfile::tempdir()?;
             let data_dir = dir.path().join("node");
             let config = lock_config(&data_dir);
@@ -1465,19 +1474,54 @@ mod tests {
                 .ok_or(TestError::Missing("node services"))?
                 .rpc_address(bitcoin_rs_wire::RpcSurface::Shared)
                 .ok_or(TestError::Missing("shared rpc address"))?;
-            let client = idle_keepalive_rpc_connection(address)?;
+            let mut client = idle_keepalive_rpc_connection(address)?;
+            let idle_since = std::time::Instant::now();
 
-            let started = std::time::Instant::now();
-            node.shutdown_blocking()?;
-            let elapsed = started.elapsed();
+            let shutdown_observed = node.state.shutdown_reader();
+
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let shutdown_thread = std::thread::spawn(move || {
+                let _ = done_tx.send(node.shutdown_blocking());
+            });
+            let trigger = shutdown_observed
+                .closed()
+                .recv_timeout(SHUTDOWN_TRIGGER_HANG_GUARD);
+            if matches!(trigger, Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
+                return Err(TestError::Timeout("node shutdown never triggered"));
+            }
+            if idle_since.elapsed() + IDLE_CONNECTION_RELEASE_BOUND
+                >= crate::lifecycle::RPC_IDLE_TIMEOUT
+            {
+                return Err(TestError::Liveness(
+                    "shutdown trigger arrived after the RPC idle timeout; the close reason is ambiguous"
+                        .to_owned(),
+                ));
+            }
+            client.set_read_timeout(Some(IDLE_CONNECTION_RELEASE_BOUND))?;
+            let mut probe = [0_u8; 1];
+            match client.read(&mut probe) {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(TestError::ExpectationFailed(
+                        "the server closed the idle connection without sending",
+                    ));
+                }
+                Err(error) => {
+                    return Err(TestError::message(format!(
+                        "the server kept the idle connection past shutdown: {error}"
+                    )));
+                }
+            }
+            done_rx
+                .recv_timeout(SHUTDOWN_FINISH_HANG_GUARD)
+                .map_err(|_| TestError::Timeout("node shutdown never finished"))??;
+            shutdown_thread
+                .join()
+                .map_err(|_| TestError::ThreadPanicked)?;
 
             let reopened = NodeState::open(config, None)?;
             drop(reopened);
             drop(client);
-            assert!(
-                elapsed < crate::lifecycle::DRAIN_DEADLINE * 2,
-                "an idle keep-alive reader held the shutdown for {elapsed:?}"
-            );
             Ok(())
         }
 
@@ -3267,14 +3311,14 @@ mod tests {
             )?;
 
             state.publish_checkpoint()?;
-            let witness_path = data_dir.join("applied-tip-witness.json");
+            let witness_path = bitcoin_rs_storage::recovery_evidence::witness_path(&data_dir);
             assert!(
                 witness_path.exists(),
                 "witness file must exist after checkpoint publication"
             );
             let genesis_hex = config.network.genesis_block_hash().to_string_be();
             let witness =
-                bitcoin_rs_storage::recovery_evidence::read_witness(&data_dir, &genesis_hex)
+                bitcoin_rs_storage::recovery_evidence::read_witness(&data_dir, &genesis_hex)?
                     .ok_or(TestError::Missing("durable witness"))?;
             assert_eq!(witness.height, tip.height);
             assert_eq!(witness.block_hash, tip.hash.to_string_be());

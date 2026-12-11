@@ -273,8 +273,8 @@ async fn embedded_templates_preserve_wire_data_commit_and_cancel_on_shutdown() -
     let solution = SubmitSolutionOwned {
         template_id: first.id,
         version: solved.header.version as u32,
-        header_timestamp: solved.header.time,
-        header_nonce: solved.header.nonce,
+        ntime: solved.header.time,
+        nonce: solved.header.nonce,
         coinbase_tx: consensus_bytes(&solved.txs[0]).try_into().unwrap(),
     };
     let assembled = first.assemble_block(&solution)?;
@@ -368,8 +368,8 @@ async fn embedded_templates_preserve_wire_data_commit_and_cancel_on_shutdown() -
     let with_tx_solution = SubmitSolutionOwned {
         template_id: with_tx.id,
         version: solved_with_tx.header.version as u32,
-        header_timestamp: solved_with_tx.header.time,
-        header_nonce: solved_with_tx.header.nonce,
+        ntime: solved_with_tx.header.time,
+        nonce: solved_with_tx.header.nonce,
         coinbase_tx: consensus_bytes(&solved_with_tx.txs[0]).try_into().unwrap(),
     };
     let projected = with_tx.assemble_block(&with_tx_solution)?;

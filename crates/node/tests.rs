@@ -262,13 +262,18 @@ mod config_layered {
     }
 
     #[test]
-    fn blank_onlynet_environment_clears_an_inherited_network_list() -> Result<()> {
+    fn blank_onlynet_environment_is_rejected_to_protect_an_inherited_network_list() -> Result<()> {
         let file: UserConfig = toml::from_str("onlynet = ['ipv4']")?;
         let mut environment = UserConfig::default();
-        environment.apply_env("BITCOIN_RS_ONLYNET", std::ffi::OsStr::new("  "))?;
+        assert!(matches!(
+            environment.apply_env("BITCOIN_RS_ONLYNET", std::ffi::OsStr::new("  ")),
+            Err(bitcoin_rs_node::ConfigError::OptionParse(
+                bitcoin_rs_node::options::OptionParseError::BlankOnlynetList
+            ))
+        ));
         assert_eq!(
-            resolve(&[&file, &environment])?.p2p.overlay.onlynet,
-            Vec::<bitcoin_rs_consensus::primitives::PeerNetwork>::new()
+            resolve(&[&file])?.p2p.overlay.onlynet,
+            vec![bitcoin_rs_consensus::primitives::PeerNetwork::Ipv4]
         );
         assert!(
             environment
@@ -460,7 +465,11 @@ mod config_layered {
             ["hashblock", "rawblock", "sequence"]
         );
         assert_eq!(endpoints[0].hwm, None);
-        assert_eq!(endpoints[0].effective_hwm(), 1_000);
+        assert_eq!(
+            endpoints[0].effective_hwm(),
+            16,
+            "a default rawblock endpoint is capped by the byte budget"
+        );
         assert_eq!(endpoints[1].endpoint, "tcp://127.0.0.1:28333");
         assert_eq!(endpoints[1].effective_hwm(), 5_000);
         Ok(())
@@ -590,9 +599,12 @@ mod config_layered {
 
     #[test]
     fn assume_valid_height_override_has_precedence() -> Result<()> {
+        let anchor_height = Network::Mainnet
+            .assume_valid_anchor()
+            .map_or(0, |(height, _)| height);
         let low = UserConfig {
             validation: ValidationOverrides {
-                assume_valid_height: Some(10_000),
+                assume_valid_height: Some(anchor_height),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -601,7 +613,7 @@ mod config_layered {
         };
         let high = UserConfig {
             validation: ValidationOverrides {
-                assume_valid_height: Some(30_000),
+                assume_valid_height: Some(0),
                 mode: None,
                 engine: None,
                 bip360_p2mr_experiment: None,
@@ -609,7 +621,7 @@ mod config_layered {
             ..Default::default()
         };
         let config = resolve(&[&low, &high])?;
-        assert_eq!(config.validation.assume_valid_height, 30_000);
+        assert_eq!(config.validation.assume_valid_height, 0);
         Ok(())
     }
 

@@ -1467,9 +1467,10 @@ mod tests {
     #[test]
     fn applied_view_does_not_wait_for_transition() -> Result<(), crate::test_error::TestError> {
         use std::sync::mpsc;
-        use std::time::Duration;
 
-        let barrier = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let barrier = domain.stable_read();
+        let authority = domain.authority();
         let ctx = Arc::new(Context::new().with_chain_transition(barrier.clone()));
         ctx.chain.applied_tip.store(Some(Arc::new(TipSnapshot {
             tip_id: bitcoin_rs_chain::chain::NodeId::new(0),
@@ -1485,10 +1486,23 @@ mod tests {
         let join = std::thread::spawn(move || {
             let _sent = tx.send(worker.chain.applied_view().height());
         });
-        let height = rx
-            .recv_timeout(Duration::from_secs(1))
-            .map_err(|_| "capture blocked behind the transition barrier")?;
-        assert_eq!(height, 5, "the capture must see the published tip");
+        loop {
+            match rx.try_recv() {
+                Ok(height) => {
+                    assert_eq!(height, 5, "the capture must see the published tip");
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("capture worker exited without publishing a height")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(
+                !authority.contended(),
+                "capture blocked behind the transition barrier"
+            );
+            std::thread::yield_now();
+        }
         join.join().map_err(|_| "capture worker panicked")?;
         drop(transition);
         Ok(())
