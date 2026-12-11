@@ -13,6 +13,44 @@ use crate::Chainstate;
 pub(crate) struct TipNotification {
     pub(crate) gate: Mutex<()>,
     pub(crate) changed: Condvar,
+    #[cfg(test)]
+    pub(crate) wakeups: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) unlatched_wakeups: std::sync::atomic::AtomicUsize,
+}
+
+impl TipNotification {
+    #[cfg(test)]
+    fn note_wakeup(&self, woken: usize, shutdown_latched: impl FnOnce() -> bool) {
+        self.wakeups
+            .fetch_add(woken, std::sync::atomic::Ordering::SeqCst);
+        if !shutdown_latched() {
+            self.unlatched_wakeups
+                .fetch_add(woken, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn note_wakeup(&self, _woken: usize, _shutdown_latched: impl FnOnce() -> bool) {}
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARK_PROBE: std::cell::RefCell<Option<Box<dyn FnMut() -> bool + Send>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn install_park_probe(probe: impl FnMut() -> bool + Send + 'static) {
+    PARK_PROBE.with(|cell| *cell.borrow_mut() = Some(Box::new(probe)));
+}
+
+#[cfg(test)]
+fn announce_parked() -> bool {
+    PARK_PROBE.with(|cell| match cell.borrow_mut().as_mut() {
+        Some(probe) => probe(),
+        None => true,
+    })
 }
 
 impl ActiveTipWait for Chainstate {
@@ -70,6 +108,10 @@ impl ActiveTipWait for Chainstate {
                 }
                 drop(transition);
             }
+            #[cfg(test)]
+            if !announce_parked() {
+                return Some(tip);
+            }
             if let Some(end) = deadline {
                 self.tip_notification.changed.wait_until(&mut gate, end);
             } else {
@@ -80,7 +122,9 @@ impl ActiveTipWait for Chainstate {
 
     fn wake_waiters(&self) {
         let _gate = self.tip_notification.gate.lock();
-        self.tip_notification.changed.notify_all();
+        let woken = self.tip_notification.changed.notify_all();
+        self.tip_notification
+            .note_wakeup(woken, || self.shutdown.reader().is_triggered());
     }
 }
 
