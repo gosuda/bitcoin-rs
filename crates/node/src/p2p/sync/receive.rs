@@ -559,7 +559,12 @@ impl BlockSync {
                 }
             }
             StagedBlock::DroppedForRetry { hash } => {
-                window.requeue_for_retry(&hash, None, context.now);
+                let height = context
+                    .tree
+                    .lookup(hash)
+                    .and_then(|node_id| context.tree.node(node_id).ok())
+                    .map(|node| node.height);
+                window.requeue_for_retry(&hash, height, context.now);
                 *retry_count = retry_count.saturating_add(1);
                 tracing::warn!(%hash, "block sync: received block buffer full; dropping block for retry");
             }

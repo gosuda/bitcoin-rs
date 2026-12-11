@@ -15766,6 +15766,82 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-03
+        #[test]
+        fn deferred_owned_body_fetch_without_pending_respects_combined_count_cap() -> TestResult {
+            let (tree, blocks) = mined_chain(3, 0)?;
+            let SyncHarness {
+                sync,
+                peers,
+                inbound_blocks_tx,
+                ..
+            } = SyncHarness::new(tree);
+            sync.chain.bootstrap_genesis();
+            sync.install_budget(super::super::SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 2,
+                ..super::super::default_sync_budget(
+                    bitcoin_rs_consensus::primitives::Network::Regtest,
+                )
+            });
+            let peer = test_addr(9715, 0)?;
+            let rx = connect_peer(&peers, synthetic_peer(peer, 3));
+            let source = current_source(&peers, peer);
+
+            sync.tick();
+            let inventory = witness_block_inventory(next_getdata(&rx)?)?;
+            assert_eq!(inventory, [blocks[0].block_hash(), blocks[1].block_hash()]);
+            let first_hash = Hash256::from(blocks[0].block_hash());
+            let second_hash = Hash256::from(blocks[1].block_hash());
+            let third_hash = Hash256::from(blocks[2].block_hash());
+
+            assert!(sync.enqueue_owned_body_fetch(source, third_hash, || true));
+            let mut deferred_third = bitcoin_rs_p2p::InboundBlock::from_local(blocks[2].clone());
+            deferred_third.source = Some(source);
+            inbound_blocks_tx.send(deferred_third)?;
+            sync.drain_inbound_blocks();
+            {
+                let scheduler = sync.scheduler.lock();
+                assert!(!scheduler.stager.contains(&third_hash));
+                assert_eq!(
+                    scheduler.stager.received_len() + scheduler.window.pending_len(),
+                    2
+                );
+                assert_eq!(scheduler.window.pending_owner(&first_hash), Some(source));
+                assert_eq!(scheduler.window.pending_owner(&second_hash), Some(source));
+            }
+            assert!(!sync.owns_body_fetch(source, third_hash));
+
+            let mut second_delivery = bitcoin_rs_p2p::InboundBlock::from_local(blocks[1].clone());
+            second_delivery.source = Some(source);
+            inbound_blocks_tx.send(second_delivery)?;
+            sync.drain_inbound_blocks();
+            assert!(sync.enqueue_owned_body_fetch(source, third_hash, || true));
+            let mut deferred_third_again =
+                bitcoin_rs_p2p::InboundBlock::from_local(blocks[2].clone());
+            deferred_third_again.source = Some(source);
+            inbound_blocks_tx.send(deferred_third_again)?;
+            sync.drain_inbound_blocks();
+            {
+                let scheduler = sync.scheduler.lock();
+                assert!(!scheduler.stager.contains(&third_hash));
+                assert_eq!(scheduler.stager.received_len(), 1);
+                assert_eq!(scheduler.window.pending_len(), 1);
+                assert_eq!(scheduler.window.pending_owner(&first_hash), Some(source));
+            }
+
+            let mut first_delivery = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            first_delivery.source = Some(source);
+            inbound_blocks_tx.send(first_delivery)?;
+            sync.tick();
+            let retry = witness_block_inventory(next_getdata(&rx)?)?;
+            assert_eq!(retry, [blocks[2].block_hash()]);
+            Ok(())
+        }
+
         #[test]
         fn stale_owned_fetch_source_does_not_settle_the_gate() -> TestResult {
             let (tree, _blocks) = mined_chain(2, 0)?;

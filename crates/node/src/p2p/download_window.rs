@@ -1934,16 +1934,19 @@ impl DownloadWindow {
         let is_frontier = Some(delivery.hash) == delivery.next_expected_hash;
         let own_pending = self.pending.get(&delivery.hash).copied();
         let own_estimated = own_pending.map_or(0, |pending| pending.estimated_bytes);
-        if !is_frontier
-            && bytes > own_estimated
-            && self.non_frontier_exceeds_budget(stager, delivery.hash, own_pending, bytes)
-        {
-            if bytes <= self.budget.max_received_bytes {
-                self.record_block_size_sample(bytes);
+        if !is_frontier {
+            let exceeds_bytes = bytes > own_estimated
+                && self.non_frontier_exceeds_byte_budget(stager, delivery.hash, own_pending, bytes);
+            let exceeds_count =
+                own_pending.is_none() && self.non_frontier_exceeds_count_budget(stager);
+            if exceeds_bytes || exceeds_count {
+                if exceeds_bytes && bytes <= self.budget.max_received_bytes {
+                    self.record_block_size_sample(bytes);
+                }
+                return StagedBlock::DroppedForRetry {
+                    hash: delivery.hash,
+                };
             }
-            return StagedBlock::DroppedForRetry {
-                hash: delivery.hash,
-            };
         }
         let staged = stager.insert_with_credit(
             delivery.hash,
@@ -1956,7 +1959,7 @@ impl DownloadWindow {
         if let StagedBlock::Memory { bytes, .. } = &staged {
             let answered =
                 self.mark_received_from(delivery.hash, *bytes, delivery.source, delivery.now);
-            if *bytes > own_estimated {
+            if *bytes > own_estimated || own_pending.is_none() {
                 if is_frontier {
                     self.trim_overcommitted_pending(stager, None, delivery.now);
                 } else if let Some(answered) = answered {
@@ -1981,7 +1984,7 @@ impl DownloadWindow {
             })
     }
 
-    fn non_frontier_exceeds_budget(
+    fn non_frontier_exceeds_byte_budget(
         &self,
         stager: &BlockStager,
         hash: Hash256,
@@ -1995,17 +1998,33 @@ impl DownloadWindow {
             > self.budget.max_received_bytes
     }
 
+    fn non_frontier_exceeds_count_budget(&self, stager: &BlockStager) -> bool {
+        self.budget.max_received_blocks == 0
+            || stager
+                .received_len()
+                .saturating_add(1)
+                .min(self.budget.max_received_blocks)
+                .saturating_add(self.pending.len())
+                > self.budget.max_received_blocks
+    }
+
     fn trim_overcommitted_pending(
         &mut self,
         stager: &BlockStager,
         protected_through_height: Option<u32>,
         now: Instant,
     ) {
-        let allowed_pending = self
+        let allowed_pending_bytes = self
             .budget
             .max_received_bytes
             .saturating_sub(stager.received_bytes());
-        if self.pending_bytes <= allowed_pending {
+        let allowed_pending_blocks = self
+            .budget
+            .max_received_blocks
+            .saturating_sub(stager.received_len());
+        if self.pending_bytes <= allowed_pending_bytes
+            && self.pending.len() <= allowed_pending_blocks
+        {
             return;
         }
         let mut victims: Vec<(u32, u64, Hash256)> = self
@@ -2018,7 +2037,9 @@ impl DownloadWindow {
             .collect();
         victims.sort_by(|left, right| right.cmp(left));
         for (height, _, hash) in victims {
-            if self.pending_bytes <= allowed_pending {
+            if self.pending_bytes <= allowed_pending_bytes
+                && self.pending.len() <= allowed_pending_blocks
+            {
                 break;
             }
             self.release_overcommitted_pending(hash, height, now);
@@ -7120,11 +7141,12 @@ mod tests {
             StagedDelivery, SyncBudget,
         };
         use bitcoin_rs_chain::chain::{
-            BlockTree, NodeId, NodeStatus, TipSnapshot, regtest_fixture,
+            BlockTree, NodeId, NodeStatus, TipSnapshot, regtest_fixture, validate_pow,
         };
         use bitcoin_rs_consensus::primitives::{
             Block, BlockImage, Hash256, Header, Network, Script,
         };
+        use bitcoin_rs_consensus::{BlockRuleContext, check_image_body_binding};
         use bitcoin_rs_p2p::connection::PeerSource;
         use std::time::{Duration, Instant};
 
@@ -7171,6 +7193,9 @@ mod tests {
             }
 
             fn record_header(&mut self, parent: Option<NodeId>, header: Header) -> TipSnapshot {
+                let hash = Hash256::from(header.compute_hash());
+                validate_pow(&header, hash, Network::Regtest)
+                    .unwrap_or_else(|err| panic!("fixture header pow: {err}"));
                 let tip_id = self
                     .tree
                     .insert_node(parent, header, NodeStatus::HeaderValid)
@@ -7205,13 +7230,16 @@ mod tests {
                 pad_bytes: usize,
             ) -> (TipSnapshot, Block) {
                 let height = parent.height + 1;
-                let mut block = regtest_fixture::mined_regtest_child_at_time(
+                let mut coinbase = regtest_fixture::coinbase(height);
+                if pad_bytes > 0 {
+                    coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; pad_bytes]);
+                }
+                let block = regtest_fixture::mined_block_with_prev_hash(
                     parent.hash.into(),
-                    regtest_fixture::genesis_time() + height,
                     height,
+                    vec![coinbase],
                 )
                 .unwrap_or_else(|err| panic!("fixture block: {err}"));
-                block.txs[0].outputs[0].script_pubkey = Script::from_bytes(vec![0; pad_bytes]);
                 (self.record_header(Some(parent.tip_id), block.header), block)
             }
 
@@ -7258,20 +7286,58 @@ mod tests {
             fn try_deliver(&mut self, peer: usize, block: Block, frontier: Hash256) -> StagedBlock {
                 let hash = Hash256::from(block.block_hash());
                 let source = self.answer(peer, hash);
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_deferred(
+                &mut self,
+                peer: usize,
+                block: Block,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let peer = &self.peers[peer];
+                assert!(peer.connected);
+                let source = peer.source;
+                let hash = Hash256::from(block.block_hash());
+                self.window
+                    .note_request_answered(source, hash, self.clock.now());
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_image(
+                &mut self,
+                block: Block,
+                source: Option<PeerSource>,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let hash = Hash256::from(block.block_hash());
+                let payload = BlockImage::from_local(block);
+                check_image_body_binding(
+                    &payload,
+                    BlockRuleContext {
+                        segwit_active: true,
+                    },
+                )
+                .unwrap_or_else(|err| panic!("fixture body binding: {err}"));
                 let now = self.clock.now();
                 let staged = self.window.stage_delivery(
                     &mut self.stager,
                     StagedDelivery {
                         hash,
                         next_expected_hash: Some(frontier),
-                        payload: BlockImage::from_local(block),
-                        source: Some(source),
+                        payload,
+                        source,
                         now,
                         credit: None,
                     },
                 );
                 if let StagedBlock::DroppedForRetry { hash } = staged {
-                    self.window.requeue_for_retry(&hash, None, now);
+                    let height = self
+                        .tree
+                        .lookup(hash)
+                        .and_then(|node_id| self.tree.node(node_id).ok())
+                        .map(|node| node.height);
+                    self.window.requeue_for_retry(&hash, height, now);
                 }
                 staged
             }
@@ -7716,6 +7782,136 @@ mod tests {
                             == Some(script.peers[ALTERNATE].source))
                 );
             }
+        }
+
+        // SYNC-03
+        #[test]
+        fn deferred_non_frontier_without_pending_respects_combined_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, second_body) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(OWNER, &third, first.height, first.height);
+            script.request(ALTERNATE, &third, first.height, second.height);
+            assert_eq!(script.window.pending_len(), 2);
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+
+            let blocked_all_pending =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_all_pending,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+
+            script.deliver(ALTERNATE, second_body, first.hash);
+            assert_eq!(script.stager.received_len(), 1);
+            assert_eq!(script.window.pending_len(), 1);
+
+            let blocked_mixed =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_mixed,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.retire_applied(&first.hash));
+            assert!(script.stager.retire_applied(&second.hash));
+            script.request(ALTERNATE, &third, third.height, third.height);
+            assert_eq!(
+                script.window.pending_owner(&third.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.deliver(ALTERNATE, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn deferred_frontier_without_pending_sheds_tail_pending_for_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, _) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(ALTERNATE, &third, second.height, second.height);
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&first.hash), None);
+            assert_eq!(script.window.pending_len(), 2);
+
+            let owner = script.peers[OWNER].source;
+            let staged = script.try_deliver_deferred(OWNER, first_body, first.hash);
+            assert!(matches!(staged, StagedBlock::Memory { dropped, .. } if dropped.is_empty()));
+            assert!(script.stager.contains(&first.hash));
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+            assert!(
+                script.stager.received_len() + script.window.pending_len()
+                    <= budget.max_received_blocks
+            );
+            assert_eq!(
+                script.window.peer_priority_key(owner, script.clock.now()).0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(owner, script.clock.now())
+            );
+            for _ in 0..12 {
+                script.tick(Some(&first));
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "shedding a tail request for a deferred frontier must not convict its peer"
+            );
+            assert!(script.stager.retire_applied(&first.hash));
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&third.hash), Some(owner));
+            script.deliver(OWNER, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
         }
     }
 }
