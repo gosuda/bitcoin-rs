@@ -557,12 +557,17 @@ fn readiness_timeout_reports_worker_stderr() -> Result<()> {
         }
         Err(error) => error,
     };
+    let message = error.to_string();
     let TestError::WorkerReadinessTimeout { scenario, stderr } = error else {
         panic!("the short bound must surface a readiness timeout: {error:?}")
     };
     assert_eq!(
         scenario, "apply",
         "the timeout must name the scenario that missed its bound"
+    );
+    assert!(
+        message.contains("did not become ready") && message.contains("crash worker apply started"),
+        "the timeout Display must carry the worker stderr: {message}"
     );
     assert!(
         stderr.contains("crash worker apply started"),

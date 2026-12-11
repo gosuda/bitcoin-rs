@@ -144,7 +144,7 @@ pub mod test_support {
         ExpectationFailed(&'static str),
         #[error("timeout: {0}")]
         Timeout(&'static str),
-        #[error("crash worker for {scenario} did not become ready")]
+        #[error("crash worker for {scenario} did not become ready: {stderr}")]
         WorkerReadinessTimeout { scenario: String, stderr: String },
         #[error("unexpected success: {0}")]
         UnexpectedSuccess(&'static str),
