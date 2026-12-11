@@ -10,6 +10,11 @@ use parking_lot::Mutex;
 
 use crate::{BodyExtent, KvStore, StorageError};
 
+#[cfg(feature = "test-seam")]
+mod power_loss;
+#[cfg(feature = "test-seam")]
+use power_loss::PowerLoss;
+
 pub(crate) const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
 pub(crate) const BLOCK_FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -102,7 +107,30 @@ struct WriterState {
     append_offset: u64,
     directory_dirty: bool,
     rollback_offset: Option<u64>,
+    #[cfg(feature = "test-seam")]
+    power_loss: PowerLoss,
 }
+
+impl WriterState {
+    fn sync_file(&mut self) -> Result<(), StorageError> {
+        self.file.flush()?;
+        #[cfg(feature = "test-seam")]
+        self.power_loss.before_sync()?;
+        self.file.sync_data()?;
+        #[cfg(feature = "test-seam")]
+        self.power_loss.record(self.file_no, self.append_offset);
+        Ok(())
+    }
+
+    fn sync_directory(&mut self, blocks_dir: &Path) -> Result<(), StorageError> {
+        #[cfg(feature = "test-seam")]
+        self.power_loss.before_sync()?;
+        sync_blocks_dir(blocks_dir)?;
+        self.directory_dirty = false;
+        Ok(())
+    }
+}
+
 pub(crate) struct FlatFileBlockReader {
     blocks_dir: PathBuf,
     state: Option<ReaderState>,
@@ -203,8 +231,7 @@ impl FlatFileBlockStore {
                 .checked_add(record_len)
                 .is_none_or(|end| end > self.max_file_bytes)
         {
-            writer.file.flush()?;
-            writer.file.sync_data()?;
+            writer.sync_file()?;
             let file_no = writer
                 .file_no
                 .checked_add(1)
@@ -214,8 +241,7 @@ impl FlatFileBlockStore {
             writer.file_no = file_no;
             writer.append_offset = 0;
             writer.directory_dirty = true;
-            sync_blocks_dir(&self.blocks_dir)?;
-            writer.directory_dirty = false;
+            writer.sync_directory(&self.blocks_dir)?;
         }
 
         let position = BlockFilePosition {
@@ -309,11 +335,9 @@ impl FlatFileBlockStore {
     pub fn sync(&self) -> Result<(), StorageError> {
         let mut writer = self.writer.lock();
         self.recover_failed_append(&mut writer)?;
-        writer.file.flush()?;
-        writer.file.sync_data()?;
+        writer.sync_file()?;
         if writer.directory_dirty {
-            sync_blocks_dir(&self.blocks_dir)?;
-            writer.directory_dirty = false;
+            writer.sync_directory(&self.blocks_dir)?;
         }
         Ok(())
     }
@@ -461,6 +485,9 @@ impl FlatFileBlockStore {
         }
         file.seek(SeekFrom::Start(recovered_offset))?;
 
+        #[cfg(feature = "test-seam")]
+        let power_loss = PowerLoss::load(&blocks_dir)?;
+
         let usage = AtomicU64::new(measure_blocks_dir(&blocks_dir)?);
 
         Ok(Self {
@@ -472,6 +499,8 @@ impl FlatFileBlockStore {
                 append_offset: recovered_offset,
                 directory_dirty: false,
                 rollback_offset: None,
+                #[cfg(feature = "test-seam")]
+                power_loss,
             }),
             encoder: Mutex::new(RecordEncoder::new()?),
             usage,

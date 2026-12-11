@@ -147,7 +147,7 @@ fn epoch6_blocks_are_recoded_and_every_position_follows_its_body() -> TestResult
         source_head
     );
 
-    let blocks = FlatFileBlockStore::open_with_committed_extent(&to, extent)?;
+    let blocks = FlatFileBlockStore::open_with_committed_extent(&to, extent, &converted)?;
     for (_, height, body) in &bodies {
         let hash = [u8::try_from(*height).unwrap_or(0); 32];
         let row = converted
