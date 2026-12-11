@@ -2,8 +2,12 @@ use bitcoin_rs_p2p::inv::{TransactionId, native_block_hash};
 
 use std::sync::Arc;
 
-use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
+use bitcoin::Transaction as RegistryTransaction;
+use bitcoin::bip152::{
+    BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds, PrefilledTransaction, ShortId,
+};
 use bitcoin::blockdata::block::Block as RegistryBlock;
+use bitcoin::blockdata::block::Header as RegistryHeader;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
@@ -900,13 +904,55 @@ fn fresh_nonce() -> u64 {
 
 pub(crate) fn cmpct_message_from_image(image: &BlockImage, version: u64) -> Option<Message> {
     let version = u32::try_from(version).ok()?;
+    cmpct_message_from_image_with_nonce(image, version, fresh_nonce())
+}
+
+fn cmpct_message_from_image_with_nonce(
+    image: &BlockImage,
+    version: u32,
+    nonce: u64,
+) -> Option<Message> {
     if version != 1 && version != 2 {
         return None;
     }
-    let registry = bitcoin::consensus::encode::deserialize::<RegistryBlock>(image.bytes()).ok()?;
-    let cmpct = HeaderAndShortIds::from_block(&registry, fresh_nonce(), version, &[]).ok()?;
+    let header =
+        bitcoin::consensus::encode::deserialize::<RegistryHeader>(&image.header_bytes()).ok()?;
+    let siphash_keys = ShortId::calculate_siphash_keys(&header, nonce);
+    let mut short_ids = Vec::with_capacity(image.tx_count().saturating_sub(1));
+    for index in 1..image.tx_count() {
+        let view = image.tx(index);
+        let txid = view.txid();
+        let wtxid = view.wtxid();
+        let id_bytes = if version == 1 {
+            txid.as_bytes()
+        } else {
+            wtxid.as_bytes()
+        };
+        short_ids.push(ShortId::with_siphash_keys(id_bytes, siphash_keys));
+    }
+    let mut prefilled_txs = Vec::new();
+    if image.tx_count() > 0 {
+        let mut coinbase = bitcoin::consensus::encode::deserialize::<RegistryTransaction>(
+            image.tx(0).span_bytes(),
+        )
+        .ok()?;
+        if version == 1 {
+            for input in &mut coinbase.input {
+                input.witness.clear();
+            }
+        }
+        prefilled_txs.push(PrefilledTransaction {
+            idx: 0,
+            tx: coinbase,
+        });
+    }
     Some(Message::CmpctBlock(CmpctBlock {
-        compact_block: cmpct,
+        compact_block: HeaderAndShortIds {
+            header,
+            nonce,
+            short_ids,
+            prefilled_txs,
+        },
     }))
 }
 
@@ -958,7 +1004,7 @@ mod tests {
         }
     }
 
-    type TestResult = Result<(), TestError>;
+    type TestResult<T = ()> = Result<T, TestError>;
 
     fn recent_slot() -> RecentBlockSlot {
         RecentBlockSlot::new(Arc::new(BlockMemory::default()))
@@ -2581,6 +2627,78 @@ mod tests {
             );
             assert_eq!(cmpct.compact_block.short_ids.len(), 1);
         }
+        Ok(())
+    }
+
+    fn legacy_cmpct_from_image(image: &BlockImage, version: u32, nonce: u64) -> Option<CmpctBlock> {
+        let registry =
+            bitcoin::consensus::encode::deserialize::<RegistryBlock>(image.bytes()).ok()?;
+        Some(CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&registry, nonce, version, &[]).ok()?,
+        })
+    }
+
+    fn handy_cmpct_image(tx_count: usize, witness_stride: usize) -> TestResult<BlockImage> {
+        let header = seed_headers(2)[1];
+        let mut txs = Vec::with_capacity(tx_count);
+        if tx_count > 0 {
+            let mut coinbase = test_tx(0xC0);
+            coinbase.inputs[0].witness = vec![vec![0x51; 32]].into();
+            txs.push(coinbase);
+            for index in 1..tx_count {
+                let byte = u8::try_from(index & 0xFF)?;
+                let mut tx = test_tx(byte);
+                if witness_stride > 0 && index % witness_stride == 0 {
+                    for input in &mut tx.inputs {
+                        input.witness = vec![vec![0x51; 32]].into();
+                    }
+                }
+                txs.push(tx);
+            }
+        }
+        let block = Block { header, txs };
+        let bytes = consensus_bytes(&block);
+        BlockImage::from_raw(bytes::Bytes::from(bytes))
+            .map_err(|_| TestError::Missing("handy cmpct image must parse"))
+    }
+
+    fn served_cmpct(image: &BlockImage, version: u32, nonce: u64) -> Option<CmpctBlock> {
+        match cmpct_message_from_image_with_nonce(image, version, nonce) {
+            Some(Message::CmpctBlock(cmpct)) => Some(cmpct),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compact_serving_matches_full_deserialize_path() -> TestResult {
+        for tx_count in [0_usize, 1, 2, 17, 129] {
+            for witness_stride in [0_usize, 1, 3] {
+                for version in [1_u32, 2] {
+                    for nonce in [0_u64, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
+                        let image = handy_cmpct_image(tx_count, witness_stride)?;
+                        let legacy = legacy_cmpct_from_image(&image, version, nonce)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "legacy cmpct missing: tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                                )
+                            });
+                        let served = served_cmpct(&image, version, nonce).unwrap_or_else(|| {
+                            panic!(
+                                "served cmpct missing: tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                            )
+                        });
+                        assert_eq!(
+                            bitcoin::consensus::encode::serialize(&legacy.compact_block),
+                            bitcoin::consensus::encode::serialize(&served.compact_block),
+                            "tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                        );
+                    }
+                }
+            }
+        }
+        let image = handy_cmpct_image(17, 1)?;
+        assert!(cmpct_message_from_image(&image, 99).is_none());
+        assert!(cmpct_message_from_image(&image, u64::from(u32::MAX) + 1).is_none());
         Ok(())
     }
 
