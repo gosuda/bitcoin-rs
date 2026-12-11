@@ -1,6 +1,6 @@
 # Fuzz targets
 
-Harnesses for untrusted input surfaces: P2P wire framing, v2 transport, block/transaction validation, differential execution against rust-bitcoin, script execution, snapshot and storage decoding, and RPC/REST parsing. Seeds live in [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/`, imported from rust-bitcoin/qa-assets by `scripts/import-qa-assets.sh` and from Core/btcd vectors by `scripts/import-reference-corpora.sh`. Provenance: [CORPUS_PROVENANCE.md](CORPUS_PROVENANCE.md).
+Harnesses for untrusted input surfaces: P2P wire framing, v2 transport, block/transaction validation, differential execution against rust-bitcoin, script execution, snapshot and storage decoding, and RPC/REST parsing. The companion repository [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/` is the primary seed home, imported from rust-bitcoin/qa-assets by `scripts/import-qa-assets.sh` and from Core/btcd vectors by `scripts/import-reference-corpora.sh`. In-repo starter seeds under `fuzz/seeds/<target>/` cover targets the companion corpus does not supply. Provenance: [CORPUS_PROVENANCE.md](CORPUS_PROVENANCE.md).
 ## Prerequisites
 
 ```sh
