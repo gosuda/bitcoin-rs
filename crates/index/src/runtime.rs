@@ -990,6 +990,8 @@ pub enum DerivedIndexWorkerError {
     Stopped,
     #[error("txindex store open abandoned on shutdown")]
     OpenStopped,
+    #[error("txindex store open abandoned on shutdown; helper thread detached")]
+    OpenStoppedDetached,
     #[error("txindex durable watermark changed while a forward batch was pending")]
     PendingDurableChanged,
     #[error("txindex storage error: {0}")]
@@ -1020,7 +1022,10 @@ pub enum DerivedIndexWorkerError {
 
 impl DerivedIndexWorkerError {
     fn abandoned_open(&self) -> bool {
-        matches!(self, Self::OpenStopped | Self::OpenTimeout { .. })
+        matches!(
+            self,
+            Self::OpenStopped | Self::OpenStoppedDetached | Self::OpenTimeout { .. }
+        )
     }
 
     fn requires_capability_rebuild(&self) -> bool {
@@ -6476,6 +6481,101 @@ mod supervisor_tests {
             .expect("helper store must drop before tempdir cleanup");
     }
 
+    // EMB-01
+    #[test]
+    fn abandoned_host_detach_reclaims_the_namespace_after_worker_exit() {
+        struct DropProbe(crossbeam_channel::Sender<()>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("txindex");
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
+        let mut inputs = build_worker_inputs(dir.path(), 46);
+        let store_dir_clone = store_dir.clone();
+        inputs.spec.open_store = Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let guard: bitcoin_rs_storage::StoreGuard = Arc::new(DropProbe(dropped_tx.clone()));
+            let store = Arc::new(
+                bitcoin_rs_storage::RocksDbStore::open_with_cache(
+                    &store_dir_clone,
+                    8 * 1024 * 1024,
+                )
+                .map(|store| store.guarded_by(guard))
+                .map_err(DerivedIndexWorkerError::Storage)?,
+            );
+            open_derived_index_store_on_worker(store, DEFAULT_BATCH_LIMITS, 46)
+        });
+        let mut worker = DerivedIndexWorker::spawn_with_open(
+            Arc::clone(&inputs.runtime),
+            inputs.spec,
+            Arc::clone(&inputs.lifecycle),
+            inputs.generation.clone(),
+            bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&inputs.applied_tip)),
+            bitcoin_rs_chain::chain::BlockTreeReader::new(Arc::clone(&inputs.block_tree)),
+            None,
+            bitcoin_rs_storage::pruning::HistoryAccess::new(
+                Arc::new(bitcoin_rs_storage::pruning::RetentionRegistry::new()),
+                bitcoin_rs_storage::pruning::RetentionBudget::Unlimited,
+            ),
+            None,
+            Arc::clone(&inputs.chain_events),
+            RecordedIndexAhead::new(),
+            inputs.shutdown.reader(),
+            inputs.wake_rx,
+        )
+        .expect("spawn");
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must block in open before the host deadline");
+        worker.generation.revoke();
+        inputs
+            .lifecycle
+            .store(Arc::new(DerivedIndexLifecycle::ShutdownAbandoned));
+        worker.poison_namespace();
+
+        let namespace_key = dir.path().join("txindex");
+        assert!(
+            NAMESPACE_REGISTRY.is_poisoned(&namespace_key),
+            "namespace must be poisoned on deadline abandonment"
+        );
+        assert!(
+            !NAMESPACE_REGISTRY.claim(namespace_key.clone(), 999),
+            "restart must fail while the abandoned worker still runs"
+        );
+
+        let handle = worker
+            .join_handle
+            .take()
+            .expect("host detach drops the join handle without joining");
+        release_tx.send(()).expect("release stalled helper");
+        dropped_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker store must drop after release");
+        handle.join().expect("detached worker must exit");
+
+        assert!(
+            NAMESPACE_REGISTRY.claim(namespace_key.clone(), 999),
+            "namespace must be reclaimable after proven writer exit"
+        );
+        NAMESPACE_REGISTRY.release(&namespace_key, 999);
+        let second_open =
+            bitcoin_rs_storage::RocksDbStore::open_with_cache(&store_dir, 8 * 1024 * 1024);
+        assert!(
+            second_open.is_ok(),
+            "second RocksDbStore open must succeed, proving the native lock released: {:?}",
+            second_open.as_ref().err()
+        );
+    }
+
     #[test]
     fn open_timeout_publishes_error_not_infinite_spin() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6491,6 +6591,7 @@ mod supervisor_tests {
             Duration::from_secs(1),
             &shutdown.reader(),
             || false,
+            spec.epoch,
         );
 
         let Err(DerivedIndexWorkerError::OpenTimeout { secs }) = result else {
