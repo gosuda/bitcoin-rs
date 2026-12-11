@@ -113,13 +113,17 @@ impl Drop for NodeState {
         {
             tracing::warn!(%error, "failed to shut down derived index during node state drop");
         }
-        self.chainstate.request_shutdown();
-        let _admission = self.chainstate.close();
-        if let Err(error) = self
+        self.chainstate.fail_closed_for_recovery();
+        let prune_timed_out = match self
             .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
         {
-            log::warn!("failed to join automatic prune worker during node state drop: {error}");
-        }
+            Ok(()) => false,
+            Err(error) => {
+                log::warn!("failed to join automatic prune worker during node state drop: {error}");
+                matches!(error, PruneWorkerError::JoinTimeout)
+            }
+        };
+        let _admission = (!prune_timed_out).then(|| self.chainstate.close());
         self.p2p.shutdown();
         if let Err(error) = self
             .p2p
@@ -3218,6 +3222,86 @@ mod tests {
                 bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
                 Some(60)
             );
+            Ok(())
+        }
+
+        #[test]
+        fn drop_bounds_shutdown_while_a_pass_holds_the_prune_fence() -> Result<(), TestError> {
+            use bitcoin_rs_wire::context::{PruneResult, PruneServiceError, PruneStatus};
+            use std::time::Duration;
+
+            struct StalledPruneService {
+                chainstate: Arc<bitcoin_rs_chain::Chainstate>,
+                entered_tx: crossbeam_channel::Sender<()>,
+                release_rx: crossbeam_channel::Receiver<()>,
+            }
+
+            impl PruneService for StalledPruneService {
+                fn prune_to_height(
+                    &self,
+                    _requested_height: u32,
+                ) -> core::result::Result<PruneResult, PruneServiceError> {
+                    Ok(PruneResult { pruneheight: 0 })
+                }
+
+                fn prune_to_target(
+                    &self,
+                ) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
+                    let _ = self.chainstate.prune_at_applied_tip(|_tip| {
+                        let _ = self.entered_tx.send(());
+                        let _ = self.release_rx.recv();
+                    });
+                    Ok(None)
+                }
+
+                fn status(&self) -> PruneStatus {
+                    PruneStatus {
+                        pruned: true,
+                        pruneheight: None,
+                        automatic_pruning: Some(true),
+                        prune_target_size: None,
+                    }
+                }
+            }
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 0;
+            let mut state = NodeState::open(config, None)?;
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let stalled: Arc<dyn PruneService> = Arc::new(StalledPruneService {
+                chainstate: state.chainstate(),
+                entered_tx,
+                release_rx,
+            });
+            let trigger = Arc::new(super::super::storage::AutomaticPruneTrigger::spawn(
+                Arc::downgrade(&stalled),
+            )?);
+            trigger.request();
+            state.prune_trigger = Some(trigger);
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| TestError::message("stalled prune pass did not enter prune fence"))?;
+
+            let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
+            let drop_thread = std::thread::spawn(move || {
+                drop(state);
+                let _ = dropped_tx.send(());
+            });
+            let completed = matches!(dropped_rx.recv_timeout(Duration::from_secs(9)), Ok(()));
+            let _ = release_tx.send(());
+            drop(stalled);
+            drop_thread
+                .join()
+                .map_err(|_| TestError::message("node state drop thread panicked"))?;
+            if !completed {
+                return Err(TestError::message(
+                    "NodeState::drop waited past the shutdown deadline on a stalled prune pass",
+                ));
+            }
             Ok(())
         }
     }

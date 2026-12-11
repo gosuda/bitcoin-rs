@@ -481,6 +481,27 @@ impl NodeServices {
             state.p2p().shutdown();
         }
         let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
+        let prune_quiescent = if let Some(state) = state.as_deref() {
+            match state.shutdown_prune_worker(teardown_deadline) {
+                Ok(()) => true,
+                Err(crate::state::PruneWorkerError::Panicked) => {
+                    set_first_error(&mut first_error, RunError::PruneWorkerPanicked);
+                    true
+                }
+                Err(crate::state::PruneWorkerError::JoinTimeout) => {
+                    set_first_error(
+                        &mut first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "automatic prune worker",
+                        },
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let producers_quiescent = producers_quiescent && prune_quiescent;
         let state = state.map(|state| {
             if producers_quiescent {
                 run_before_index_shutdown_hook();
@@ -500,21 +521,6 @@ impl NodeServices {
             }
         }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
-        if let Some(state) = state {
-            if let Err(error) = state.shutdown_prune_worker(join_deadline) {
-                set_first_error(
-                    &mut first_error,
-                    match error {
-                        crate::state::PruneWorkerError::Panicked => RunError::PruneWorkerPanicked,
-                        crate::state::PruneWorkerError::JoinTimeout => {
-                            RunError::ShutdownJoinTimeout {
-                                worker: "automatic prune worker",
-                            }
-                        }
-                    },
-                );
-            }
-        }
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
         if producers_quiescent && let Some(state) = state {
