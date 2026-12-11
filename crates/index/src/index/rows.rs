@@ -235,8 +235,16 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
     use bitcoin_rs_storage::{BatchOp, BufferedWriteBatch, ColumnFamily};
 
+    use super::super::block::pending_rows_for_facts;
     use super::*;
+    use crate::MAX_LIVE_SCRIPT_SIZE;
+    use crate::segment::tail::{PreparedTail, SCRIPT_HASH_BUILDS};
+    use crate::types::SCRIPT_HASH_BUILDS as LIVE_SCRIPT_HASH_BUILDS;
     use crate::types::{ScriptHash, ScriptLiveRow};
+    use bitcoin_rs_storage::FactsScript;
+    use bitcoin_rs_storage::committed_facts::{
+        CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
+    };
 
     #[test]
     fn header_and_live_bytes_are_counted_from_pending_rows() -> Result<(), IndexError> {
@@ -715,6 +723,97 @@ mod tests {
                 .all(|op| !matches!(op, BatchOp::DeleteRange { .. })),
             "row deletes never emit range deletes"
         );
+        Ok(())
+    }
+
+    fn marker_input(height: u32) -> SpentPrevout {
+        SpentPrevout {
+            txid: [0u8; 32],
+            vout: u32::MAX,
+            value: 0,
+            script: FactsScript::copy_from_slice(&[]),
+            height,
+            coinbase: true,
+        }
+    }
+
+    fn counter_output(vout: u32, script: &[u8]) -> CreatedOutput {
+        CreatedOutput {
+            vout,
+            value: 1,
+            script: FactsScript::copy_from_slice(script),
+        }
+    }
+
+    fn spent_input(txid: [u8; 32], vout: u32, height: u32, coinbase: bool) -> SpentPrevout {
+        SpentPrevout {
+            txid,
+            vout,
+            value: 1,
+            script: FactsScript::copy_from_slice(&[0x51]),
+            height,
+            coinbase,
+        }
+    }
+
+    fn counter_block() -> CommittedBlock {
+        let oversize = vec![0x51u8; MAX_LIVE_SCRIPT_SIZE + 1];
+        CommittedBlock {
+            height: 1,
+            hash: [1u8; 32],
+            parent_hash: [0u8; 32],
+            header: [0u8; 80],
+            txs: vec![
+                TxFacts {
+                    txid: [0xC0u8; 32],
+                    offset: 0,
+                    len: 100,
+                    inputs: vec![marker_input(1)],
+                    outputs: vec![
+                        counter_output(0, &[0x51]),
+                        counter_output(1, &[0x6a, 0x01, 0x02]),
+                    ],
+                },
+                TxFacts {
+                    txid: [0x11u8; 32],
+                    offset: 100,
+                    len: 100,
+                    inputs: vec![spent_input([0xC0u8; 32], 0, 1, true)],
+                    outputs: vec![counter_output(0, &[0x51]), counter_output(1, &oversize)],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 200,
+                    len: 100,
+                    inputs: vec![spent_input([0xEEu8; 32], 5, 0, false)],
+                    outputs: vec![counter_output(0, &[0x51])],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn script_hashes_are_built_once_per_output_and_spent_prevout() -> Result<(), IndexError> {
+        for (capabilities, expected_tail, expected_live) in [
+            (crate::IndexCapabilities::TX_AND_SCRIPTS, 6, 0),
+            (crate::IndexCapabilities::SCRIPT_LIVE, 0, 4),
+        ] {
+            SCRIPT_HASH_BUILDS.with(|builds| builds.set(0));
+            LIVE_SCRIPT_HASH_BUILDS.with(|builds| builds.set(0));
+            let block = counter_block();
+            let tail = PreparedTail::for_capabilities(&block, capabilities);
+            let _rows = pending_rows_for_facts(&block, capabilities, &tail)?;
+            assert_eq!(
+                SCRIPT_HASH_BUILDS.with(|builds| builds.get()),
+                expected_tail,
+                "tail hashes every non-marker input and non-OP_RETURN output once"
+            );
+            assert_eq!(
+                LIVE_SCRIPT_HASH_BUILDS.with(|builds| builds.get()),
+                expected_live,
+                "the live path hashes only what the tail does not cover"
+            );
+        }
         Ok(())
     }
 }
