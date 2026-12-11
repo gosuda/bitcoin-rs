@@ -405,12 +405,22 @@ fn spawn_and_kill_worker(
     pre_ready_delay: Option<Duration>,
 ) -> Result<()> {
     let (mut child, stderr_path) = spawn_worker(scenario, data_dir, pre_ready_delay)?;
+    await_worker_ready(&mut child, &stderr_path, data_dir, scenario, ready_after)?;
+    kill_and_require_signal(&mut child, scenario)
+}
 
+fn await_worker_ready(
+    child: &mut std::process::Child,
+    stderr_path: &Path,
+    data_dir: &Path,
+    scenario: &str,
+    ready_after: Duration,
+) -> Result<()> {
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + ready_after;
     while !ready.exists() {
         if let Some(status) = child.try_wait()? {
-            let stderr = worker_stderr(&stderr_path);
+            let stderr = worker_stderr(stderr_path);
             return Err(TestError::message(format!(
                 "crash worker {scenario} died before ready: {status}: {stderr}"
             )));
@@ -418,13 +428,47 @@ fn spawn_and_kill_worker(
         if Instant::now() > deadline {
             child.kill()?;
             let _ = child.wait();
-            let stderr = worker_stderr(&stderr_path);
+            let stderr = worker_stderr(stderr_path);
             return Err(TestError::message(format!(
                 "crash worker for {scenario} did not become ready: {stderr}"
             )));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(())
+}
+
+fn await_worker_started(
+    child: &mut std::process::Child,
+    stderr_path: &Path,
+    scenario: &str,
+    start_budget: Duration,
+) -> Result<()> {
+    let marker = format!("crash worker {scenario} started");
+    let deadline = Instant::now() + start_budget;
+    loop {
+        if worker_stderr(stderr_path).contains(&marker) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let stderr = worker_stderr(stderr_path);
+            return Err(TestError::message(format!(
+                "crash worker {scenario} died before starting: {status}: {stderr}"
+            )));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait();
+            let stderr = worker_stderr(stderr_path);
+            return Err(TestError::message(format!(
+                "crash worker for {scenario} did not start: {stderr}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_and_require_signal(child: &mut std::process::Child, scenario: &str) -> Result<()> {
     child.kill()?;
     let status = child.wait()?;
     if status.success() {
@@ -488,46 +532,25 @@ fn worker_stderr(path: &Path) -> String {
 }
 fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
     let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
-
-    let ready = data_dir.join("crash-test-ready");
-    let deadline = Instant::now() + budget;
-    while !ready.is_file() {
-        if let Some(status) = child.try_wait()? {
-            let stderr = worker_stderr(&stderr_path);
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} exited early ({status}): {stderr}"
-            )));
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            let _ = child.wait();
-            let stderr = worker_stderr(&stderr_path);
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready: {stderr}"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    child.kill()?;
-    let status = child.wait()?;
-    if status.success() {
-        return Err(TestError::message(format!(
-            "crash worker for {scenario} exited successfully instead of being killed"
-        )));
-    }
-    Ok(())
+    await_worker_ready(&mut child, &stderr_path, data_dir, scenario, budget)?;
+    kill_and_require_signal(&mut child, scenario)
 }
 #[test]
 fn readiness_timeout_reports_worker_stderr() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data_dir = temp.path().join("timeout-probe-node");
-    let error = match spawn_and_kill_worker(
-        "apply",
+    let (mut child, stderr_path) = spawn_worker("apply", &data_dir, Some(Duration::from_secs(60)))?;
+    await_worker_started(&mut child, &stderr_path, "apply", Duration::from_secs(60))?;
+    let error = match await_worker_ready(
+        &mut child,
+        &stderr_path,
         &data_dir,
+        "apply",
         Duration::from_millis(300),
-        Some(Duration::from_secs(60)),
     ) {
         Ok(()) => {
+            child.kill()?;
+            let _ = child.wait();
             return Err(TestError::message(
                 "a delayed child must miss the short readiness bound",
             ));
