@@ -311,6 +311,8 @@ fn bind_rpc_with_pool(
 
 #[cfg(test)]
 type BeforeBootstrapGenesis = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
+#[cfg(test)]
+type BeforeAdmissionCheck = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
 
 #[cfg(test)]
 std::thread_local! {
@@ -321,6 +323,8 @@ std::thread_local! {
     static BEFORE_CLEAN_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_INDEX_SHUTDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ADMISSION_CHECK: std::cell::RefCell<Option<BeforeAdmissionCheck>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -367,6 +371,23 @@ fn run_before_index_shutdown_hook() {
     BEFORE_INDEX_SHUTDOWN.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
             hook();
+        }
+    });
+}
+
+#[cfg(test)]
+fn inject_before_admission_check(
+    hook: impl FnOnce(&bitcoin_rs_consensus::latch::LatchReader) + 'static,
+) {
+    BEFORE_ADMISSION_CHECK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+#[cfg(test)]
+fn run_before_admission_check_hook(pending: Option<&LatchReader>) {
+    BEFORE_ADMISSION_CHECK.with(|slot| {
+        if let (Some(hook), Some(pending)) = (slot.borrow_mut().take(), pending) {
+            hook(pending);
         }
     });
 }
@@ -442,6 +463,7 @@ impl NodeServices {
             return Ok(());
         }
         self.teardown_started = true;
+        let teardown_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         let mut first_error = None;
         if let Some(state) = state.as_ref() {
             state.request_shutdown();
@@ -450,7 +472,9 @@ impl NodeServices {
         self.join_commit_producers(&mut first_error);
         let state = state.map(|state| {
             run_before_index_shutdown_hook();
-            if let Err(error) = state.bounded_index_shutdown(DRAIN_DEADLINE) {
+            if let Err(error) = state.bounded_index_shutdown(
+                teardown_deadline.saturating_duration_since(std::time::Instant::now()),
+            ) {
                 set_first_error(&mut first_error, error.into());
             }
             &*state
@@ -458,7 +482,7 @@ impl NodeServices {
         shutdown::mark_shutdown_stage();
         #[cfg(feature = "pool")]
         if let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
+            if let Err(error) = pool.shutdown(teardown_deadline) {
                 set_first_error(&mut first_error, error);
             }
         }
@@ -737,6 +761,16 @@ impl Drop for StartupGuard {
     }
 }
 
+fn trigger_admitted(
+    admission: &std::sync::Mutex<()>,
+    latch: &bitcoin_rs_consensus::latch::LatchWriter,
+) {
+    let _admitted = admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    latch.trigger();
+}
+
 pub(crate) fn start_node(
     config: NodeConfig,
     runtime: RuntimeInputs,
@@ -751,6 +785,7 @@ pub(crate) fn start_node(
     } else {
         None
     };
+    let admission = Arc::new(std::sync::Mutex::new(()));
     let mut early_forwarder = None;
     let mut early_signal_handler = None;
     if let Some(requested) = &external_shutdown {
@@ -758,23 +793,36 @@ pub(crate) fn start_node(
             let forwarder_stop = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
             let stop = forwarder_stop.reader();
             let trigger = Arc::clone(requested);
+            let gate = Arc::clone(&admission);
             let worker = std::thread::Builder::new()
                 .name("bitcoin-rs-shutdown-forwarder".into())
                 .spawn(move || {
                     crossbeam_channel::select! {
-                        recv(rx) -> _ => trigger.trigger(),
+                        recv(rx) -> _ => trigger_admitted(&gate, &trigger),
                         recv(stop.closed()) -> _ => {}
                     }
                 })?;
             early_forwarder = Some((worker, forwarder_stop));
         } else if install_signals {
             let trigger = Arc::clone(requested);
+            let gate = Arc::clone(&admission);
             early_signal_handler = Some(crate::signal::ShutdownHandler::install(move || {
-                trigger.trigger()
+                trigger_admitted(&gate, &trigger)
             })?);
         }
     }
-    let state = NodeState::open(config, runtime.mempool_observer.as_ref())?;
+    let state = match NodeState::open(config, runtime.mempool_observer.as_ref()) {
+        Ok(state) => state,
+        Err(error) => {
+            if let Some((handle, stop)) = early_forwarder.take() {
+                stop.trigger();
+                if handle.join().is_err() {
+                    tracing::error!("shutdown forwarder panicked during startup rollback");
+                }
+            }
+            return Err(error.into());
+        }
+    };
     let mut guard = StartupGuard {
         state: Some(state),
         services: NodeServices::default(),
@@ -952,15 +1000,23 @@ pub(crate) fn start_node(
     if let Some(pool) = guard.services.pool.as_mut() {
         pool.start()?;
     }
-    if let Some(pending) = external_shutdown {
+    if let Some(pending) = &external_shutdown {
         let state_shutdown = state.shutdown_writer();
         guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
             state_shutdown.trigger();
             chainstate.request_shutdown();
         }));
-        if pending.is_triggered() {
-            return Ok(guard.finish(context));
-        }
+    }
+    let _admission = admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    run_before_admission_check_hook(external_shutdown.as_ref());
+    if external_shutdown
+        .as_ref()
+        .is_some_and(LatchReader::is_triggered)
+    {
+        return Ok(guard.finish(context));
     }
     start_rpc_listeners(state, listeners, &mut guard.services)?;
     let peer_ready: Arc<dyn Fn(bitcoin_rs_p2p::PeerSource) + Send + Sync> =
@@ -2432,6 +2488,66 @@ mod tests {
             );
             node.shutdown_blocking()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_request_waits_out_startup_admission() -> Result<(), TestError> {
+        struct ClearAdmissionWitness;
+        impl Drop for ClearAdmissionWitness {
+            fn drop(&mut self) {
+                BEFORE_ADMISSION_CHECK.with(|slot| drop(slot.take()));
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-admission"));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        let (observed_tx, observed_rx) = crossbeam_channel::bounded(1);
+        let _clear_witness = ClearAdmissionWitness;
+        inject_before_admission_check(move |pending| {
+            assert_eq!(shutdown_tx.try_send(()), Ok(()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(observed_tx.try_send(pending.is_triggered()), Ok(()));
+        });
+        let node = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        )?;
+        let triggered_during_admission = observed_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("admission hook never reported"))?;
+        assert!(
+            !triggered_during_admission,
+            "a request delivered during admission must wait for the admission section to end"
+        );
+        node.shutdown_blocking()?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_state_open_releases_the_shutdown_forwarder() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"file")?;
+        let config = isolated_config(&blocked.join("node"));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        let result = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        );
+        assert!(
+            result.is_err(),
+            "a data dir under a regular file must fail to open"
+        );
+        assert!(
+            matches!(
+                shutdown_tx.try_send(()),
+                Err(crossbeam_channel::TrySendError::Disconnected(()))
+            ),
+            "the forwarder must have exited and dropped its receiver before startup returned"
+        );
         Ok(())
     }
 
