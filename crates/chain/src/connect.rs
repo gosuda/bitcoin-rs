@@ -11,13 +11,14 @@ mod tests {
     use std::sync::Arc;
 
     use crate::chain::regtest_fixture::{
-        coinbase, mine_block_to_declared_target, mined_block_with_prev_hash,
-        mined_regtest_child_at as mined_child,
+        REGTEST_BITS, coinbase, genesis_time, merkle_root, mine_block_to_declared_target,
+        mined_block_with_prev_hash, mined_regtest_child_at as mined_child,
+        mined_regtest_child_at_time,
     };
     use bitcoin_rs_consensus::ConsensusError;
     use bitcoin_rs_consensus::primitives::{
-        Amount, Block, BlockHash, BlockImage, LockTime, Network, OutPoint, Script, Sequence, Tx,
-        TxIn, TxOut, Witness, consensus_bytes, deserialize,
+        Amount, Block, BlockHash, BlockImage, CompactTarget, Hash256, Header, LockTime, Network,
+        OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness, consensus_bytes, deserialize,
     };
 
     use super::ApplyError;
@@ -1875,6 +1876,61 @@ mod tests {
         }
     }
 
+    fn timed_block(prev: BlockHash, time: u32, txs: Vec<Tx>) -> TestResult<Block> {
+        let mut block = Block {
+            header: Header {
+                version: 4,
+                prev_blockhash: prev,
+                merkle_root: Hash256::default(),
+                time,
+                bits: CompactTarget::from_consensus(REGTEST_BITS),
+                nonce: 0,
+            },
+            txs,
+        };
+        block.header.merkle_root =
+            merkle_root(&block.txs).ok_or(TestError::Missing("missing merkle root"))?;
+        mine_block_to_declared_target(&mut block)?;
+        Ok(block)
+    }
+
+    fn time_lock_spend(previous_output: OutPoint, sequence: u32, value: u64) -> Tx {
+        Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output,
+                script_sig: Script::from_bytes(vec![0x51]),
+                sequence: Sequence::from_consensus(sequence),
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+            lock_time: LockTime::ZERO,
+        }
+    }
+
+    fn time_lock_chain(plateau_time: u32) -> TestResult<(crate::Chainstate, BlockHash)> {
+        let chain = handles(
+            Network::Regtest,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+        );
+        seed_genesis(&chain)?;
+        let mut parent = Network::Regtest.genesis_block().block_hash();
+        for height in 1..=113_u32 {
+            let block = mined_child(parent, height)?;
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+            parent = block.block_hash();
+        }
+        for height in 114..=119_u32 {
+            let block = mined_regtest_child_at_time(parent, plateau_time, height)?;
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+            parent = block.block_hash();
+        }
+        Ok((chain, parent))
+    }
+
     #[test]
     fn capture_rawtx_changes_only_the_outcome_payload() -> TestResult {
         let external = op_true_spend(OutPoint::new(coinbase(1).txid(), 0), 1_000);
@@ -2019,6 +2075,123 @@ mod tests {
             vec![coinbase(501), version_max_spend(1000, 1)],
         )?;
         handles.apply_block(&BlockImage::from_local(block))?;
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn bip68_time_lock_accepts_exact_mtp_boundary_through_connect() -> TestResult {
+        let prevout_before_mtp = genesis_time().saturating_add(6);
+        let plateau = prevout_before_mtp.saturating_add(2 * 512);
+        let (chain, tip) = time_lock_chain(plateau)?;
+        let spend = time_lock_spend(
+            OutPoint::new(coinbase(12).txid(), 0),
+            bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_TYPE_FLAG | 2,
+            1,
+        );
+        let block = timed_block(tip, plateau.saturating_add(1), vec![coinbase(120), spend])?;
+        chain.apply_block(&BlockImage::from_local(block))?;
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn bip68_time_lock_rejects_one_second_short_through_connect() -> TestResult {
+        let prevout_before_mtp = genesis_time().saturating_add(6);
+        let plateau = prevout_before_mtp.saturating_add(2 * 512).saturating_sub(1);
+        let (chain, tip) = time_lock_chain(plateau)?;
+        let spend = time_lock_spend(
+            OutPoint::new(coinbase(12).txid(), 0),
+            bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_TYPE_FLAG | 2,
+            1,
+        );
+        let block = timed_block(tip, plateau.saturating_add(1), vec![coinbase(120), spend])?;
+        let Err(error) = chain.apply_block(&BlockImage::from_local(block)) else {
+            return Err(TestError::Missing("one-second-short time lock must reject"));
+        };
+        assert!(
+            matches!(
+                error,
+                ApplyError::Consensus(ConsensusError::Bip { bip: "BIP68", .. })
+            ),
+            "expected a BIP68 rejection, got {error:?}"
+        );
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn bip68_time_lock_rejects_same_block_prevout_through_connect() -> TestResult {
+        let chain = handles(
+            Network::Regtest,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+        );
+        seed_genesis(&chain)?;
+        let tip = apply_regtest_chain_to_height(&chain, 101)?;
+        let parent = op_true_spend(OutPoint::new(coinbase(1).txid(), 0), 1_000);
+        let child = time_lock_spend(
+            OutPoint::new(parent.txid(), 0),
+            bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_TYPE_FLAG | 1,
+            500,
+        );
+        let block = mined_block_with_prev_hash(tip, 102, vec![coinbase(102), parent, child])?;
+        let Err(error) = chain.apply_block(&BlockImage::from_local(block)) else {
+            return Err(TestError::Missing("same-block time lock must reject"));
+        };
+        assert!(
+            matches!(
+                error,
+                ApplyError::Consensus(ConsensusError::Bip { bip: "BIP68", .. })
+            ),
+            "expected a BIP68 rejection, got {error:?}"
+        );
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn bip68_time_lock_rejects_height_zero_prevout_through_connect() -> TestResult {
+        use bitcoin_rs_storage::ColumnFamily;
+        use bitcoin_rs_storage::coins::CoinKey;
+        use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+
+        let chain = handles(
+            Network::Regtest,
+            Arc::new(bitcoin_rs_storage::utxo::UtxoSet::new()),
+        );
+        seed_genesis(&chain)?;
+        let tip = apply_regtest_chain_to_height(&chain, 101)?;
+        let txid = Txid(Hash256::from_le_bytes(&[0x77; 32]));
+        let planted = OwnedUtxoOut {
+            vout: 0,
+            value: 10_000,
+            script_pubkey: vec![0x51],
+            coinbase: false,
+            height: 0,
+        };
+        let record = UtxoRecord::from_owned_outputs(txid.0, &[planted])
+            .map_err(|_| TestError::Missing("prior coin record"))?;
+        chain.commit_authority.store().put(
+            ColumnFamily::Coins,
+            CoinKey(txid.0.to_le_bytes()).as_bytes(),
+            record.bytes(),
+        )?;
+        let spend = time_lock_spend(
+            OutPoint::new(txid, 0),
+            bitcoin_rs_consensus::primitives::SEQUENCE_LOCKTIME_TYPE_FLAG | 1,
+            1_000,
+        );
+        let block = mined_block_with_prev_hash(tip, 102, vec![coinbase(102), spend])?;
+        let Err(error) = chain.apply_block(&BlockImage::from_local(block)) else {
+            return Err(TestError::Missing("height-zero time lock must reject"));
+        };
+        assert!(
+            matches!(
+                error,
+                ApplyError::Consensus(ConsensusError::Bip { bip: "BIP68", .. })
+            ),
+            "expected a BIP68 rejection, got {error:?}"
+        );
         Ok(())
     }
 
