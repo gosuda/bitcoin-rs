@@ -1359,6 +1359,7 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04, SYNC-06
     #[test]
     fn worker_panic_returns_errors_instead_of_hanging() -> TestResult {
         use std::sync::Arc;
