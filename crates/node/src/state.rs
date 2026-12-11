@@ -333,6 +333,19 @@ impl NodeState {
         }
     }
 
+    #[cfg(all(test, feature = "pool"))]
+    pub(crate) fn install_prune_trigger_for_test(
+        &mut self,
+        service: &Arc<dyn PruneService>,
+    ) -> std::io::Result<()> {
+        let trigger = Arc::new(storage::AutomaticPruneTrigger::spawn(Arc::downgrade(
+            service,
+        ))?);
+        trigger.request();
+        self.prune_trigger = Some(trigger);
+        Ok(())
+    }
+
     #[must_use]
     pub fn chainstate(&self) -> Arc<bitcoin_rs_chain::Chainstate> {
         Arc::clone(&self.chainstate)
