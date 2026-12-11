@@ -540,6 +540,18 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
         }
         return Ok(Value::new_null());
     }
+    if command == "add"
+        && ctx
+            .network
+            .p2p
+            .added_nodes()
+            .iter()
+            .any(|record| record.name.as_str() == node)
+    {
+        return Err(RpcError::ClientNodeAlreadyAdded(
+            "Error: Node already added.",
+        ));
+    }
     let addr = if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(node) {
         endpoint
     } else if node
@@ -2442,6 +2454,37 @@ mod ban_state_tests {
                 .unwrap_or_else(|| panic!("removing an absent node must fail: {absent}"));
             assert_eq!(err.code(), -24);
         }
+    }
+
+    #[test]
+    fn addnode_rejects_a_stored_i2p_name_before_resolution() {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
+                    i2p_sam: Some(
+                        "127.0.0.1:7656"
+                            .parse()
+                            .unwrap_or_else(|error| panic!("SAM addr: {error}")),
+                    ),
+                    ..bitcoin_rs_p2p::overlay::OverlayConfig::default()
+                },
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let endpoint =
+            bitcoin_rs_p2p::PeerEndpoint::new(bitcoin_rs_p2p::PeerAddress::I2p([7; 32]), 8333);
+        p2p.add_node(endpoint, "peername.i2p:8333")
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let mut ctx = Context::new();
+        ctx.network.p2p = Arc::clone(&p2p);
+        let ctx = Arc::new(ctx);
+
+        let err = addnode(&ctx, &json!(["peername.i2p:8333", "add"]))
+            .err()
+            .unwrap_or_else(|| panic!("adding a stored i2p name must fail"));
+        assert_eq!(err.code(), -23);
+        assert_eq!(p2p.added_nodes().len(), 1);
     }
 
     #[test]
