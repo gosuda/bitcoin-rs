@@ -13,9 +13,12 @@ This page states the end-state evidence roles.
 - **Owner**: `fuzz/CORPUS_PROVENANCE.md` owns fuzz seed provenance.
 - Importers import seeds from `rust-bitcoin/qa-assets` (CC0-1.0), `bitcoin/bitcoin` (MIT), and `btcsuite/btcd` (ISC) reference corpora.
 - Importers minimize seeds with `cargo fuzz cmin`.
-- **Scope**: Seeds under `corpus/<target>/` in the companion repository [`gosuda/bitcoin-rs-fuzz-corpus`](https://github.com/gosuda/bitcoin-rs-fuzz-corpus).
-- Seeds feed fuzz targets `fuzz/fuzz_targets/p2p_message.rs`, `block_validate.rs`, `tx_validate.rs`, `script_eval.rs`, and `utxo_snapshot.rs`.
-- The companion corpus repository is the single seed home.
+- **Scope**: Seeds under `corpus/<target>/` in the companion repository [`gosuda/bitcoin-rs-fuzz-corpus`](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) and `fuzz/seeds/<target>/` in this repository.
+- Seeds feed the fuzz targets that the [provenance mapping](../../fuzz/CORPUS_PROVENANCE.md) names.
+- The companion corpus repository is the primary seed home.
+- `fuzz/seeds/<target>/` holds authored starter sets for targets that the companion corpus does not supply.
+- The provenance mapping records each starter set and its transformation.
+- `scripts/run-fuzz-campaign.sh` copies `fuzz/seeds/<target>/` into the campaign corpus when the companion corpus has no seed for that target.
 - This repository keeps no committed `fuzz/corpus/`.
 - A local `fuzz/corpus/` overlay stays untracked for ad-hoc runs.
 - Each upstream source has its own record section in the provenance document.
@@ -28,6 +31,7 @@ This page states the end-state evidence roles.
 - This parameter is the input-size bound shared by QA import and scheduled corpus evolution.
 - The provenance document publishes the current value and MUST NOT own a second copy.
 - Maintainers MUST update provenance rows in the same commit as any corpus re-import via `scripts/import-qa-assets.sh` or `scripts/import-reference-corpora.sh`.
+- Proof: `scripts/tests/test_run_fuzz_campaign_publish.py::RunFuzzCampaignPublishTests::test_starter_seed_set_seeds_the_campaign` checks the campaign copies `fuzz/seeds/<target>/` when the companion corpus has no seed for that target. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target.
 
 ### `QAC-04`: Published seed-file permissions
 
