@@ -44,7 +44,7 @@ printf 'rustc 1.99.0-nightly (0000000 2026-01-01)\\nhost: x86_64-unknown-linux-g
 """
 
 CARGO_STUB = """#!/bin/sh
-case "$1" in +nightly*) shift ;; esac
+case "$1" in +nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) shift ;; esac
 if [ "$1" = "fuzz" ] && [ "$2" = "list" ]; then
     printf '%s\\n' "${STUB_TARGET}"
 fi

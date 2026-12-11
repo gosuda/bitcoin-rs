@@ -38,7 +38,7 @@ fi
 # Print the pinned nightly for callers that must resolve the toolchain in
 # the same step (GITHUB_ENV only takes effect in later steps).
 if [ "$1" = nightly-pin ]; then
-  printf '%s\n' "$BITCOIN_RS_NIGHTLY_PIN"
+  printf '%s\n' "${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
   exit 0
 fi
 
@@ -72,9 +72,10 @@ for t in "$@"; do
     kubeconform) tool kubeconform "$gh/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
     corpus) retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" /tmp/fuzz-corpus ;;
     nightly)
-      retry rustup toolchain install "$BITCOIN_RS_NIGHTLY_PIN" --profile minimal
+      pin="${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
+      retry rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
       if [ -n "${GITHUB_ENV:-}" ]; then
-        printf 'BITCOIN_RS_NIGHTLY=%s\n' "$BITCOIN_RS_NIGHTLY_PIN" >> "$GITHUB_ENV"
+        printf 'BITCOIN_RS_NIGHTLY=%s\n' "$pin" >> "$GITHUB_ENV"
       fi
       ;;
     msrv) retry rustup toolchain install 1.99.0 --profile minimal --component clippy ;;
