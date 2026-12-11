@@ -101,12 +101,15 @@ pub struct NodeState {
     mining_block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     budget: Arc<crate::budget::NodeBudget>,
+    commit_producer_abandoned: bool,
 }
 
 impl Drop for NodeState {
     fn drop(&mut self) {
         self.shutdown.trigger();
-        self.sync.close_epoch_now("node state dropped");
+        if !self.commit_producer_abandoned {
+            self.sync.close_epoch_now("node state dropped");
+        }
         if let Err(error) = self
             .derived_index
             .shutdown(core::time::Duration::from_secs(5))
@@ -114,7 +117,11 @@ impl Drop for NodeState {
             tracing::warn!(%error, "failed to shut down derived index during node state drop");
         }
         self.chainstate.request_shutdown();
-        let _admission = self.chainstate.close();
+        if self.commit_producer_abandoned {
+            self.chainstate.fail_closed_for_recovery();
+        } else {
+            let _admission = self.chainstate.close();
+        }
         if let Err(error) = self
             .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
         {
@@ -460,6 +467,10 @@ impl NodeState {
         deadline: Duration,
     ) -> core::result::Result<(), IndexWorkerError> {
         self.derived_index.shutdown(deadline)
+    }
+
+    pub(crate) fn mark_commit_producer_abandoned(&mut self) {
+        self.commit_producer_abandoned = true;
     }
 
     #[cfg(test)]
