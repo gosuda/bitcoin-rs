@@ -31,7 +31,11 @@ const OUTBOUND_TICK: Duration = Duration::from_secs(1);
 
 const INACTIVE_TICK: Duration = Duration::from_millis(100);
 
+const WORKER_TEARDOWN_JOIN_BUDGET: Duration = Duration::from_secs(5);
+
 const EXTRA_PEER_CHECK_INTERVAL: Duration = Duration::from_secs(45);
+
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[expect(
     clippy::cast_precision_loss,
@@ -137,6 +141,8 @@ impl P2pServiceConfig {
 pub enum P2pServiceError {
     #[error("p2p service is already started")]
     AlreadyStarted,
+    #[error("p2p service start rollback left a worker running; the service cannot start again")]
+    StartRollbackDetached,
     #[error("spawn p2p worker: {0}")]
     Spawn(#[from] io::Error),
     #[error(transparent)]
@@ -155,6 +161,30 @@ pub enum P2pJoinError {
     OutboundPanic,
     #[error("p2p bootstrap worker panicked")]
     BootstrapPanic,
+    #[error("timed out joining {worker} within the shutdown deadline")]
+    JoinTimeout { worker: &'static str },
+}
+
+pub enum JoinOutcome<T> {
+    Joined(std::thread::Result<T>),
+    TimedOut,
+}
+
+pub fn join_with_deadline<T>(
+    handle: JoinHandle<T>,
+    deadline: Instant,
+    worker: &'static str,
+) -> JoinOutcome<T> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            log::warn!(
+                "worker {worker} did not exit within the shutdown deadline; detaching its join handle"
+            );
+            return JoinOutcome::TimedOut;
+        }
+        std::thread::sleep(JOIN_POLL_INTERVAL);
+    }
+    JoinOutcome::Joined(handle.join())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -224,28 +254,43 @@ impl Workers {
         addresses.lock().clear();
     }
 
-    fn join_all(&mut self) {
+    fn join_all(&mut self, deadline: Instant) -> bool {
+        let mut joined = true;
         for handle in self.overlay_threads.drain(..) {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p overlay worker"),
+                JoinOutcome::Joined(_)
+            );
         }
         for handle in self.listeners.drain(..) {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p listener"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.outbound.take() {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p outbound drain"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.bootstrap.take() {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p bootstrap worker"),
+                JoinOutcome::Joined(_)
+            );
         }
+        joined
     }
 
     fn teardown(
         &mut self,
         peer_table: &crate::PeerTable,
         addresses: &Mutex<Vec<crate::PeerEndpoint>>,
-    ) {
+        deadline: Instant,
+    ) -> bool {
         self.cancel(peer_table, addresses);
-        self.join_all();
+        self.join_all(deadline)
     }
 }
 
@@ -384,6 +429,7 @@ pub struct P2pService {
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     worker_shutdown: Mutex<Arc<bitcoin_rs_consensus::latch::LatchWriter>>,
     network_active: Arc<AtomicBool>,
+    start_rollback_detached: AtomicBool,
     peer_table: Arc<crate::PeerTable>,
     banned: BannedReader,
     address_book: Arc<crate::addrman::AddressBook>,
@@ -442,6 +488,7 @@ impl P2pService {
             shutdown,
             worker_shutdown: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             network_active: Arc::new(AtomicBool::new(true)),
+            start_rollback_detached: AtomicBool::new(false),
             peer_table: Arc::new(crate::PeerTable::new()),
             session_cancel: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             banned,
@@ -495,6 +542,9 @@ impl P2pService {
         extras: crate::listener::ListenerExtras,
     ) -> Result<(), P2pServiceError> {
         let mut slot = self.workers.lock();
+        if self.start_rollback_detached.load(Ordering::Acquire) {
+            return Err(P2pServiceError::StartRollbackDetached);
+        }
         if slot.is_some() {
             return Err(P2pServiceError::AlreadyStarted);
         }
@@ -516,10 +566,21 @@ impl P2pService {
                 Ok(())
             }
             Err(error) => {
-                workers.teardown(&self.peer_table, &self.overlay_addresses);
+                self.roll_back_failed_start(
+                    &mut workers,
+                    Instant::now() + WORKER_TEARDOWN_JOIN_BUDGET,
+                );
                 Err(error)
             }
         }
+    }
+
+    fn roll_back_failed_start(&self, workers: &mut Workers, deadline: Instant) -> bool {
+        let detached = !workers.teardown(&self.peer_table, &self.overlay_addresses, deadline);
+        if detached {
+            self.start_rollback_detached.store(true, Ordering::Release);
+        }
+        detached
     }
 
     fn start_workers(
@@ -825,7 +886,7 @@ impl P2pService {
         &self.shutdown
     }
 
-    pub fn join_core_workers(&self) -> Result<(), P2pJoinError> {
+    pub fn join_core_workers(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let (listeners, outbound, overlay_threads) = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -839,36 +900,70 @@ impl P2pService {
             }
             (listeners, outbound, overlay_threads)
         };
+        let mut first_error = None;
+        let mut detached = false;
         for handle in overlay_threads {
-            if handle.join().is_err() {
-                tracing::error!("p2p overlay worker panicked");
+            match join_with_deadline(handle, deadline, "p2p overlay worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p overlay worker panicked");
+                }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p overlay worker",
+                        });
+                    }
+                }
             }
         }
-        let mut first_error = None;
         for handle in listeners {
-            match handle.join() {
-                Ok(Ok(())) => tracing::info!("p2p listener exited cleanly"),
-                Ok(Err(error)) => {
+            match join_with_deadline(handle, deadline, "p2p listener") {
+                JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("p2p listener exited cleanly"),
+                JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "p2p listener exited with error");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::Listener(error));
                     }
                 }
-                Err(_) => {
+                JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("p2p listener panicked");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::ListenerPanic);
                     }
                 }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p listener",
+                        });
+                    }
+                }
             }
         }
-        if let Some(handle) = outbound
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p outbound drain panicked");
-            if first_error.is_none() {
-                first_error = Some(P2pJoinError::OutboundPanic);
+        if let Some(handle) = outbound {
+            match join_with_deadline(handle, deadline, "p2p outbound drain") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p outbound drain panicked");
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::OutboundPanic);
+                    }
+                }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p outbound drain",
+                        });
+                    }
+                }
             }
+        }
+        if detached {
+            self.start_rollback_detached.store(true, Ordering::Release);
         }
         match first_error {
             Some(error) => Err(error),
@@ -876,7 +971,7 @@ impl P2pService {
         }
     }
 
-    pub fn join_bootstrap_worker(&self) -> Result<(), P2pJoinError> {
+    pub fn join_bootstrap_worker(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let bootstrap = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -888,19 +983,28 @@ impl P2pService {
             }
             bootstrap
         };
-        if let Some(handle) = bootstrap
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p bootstrap worker panicked");
-            return Err(P2pJoinError::BootstrapPanic);
+        if let Some(handle) = bootstrap {
+            match join_with_deadline(handle, deadline, "p2p bootstrap worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p bootstrap worker panicked");
+                    return Err(P2pJoinError::BootstrapPanic);
+                }
+                JoinOutcome::TimedOut => {
+                    self.start_rollback_detached.store(true, Ordering::Release);
+                    return Err(P2pJoinError::JoinTimeout {
+                        worker: "p2p bootstrap worker",
+                    });
+                }
+            }
         }
         self.address_book.save();
         Ok(())
     }
 
-    pub fn join(&self) -> Result<(), P2pJoinError> {
-        let core = self.join_core_workers();
-        let bootstrap = self.join_bootstrap_worker();
+    pub fn join(&self, deadline: Instant) -> Result<(), P2pJoinError> {
+        let core = self.join_core_workers(deadline);
+        let bootstrap = self.join_bootstrap_worker(deadline);
         core.and(bootstrap)
     }
 
@@ -2081,9 +2185,84 @@ mod tests {
         );
         service.shutdown();
         service
-            .join()
+            .join(Instant::now() + Duration::from_secs(10))
             .expect("failed start must leave the service joinable");
         drop(occupied);
+    }
+
+    #[test]
+    fn detached_start_rollback_refuses_a_later_start() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let wedged = std::thread::Builder::new()
+            .name("bitcoin-rs-p2p-bootstrap".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged bootstrap worker");
+        let mut workers = Workers {
+            bootstrap: Some(wedged),
+            ..Workers::default()
+        };
+        assert!(
+            service.roll_back_failed_start(&mut workers, Instant::now()),
+            "an expired rollback deadline must detach the wedged worker"
+        );
+        let error = service
+            .start(
+                None,
+                None,
+                &idle_ready(),
+                crate::listener::ListenerExtras::default(),
+            )
+            .expect_err("a detached rollback must refuse a later start");
+        assert!(
+            matches!(error, P2pServiceError::StartRollbackDetached),
+            "start must report the detached rollback, got {error:?}"
+        );
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn detached_normal_join_refuses_a_later_start() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let wedged = std::thread::Builder::new()
+            .name("bitcoin-rs-p2p-outbound-drain".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged outbound worker");
+        *service.workers.lock() = Some(Workers {
+            outbound: Some(wedged),
+            ..Workers::default()
+        });
+        let error = service
+            .join_core_workers(Instant::now())
+            .expect_err("an expired join deadline must detach the wedged worker");
+        assert!(
+            matches!(error, P2pJoinError::JoinTimeout { .. }),
+            "join must report the timeout, got {error:?}"
+        );
+        let error = service
+            .start(
+                None,
+                None,
+                &idle_ready(),
+                crate::listener::ListenerExtras::default(),
+            )
+            .expect_err("a detached normal join must refuse a later start");
+        assert!(
+            matches!(error, P2pServiceError::StartRollbackDetached),
+            "start must report the detached join, got {error:?}"
+        );
+        let _ = release_tx.send(());
     }
 
     #[test]
@@ -2121,7 +2300,9 @@ mod tests {
             )
             .expect("empty listen set starts");
         service.shutdown();
-        service.join().expect("clean join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("clean join");
     }
 
     #[test]
@@ -2144,7 +2325,9 @@ mod tests {
             )
             .expect("overlay start succeeds");
         service.shutdown();
-        service.join().expect("join waits for overlay teardown");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join waits for overlay teardown");
     }
 
     #[test]
@@ -3126,7 +3309,9 @@ mod tests {
         );
         assert_eq!(service.address_book.pending_count_excluding(&[]), 1);
         service.shutdown();
-        service.join().expect("join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join");
         assert_eq!(service.address_book.pending_count_excluding(&[]), 0);
         assert_eq!(
             service
@@ -3144,7 +3329,9 @@ mod tests {
             )
             .expect("restart");
         service.shutdown();
-        service.join().expect("restarted join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("restarted join");
     }
 
     #[test]
@@ -4229,7 +4416,11 @@ mod tests {
         assert!(!overlay_shutdown.reader().is_triggered());
         assert!(!addresses.lock().is_empty());
 
-        workers.teardown(&peer_table, &addresses);
+        workers.teardown(
+            &peer_table,
+            &addresses,
+            Instant::now() + Duration::from_secs(10),
+        );
 
         assert!(shutdown.is_triggered());
         assert!(session_cancel.reader().is_triggered());
