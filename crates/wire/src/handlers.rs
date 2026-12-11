@@ -940,6 +940,10 @@ mod registry_tests {
             ("waitforblock", json!([genesis.as_str(), 1, "extra"])),
             ("waitforblockheight", json!([0, 1, "extra"])),
             ("waitfornewblock", json!([1, genesis.as_str(), "extra"])),
+            (
+                "prioritisetransaction",
+                json!([txid.as_str(), 0, 0, "extra"]),
+            ),
         ];
         for (method, positional) in named_bound_excess {
             let pos_err = handler
@@ -958,10 +962,6 @@ mod registry_tests {
             ("estimaterawfee", json!([2, 0.95, 1])),
             ("getmemoryinfo", json!(["stats", "extra"])),
             ("verifychain", json!([0, 0, 0])),
-            (
-                "prioritisetransaction",
-                json!([txid.as_str(), 0, 0, "extra"]),
-            ),
             ("getchaintxstats", json!([10, null, "extra"])),
             ("getblockstats", json!([0, null, "extra"])),
             ("getindexinfo", json!([null, "extra"])),
