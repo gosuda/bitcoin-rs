@@ -441,6 +441,32 @@ class ClippyLaneTests(unittest.TestCase):
             [],
         )
 
+    def test_backticked_parenthetical_names_are_checked_as_packages(self) -> None:
+        block = "split into lanes: `services` (`storage`) and `node-runtime` (`node`)."
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            [],
+        )
+
+    def test_unknown_backticked_parenthetical_name_is_reported_once(self) -> None:
+        block = "split into lanes: `services` (`no-such`) and `node-runtime` (`node`)."
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            ["unknown crate name `no-such` in services lane description; use a workspace package name"],
+        )
+
+    def test_excluded_claim_does_not_hide_later_positive_claim(self) -> None:
+        block = NEW_LANE_BLOCK + " The `services` lane checks `bitcoin-rs-node`."
+        findings = checker.clippy_lane_findings(
+            block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertTrue("`bitcoin-rs-node` is listed under services" in findings[0])
+
 
 class ActionCreditTests(unittest.TestCase):
     def test_uncredited_action_is_reported(self) -> None:

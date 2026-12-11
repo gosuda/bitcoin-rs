@@ -251,7 +251,7 @@ def clippy_lane_findings(
     pairs: list[tuple[str, str, int]] = []
     for group in re.finditer(r"`(services|node-runtime)`\s*\(([^)]*)\)", block):
         for word in re.split(r"[,;\s]+", group.group(2)):
-            word = word.strip(".,;:!?\"'()")
+            word = word.strip(".,;:!?\"'()`")
             if word and word not in ("and", "or") and word not in features:
                 pairs.append((word, group.group(1), group.start()))
     mentions = [
@@ -277,18 +277,19 @@ def clippy_lane_findings(
             continue
         pairs.append((token, lane, match.start()))
     findings: list[str] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, bool]] = set()
     for token, lane, pos in pairs:
-        if (token, lane) in seen:
+        excluded = any(start <= pos < stop for start, stop in spans)
+        if (token, lane, excluded) in seen:
             continue
-        seen.add((token, lane))
+        seen.add((token, lane, excluded))
         full = token if token in full_names else "bitcoin-rs-" + token
         if full not in full_names:
             findings.append(
                 f"unknown crate name `{token}` in {lane} lane description; "
                 "use a workspace package name"
             )
-        elif any(start <= pos < stop for start, stop in spans):
+        elif excluded:
             if full not in selection[lane][1]:
                 findings.append(
                     f"`{token}` is listed as excluded under {lane} "
