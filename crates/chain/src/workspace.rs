@@ -667,7 +667,7 @@ fn txid_entry(
         (false, true) => Ok(None),
         (true, true) => Ok(Some((key, None))),
         (_, false) => {
-            let record = UtxoRecord::from_owned_outputs(
+            let record = UtxoRecord::from_validated_owned_outputs(
                 Hash256::from_le_bytes(&txid.0.to_le_bytes()),
                 current_outputs,
             )?;
