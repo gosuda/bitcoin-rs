@@ -313,9 +313,36 @@ def clippy_lane_findings(
 def workflow_action_uses(lane_text: str) -> frozenset[str]:
     """Return the action paths that a workflow's live `uses:` fields name."""
     uses: set[str] = set()
+    run_block_indent: int | None = None
+    with_indent: int | None = None
     for line in lane_text.splitlines():
-        if line.lstrip().startswith("#"):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
             continue
+        indent = len(line) - len(stripped)
+        if run_block_indent is not None:
+            if indent > run_block_indent:
+                continue
+            run_block_indent = None
+        if with_indent is not None:
+            if indent > with_indent:
+                continue
+            with_indent = None
+        candidate = stripped
+        candidate_indent = indent
+        if len(candidate) > 1 and candidate.startswith("-") and candidate[1] in " \t":
+            candidate = candidate[1:].lstrip()
+            candidate_indent = indent + (len(stripped) - len(candidate))
+        if candidate.startswith("run:"):
+            remainder = candidate[len("run:"):].lstrip()
+            if remainder.startswith(("|", ">")):
+                run_block_indent = candidate_indent
+                continue
+        elif candidate.startswith("with:"):
+            remainder = candidate[len("with:"):].lstrip()
+            if not remainder or remainder.startswith("#"):
+                with_indent = candidate_indent
+                continue
         match = ACTION_USE.match(line)
         if match:
             uses.add(match.group(1).removeprefix("./"))

@@ -527,6 +527,20 @@ class ActionCreditTests(unittest.TestCase):
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
+    def test_bare_use_inside_a_run_block_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("run: |\n  uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
+    def test_use_inside_a_with_block_does_not_credit_an_action(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("steps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [(3, ".github/actions/test-deps")])
+
     def test_inline_comment_after_use_keeps_the_credit(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
