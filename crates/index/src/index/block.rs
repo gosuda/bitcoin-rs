@@ -228,7 +228,7 @@ struct LiveCreation {
 pub(crate) const PROJECTION_LAYOUT_BYTES_PER_ELEMENT: usize = 4
     * (core::mem::size_of::<LiveCreation>()
         + core::mem::size_of::<LiveOp>()
-        + core::mem::size_of::<([u8; 32], u32)>() * 3
+        + core::mem::size_of::<([u8; 32], u32, Option<[u8; 32]>)>() * 3
         + core::mem::size_of::<(([u8; 32], u32), CreatedCoin)>()
         + core::mem::size_of::<(([u8; 32], u32), SpentCoin<'static>)>());
 
