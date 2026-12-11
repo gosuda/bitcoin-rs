@@ -68,45 +68,64 @@ pub(crate) struct CheckpointPublisher {
 
 impl CheckpointPublisher {
     pub(crate) fn publish(&self) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        self.publish_transaction(DisconnectRetirement::Ordinary)
+        self.publish_transaction(DisconnectRetirement::Ordinary, None)
+    }
+
+    pub(crate) fn publish_unless_shutdown(
+        &self,
+        shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> core::result::Result<CheckpointWrite, CheckpointError> {
+        self.publish_transaction(DisconnectRetirement::Ordinary, Some(shutdown))
     }
 
     pub(crate) fn publish_recovered(
         &self,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        self.publish_transaction(DisconnectRetirement::Recovered)
+        self.publish_transaction(DisconnectRetirement::Recovered, None)
     }
 
     #[expect(dead_code)]
     pub(crate) fn publish_recovery_progress(
         &self,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
-        self.publish_transaction(DisconnectRetirement::RecoveryProgress)
+        self.publish_transaction(DisconnectRetirement::RecoveryProgress, None)
     }
 
     fn publish_transaction(
         &self,
         retirement: DisconnectRetirement,
+        shutdown: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
         let exclusive_apply = self.admission.pause();
         let _publication = self.admission.publication.lock();
         if self.admission.is_closed() {
             return Err(CheckpointError::ClosedForRecovery);
         }
+        if shutdown.is_some_and(bitcoin_rs_consensus::latch::LatchReader::is_triggered) {
+            return Err(CheckpointError::ShutdownRequested);
+        }
         let applied_tip = self.applied_tip.load_full();
         self.publish_frozen(applied_tip.as_deref(), retirement, exclusive_apply)
     }
 
-    pub(crate) fn settle_disconnect_debt(&self) -> core::result::Result<bool, CheckpointError> {
+    pub(crate) fn settle_disconnect_debt(
+        &self,
+        shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> core::result::Result<bool, CheckpointError> {
         let Some(marker) = self.undo_store.load_disconnect_marker()? else {
             return Ok(false);
         };
         if marker.phase == DisconnectPhase::InFlight {
             return Ok(false);
         }
-        match self.publish()? {
-            crate::checkpoint::CheckpointWrite::Published { .. } => Ok(true),
-            crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip => Ok(false),
+        if shutdown.is_triggered() {
+            return Ok(false);
+        }
+        match self.publish_unless_shutdown(shutdown) {
+            Ok(crate::checkpoint::CheckpointWrite::Published { .. }) => Ok(true),
+            Ok(crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip) => Ok(false),
+            Err(CheckpointError::ShutdownRequested) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

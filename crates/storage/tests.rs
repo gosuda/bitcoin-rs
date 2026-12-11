@@ -3407,6 +3407,7 @@ mod engine_findings {
 
         let store_clone2 = Arc::clone(&store);
         let (cond_done_tx, cond_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (attempting_tx, attempting_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let cond_handle = std::thread::spawn(move || {
             let cond = WriteCondition::Equals {
                 cf,
@@ -3415,10 +3416,15 @@ mod engine_findings {
             };
             let mut b = BufferedWriteBatch::default();
             b.put(cf, b"k", b"v1");
+            let _ = attempting_tx.send(());
             let res = store_clone2.write_durable_if(&[cond], b);
             let _ = cond_done_tx.send(());
             res
         });
+
+        attempting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(map_err)?;
 
         let early_completion = cond_done_rx.recv_timeout(Duration::from_millis(100));
         assert!(

@@ -278,6 +278,45 @@ fn verify_image_transactions_and_legacy_sigops(image: &BlockImage) -> Result<(),
     Ok(())
 }
 
+#[must_use]
+pub fn block_image_legacy_sigop_cost(image: &BlockImage) -> u32 {
+    let mut sigop_cost = 0_u32;
+    for index in 0..image.tx_count() {
+        sigop_cost = sigop_cost.saturating_add(
+            crate::script::sigops::count_tx_legacy_view(image.tx(index).into()).saturating_mul(4),
+        );
+    }
+    sigop_cost
+}
+
+/// The proven image entry of the same rules, for a block whose
+/// per-transaction work has already been done by the prove step.
+///
+/// The caller must guarantee that the prove step established the block's
+/// transaction structure and per-transaction checks for every transaction
+/// in `image`. This entry point skips those checks and reuses the carried
+/// `legacy_sigop_cost` only for the block sigop budget; that cost alone
+/// does not re-establish the transaction structure or per-transaction
+/// checks, so it must not be used for an image that has not been through
+/// the prove step.
+pub fn verify_block_image_rules_proven(
+    image: &BlockImage,
+    context: BlockRuleContext,
+    facts: &BlockFacts,
+    legacy_sigop_cost: u32,
+) -> Result<(), ConsensusError> {
+    verify_image_merkle_and_size(image, facts)?;
+    verify_image_coinbase_placement(image)?;
+    if legacy_sigop_cost > crate::MAX_BLOCK_SIGOPS_COST {
+        return Err(ConsensusError::SigopsLimit {
+            cost: legacy_sigop_cost,
+            max: crate::MAX_BLOCK_SIGOPS_COST,
+        });
+    }
+    verify_image_witness_rules(image, context, facts)?;
+    verify_block_weight(facts)
+}
+
 fn verify_image_witness_rules(
     image: &BlockImage,
     context: BlockRuleContext,
@@ -685,11 +724,16 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
     .is_ok()
 }
 
-#[must_use]
-pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
-    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
-        return false;
-    }
+enum ImageWitnessBinding<'a> {
+    Absent,
+    Malformed,
+    Present {
+        commitment: &'a [u8],
+        nonce: &'a [u8],
+    },
+}
+
+fn image_witness_binding(image: &BlockImage) -> ImageWitnessBinding<'_> {
     let coinbase = image.tx(0);
     let mut commitment = None;
     for i in (0..coinbase.output_count()).rev() {
@@ -701,31 +745,63 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
             break;
         }
     }
-    if let Some(commitment) = commitment {
-        if coinbase.input_count() == 0 {
-            return false;
-        }
-        if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
-            return false;
-        }
-        let nonce = coinbase.witness_item(0, 0);
-        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
-        for (index, wtxid) in wtxids.iter().enumerate() {
-            leaves.push(if index == 0 {
-                [0_u8; 32]
-            } else {
-                *wtxid.as_bytes()
-            });
-        }
-        let Some(root) = compute_merkle_root(&mut leaves) else {
-            return false;
-        };
-        let mut buffer = [0_u8; 64];
-        buffer[..32].copy_from_slice(&root);
-        buffer[32..].copy_from_slice(nonce);
-        return &double_sha256(&buffer).to_le_bytes()[..] == commitment;
+    let Some(commitment) = commitment else {
+        return ImageWitnessBinding::Absent;
+    };
+    if coinbase.input_count() == 0 {
+        return ImageWitnessBinding::Malformed;
     }
-    !image.has_witness()
+    if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
+        return ImageWitnessBinding::Malformed;
+    }
+    ImageWitnessBinding::Present {
+        commitment,
+        nonce: coinbase.witness_item(0, 0),
+    }
+}
+
+fn commitment_matches_root(commitment: &[u8], root: &[u8; 32], nonce: &[u8]) -> bool {
+    let mut buffer = [0_u8; 64];
+    buffer[..32].copy_from_slice(root);
+    buffer[32..].copy_from_slice(nonce);
+    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+}
+
+#[must_use]
+pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
+    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
+    for (index, wtxid) in wtxids.iter().enumerate() {
+        leaves.push(if index == 0 {
+            [0_u8; 32]
+        } else {
+            *wtxid.as_bytes()
+        });
+    }
+    let Some(root) = compute_merkle_root(&mut leaves) else {
+        return false;
+    };
+    commitment_matches_root(commitment, &root, nonce)
+}
+
+#[must_use]
+pub fn block_image_witness_commitment_matches_root(image: &BlockImage, root: &Txid) -> bool {
+    if image.tx_count() == 0 {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    commitment_matches_root(commitment, root.as_bytes(), nonce)
 }
 pub fn check_block_body_binding(
     block: &Block,
@@ -845,14 +921,15 @@ pub fn compute_merkle_root(leaves: &mut Vec<[u8; 32]>) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use crate::primitives::{
-        Amount, Block, BlockHash, Hash256, Header, LockTime, Network, OutPoint, Script, Sequence,
-        Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
+        Amount, Block, BlockHash, BlockImage, Hash256, Header, LockTime, Network, OutPoint, Script,
+        Sequence, Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
     };
 
     use super::{
-        BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
-        check_block_body_binding, compute_merkle_root, is_sixty_four_byte_mutation,
-        merkle_root_and_mutation, merkle_root_and_mutation_borrowed, merkle_root_spine,
+        BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_image_legacy_sigop_cost,
+        block_merkle_root_matches_txids, check_block_body_binding, compute_merkle_root,
+        is_sixty_four_byte_mutation, merkle_root_and_mutation, merkle_root_and_mutation_borrowed,
+        merkle_root_spine, verify_block_image_rules, verify_block_image_rules_proven,
         verify_block_non_contextual, verify_block_rules, verify_block_rules_precomputed,
         verify_flags, verify_merkle_root_with_txids,
     };
@@ -1997,5 +2074,40 @@ mod tests {
         assert!(coinbase_tx().is_coinbase());
         assert!(!witness_spend_tx().is_coinbase());
         assert!(!spend_tx(1, Vec::new()).is_coinbase());
+    }
+
+    #[test]
+    fn proven_image_rules_agree_with_full_rules_on_sigop_boundaries() {
+        let context = BlockRuleContext {
+            segwit_active: true,
+        };
+        for script_len in [19_999, 20_000, 20_001] {
+            let mut coinbase = coinbase_tx();
+            coinbase.outputs[0].script_pubkey =
+                Script::from_bytes(vec![crate::script::opcode::OP_CHECKSIG; script_len]);
+            let block = block_with_transactions(vec![coinbase]);
+            let image = BlockImage::from_local(block);
+            let facts = BlockFacts::from_image(&image);
+            let legacy_sigop_cost = block_image_legacy_sigop_cost(&image);
+            let full = verify_block_image_rules(&image, context, &facts);
+            let proven =
+                verify_block_image_rules_proven(&image, context, &facts, legacy_sigop_cost);
+            assert_eq!(
+                full, proven,
+                "proven and full image rules must agree for {script_len} OP_CHECKSIG bytes"
+            );
+            if script_len == 20_001 {
+                assert_eq!(
+                    proven,
+                    Err(ConsensusError::SigopsLimit {
+                        cost: 80_004,
+                        max: 80_000,
+                    }),
+                    "80,004 legacy sigop cost exceeds budget"
+                );
+            } else {
+                assert_eq!(proven, Ok(()));
+            }
+        }
     }
 }

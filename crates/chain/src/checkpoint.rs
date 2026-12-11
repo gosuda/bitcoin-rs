@@ -122,6 +122,8 @@ pub enum CheckpointError {
     DisconnectInFlight { hash: Hash256, height: u32 },
     #[error("checkpoint refused while the chainstate is closed for recovery")]
     ClosedForRecovery,
+    #[error("checkpoint refused because shutdown was requested")]
+    ShutdownRequested,
     #[error(
         "checkpoint of tip {tip} at height {tip_height} is ahead of the durable head {head} at height {head_height}"
     )]
