@@ -4,8 +4,15 @@ use bitcoin_rs_consensus::primitives::{
 };
 use bitcoin_rs_node::state::NodeState;
 use bitcoin_rs_node::test_support::{TestError, TestResult};
-use bitcoin_rs_node::{Network as NodeNetwork, NodeConfig};
+use bitcoin_rs_node::{Network as NodeNetwork, NodeConfig, NodeOpenError};
+use bitcoin_rs_storage::block_body::BlockBodyStore;
+use bitcoin_rs_storage::{BoundedReadError, StorageError};
 use bitcoin_rs_wire::context::PruneService;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 const TARGET_MB: u64 = 1;
 const TARGET_BYTES: u64 = 1024 * 1024;
@@ -128,4 +135,147 @@ fn wait_for_pruneheight(service: &dyn PruneService) -> TestResult {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+struct PruneGateBodies {
+    inner: Arc<dyn BlockBodyStore>,
+    probe_height: u32,
+    probe_hash: Hash256,
+    released: AtomicBool,
+}
+
+impl PruneGateBodies {
+    fn release_when_pruned(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if matches!(
+                self.inner
+                    .load_block_body(self.probe_height, self.probe_hash),
+                Ok(None)
+            ) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl BlockBodyStore for PruneGateBodies {
+    fn persist_block_body(
+        &self,
+        height: u32,
+        hash: Hash256,
+        body: &[u8],
+    ) -> Result<(), StorageError> {
+        self.inner.persist_block_body(height, hash, body)
+    }
+
+    fn load_block_body(&self, height: u32, hash: Hash256) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.load_block_body(height, hash)
+    }
+
+    fn sync(&self) -> Result<(), StorageError> {
+        self.inner.sync()
+    }
+
+    fn load_block_body_for_verification_bounded(
+        &self,
+        height: u32,
+        hash: Hash256,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+        self.release_when_pruned();
+        self.inner
+            .load_block_body_for_verification_bounded(height, hash, max_bytes)
+    }
+}
+
+#[test]
+fn failed_startup_verification_prunes_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut config = NodeConfig::default_for_network(NodeNetwork::Regtest);
+    config.data_dir = dir.path().join("node");
+    config.p2p.listen.clear();
+    config.storage.prune_target_mb = 0;
+    let state = NodeState::open(config.clone(), None)?;
+    let genesis = Network::Regtest.genesis_block();
+    let mut applied: Vec<(u32, Hash256, usize)> = Vec::new();
+    let tip0 = state.apply_block(&BlockImage::from_local(genesis.clone()))?;
+    let genesis_len = BlockImage::from_local(genesis.clone()).bytes().len();
+    applied.push((tip0.height, tip0.hash, genesis_len));
+    let mut previous = genesis.block_hash();
+    let mut time = genesis.header.time;
+    for height in 1..=HEIGHTS {
+        time = time.saturating_add(1);
+        let block = large_child(previous, height, time)?;
+        let body_len = BlockImage::from_local(block.clone()).bytes().len();
+        let tip = state.apply_block(&BlockImage::from_local(block.clone()))?;
+        applied.push((tip.height, tip.hash, body_len));
+        previous = block.block_hash();
+    }
+    let total: u64 = applied
+        .iter()
+        .map(|(_, _, len)| {
+            u64::try_from(*len).map_err(|error| TestError::message(error.to_string()))
+        })
+        .collect::<Result<Vec<u64>, _>>()?
+        .iter()
+        .sum();
+    if total <= TARGET_BYTES {
+        return Err(TestError::message(format!(
+            "fixture total {total} must exceed target {TARGET_BYTES}"
+        )));
+    }
+    state.publish_checkpoint()?;
+    drop(state);
+    config.storage.prune_target_mb = TARGET_MB;
+    let blk_path = config.data_dir.join("blocks/blk00000.dat");
+    let pristine_bytes = std::fs::read(&blk_path)?;
+    let mut corrupted_bytes = pristine_bytes.clone();
+    if corrupted_bytes.is_empty() {
+        return Err(TestError::message("blocks/blk00000.dat is empty"));
+    }
+    let last_byte = corrupted_bytes.len() - 1;
+    corrupted_bytes[last_byte] ^= 0xff;
+    std::fs::write(&blk_path, &corrupted_bytes)?;
+    let (probe_height, probe_hash) = (applied[0].0, applied[0].1);
+    let error = NodeState::open_with_body_store(config.clone(), None, move |inner| {
+        let gated: Arc<dyn BlockBodyStore> = Arc::new(PruneGateBodies {
+            inner,
+            probe_height,
+            probe_hash,
+            released: AtomicBool::new(false),
+        });
+        gated
+    })
+    .err()
+    .ok_or(TestError::UnexpectedSuccess(
+        "reopening corrupted chain unexpectedly succeeded",
+    ))?;
+    std::fs::write(&blk_path, &pristine_bytes)?;
+    if !matches!(error, NodeOpenError::StartupVerification { .. }) {
+        return Err(TestError::message(format!(
+            "expected startup verification failure, refused instead with: {error:#}"
+        )));
+    }
+    config.storage.prune_target_mb = 0;
+    let state = NodeState::open(config.clone(), None)?;
+    let chainstate = state.chainstate();
+    let Some(store) = chainstate.block_body_store() else {
+        return Err(TestError::Missing("reopened node has no body store"));
+    };
+    for (height, hash, _len) in &applied {
+        if store.load_block_body(*height, *hash)?.is_none() {
+            return Err(TestError::message(format!(
+                "body at height {height} was pruned despite failed startup verification"
+            )));
+        }
+    }
+    Ok(())
 }

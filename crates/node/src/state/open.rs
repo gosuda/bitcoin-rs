@@ -793,12 +793,6 @@ impl NodeState {
         } else {
             None
         };
-        if let Some(prune_service) = &prune_service {
-            let trigger = AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
-                .map_err(NodeOpenError::PruneWorker)?;
-            trigger.request();
-            chainstate.set_checkpoint_published_hook(move || trigger.request());
-        }
         tracing::info!(
             backend = storage.kind(),
             chainstate_dir = %config.data_dir.join("chainstate").display(),
@@ -814,6 +808,12 @@ impl NodeState {
             config.network,
         ));
         verify_startup_window(&chainstate, &config.data_dir)?;
+        if let Some(prune_service) = &prune_service {
+            let trigger = AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
+                .map_err(NodeOpenError::PruneWorker)?;
+            trigger.request();
+            chainstate.set_checkpoint_published_hook(move || trigger.request());
+        }
         let shutdown = Arc::new(chainstate.shutdown_reader().child());
         Ok(Self {
             config,
