@@ -80,6 +80,8 @@ pub enum RunError {
     SignalForwardingPanicked,
     #[error("shutdown forwarder thread panicked")]
     ShutdownForwarderPanicked,
+    #[error("timed out joining {worker} within the shutdown deadline")]
+    ShutdownJoinTimeout { worker: &'static str },
     #[error("event loop thread panicked")]
     EventLoopPanicked,
     #[error("chainstate closed for recovery; a supervisor restart must replay the durable state")]
