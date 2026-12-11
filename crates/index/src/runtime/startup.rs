@@ -458,6 +458,13 @@ pub(super) fn open_derived_index_with_timeout(
             Err(DerivedIndexWorkerError::OpenTimeout { secs })
         }
         Err(DerivedIndexWorkerError::OpenStopped) => {
+            let grace = Instant::now() + Duration::from_secs(5);
+            while !open_thread.is_finished() && Instant::now() < grace {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !open_thread.is_finished() {
+                return Err(DerivedIndexWorkerError::OpenStopped);
+            }
             if let Err(payload) = open_thread.join() {
                 std::panic::resume_unwind(payload);
             }
@@ -1743,6 +1750,51 @@ mod tests {
             "open thread must resume the helper panic, not another panic"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn open_stopped_detaches_from_a_blocked_helper() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_dir = dir.path().join("txindex");
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let mut spec = recovery_open_spec(dir.path());
+        spec.open_store = Arc::new(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Err(DerivedIndexWorkerError::Stopped)
+        });
+        let shutdown = LatchWriter::new();
+        let shutdown_reader = shutdown.reader();
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        thread::spawn(move || {
+            let result = open_derived_index_with_timeout(
+                &spec,
+                &store_dir,
+                Duration::from_secs(30),
+                &shutdown_reader,
+                || false,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert!(
+            started_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the helper must signal started before the shutdown"
+        );
+        shutdown.trigger();
+        let Ok(result) = result_rx.recv_timeout(Duration::from_secs(10)) else {
+            panic!("OpenStopped must return while the helper is still blocked in open_store");
+        };
+        assert!(
+            matches!(result, Err(DerivedIndexWorkerError::OpenStopped)),
+            "a blocked open must report OpenStopped, got {:?}",
+            result.as_ref().err()
+        );
+        assert!(
+            release_tx.send(()).is_ok(),
+            "the detached helper must still be blocked so it can be released"
+        );
         Ok(())
     }
 

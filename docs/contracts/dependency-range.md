@@ -8,7 +8,8 @@ The committed `Cargo.lock` is one point inside that range, not the contract.
 ### `DEP-01`: Minimum and maximum resolvable versions compile
 - **Owner**: `scripts/check-dep-range.sh`.
 - **Scope**: every direct workspace dependency declared in the root `Cargo.toml` `[workspace.dependencies]` table.
-- `minimal` resolves each direct dependency at its oldest allowed version via `cargo +nightly update -Zdirect-minimal-versions`.
+- `minimal` resolves each direct dependency at its oldest allowed version via `cargo +<pinned nightly> update -Zdirect-minimal-versions`.
+- The pinned nightly is the one `scripts/ci-setup.sh nightly-pin` prints.
 - `minimal` checks the workspace graph with all targets and all features enabled via `--all-targets --all-features`.
 - `maximum` resolves every crate to the newest version inside its declared range via `cargo update`.
 - `maximum` checks the default-feature workspace graph with all targets via `--all-targets`.

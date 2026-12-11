@@ -340,6 +340,7 @@ dependencies = [
  "crossbeam-channel",
  "hashbrown 0.17.2",
  "hkdf",
+ "log",
  "metrics",
  "parking_lot 0.13.0",
  "rustix",
@@ -360,6 +361,7 @@ dependencies = [
  "bytes",
  "cap-fs-ext",
  "cap-std",
+ "chacha20 0.10.2",
  "crossbeam-utils",
  "hashbrown 0.17.2",
  "metrics",
@@ -824,9 +826,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corepc-types"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa32f494e25aa816dc5adfed14374676765deb0914b8fe8dfb63058866cce86"
+checksum = "62d331cb4009f3cb5032e12f8bcd46c7ee6fd903b7106440d0ed7a1915be7804"
 dependencies = [
  "bitcoin",
  "serde",
@@ -2752,7 +2754,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

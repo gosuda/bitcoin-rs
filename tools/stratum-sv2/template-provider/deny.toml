@@ -33,6 +33,7 @@ skip = [
     { crate = "bitcoin_hashes@0.13.1", reason = "stratum-apps 0.8 upstream SV2 transport chain" },
     { crate = "bitcoin_hashes@0.14.101", reason = "bitcoin 0.32.102 reference implementation" },
     { crate = "hex-conservative@0.1.2", reason = "bitcoin_hashes 0.13.1 via stratum-apps 0.8" },
+    { crate = "hex-conservative@0.2.3", reason = "bitcoin 0.32.102 reference implementation" },
 ]
 
 [sources]

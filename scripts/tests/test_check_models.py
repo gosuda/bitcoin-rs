@@ -24,6 +24,21 @@ import check_models
 MODULES = (("PeerLeases", "Session", 128), ("ChainAdmission", "Commit", 16))
 
 
+def wait_for_exit_state(pid: int, deadline_seconds: float = 5.0) -> str | None:
+    deadline = time.monotonic() + deadline_seconds
+    state = None
+    while time.monotonic() < deadline:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except (ProcessLookupError, FileNotFoundError):
+            return None
+        state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
+        if state == "Z":
+            return state
+        time.sleep(0.01)
+    return state
+
+
 class ModelEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -365,12 +380,8 @@ class ModelEvidenceTests(unittest.TestCase):
                     "evidence_rc": 14,
                 },
             )
-            try:
-                stat = Path(f"/proc/{descendant}/stat").read_text(encoding="ascii")
-            except (ProcessLookupError, FileNotFoundError):
-                stat = None
-            if stat is not None:
-                state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
+            state = wait_for_exit_state(descendant)
+            if state is not None:
                 self.assertEqual(state, "Z")
 
     def test_parallel_execution_preserves_summary_order_and_worst_code_selection(self) -> None:
@@ -723,20 +734,8 @@ class ModelEvidenceTests(unittest.TestCase):
             raise outcome["error"]
         records = outcome["records"]
         self.assertEqual(records["safety"]["evidence_rc"], 14)
-        deadline = time.monotonic() + 5.0
-        state = None
-        reaped = False
-        while time.monotonic() < deadline:
-            try:
-                stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="ascii")
-                state = stat[stat.rfind(")") + 1:].split(maxsplit=1)[0]
-            except (ProcessLookupError, FileNotFoundError):
-                reaped = True
-                break
-            if state == "Z":
-                break
-            time.sleep(0.01)
-        if not reaped:
+        state = wait_for_exit_state(child_pid)
+        if state is not None:
             self.assertEqual(state, "Z")
         check_models.register_session(999999)
         self.assertIn(999999, check_models.LIVE_SESSIONS)
@@ -975,7 +974,7 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         self.shims.mkdir()
         curl = self.shims / "curl"
         curl.write_text(
-            '#!/bin/sh\n: > "$DOWNLOAD_SENTINEL"\nexit 97\n',
+            '#!/bin/sh\necho attempt >> "$DOWNLOAD_SENTINEL"\nexit 97\n',
             encoding="utf-8",
         )
         curl.chmod(0o755)
@@ -1023,10 +1022,11 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
             "JAVA_HOME": str(self.java_home),
             "JAVA_HOME_25_X64": str(self.java_home),
             "DOWNLOAD_SENTINEL": str(self.sentinel),
+            "CI_RETRY_DELAY": "0",
             "PYTHON": sys.executable if python is None else python,
         }
         if isolated:
-            for tool in ("dirname", "mkdir", "sed"):
+            for tool in ("dirname", "mkdir", "sed", "sleep"):
                 resolved = shutil.which(tool)
                 if resolved is not None:
                     link = self.shims / tool
@@ -1083,8 +1083,12 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         for runtime in ("25.0.5+8", "25.0.5+8-LTS"):
             with self.subTest(runtime=runtime):
                 result = self.provision(runtime)
-                self.assertEqual(result.returncode, 97, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(self.sentinel.exists())
+                self.assertEqual(
+                    self.sentinel.read_text(encoding="utf-8").splitlines(),
+                    ["attempt"] * 3,
+                )
 
     def test_provision_anchors_relative_python_to_calling_directory(self) -> None:
         outside = Path(tempfile.mkdtemp(prefix="formal-python-caller-"))
@@ -1093,15 +1097,23 @@ class FormalRuntimeIdentityTests(unittest.TestCase):
         venv_python.parent.mkdir(parents=True)
         venv_python.symlink_to(sys.executable)
         result = self.provision("25.0.5+8", python="venv/bin/python", cwd=outside)
-        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertTrue(self.sentinel.exists())
+        self.assertEqual(
+            self.sentinel.read_text(encoding="utf-8").splitlines(),
+            ["attempt"] * 3,
+        )
 
     def test_provision_uses_calling_interpreter_without_path_python(self) -> None:
         for runtime in ("25.0.5+8", "25.0.5+8-LTS"):
             with self.subTest(runtime=runtime):
                 result = self.provision(runtime, isolated=True)
-                self.assertEqual(result.returncode, 97, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(self.sentinel.exists())
+                self.assertEqual(
+                    self.sentinel.read_text(encoding="utf-8").splitlines(),
+                    ["attempt"] * 3,
+                )
 
     def test_same_release_wrong_build_refuses_before_download(self) -> None:
         for runtime in ("25.0.5+9", "25.0.5+9-LTS"):
