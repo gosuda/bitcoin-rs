@@ -5146,7 +5146,7 @@ mod mining {
 
             let mut config = node_config(path);
             config.indexes.txindex = true;
-            let mut state = seed_chain(config, &genesis, &parent)?;
+            let mut state = seed_chain(config.clone(), &genesis, &parent)?;
             let gateway = state.mempool_gateway();
             let baseline = gateway
                 .stable_generation()
@@ -5167,35 +5167,40 @@ mod mining {
             facts_started.recv_timeout(EVENT_BOUND)?;
             assert_eq!(cpu.background_in_flight(), 1);
 
-            let mining = Arc::new(coordinator(&state));
-            let header_mining = Arc::clone(&mining);
-            let (submit_done, submitted) = bounded(1);
-            let (header_done, accepted_header) = bounded(1);
-            rayon::spawn(move || {
-                rayon::spawn(move || {
-                    let _ = header_done.send(header_mining.submit_header(header));
+            let mining = coordinator(&state);
+            rayon::in_place_scope(|scope| -> Result {
+                let mining = &mining;
+                let release_facts = release_facts;
+                let (submit_done, submitted) = bounded(1);
+                let (header_done, accepted_header) = bounded(1);
+                scope.spawn(move |scope| {
+                    scope.spawn(move |_| {
+                        let _ = header_done.send(mining.submit_header(header));
+                    });
+                    let _ = submit_done.send(mining.submit_block(BlockImage::from_local(child)));
                 });
-                let _ = submit_done.send(mining.submit_block(BlockImage::from_local(child)));
-            });
 
-            let registered = cpu.fixture_wait_for_foreground_waiter(EVENT_BOUND);
-            let unsettled = gateway.stable_generation();
-            assert!(registered, "submit must wait while holding the transition");
-            assert_eq!(unsettled, None);
-            let mut stdout = std::io::stdout().lock();
-            writeln!(
-                stdout,
-                "CPU_ADMISSION_PROOF_REACHED: foreground parked with a queued header"
-            )?;
-            stdout.flush()?;
-            drop(stdout);
-            drop(release_facts);
+                let registered = cpu.fixture_wait_for_foreground_waiter(EVENT_BOUND);
+                let unsettled = gateway.stable_generation();
+                assert!(registered, "submit must wait while holding the transition");
+                assert_eq!(unsettled, None);
+                let mut stdout = std::io::stdout().lock();
+                writeln!(
+                    stdout,
+                    "CPU_ADMISSION_PROOF_REACHED: foreground parked with a queued header"
+                )?;
+                stdout.flush()?;
+                drop(stdout);
+                drop(release_facts);
 
-            let block = submitted
-                .recv()
-                .map_err(|_| TestError::Missing("block submission result"))??;
-            assert_eq!(block, BlockValidationResult::Accepted);
-            accepted_header.recv_timeout(EVENT_BOUND)??;
+                let block = submitted
+                    .recv()
+                    .map_err(|_| TestError::Missing("block submission result"))??;
+                assert_eq!(block, BlockValidationResult::Accepted);
+                accepted_header.recv_timeout(EVENT_BOUND)??;
+                Ok(())
+            })?;
+            drop(mining);
             assert!(
                 state
                     .chainstate()
@@ -5210,12 +5215,13 @@ mod mining {
                     .stable_generation()
                     .is_some_and(|generation| generation > baseline)
             );
+            drop(gateway);
             drop(state);
             assert_eq!(
                 (cpu.foreground_active(), cpu.background_in_flight()),
                 (0, 0)
             );
-            Ok(())
+            assert_committed(&NodeState::open(config, None)?, 2, child_hash)
         }
 
         fn submit_with_queued_replay(path: &Path) -> Result {
@@ -5267,41 +5273,46 @@ mod mining {
                 }
             }));
 
-            let (worker_parked, parked) = bounded(1);
-            let (start_submit, start) = bounded(1);
-            let (submit_done, submitted) = bounded(1);
             let mining = coordinator(&state);
             let image = BlockImage::from_local(child.clone());
-            rayon::spawn(move || {
-                let _ = worker_parked.send(());
-                if start.recv().is_ok() {
-                    let result = mining.submit_block(image);
-                    committed.store(
-                        matches!(result, Ok(BlockValidationResult::Accepted)),
-                        Ordering::Release,
-                    );
-                    let _ = submit_done.send(result);
-                }
-            });
+            let (queued, staged) = rayon::in_place_scope(|scope| -> Result<_> {
+                let mining = &mining;
+                let (worker_parked, parked) = bounded(1);
+                let (start_submit, start) = bounded(1);
+                let (submit_done, submitted) = bounded(1);
+                scope.spawn(move |_| {
+                    let _ = worker_parked.send(());
+                    if start.recv().is_ok() {
+                        let result = mining.submit_block(image);
+                        committed.store(
+                            matches!(result, Ok(BlockValidationResult::Accepted)),
+                            Ordering::Release,
+                        );
+                        let _ = submit_done.send(result);
+                    }
+                });
 
-            parked.recv_timeout(EVENT_BOUND)?;
-            state.start_index_workers()?;
-            let (queued, staged) = dispatched.recv_timeout(EVENT_BOUND)?;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(
-                stdout,
-                "CPU_ADMISSION_PROOF_REACHED: replay dispatched with {queued} background permits"
-            )?;
-            stdout.flush()?;
-            drop(stdout);
-            start_submit
-                .send(())
-                .map_err(|_| TestError::Missing("parked submit worker"))?;
+                parked.recv_timeout(EVENT_BOUND)?;
+                state.start_index_workers()?;
+                let (queued, staged) = dispatched.recv_timeout(EVENT_BOUND)?;
+                let mut stdout = std::io::stdout().lock();
+                writeln!(
+                    stdout,
+                    "CPU_ADMISSION_PROOF_REACHED: replay dispatched with {queued} background permits"
+                )?;
+                stdout.flush()?;
+                drop(stdout);
+                start_submit
+                    .send(())
+                    .map_err(|_| TestError::Missing("parked submit worker"))?;
 
-            let block = submitted
-                .recv()
-                .map_err(|_| TestError::Missing("block submission result"))??;
-            assert_eq!(block, BlockValidationResult::Accepted);
+                let block = submitted
+                    .recv()
+                    .map_err(|_| TestError::Missing("block submission result"))??;
+                assert_eq!(block, BlockValidationResult::Accepted);
+                Ok((queued, staged))
+            })?;
+            drop(mining);
             assert_eq!(queued, 0, "queued replay must own only staged bytes");
             assert!(staged > 0, "replay retained its staged bytes while queued");
             assert!(
