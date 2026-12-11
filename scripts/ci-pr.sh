@@ -484,6 +484,18 @@ case "$1" in
     cargo deny \
       --workspace --features "kernel" \
       check
+    # Side workspaces keep their own lockfiles outside the root graph, so a
+    # yanked or advisory-hit crate there would go unchecked. Each side
+    # workspace carries a scoped config: advisories is enforced, and its
+    # bans/sources sections document the forced-external splits only.
+    cargo deny \
+      --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \
+      --config tools/stratum-sv2/template-provider/deny.toml \
+      check advisories
+    cargo deny \
+      --manifest-path tools/compact-filter-interop/Cargo.toml \
+      --config tools/compact-filter-interop/deny.toml \
+      check advisories
     ;;
 
   contracts)
