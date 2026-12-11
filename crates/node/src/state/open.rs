@@ -818,12 +818,18 @@ impl NodeState {
             config.network,
         ));
         verify_startup_window(&chainstate, &config.data_dir)?;
-        if let Some(prune_service) = &prune_service {
-            let trigger = AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
-                .map_err(NodeOpenError::PruneWorker)?;
+        let prune_trigger = if let Some(prune_service) = &prune_service {
+            let trigger = Arc::new(
+                AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
+                    .map_err(NodeOpenError::PruneWorker)?,
+            );
             trigger.request();
-            chainstate.set_checkpoint_published_hook(move || trigger.request());
-        }
+            let hook_trigger = Arc::clone(&trigger);
+            chainstate.set_checkpoint_published_hook(move || hook_trigger.request());
+            Some(trigger)
+        } else {
+            None
+        };
         let shutdown = Arc::new(chainstate.shutdown_reader().child());
         Ok(Self {
             config,
@@ -835,6 +841,7 @@ impl NodeState {
                 derived_index_status,
             ),
             prune_service,
+            prune_trigger,
             mempool_gateway,
             p2p,
             inbound_tx_tx,

@@ -41,6 +41,7 @@ mod storage;
 
 pub use bitcoin_rs_storage::data_dir_lock::DataDirLockError;
 pub use index::IndexWorkerError;
+pub(crate) use storage::PruneWorkerError;
 
 struct IndexChainCursorSource(Arc<ChainEventPublisher>);
 
@@ -81,6 +82,7 @@ pub struct NodeState {
     storage: NodeStorage,
     derived_index: index::DerivedIndexHost,
     prune_service: Option<Arc<dyn PruneService>>,
+    prune_trigger: Option<Arc<storage::AutomaticPruneTrigger>>,
     mempool_gateway: Arc<bitcoin_rs_mempool::MempoolGateway>,
     p2p: Arc<bitcoin_rs_p2p::P2pService>,
     inbound_tx_tx: Sender<crate::p2p::tx_policy::ingress::InboundBody>,
@@ -113,6 +115,11 @@ impl Drop for NodeState {
         }
         self.chainstate.request_shutdown();
         let _admission = self.chainstate.close();
+        if let Err(error) = self
+            .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
+        {
+            tracing::warn!(%error, "failed to join automatic prune worker during node state drop");
+        }
         self.p2p.shutdown();
         if let Err(error) = self
             .p2p
@@ -310,6 +317,16 @@ impl NodeState {
     pub fn request_shutdown(&self) {
         self.shutdown.trigger();
         self.chainstate.request_shutdown();
+    }
+
+    pub(crate) fn shutdown_prune_worker(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), PruneWorkerError> {
+        match &self.prune_trigger {
+            Some(trigger) => trigger.close_and_join(deadline),
+            None => Ok(()),
+        }
     }
 
     #[must_use]

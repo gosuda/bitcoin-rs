@@ -1,3 +1,4 @@
+use bitcoin_rs_consensus::latch::LatchReader;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use bitcoin_rs_storage::KvStore;
 use bitcoin_rs_storage::pruning::{BLOCK_DATA_CF, block_body_row_len};
@@ -9,7 +10,11 @@ pub(super) fn select_target_height<S: KvStore>(
     applied_tip_height: u32,
     durable_tip_height: u32,
     target_size_bytes: u64,
+    shutdown: &LatchReader,
 ) -> Result<Option<u32>, PruneServiceError> {
+    if shutdown.is_triggered() {
+        return Ok(None);
+    }
     if target_size_bytes == 0 {
         return Ok(None);
     }
@@ -24,7 +29,10 @@ pub(super) fn select_target_height<S: KvStore>(
     let rows = store
         .iter_prefix(BLOCK_DATA_CF, b"b")
         .map_err(|error| PruneServiceError::failed(error.to_string()))?;
-    for row in rows {
+    for (index, row) in rows.enumerate() {
+        if index % 1024 == 0 && shutdown.is_triggered() {
+            return Ok(None);
+        }
         let (key, value) = row.map_err(|error| PruneServiceError::failed(error.to_string()))?;
         if key.len() != 37 || key[0] != b'b' {
             continue;
@@ -78,6 +86,7 @@ pub(super) fn select_target_height<S: KvStore>(
 mod tests {
     use super::select_target_height;
     use crate::test_support::{TestError, TestResult};
+    use bitcoin_rs_consensus::latch::LatchWriter;
     use bitcoin_rs_consensus::primitives::Hash256;
     use bitcoin_rs_storage::BlockFilePosition;
     use bitcoin_rs_storage::KvStore;
@@ -102,7 +111,8 @@ mod tests {
     }
 
     fn select(store: &MemoryKvStore, target_bytes: u64) -> Result<Option<u32>, TestError> {
-        select_target_height(store, TIP, TIP, target_bytes)
+        let shutdown = LatchWriter::new();
+        select_target_height(store, TIP, TIP, target_bytes, &shutdown.reader())
             .map_err(|error| TestError::message(error.to_string()))
     }
 
@@ -133,6 +143,19 @@ mod tests {
         let key = block_body_key(7, Hash256::from_le_bytes(&[1_u8; 32]));
         store.put(BLOCK_DATA_CF, &key, &[0_u8; 3])?;
         assert!(select(&store, 10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_aborts_the_scan() -> TestResult {
+        let store = store_with_bodies(TIP, BODY_LEN)?;
+        let shutdown = LatchWriter::new();
+        shutdown.trigger();
+        assert_eq!(
+            select_target_height(&store, TIP, TIP, 10, &shutdown.reader())
+                .map_err(|error| TestError::message(error.to_string()))?,
+            None
+        );
         Ok(())
     }
 }

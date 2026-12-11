@@ -444,6 +444,21 @@ impl NodeServices {
             state.p2p().shutdown();
         }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+        if let Some(state) = state {
+            if let Err(error) = state.shutdown_prune_worker(join_deadline) {
+                set_first_error(
+                    &mut first_error,
+                    match error {
+                        crate::state::PruneWorkerError::Panicked => RunError::PruneWorkerPanicked,
+                        crate::state::PruneWorkerError::JoinTimeout => {
+                            RunError::ShutdownJoinTimeout {
+                                worker: "automatic prune worker",
+                            }
+                        }
+                    },
+                );
+            }
+        }
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
         if let Some(state) = state {

@@ -20,6 +20,7 @@ mod prune_target;
 mod prune_worker;
 mod snapshot_admission;
 pub(super) use prune_worker::AutomaticPruneTrigger;
+pub(crate) use prune_worker::PruneWorkerError;
 
 pub(super) struct NodeStorage {
     backend: StorageBackend,
@@ -402,6 +403,10 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             Some(target_bytes) if target_bytes > 0 => target_bytes,
             _ => return Ok(None),
         };
+        let shutdown = self.authority.shutdown_reader();
+        if shutdown.is_triggered() {
+            return Ok(None);
+        }
         if self.authority.block_body_store().is_none() {
             return Ok(None);
         }
@@ -416,7 +421,11 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             applied_tip_height,
             durable_tip_height,
             target_bytes,
+            &shutdown,
         )?;
+        if shutdown.is_triggered() {
+            return Ok(None);
+        }
         match selected_height {
             Some(height) => self.prune_to_height(height).map(Some),
             None => Ok(None),
