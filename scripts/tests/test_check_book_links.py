@@ -541,6 +541,13 @@ class ActionCreditTests(unittest.TestCase):
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
+    def test_live_use_after_run_and_with_blocks_still_credits(self) -> None:
+        _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
+        findings = checker.uncredited_action_findings(
+            visible, ("run: |\n  uses: .github/actions/evil\nsteps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/evil2\n- uses: .github/actions/test-deps\n",)
+        )
+        self.assertEqual(findings, [])
+
     def test_inline_comment_after_use_keeps_the_credit(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
