@@ -7,7 +7,9 @@ use crate::block_view::{BlockView, BlockViewSource};
 use crate::kernel::BlockScriptSource;
 use crate::script::PreparedTransaction;
 use crate::script::VerifyFlags;
-use crate::script_cache::{ScriptExecutionCache, WindowCacheTakes};
+use crate::script_cache::{
+    ScriptExecutionCache, WindowCacheDecisions, WindowCacheTakes, wtxid_order_hash,
+};
 use crate::sigops::transaction_sigop_cost_view;
 use rayon::prelude::*;
 
@@ -398,6 +400,7 @@ enum ScriptCacheLookup<'a, 'b> {
         wtxids: Vec<Wtxid>,
     },
     ReadForMining(&'b ScriptExecutionCache),
+    Decided(&'a WindowCacheDecisions),
 }
 
 pub fn prepare_block_script_checks<'tx, 'checks>(
@@ -469,6 +472,60 @@ where
         flags,
         script_source,
         lookup,
+    );
+    Ok(BlockScriptChecks {
+        prepared,
+        checks,
+        flags,
+    })
+}
+
+pub fn prepare_block_script_checks_decided<'tx, 'checks>(
+    view: &mut BlockView<'tx>,
+    height: u32,
+    locktime_cutoff: u32,
+    flags: VerifyFlags,
+    script_source: &'checks BlockScriptSource,
+    decisions: &WindowCacheDecisions,
+) -> Result<BlockScriptChecks<'checks>, ConsensusError>
+where
+    'tx: 'checks,
+{
+    if decisions.flags() != flags {
+        return Err(ConsensusError::Kernel(
+            "internal: script-cache decisions were taken under different verify flags".to_owned(),
+        ));
+    }
+    if decisions.order() != wtxid_order_hash(view.order_wtxids()) {
+        return Err(ConsensusError::Kernel(
+            "internal: script-cache decisions do not match the block wtxid order".to_owned(),
+        ));
+    }
+    let (source, resolved) = view.parts_mut();
+    let tx_count = match source {
+        BlockViewSource::Txs(txs) => txs.len(),
+        BlockViewSource::Image(img) => img.tx_count(),
+    };
+    if tx_count != resolved.len() {
+        return Err(ConsensusError::PrevoutMatrixSize {
+            expected: tx_count,
+            actual: resolved.len(),
+        });
+    }
+    if tx_count != decisions.len() {
+        return Err(ConsensusError::PrevoutMatrixSize {
+            expected: tx_count,
+            actual: decisions.len(),
+        });
+    }
+    let (prepared, checks) = prepare_block_input_checks(
+        source,
+        resolved,
+        height,
+        locktime_cutoff,
+        flags,
+        script_source,
+        ScriptCacheLookup::Decided(decisions),
     );
     Ok(BlockScriptChecks {
         prepared,
@@ -611,6 +668,7 @@ fn prepare_block_input_checks<'b>(
             ScriptCacheLookup::ReadForMining(cache) => {
                 matches!(tx, TxView::View(tx) if cache.contains(tx.wtxid(), flags))
             }
+            ScriptCacheLookup::Decided(decisions) => decisions.hit(tx_index),
         };
         if hit {
             let post_error = finalize_tx_value_and_sigops(tx, &prep, flags).err();
@@ -1298,6 +1356,60 @@ mod tests {
             Some(&mut other_takes),
         )?;
         assert!(super::verify_prepared_units(core::slice::from_ref(&wrong)).is_err());
+        Ok(())
+    }
+
+    // SCR-06
+    #[test]
+    fn decided_checks_reject_foreign_flags_and_reordered_wtxids() -> Result<(), TestError> {
+        use crate::script_cache::{ScriptExecutionCache, WindowCacheTakes};
+
+        let txs = vec![
+            coinbase_transaction_with_script_sig_len(2),
+            spend_tx(vec![true_spending_input(outpoint(21))], 50),
+        ];
+        let resolved = vec![vec![], vec![Some(op1_txout(50))]];
+        let flags = VerifyFlags::MANDATORY;
+        let parsed = test_block_parse(&txs);
+
+        let mut order_view = block_view_for(&txs, resolved.clone());
+        let order: Vec<Wtxid> = order_view.order_wtxids().collect();
+        assert_eq!(order.len(), txs.len());
+        let cache = ScriptExecutionCache::new();
+        let mut takes = WindowCacheTakes::new(&cache);
+        let decisions = takes.decide(order.into_iter(), flags);
+
+        let mut view = block_view_for(&txs, resolved.clone());
+        assert!(
+            matches!(
+                super::prepare_block_script_checks_decided(
+                    &mut view,
+                    0,
+                    0,
+                    VerifyFlags::STANDARD,
+                    &parsed,
+                    &decisions,
+                ),
+                Err(ConsensusError::Kernel(_))
+            ),
+            "decisions taken under different flags must be rejected"
+        );
+
+        let mut reorder_view = block_view_for(&txs, resolved.clone());
+        let mut flipped: Vec<Wtxid> = reorder_view.order_wtxids().collect();
+        flipped.reverse();
+        let mut retakes = WindowCacheTakes::new(&cache);
+        let shuffled = retakes.decide(flipped.into_iter(), flags);
+        let mut view = block_view_for(&txs, resolved);
+        assert!(
+            matches!(
+                super::prepare_block_script_checks_decided(
+                    &mut view, 0, 0, flags, &parsed, &shuffled,
+                ),
+                Err(ConsensusError::Kernel(_))
+            ),
+            "decisions taken over a different wtxid order must be rejected"
+        );
         Ok(())
     }
 
