@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bitcoin_rs_chain::chain::{BlockTree, TipSnapshot};
@@ -1496,6 +1497,19 @@ impl DownloadWindow {
         for hash in stale_staged {
             stager.discard(&hash);
         }
+        let stale_stored: Vec<Hash256> = self
+            .stored_bodies
+            .keys()
+            .copied()
+            .filter(|hash| {
+                let on_branch = tree
+                    .lookup(*hash)
+                    .and_then(|node_id| tree.node(node_id).ok())
+                    .map(|node| is_on_request_branch(node.hash, node.height));
+                on_branch != Some(true)
+            })
+            .collect();
+        self.forget_stored_bodies(&stale_stored);
 
         self.next_request_height = request_start_height;
         self.stall = None;
@@ -1581,7 +1595,8 @@ impl DownloadWindow {
         else {
             return scan.next_request_height;
         };
-        let mut candidates = Vec::with_capacity(scan_limit);
+        let mut candidates: VecDeque<PeerRequestEntry> = VecDeque::new();
+        let mut eligible_total = 0_usize;
         while let Ok(node) = tree.node(cursor) {
             if node.height < scan.height {
                 break;
@@ -1592,7 +1607,11 @@ impl DownloadWindow {
                 && !self.stored_bodies.contains_key(&node.hash)
             {
                 if refusals.keep(node.hash, node.height) {
-                    candidates.push(PeerRequestEntry {
+                    eligible_total += 1;
+                    if candidates.len() == scan.remaining_limit {
+                        candidates.pop_front();
+                    }
+                    candidates.push_back(PeerRequestEntry {
                         hash: node.hash,
                         height: node.height,
                     });
@@ -1603,9 +1622,8 @@ impl DownloadWindow {
             };
             cursor = parent;
         }
-        let scanned_all_eligible = candidates.len() < scan.remaining_limit;
-        let first_selected = candidates.len().saturating_sub(scan.remaining_limit);
-        for entry in candidates[first_selected..].iter().rev().copied() {
+        let scanned_all_eligible = eligible_total < scan.remaining_limit;
+        for entry in candidates.iter().rev().copied() {
             next_request_height = next_request_height.max(entry.height.saturating_add(1));
             entries.push(entry);
         }
@@ -1627,18 +1645,23 @@ impl DownloadWindow {
         self.stored_bodies.get(hash).copied().flatten()
     }
 
-    pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
-        self.stored_bodies.remove(&hash);
-    }
-
     pub(crate) fn forget_stored_bodies(&mut self, hashes: &[Hash256]) {
         for hash in hashes {
             self.stored_bodies.remove(hash);
         }
     }
 
+    pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
+        self.stored_bodies.remove(&hash);
+    }
+
     pub(crate) fn clear_stored_bodies(&mut self) {
         self.stored_bodies.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_body_count(&self) -> usize {
+        self.stored_bodies.len()
     }
 
     fn expired_request_entries(
@@ -6098,6 +6121,40 @@ mod tests {
             .unwrap_or_else(|| panic!("a forgotten body must be requested"));
         let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
         assert_eq!(heights, vec![9]);
+    }
+
+    #[test]
+    fn retarget_drops_pins_off_the_request_branch() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let mut tree = test_tree();
+        let fork_parent = tree
+            .lookup(hash(100))
+            .unwrap_or_else(|| panic!("main chain holds height 100"));
+        let mut fork_header = TEST_CHAIN[101];
+        fork_header.merkle_root = Hash256::from_le_bytes(&[7u8; 32]);
+        let fork_id = tree
+            .insert_node(
+                Some(fork_parent),
+                fork_header,
+                bitcoin_rs_chain::chain::NodeStatus::HeaderValid,
+            )
+            .unwrap_or_else(|error| panic!("fork header: {error}"));
+        let fork_hash = Hash256::from(fork_header.compute_hash());
+        let tip_main = tip_at(&tree, 200);
+        let tip_fork = super::TipSnapshot {
+            tip_id: fork_id,
+            hash: fork_hash,
+            height: 101,
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::from(102u64),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::UNKNOWN,
+        };
+        let now = Instant::now();
+        window.retarget_request_branch(&mut stager, &tip_main, 90, &tree, now);
+        window.note_stored_bodies([(hash(200), None), (fork_hash, None), (hash(95), None)]);
+        assert_eq!(window.stored_body_count(), 3);
+        window.retarget_request_branch(&mut stager, &tip_fork, 90, &tree, now);
+        assert_eq!(window.stored_body_count(), 2);
     }
 
     // SYNC-06
