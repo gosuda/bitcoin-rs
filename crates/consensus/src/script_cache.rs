@@ -288,4 +288,34 @@ mod tests {
         assert!(live_len(&cache) <= SCRIPT_EXECUTION_CACHE_ENTRIES);
         assert!(queue_len(&cache) <= QUEUE_COMPACT_LEN);
     }
+
+    // SCR-06
+    #[test]
+    fn decide_binds_hits_flags_and_wtxid_order() {
+        let cache = ScriptExecutionCache::new();
+        let flags = VerifyFlags::MANDATORY;
+        let present = key(41);
+        let other = key(42);
+        let absent = key(43);
+        cache.insert(present, flags);
+        cache.insert(other, flags);
+
+        let mut takes = WindowCacheTakes::new(&cache);
+        let decisions = takes.decide([present, other, absent].into_iter(), flags);
+        assert_eq!(decisions.len(), 3);
+        assert!(!decisions.is_empty());
+        assert_eq!(decisions.flags(), flags);
+        assert!(decisions.hit(0));
+        assert!(decisions.hit(1));
+        assert!(!decisions.hit(2));
+
+        let replay = takes.decide([present].into_iter(), flags);
+        assert!(!replay.hit(0));
+
+        let mut forward = WindowCacheTakes::new(&cache);
+        let first = forward.decide([present, other].into_iter(), flags);
+        let mut backward = WindowCacheTakes::new(&cache);
+        let second = backward.decide([other, present].into_iter(), flags);
+        assert_ne!(first.order(), second.order());
+    }
 }

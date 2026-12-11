@@ -1359,6 +1359,60 @@ mod tests {
         Ok(())
     }
 
+    // SCR-06
+    #[test]
+    fn decided_checks_reject_foreign_flags_and_reordered_wtxids() -> Result<(), TestError> {
+        use crate::script_cache::{ScriptExecutionCache, WindowCacheTakes};
+
+        let txs = vec![
+            coinbase_transaction_with_script_sig_len(2),
+            spend_tx(vec![true_spending_input(outpoint(21))], 50),
+        ];
+        let resolved = vec![vec![], vec![Some(op1_txout(50))]];
+        let flags = VerifyFlags::MANDATORY;
+        let parsed = test_block_parse(&txs);
+
+        let mut order_view = block_view_for(&txs, resolved.clone());
+        let order: Vec<Wtxid> = order_view.order_wtxids().collect();
+        assert_eq!(order.len(), txs.len());
+        let cache = ScriptExecutionCache::new();
+        let mut takes = WindowCacheTakes::new(&cache);
+        let decisions = takes.decide(order.into_iter(), flags);
+
+        let mut view = block_view_for(&txs, resolved.clone());
+        assert!(
+            matches!(
+                super::prepare_block_script_checks_decided(
+                    &mut view,
+                    0,
+                    0,
+                    VerifyFlags::STANDARD,
+                    &parsed,
+                    &decisions,
+                ),
+                Err(ConsensusError::Kernel(_))
+            ),
+            "decisions taken under different flags must be rejected"
+        );
+
+        let mut reorder_view = block_view_for(&txs, resolved.clone());
+        let mut flipped: Vec<Wtxid> = reorder_view.order_wtxids().collect();
+        flipped.reverse();
+        let mut retakes = WindowCacheTakes::new(&cache);
+        let shuffled = retakes.decide(flipped.into_iter(), flags);
+        let mut view = block_view_for(&txs, resolved);
+        assert!(
+            matches!(
+                super::prepare_block_script_checks_decided(
+                    &mut view, 0, 0, flags, &parsed, &shuffled,
+                ),
+                Err(ConsensusError::Kernel(_))
+            ),
+            "decisions taken over a different wtxid order must be rejected"
+        );
+        Ok(())
+    }
+
     #[test]
     fn prepared_error_selection_keeps_pre_script_post_order() {
         let resolved = vec![vec![], vec![Some(op1_txout(50))]];
