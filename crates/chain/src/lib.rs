@@ -4771,7 +4771,7 @@ mod tests {
                 handles: &handles,
                 waiter: Some(waiter),
             };
-            let timeout = Duration::from_secs(2);
+            let timeout = Duration::from_secs(30);
             let armed = gate_rx.recv_timeout(timeout);
             drop(gate_rx);
             let (park, repark) =

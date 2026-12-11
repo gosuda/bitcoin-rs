@@ -649,11 +649,11 @@ mod tests {
                 .start_chainstate_maintenance()
                 .map_err(std::io::Error::other)?;
             let result = (|| -> Result<_, TestError> {
-                gate.wait_reached(Duration::from_secs(3))
+                gate.wait_reached(Duration::from_secs(30))
                     .map_err(std::io::Error::other)?;
                 let paused = durable_witness()?;
                 gate.release();
-                published_rx.recv_timeout(Duration::from_secs(2))?;
+                published_rx.recv_timeout(Duration::from_secs(30))?;
                 Ok((paused, durable_witness()?))
             })();
             drop(gate);

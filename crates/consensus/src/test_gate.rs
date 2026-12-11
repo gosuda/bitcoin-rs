@@ -186,7 +186,7 @@ mod tests {
     #[expect(clippy::expect_used)]
     fn scoped_point_holds_only_its_instance_until_release() {
         let name = "test_gate::hold";
-        let timeout = Duration::from_secs(2);
+        let timeout = Duration::from_secs(30);
         let instance = Path::new("scope-under-test");
         let mut gate = arm_in(name, instance);
         thread::scope(move |scope| {

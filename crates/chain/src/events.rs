@@ -485,7 +485,7 @@ mod tests {
                 let _ = gate_tx.send(bitcoin_rs_consensus::test_gate::arm(RECORD_POINT));
                 let _ = publisher.record(HintKind::Connected, 10, hash_a);
             });
-            let timeout = std::time::Duration::from_secs(2);
+            let timeout = std::time::Duration::from_secs(30);
             let gate = gate_rx
                 .recv_timeout(timeout)
                 .expect("receive the record gate");

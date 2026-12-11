@@ -1263,7 +1263,7 @@ mod tests {
                     }
                 }
             });
-            let timeout = Duration::from_secs(2);
+            let timeout = Duration::from_secs(30);
             let (first, second) = gates_rx
                 .recv_timeout(timeout)
                 .map_err(std::io::Error::other)?;

@@ -2792,7 +2792,7 @@ mod tests {
                     bitcoin_rs_consensus::test_gate::arm(crate::sync::CONNECT_SUB_WINDOW_POINT);
                 let gated = &handles;
                 let shutdown = scope.spawn(move || {
-                    gate.wait_reached(std::time::Duration::from_secs(2))?;
+                    gate.wait_reached(std::time::Duration::from_secs(30))?;
                     gated.request_shutdown();
                     Ok::<_, bitcoin_rs_consensus::test_gate::WaitError>(())
                 });

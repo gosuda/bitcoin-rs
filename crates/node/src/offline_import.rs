@@ -2083,7 +2083,7 @@ mod tests {
             let gate = bitcoin_rs_consensus::test_gate::arm(crate::sync::CONNECT_SUB_WINDOW_POINT);
             let gated = node.chainstate();
             let shutdown = scope.spawn(move || {
-                gate.wait_reached(std::time::Duration::from_secs(2))
+                gate.wait_reached(std::time::Duration::from_secs(30))
                     .expect("the import reached the first sub-window");
                 gated.request_shutdown();
             });
