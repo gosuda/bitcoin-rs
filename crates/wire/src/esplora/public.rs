@@ -293,6 +293,7 @@ fn confirmed_block(
     let bytes = ctx
         .chain
         .block_body_bytes(&record)
+        .map_err(|_| internal_error("stored block body could not be read"))?
         .ok_or_else(|| service_unavailable("confirming block body unavailable"))?;
     Ok((record, bytes, txid, render))
 }
@@ -457,8 +458,10 @@ fn block_raw(ctx: &Context, text_hash: &str) -> Response {
     let Some(_render) = ctx.try_acquire_block_render() else {
         return service_unavailable("too many concurrent full-block reads; retry");
     };
-    let Some(bytes) = ctx.chain.block_body_bytes(&record) else {
-        return service_unavailable("block body unavailable");
+    let bytes = match ctx.chain.block_body_bytes(&record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return service_unavailable("block body unavailable"),
+        Err(_) => return internal_error("stored block body could not be read"),
     };
     Response {
         status: 200,

@@ -138,13 +138,80 @@ fn encode_with_outpoint_map(
     Ok(out)
 }
 
-/// Whether `restores` are exactly the restored block inputs, in block-input order.
+/// Whether `inputs` are distinct and `restores` are a subsequence of them in order.
 ///
-/// Each restore must match a distinct block input, scanned in order, and there must
-/// be no restore that is not a block input.
+/// Distinct inputs guarantee that any matched subsequence of `restores` has distinct
+/// outpoints and matches each outpoint's first occurrence, matching the map path's
+/// result on both valid and duplicate inputs.
 fn restores_follow_inputs(restores: &[UtxoAdd], inputs: &[OutPoint]) -> bool {
+    if restores.len() > inputs.len() {
+        return false;
+    }
+    match inputs.len() {
+        0..=1 => restores
+            .first()
+            .is_none_or(|add| inputs.first().is_some_and(|op| add.outpoint == *op)),
+        2..=32 => restores_follow_distinct_inputs::<64>(restores, inputs),
+        33..=128 => restores_follow_distinct_inputs::<256>(restores, inputs),
+        129..=512 => restores_follow_distinct_inputs::<1024>(restores, inputs),
+        513..=4096 => restores_follow_distinct_inputs::<8192>(restores, inputs),
+        4097..=8192 => restores_follow_distinct_inputs::<16384>(restores, inputs),
+        _ => false,
+    }
+}
+
+const MAX_SEEN_PROBES: usize = 32;
+const FIBONACCI_64: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn outpoint_slot<const SLOTS: usize>(outpoint: &OutPoint) -> usize {
+    let bytes = outpoint.txid.as_bytes();
+    let low = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let high = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let mixed = low
+        .wrapping_add(high.rotate_left(32))
+        .wrapping_add(u64::from(outpoint.vout).wrapping_mul(FIBONACCI_64))
+        .wrapping_mul(FIBONACCI_64);
+    let shift = 64 - SLOTS.trailing_zeros();
+    usize::try_from(mixed >> shift).unwrap_or(0)
+}
+
+#[inline(never)]
+fn restores_follow_distinct_inputs<const SLOTS: usize>(
+    restores: &[UtxoAdd],
+    inputs: &[OutPoint],
+) -> bool {
+    const {
+        assert!(SLOTS.is_power_of_two());
+        assert!(SLOTS <= 16_384);
+    }
+    let mut slots = [0_u16; SLOTS];
+    let mask = SLOTS - 1;
     let mut matched = 0;
-    for outpoint in inputs {
+    for (index, outpoint) in inputs.iter().enumerate() {
+        let Ok(entry) = u16::try_from(index + 1) else {
+            return false;
+        };
+        let mut slot = outpoint_slot::<SLOTS>(outpoint);
+        let mut inserted = false;
+        for _ in 0..MAX_SEEN_PROBES {
+            let held = slots[slot];
+            if held == 0 {
+                slots[slot] = entry;
+                inserted = true;
+                break;
+            }
+            if inputs[usize::from(held) - 1] == *outpoint {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if !inserted {
+            return false;
+        }
         if restores
             .get(matched)
             .is_some_and(|add| add.outpoint == *outpoint)
@@ -157,9 +224,10 @@ fn restores_follow_inputs(restores: &[UtxoAdd], inputs: &[OutPoint]) -> bool {
 
 /// Encodes restores that follow block-input order, without building a map.
 ///
-/// The block inputs are distinct, because a repeated spend fails block validation.
-/// For distinct inputs this pass yields the same bytes as the map form: the bitmap
-/// marks each restored input in order, and there are no extra restores.
+/// The caller checks `restores_follow_inputs`, so `inputs` are distinct and every
+/// restore matches its unique input in order. Under that precondition this pass
+/// yields the same bytes as the map form: the bitmap marks each restored input in
+/// order, and there are no extra restores.
 fn encode_in_block_order(
     restores: &[UtxoAdd],
     block_hash: Hash256,
@@ -762,6 +830,95 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_repeated_block_input_gives_the_map_path_result() {
+        let inputs = [outpoint(1, 0), outpoint(9, 9), outpoint(1, 0)];
+        let repeated = UndoBatch::from_parts(
+            vec![
+                coin(outpoint(1, 0), 10, p2pkh(0x11), false, 4),
+                coin(outpoint(1, 0), 20, p2pkh(0x22), true, 5),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            encode(&repeated, hash(9), &inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: hash(1),
+                vout: 0,
+            })
+        );
+        assert!(!restores_follow_inputs(repeated.restores(), &inputs));
+
+        let shifted = UndoBatch::from_parts(
+            vec![
+                coin(outpoint(9, 9), 10, p2pkh(0x11), false, 4),
+                coin(outpoint(1, 0), 20, p2pkh(0x22), true, 5),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            encode(&shifted, hash(9), &inputs),
+            encode_with_outpoint_map(shifted.restores(), hash(9), &inputs)
+        );
+        assert!(!restores_follow_inputs(shifted.restores(), &inputs));
+
+        let distinct_inputs = [outpoint(1, 0), outpoint(9, 9)];
+        assert_eq!(
+            encode(&repeated, hash(9), &distinct_inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: hash(1),
+                vout: 0,
+            })
+        );
+        assert!(!restores_follow_inputs(
+            repeated.restores(),
+            &distinct_inputs
+        ));
+    }
+
+    #[test]
+    fn inputs_beyond_stack_table_limit_still_match_the_map_path() -> Result<(), UndoCodecError> {
+        let mut inputs: Vec<OutPoint> = (0..8193_u32)
+            .map(|index| {
+                let mut bytes = [0_u8; 32];
+                bytes[..4].copy_from_slice(&index.to_le_bytes());
+                OutPoint::new(Txid(Hash256::from_le_bytes(&bytes)), index % 3)
+            })
+            .collect();
+        let restores: Vec<UtxoAdd> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 10 != 0)
+            .map(|(index, outpoint)| {
+                let height = u32::try_from(index).unwrap_or(u32::MAX);
+                coin(
+                    *outpoint,
+                    1000 + u64::from(height),
+                    p2pkh(0x33),
+                    false,
+                    height,
+                )
+            })
+            .collect();
+        let batch = UndoBatch::from_parts(restores, Vec::new());
+        assert!(!restores_follow_inputs(batch.restores(), &inputs));
+        let expected = encode_with_outpoint_map(batch.restores(), hash(7), &inputs)?;
+        assert_eq!(encode(&batch, hash(7), &inputs)?, expected);
+
+        inputs[8192] = inputs[1];
+        let mut dup = batch.restores().to_vec();
+        dup.push(coin(inputs[1], 5, p2pkh(0x44), false, 9));
+        let dup_batch = UndoBatch::from_parts(dup, Vec::new());
+        assert_eq!(
+            encode(&dup_batch, hash(7), &inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: inputs[1].txid.into(),
+                vout: inputs[1].vout,
+            })
+        );
+        Ok(())
+    }
+
     const COIN: u64 = 100_000_000;
 
     type CoinSpec = (Vec<u8>, u64, bool, u32);
@@ -773,6 +930,8 @@ mod tests {
         density: u8,
         inputs_per_tx: usize,
         txid_tail: [u8; 24],
+        input_span: Option<u8>,
+        duplicate_restore: Option<(usize, usize, CoinSpec)>,
         inputs: Vec<InputPlan>,
     }
 
@@ -857,14 +1016,29 @@ mod tests {
             prop_oneof![1 => Just(0_u8), 1 => Just(100), 2 => 0_u8..=100],
             1_usize..=16,
             any::<[u8; 24]>(),
+            prop_oneof![
+                2 => Just(None),
+                1 => (1_u8..=16).prop_map(Some),
+                1 => (17_u8..=100).prop_map(Some),
+            ],
+            prop_oneof![
+                3 => Just(None),
+                1 => (any::<usize>(), any::<usize>(), coin_strategy()).prop_map(Some),
+            ],
             prop::collection::vec((any::<bool>(), 0_u8..=99, coin_strategy()), 0..=300),
         )
-            .prop_map(|(density, inputs_per_tx, txid_tail, inputs)| BlockPlan {
-                density,
-                inputs_per_tx,
-                txid_tail,
-                inputs,
-            })
+            .prop_map(
+                |(density, inputs_per_tx, txid_tail, input_span, duplicate_restore, inputs)| {
+                    BlockPlan {
+                        density,
+                        inputs_per_tx,
+                        txid_tail,
+                        input_span,
+                        duplicate_restore,
+                        inputs,
+                    }
+                },
+            )
     }
 
     fn random_case(plan: BlockPlan) -> Case {
@@ -891,7 +1065,11 @@ mod tests {
                     same_block_vouts[referenced] = vout.saturating_add(1);
                     OutPoint::new(txids[referenced], vout)
                 } else {
-                    let counter = u64::try_from(input_index).unwrap_or(u64::MAX).to_le_bytes();
+                    let index = match plan.input_span {
+                        Some(span) => input_index % usize::from(span),
+                        None => input_index,
+                    };
+                    let counter = u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes();
                     let mut bytes = [0_u8; 32];
                     bytes[..8].copy_from_slice(&counter);
                     bytes[8..].copy_from_slice(&plan.txid_tail);
@@ -914,7 +1092,7 @@ mod tests {
             plan.inputs.len(),
             "the block holds one input for each planned input"
         );
-        let restores = plan
+        let mut restores: Vec<UtxoAdd> = plan
             .inputs
             .iter()
             .zip(&inputs)
@@ -923,6 +1101,13 @@ mod tests {
                 coin(*outpoint, *sats, script.clone(), *coinbase, *height)
             })
             .collect();
+        if let Some((source, insert_at, (script, sats, coinbase, height))) = plan.duplicate_restore
+            && !restores.is_empty()
+        {
+            let outpoint = restores[source % restores.len()].outpoint;
+            let at = insert_at % (restores.len() + 1);
+            restores.insert(at, coin(outpoint, sats, script, coinbase, height));
+        }
         Case {
             hash: block.block_hash().into(),
             txids,
@@ -1013,22 +1198,49 @@ mod tests {
     })]
 
         #[test]
-        fn restores_in_block_order_encode_to_the_map_form_bytes(plan in block_plan_strategy()) {
+        fn restores_in_block_order_and_repeated_inputs_give_the_map_path_result(plan in block_plan_strategy()) {
+            let has_duplicate_restore = plan.duplicate_restore.is_some();
             let case = random_case(plan);
-            prop_assume!(
-                case.inputs.iter().collect::<std::collections::HashSet<_>>().len()
-                    == case.inputs.len(),
-                "block inputs are distinct"
-            );
-            prop_assert!(restores_follow_inputs(&case.restores, &case.inputs));
-            let map_form = encode_with_outpoint_map(&case.restores, case.hash, &case.inputs)?;
-            assert_same_bytes(
-                &encode_in_block_order(&case.restores, case.hash, &case.inputs)?,
-                &map_form,
-            )?;
+            let distinct_inputs = case
+                .inputs
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == case.inputs.len();
+            let distinct_restores = case
+                .restores
+                .iter()
+                .map(|add| add.outpoint)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == case.restores.len();
+            let follows = restores_follow_inputs(&case.restores, &case.inputs);
+            if distinct_inputs && !has_duplicate_restore {
+                prop_assert!(follows);
+            } else if !distinct_inputs || !distinct_restores {
+                prop_assert!(!follows);
+            }
+            let map_form = encode_with_outpoint_map(&case.restores, case.hash, &case.inputs);
             let batch = UndoBatch::from_parts(case.restores, Vec::new());
-            assert_same_bytes(&encode(&batch, case.hash, &case.inputs)?, &map_form)?;
-            prop_assert_eq!(decode(&map_form, case.hash, &case.inputs)?, batch);
+            let encoded = encode(&batch, case.hash, &case.inputs);
+            prop_assert_eq!(&encoded, &map_form);
+            if !distinct_restores {
+                prop_assert!(
+                    matches!(encoded, Err(UndoCodecError::DuplicateOutpoint { .. })),
+                    "repeated restore must fail with DuplicateOutpoint"
+                );
+            }
+            if let Ok(map_bytes) = map_form {
+                if follows {
+                    assert_same_bytes(
+                        &encode_in_block_order(batch.restores(), case.hash, &case.inputs)?,
+                        &map_bytes,
+                    )?;
+                }
+                if distinct_inputs {
+                    prop_assert_eq!(decode(&map_bytes, case.hash, &case.inputs)?, batch);
+                }
+            }
         }
 
         #[test]
@@ -1042,11 +1254,6 @@ mod tests {
             extra_tx in any::<usize>(),
         ) {
             let case = random_case(plan);
-            prop_assume!(
-                case.inputs.iter().collect::<std::collections::HashSet<_>>().len()
-                    == case.inputs.len(),
-                "block inputs are distinct"
-            );
             let (restores, canonical) = scrambled_restores(
                 &case,
                 cut,
@@ -1058,10 +1265,24 @@ mod tests {
             );
             prop_assert!(!restores_follow_inputs(&restores, &case.inputs));
             let batch = UndoBatch::from_parts(restores, Vec::new());
-            let map_form = encode_with_outpoint_map(batch.restores(), case.hash, &case.inputs)?;
-            assert_same_bytes(&encode(&batch, case.hash, &case.inputs)?, &map_form)?;
-            assert_same_bytes(&encode(&canonical, case.hash, &case.inputs)?, &map_form)?;
-            prop_assert_eq!(decode(&map_form, case.hash, &case.inputs)?, canonical);
+            let map_form = encode_with_outpoint_map(batch.restores(), case.hash, &case.inputs);
+            let encoded = encode(&batch, case.hash, &case.inputs);
+            prop_assert_eq!(&encoded, &map_form);
+            let canonical_map =
+                encode_with_outpoint_map(canonical.restores(), case.hash, &case.inputs);
+            prop_assert_eq!(&encode(&canonical, case.hash, &case.inputs), &canonical_map);
+            let distinct_inputs = case
+                .inputs
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == case.inputs.len();
+            if let Ok(map_bytes) = map_form {
+                if distinct_inputs {
+                    assert_same_bytes(&canonical_map?, &map_bytes)?;
+                    prop_assert_eq!(decode(&map_bytes, case.hash, &case.inputs)?, canonical);
+                }
+            }
         }
     }
 }

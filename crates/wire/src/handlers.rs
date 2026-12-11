@@ -388,6 +388,7 @@ mod registry_tests {
 
     use alloc::collections::BTreeSet;
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use sonic_rs::{JsonValueTrait as _, json};
 
@@ -791,11 +792,27 @@ mod registry_tests {
         (Arc::new(ctx), chainstate)
     }
 
-    fn await_waiter(handler: &Handler) {
+    const ADMISSION_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn await_admission(handler: &Handler, worker_done: &AtomicBool) {
+        let deadline = std::time::Instant::now() + ADMISSION_WATCHDOG;
         let mut budget = handler.blocking_requests.lock();
-        while budget.0 == 0 {
-            handler.blocking_requests_changed.wait(&mut budget);
-        }
+        let timed_out = loop {
+            if budget.0 > 0 || worker_done.load(Ordering::SeqCst) {
+                break false;
+            }
+            if handler
+                .blocking_requests_changed
+                .wait_until(&mut budget, deadline)
+                .timed_out()
+            {
+                break budget.0 == 0 && !worker_done.load(Ordering::SeqCst);
+            }
+        };
+        assert!(
+            !timed_out,
+            "worker neither reserved a blocking slot nor finished within {ADMISSION_WATCHDOG:?}"
+        );
     }
 
     #[test]
@@ -817,8 +834,24 @@ mod registry_tests {
         );
         handler.configure_blocking_admission(2);
         let waiter = Arc::clone(&handler);
-        let task = std::thread::spawn(move || waiter.dispatch("waitforblockheight", &json!([1])));
-        await_waiter(&handler);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&worker_done);
+        let task = std::thread::spawn(move || {
+            let outcome = waiter.dispatch("waitforblockheight", &json!([1]));
+            {
+                let _budget = waiter.blocking_requests.lock();
+                finished.store(true, Ordering::SeqCst);
+                waiter.blocking_requests_changed.notify_all();
+            }
+            outcome
+        });
+        await_admission(&handler, &worker_done);
+        if handler.blocking_requests.lock().0 == 0 {
+            panic!(
+                "waitforblockheight finished without reserving a blocking slot: {:?}",
+                task.join()
+            );
+        }
         assert!(handler.dispatch("waitfornewblock", &json!([1])).is_err());
         assert_eq!(
             handler
