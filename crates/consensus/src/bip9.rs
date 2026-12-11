@@ -338,23 +338,18 @@ mod tests {
             mtps: mtps.iter().copied().collect(),
         };
 
-        // At the first boundary, MTP equality with start_time starts the
-        // deployment, while equality with timeout fails it (timeout wins).
         assert_eq!(compute_state(&ctx(&[(9, 99)], &[]), 10, params), Defined);
         assert_eq!(compute_state(&ctx(&[(9, 100)], &[]), 10, params), Started);
         assert_eq!(compute_state(&ctx(&[(9, 500)], &[]), 10, params), Failed);
 
-        // Timeout also wins over reaching the signalling threshold.
         assert_eq!(
             compute_state(&ctx(&[(9, 100), (19, 500)], &signalling), 20, params),
             Failed
         );
 
-        // Once locked in, the next boundary activates even if MTP has
-        // reached timeout.
         assert_eq!(
             compute_state(
-                &ctx(&[(9, 100), (19, 200), (29, 500)], &signalling),
+                &ctx(&[(9, 100), (19, 200), (29, 501)], &signalling),
                 30,
                 params
             ),
