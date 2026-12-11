@@ -41,6 +41,7 @@ mod storage;
 
 pub use bitcoin_rs_storage::data_dir_lock::DataDirLockError;
 pub use index::IndexWorkerError;
+pub(crate) use storage::PruneWorkerError;
 
 struct IndexChainCursorSource(Arc<ChainEventPublisher>);
 
@@ -81,6 +82,7 @@ pub struct NodeState {
     storage: NodeStorage,
     derived_index: index::DerivedIndexHost,
     prune_service: Option<Arc<dyn PruneService>>,
+    prune_trigger: Option<Arc<storage::AutomaticPruneTrigger>>,
     mempool_gateway: Arc<bitcoin_rs_mempool::MempoolGateway>,
     p2p: Arc<bitcoin_rs_p2p::P2pService>,
     inbound_tx_tx: Sender<crate::p2p::tx_policy::ingress::InboundBody>,
@@ -113,6 +115,11 @@ impl Drop for NodeState {
         }
         self.chainstate.request_shutdown();
         let _admission = self.chainstate.close();
+        if let Err(error) = self
+            .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
+        {
+            log::warn!("failed to join automatic prune worker during node state drop: {error}");
+        }
         self.p2p.shutdown();
         if let Err(error) = self
             .p2p
@@ -310,6 +317,16 @@ impl NodeState {
     pub fn request_shutdown(&self) {
         self.shutdown.trigger();
         self.chainstate.request_shutdown();
+    }
+
+    pub(crate) fn shutdown_prune_worker(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), PruneWorkerError> {
+        match &self.prune_trigger {
+            Some(trigger) => trigger.close_and_join(deadline),
+            None => Ok(()),
+        }
     }
 
     #[must_use]
@@ -3004,6 +3021,164 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
+            Ok(())
+        }
+
+        #[test]
+        fn automatic_prune_executes_only_its_selected_height() -> Result<(), TestError> {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let data_dir = dir.path().join("node");
+            std::fs::create_dir_all(data_dir.join("chainstate"))?;
+            let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+            let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(&data_dir)?);
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[1_u8; 32]);
+            let mut seed = store.new_batch();
+            for height in 1..=400_u32 {
+                seed.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::pruning::block_body_key(height, hash),
+                    &bitcoin_rs_storage::BlockFilePosition {
+                        file_no: 0,
+                        offset: u64::from(height) * 64,
+                        len: 3000,
+                    }
+                    .encode(),
+                );
+            }
+            seed.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &bitcoin_rs_storage::block_file_max_height_key(0),
+                &bitcoin_rs_storage::encode_block_file_max_height(400),
+            );
+            store.write(seed)?;
+            let durable_tip_height = Arc::new(AtomicU32::new(120));
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::clone(&durable_tip_height),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+                1,
+            )?);
+            let manual = service.prune_to_height(100).map_err(|error| {
+                TestError::message(format!("capped manual prune failed: {error}"))
+            })?;
+            assert_eq!(manual.pruneheight, 100);
+            durable_tip_height.store(400, Ordering::SeqCst);
+            let automatic = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?
+                .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
+            assert_eq!(automatic.pruneheight, 52);
+            let body_key = |height| bitcoin_rs_storage::pruning::block_body_key(height, hash);
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &body_key(70))?
+                    .is_some(),
+                "automatic prune must retain bodies at and above its selected cutoff"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &body_key(50))?
+                    .is_none()
+            );
+            assert_eq!(
+                bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
+                Some(100)
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn automatic_prune_recovers_orphans_without_a_new_selection() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let data_dir = dir.path().join("node");
+            std::fs::create_dir_all(data_dir.join("chainstate"))?;
+            let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+            let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(&data_dir)?);
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[2_u8; 32]);
+            let mut seed = store.new_batch();
+            for height in 1..=400_u32 {
+                seed.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::pruning::block_body_key(height, hash),
+                    &bitcoin_rs_storage::BlockFilePosition {
+                        file_no: 0,
+                        offset: u64::from(height) * 64,
+                        len: 10,
+                    }
+                    .encode(),
+                );
+            }
+            seed.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &bitcoin_rs_storage::block_file_max_height_key(0),
+                &bitcoin_rs_storage::encode_block_file_max_height(400),
+            );
+            store.write(seed)?;
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(std::sync::atomic::AtomicU32::new(400)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+                1,
+            )?);
+            service
+                .prune_to_height(60)
+                .map_err(|error| TestError::message(format!("manual prune failed: {error}")))?;
+            let orphan_path = data_dir.join("blocks").join("blk00001.dat");
+            std::fs::write(&orphan_path, b"orphaned-flat-file")?;
+            let orphan_max_key = bitcoin_rs_storage::block_file_max_height_key(1);
+            let mut orphaned = store.new_batch();
+            orphaned.put(
+                bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                &orphan_max_key,
+                &bitcoin_rs_storage::encode_block_file_max_height(59),
+            );
+            store.write(orphaned)?;
+            let selected = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?;
+            assert!(
+                selected.is_none(),
+                "remaining bodies already fit the target"
+            );
+            assert!(
+                std::fs::metadata(&orphan_path).is_err(),
+                "automatic prune must reclaim orphaned files without a new selection"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &orphan_max_key)?
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &bitcoin_rs_storage::pruning::block_body_key(60, hash)
+                    )?
+                    .is_some()
+            );
+            assert_eq!(
+                bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
+                Some(60)
+            );
             Ok(())
         }
     }

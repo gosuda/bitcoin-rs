@@ -8,7 +8,7 @@ use crate::pruning::{PruneError, PruneOutcome, PrunePolicy, row_len_u64};
 
 const BLOCK_BODY_PREFIX: u8 = b'b';
 pub(crate) const BLOCK_BODY_PREFIX_BYTES: &[u8] = b"b";
-const BLOCK_FILE_PREFIX_BYTES: &[u8] = b"blkfile";
+pub(crate) const BLOCK_FILE_PREFIX_BYTES: &[u8] = b"blkfile";
 const BLOCK_FILE_KEY_LEN: usize = 11;
 const HEIGHT_START: usize = 1;
 const HEIGHT_END: usize = 5;
@@ -144,4 +144,16 @@ fn row_height(key: &[u8], prefix: &[u8]) -> Option<u32> {
     let mut bytes = [0_u8; 4];
     bytes.copy_from_slice(&key[HEIGHT_START..HEIGHT_END]);
     Some(u32::from_be_bytes(bytes))
+}
+
+#[must_use]
+pub(crate) fn decode_block_body_locator(key: &[u8]) -> Option<(u32, [u8; 32])> {
+    if key.len() != KEY_LEN || key[0] != BLOCK_BODY_PREFIX {
+        return None;
+    }
+    let mut height_bytes = [0_u8; 4];
+    height_bytes.copy_from_slice(&key[HEIGHT_START..HEIGHT_END]);
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(&key[HEIGHT_END..]);
+    Some((u32::from_be_bytes(height_bytes), hash))
 }

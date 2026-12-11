@@ -1,10 +1,6 @@
 use crate::primitives::{
-    BlockImage, Hash256, Header, Tx, TxOut, TxView, Txid, Wtxid,
-    encode::{double_sha256, finalize_double_sha256},
-    layout::{ParsedBlock, ParsedTransaction},
-    varint,
+    BlockImage, Hash256, Header, Tx, TxOut, TxView, Txid, Wtxid, layout::ParsedBlock, varint,
 };
-use sha2::{Digest, Sha256};
 
 use crate::verify_block::{compute_merkle_root, merkle_root_and_mutation_borrowed};
 
@@ -35,15 +31,17 @@ impl BlockFacts {
         let mut has_witness = false;
 
         for tx in parsed.transactions() {
-            let (txid, base_size) = txid_and_base_size(tx);
-            if tx.is_segwit() {
+            let identity = tx.identity();
+            let txid = identity.txid();
+            let base_size = u64::from(identity.base_size());
+            if let Some(wtxid) = identity.wtxid() {
                 has_witness = true;
                 let ids = wtxids.get_or_insert_with(|| {
                     let mut ids = Vec::with_capacity(tx_count);
                     ids.extend(txids.iter().copied().map(|id: Txid| Wtxid(id.0)));
                     ids
                 });
-                ids.push(wtxid_from_span(tx));
+                ids.push(wtxid);
             } else if let Some(ids) = wtxids.as_mut() {
                 ids.push(Wtxid(txid.0));
             }
@@ -385,29 +383,6 @@ fn witness_merkle_root_of(wtxids: &[Wtxid]) -> Option<Txid> {
     leaves.push([0_u8; 32]);
     leaves.extend(wtxids.iter().skip(1).map(|wtxid| *wtxid.as_bytes()));
     compute_merkle_root(&mut leaves).map(|root| Txid(Hash256::from_le_bytes(&root)))
-}
-
-fn txid_and_base_size(tx: &ParsedTransaction<'_>) -> (Txid, u64) {
-    let parts = tx.stripped_parts();
-    if !tx.is_segwit() {
-        return (Txid(double_sha256(parts[0])), u64::from(tx.span().len()));
-    }
-
-    let mut engine = Sha256::new();
-    let mut base_size = 0;
-    for part in parts {
-        engine.update(part);
-        base_size += len_u64(part.len());
-    }
-    (Txid(finalize_double_sha256(engine)), base_size)
-}
-
-fn wtxid_from_span(tx: &ParsedTransaction<'_>) -> Wtxid {
-    debug_assert!(tx.is_segwit());
-    let bytes = tx
-        .span_bytes(tx.span())
-        .unwrap_or_else(|| unreachable!("span belongs to the parsed image"));
-    Wtxid(double_sha256(bytes))
 }
 
 fn len_u64(len: usize) -> u64 {

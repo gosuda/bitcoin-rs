@@ -96,6 +96,8 @@ pub enum RunError {
     BlockAnnouncePanicked,
     #[error("chainstate maintenance worker panicked")]
     MaintenanceWorkerPanicked,
+    #[error("automatic prune worker panicked")]
+    PruneWorkerPanicked,
     #[cfg(feature = "pool")]
     #[error("pool session bound overflow")]
     PoolSessionBoundOverflow,

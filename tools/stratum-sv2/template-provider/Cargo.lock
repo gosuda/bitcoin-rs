@@ -418,6 +418,7 @@ dependencies = [
  "corepc-types",
  "crossbeam-channel",
  "hashbrown 0.17.2",
+ "log",
  "metrics",
  "miniscript",
  "mio",

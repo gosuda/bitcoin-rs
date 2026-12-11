@@ -4330,8 +4330,8 @@ mod prune_then_reorg {
     use bitcoin_rs_storage::pruning::{
         BLOCK_DATA_CF, ExecutedFrontier, HistoryAccess, HistoryUnavailable, PrunePolicy,
         RetentionBudget, RetentionRegistry, block_body_key, load_executed_frontier,
-        load_pruneheight, prune_to_height, reclaim_staged_flat_block_files,
-        stage_block_and_undo_prune,
+        load_pruneheight, prune_to_height, reclaim_pruned_flat_block_files,
+        reclaim_staged_flat_block_files, stage_block_and_undo_prune,
     };
     use bitcoin_rs_storage::{
         BatchOp, BlockFilePosition, BufferedWriteBatch, ColumnFamily, FlatFileBlockStore, KvIter,
@@ -4482,6 +4482,80 @@ mod prune_then_reorg {
         assert!(undo_store.load_undo(11, fake_hash(11))?.is_some());
         assert!(undo_store.load_undo(12, fake_hash(12))?.is_some());
         assert_eq!(load_pruneheight(&*store)?, Some(11));
+        Ok(())
+    }
+
+    #[test]
+    fn frontier_reclaim_removes_files_orphaned_by_an_interrupted_pass() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(
+            &store,
+            &block_files,
+            &[
+                (10, b"block-body"),
+                (11, b"block-body"),
+                (12, b"block-body"),
+            ],
+        )?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+
+        let orphan_path = block_files.file_path(1);
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        let orphan_max_key = block_file_max_height_key(1);
+        let mut orphan_batch = store.new_batch();
+        orphan_batch.put(
+            BLOCK_DATA_CF,
+            &orphan_max_key,
+            &encode_block_file_max_height(10),
+        );
+        store.write(orphan_batch)?;
+
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(
+            std::fs::metadata(&orphan_path).is_err(),
+            "orphaned block file must be reclaimed"
+        );
+        assert!(!row_stored(&store, &orphan_max_key)?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
+        assert!(row_stored(&store, &block_body_key(12, fake_hash(12)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn frontier_reclaim_retries_after_a_transient_unlink_failure() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(&store, &block_files, &[(10, b"block-body")])?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+
+        let orphan_path = block_files.file_path(1);
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        let orphan_max_key = block_file_max_height_key(1);
+        let mut orphan_batch = store.new_batch();
+        orphan_batch.put(
+            BLOCK_DATA_CF,
+            &orphan_max_key,
+            &encode_block_file_max_height(10),
+        );
+        store.write(orphan_batch)?;
+
+        std::fs::remove_file(&orphan_path)?;
+        std::fs::create_dir(&orphan_path)?;
+        assert!(reclaim_pruned_flat_block_files(&*store, &block_files).is_err());
+        assert!(row_stored(&store, &orphan_max_key)?);
+
+        std::fs::remove_dir(&orphan_path)?;
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(!orphan_path.exists());
+        assert!(!row_stored(&store, &orphan_max_key)?);
         Ok(())
     }
 

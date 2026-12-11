@@ -210,7 +210,8 @@ impl ChainFollowers {
                     bitcoin_rs_mempool::ChainChangeError::AlreadyActive
                     | bitcoin_rs_mempool::ChainChangeError::GenerationMoved
                     | bitcoin_rs_mempool::ChainChangeError::ForeignGuard
-                    | bitcoin_rs_mempool::ChainChangeError::DeliveryQueueFull => {
+                    | bitcoin_rs_mempool::ChainChangeError::DeliveryQueueFull
+                    | bitcoin_rs_mempool::ChainChangeError::SnapshotUnavailable => {
                         bitcoin_rs_chain::ApplyError::ConcurrentChainChange
                     }
                     bitcoin_rs_mempool::ChainChangeError::Overflow => {
@@ -745,6 +746,9 @@ mod tests {
     }
 
     impl AdmissionChain for AdmissionCoins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.prevouts.read().clone(),
@@ -753,7 +757,6 @@ mod tests {
                 prevout_meta: hashbrown::HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }

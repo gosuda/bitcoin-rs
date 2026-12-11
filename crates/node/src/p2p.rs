@@ -698,6 +698,9 @@ mod compact_blocks_tests {
 
     struct MissingCoins;
     impl bitcoin_rs_mempool::AdmissionChain for MissingCoins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<bitcoin_rs_mempool::ChainAdmissionSnapshot> {
             Some(bitcoin_rs_mempool::ChainAdmissionSnapshot {
                 prevouts: Vec::new(),
@@ -1330,6 +1333,9 @@ mod dispatch_tests {
     fn gateway_holding_witness_tx(orphan: bool) -> (MempoolGateway, Arc<Tx>) {
         struct MissingCoins;
         impl AdmissionChain for MissingCoins {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 Some(ChainAdmissionSnapshot {
                     prevouts: Vec::new(),
