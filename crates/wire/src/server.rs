@@ -21,8 +21,45 @@ const MAX_HEADER_COUNT: usize = 100;
 const RESERVED_POOL_DIVISOR: usize = 4;
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONNECTION_REQUESTS: usize = 1_000;
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
+
+pub(crate) const MAX_BROADCAST_BODY_BYTES: usize = 800_000;
+
+const MAX_INFLIGHT_BODY_BYTES: usize = 16 * 1_024 * 1_024;
+
+#[derive(Debug, Default)]
+pub(crate) struct HttpBodyBudget {
+    used: Mutex<usize>,
+}
+
+impl HttpBodyBudget {
+    pub(crate) fn try_acquire(&self, bytes: usize) -> Option<BodyPermit<'_>> {
+        let mut used = self.used.lock();
+        if bytes > MAX_INFLIGHT_BODY_BYTES.saturating_sub(*used) {
+            return None;
+        }
+        *used += bytes;
+        Some(BodyPermit {
+            budget: self,
+            bytes,
+        })
+    }
+}
+
+pub(crate) struct BodyPermit<'a> {
+    budget: &'a HttpBodyBudget,
+    bytes: usize,
+}
+
+impl Drop for BodyPermit<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock();
+        *used -= self.bytes;
+    }
+}
 
 const WRONG_CREDENTIALS_DELAY: Duration = Duration::from_millis(250);
 
@@ -360,6 +397,7 @@ impl RpcServer {
                     surface,
                     policy,
                     connection_shutdown,
+                    MAX_CONNECTION_LIFETIME,
                 ) {
                     debug!(%error, "rpc connection closed with error");
                 }
@@ -615,7 +653,7 @@ impl Drop for RpcStop {
 
 /// A `shutdown` on a duplicated handle does not wake a pending `recv` on
 /// Windows; the deadline stream substitutes the wake with a capped poll.
-#[cfg(windows)]
+/// The connection watch reuses the same cap so a parked peek rechecks shutdown, disconnect, and the lifetime deadline on every platform.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 struct RequestDeadlineStream {
@@ -696,6 +734,93 @@ impl Read for RequestDeadlineStream {
     }
 }
 
+const DISCONNECT_WATCH_STACK_BYTES: usize = 256 * 1_024;
+
+struct ConnectionWatch {
+    disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    socket: Option<TcpStream>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ConnectionWatch {
+    fn spawn(
+        socket: &TcpStream,
+        disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+        shutdown: bitcoin_rs_consensus::latch::LatchReader,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let peek = socket.try_clone().ok()?;
+        peek.set_read_timeout(Some(CANCEL_POLL)).ok()?;
+        let waker = peek.try_clone().ok()?;
+        let handle = {
+            let disconnect = Arc::clone(&disconnect);
+            thread::Builder::new()
+                .name("rpc-conn-watch".to_owned())
+                .stack_size(DISCONNECT_WATCH_STACK_BYTES)
+                .spawn(move || connection_watch(peek, disconnect, shutdown, deadline))
+                .ok()?
+        };
+        Some(Self {
+            disconnect,
+            socket: Some(waker),
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for ConnectionWatch {
+    fn drop(&mut self) {
+        self.disconnect.trigger();
+        if let Some(socket) = self.socket.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Read);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn connection_watch(
+    stream: TcpStream,
+    disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    deadline: Instant,
+) {
+    let cancelled = disconnect.reader();
+    let mut probe = [0_u8; 1];
+    loop {
+        if shutdown.is_triggered() || cancelled.is_triggered() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            disconnect.trigger();
+            return;
+        }
+        let probed = stream.peek(&mut probe);
+        if peek_ends_watch(&probed) {
+            disconnect.trigger();
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn peek_ends_watch(probed: &io::Result<usize>) -> bool {
+    match probed {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 fn serve_connection_with_policy(
     stream: TcpStream,
     auth: &Auth,
@@ -705,11 +830,29 @@ fn serve_connection_with_policy(
     surface: RpcSurface,
     policy: PublicPolicy,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    connection_lifetime: Duration,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(idle_timeout))?;
+    let shutdown_watch = shutdown.clone();
     let mut reader = BufReader::new(RequestDeadlineStream::new(stream, idle_timeout, shutdown));
+    let disconnect = Arc::new(handler.stop_reader().child());
+    let born = Instant::now();
+    let deadline = born + connection_lifetime;
+    let _watch = ConnectionWatch::spawn(
+        reader.get_mut().socket_mut(),
+        Arc::clone(&disconnect),
+        shutdown_watch,
+        deadline,
+    )
+    .ok_or_else(|| io::Error::other("disconnect watch unavailable"))?;
+    let cancel = disconnect.reader();
+    let mut served = 0_usize;
     loop {
-        reader.get_mut().reset_deadline(idle_timeout);
+        if served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        reader.get_mut().reset_deadline(idle_timeout.min(remaining));
         if reader.fill_buf()?.is_empty() {
             return Ok(());
         }
@@ -758,18 +901,83 @@ fn serve_connection_with_policy(
         if authenticate_json_rpc_head(auth, &mut reader, &head)? {
             return Ok(());
         }
-        reader.get_mut().reset_deadline(REQUEST_BODY_TIMEOUT);
-        let request = match read_request_body(&mut reader, head) {
-            Ok(request) => request,
-            Err(error) => {
-                return handle_read_error(
-                    reader.get_mut().socket_mut(),
-                    error,
-                    rest_enabled,
-                    surface,
-                    "malformed http request",
-                );
+        if matches!(route, HttpRoute::Rest { .. } | HttpRoute::RestPost { .. }) && !rest_enabled {
+            write_not_found(reader.get_mut().socket_mut(), false, CorsPolicy::Disabled)?;
+            return Ok(());
+        }
+        let body_limit = route_body_limit(&route);
+        if body_limit > 0 && head.content_length > body_limit {
+            refuse_over_body_limit(
+                reader.get_mut().socket_mut(),
+                &route,
+                &policy,
+                head.origin.as_deref(),
+            )?;
+            drain_refused_body(&mut reader, head.content_length);
+            return Ok(());
+        }
+        let skip_body = body_limit == 0 && head.content_length > 0;
+        let _body_permit = if skip_body || head.content_length == 0 {
+            None
+        } else {
+            match handler.http_body_budget.try_acquire(head.content_length) {
+                Some(permit) => Some(permit),
+                None => {
+                    let cors = match &route {
+                        HttpRoute::EsploraPost { surface, path } if *path == "/tx" => {
+                            let allow_origin = if *surface == HttpSurface::EsploraPublic {
+                                policy.cors_allow_origin(head.origin.as_deref())
+                            } else {
+                                Some("*".to_owned())
+                            };
+                            surface.cors_policy(allow_origin)
+                        }
+                        _ => CorsPolicy::Disabled,
+                    };
+                    write_response(
+                        reader.get_mut().socket_mut(),
+                        &crate::rest::Response {
+                            status: 503,
+                            reason: "Service Unavailable",
+                            content_type: "application/json",
+                            body: b"busy".to_vec(),
+                        },
+                        false,
+                        cors,
+                    )?;
+                    return Ok(());
+                }
             }
+        };
+        reader.get_mut().reset_deadline(REQUEST_BODY_TIMEOUT);
+        let request = if skip_body {
+            HttpRequest {
+                method: head.method,
+                path: head.path,
+                keep_alive: false,
+                body: Vec::new(),
+                host: head.host,
+                origin: head.origin,
+            }
+        } else {
+            match read_request_body(&mut reader, head) {
+                Ok(request) => request,
+                Err(error) => {
+                    return handle_read_error(
+                        reader.get_mut().socket_mut(),
+                        error,
+                        rest_enabled,
+                        surface,
+                        "malformed http request",
+                    );
+                }
+            }
+        };
+        served += 1;
+        let expired = served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline;
+        let request = HttpRequest {
+            keep_alive: request.keep_alive && !expired,
+            ..request
         };
         if handler.is_stopping() {
             return Ok(());
@@ -781,6 +989,8 @@ fn serve_connection_with_policy(
             handler,
             rest_enabled,
             &policy,
+            &cancel,
+            deadline,
         )? {
             return Ok(());
         }
@@ -867,12 +1077,26 @@ fn drain_request(reader: &mut BufReader<RequestDeadlineStream>, declared: usize)
     }
 }
 
+fn drain_refused_body(reader: &mut BufReader<RequestDeadlineStream>, declared: usize) {
+    reader.get_mut().reset_deadline(DRAIN_BUDGET);
+    let mut remaining = declared;
+    let mut chunk = [0_u8; BODY_READ_CHUNK];
+    while remaining > 0 {
+        match reader.read(&mut chunk[..remaining.min(BODY_READ_CHUNK)]) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => remaining = remaining.saturating_sub(read),
+        }
+    }
+}
+
 fn dispatch_http_request(
     stream: &mut TcpStream,
     request: &HttpRequest,
     handler: &Handler,
     rest_enabled: bool,
     policy: &PublicPolicy,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    deadline: Instant,
 ) -> io::Result<bool> {
     let keep_alive = request.keep_alive;
     match classify(&request.method, &request.path) {
@@ -950,8 +1174,8 @@ fn dispatch_http_request(
             write_not_found(stream, keep_alive, CorsPolicy::Disabled)?;
         }
         HttpRoute::JsonRpc => {
-            let response = handle_json(handler, &request.body);
-            let keep_alive = keep_alive && !response.close;
+            let response = handle_json_with_cancel(handler, &request.body, cancel);
+            let keep_alive = keep_alive && !response.close && Instant::now() < deadline;
             if let Some(body) = response.body.as_ref() {
                 write_json(stream, response.status, response.reason, body, keep_alive)?;
             } else {
@@ -1420,7 +1644,20 @@ fn check_json_depth(body: &[u8]) -> Result<(), RpcError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-seam"))]
 pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
+    handle_json_with_cancel(
+        handler,
+        body,
+        &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+    )
+}
+
+pub(crate) fn handle_json_with_cancel(
+    handler: &Handler,
+    body: &[u8],
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> JsonResponse {
     let body_str = match core::str::from_utf8(body) {
         Ok(body) => body,
         Err(error) => {
@@ -1437,7 +1674,7 @@ pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
         }
     };
 
-    handle_decoded_json(handler, &request)
+    handle_decoded_json(handler, &request, cancel)
 }
 
 const MAX_BATCH_ELEMENTS: usize = 1_000;
@@ -1446,7 +1683,11 @@ fn v2_notification(request: &Value) -> bool {
     request.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && request.get("id").is_none()
 }
 
-fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
+fn handle_decoded_json(
+    handler: &Handler,
+    request: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> JsonResponse {
     if let Some(requests) = request.as_array() {
         if requests.len() > MAX_BATCH_ELEMENTS {
             return legacy_error_response(
@@ -1466,7 +1707,7 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
         let mut worker_held = false;
         for request in requests {
             let notification = v2_notification(request);
-            let response = handle_single_json(handler, request);
+            let response = handle_single_json(handler, request, cancel);
             let blocked =
                 crate::registry::blocking_request(request) && !response.pre_reservation_refusal();
             match response {
@@ -1504,7 +1745,7 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
         );
     }
 
-    let response = handle_single_json(handler, request);
+    let response = handle_single_json(handler, request, cancel);
     let status = response.http_status();
     let close = close && !response.pre_reservation_refusal();
     match response {
@@ -1524,7 +1765,11 @@ fn handle_decoded_json(handler: &Handler, request: &Value) -> JsonResponse {
     }
 }
 
-fn handle_single_json(handler: &Handler, request: &Value) -> CallResponse {
+fn handle_single_json(
+    handler: &Handler,
+    request: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> CallResponse {
     let id = request.get("id").cloned().unwrap_or_else(Value::new_null);
     if !request.is_object() {
         let error = RpcError::InvalidRequest("Invalid Request object");
@@ -1566,7 +1811,7 @@ fn handle_single_json(handler: &Handler, request: &Value) -> CallResponse {
     } else {
         params
     };
-    let result = handler.dispatch(method, params);
+    let result = handler.dispatch_with_cancel(method, params, cancel);
     let pre_reservation_refusal = matches!(&result, Err(RpcError::ScanInProgress(_)));
     if v2_notification(request) {
         return CallResponse::Notification {
@@ -1823,6 +2068,59 @@ fn is_esplora_route(route: &HttpRoute<'_>) -> bool {
 
 fn is_broadcast_route(route: &HttpRoute<'_>) -> bool {
     matches!(route, HttpRoute::EsploraPost { path: "/tx", .. })
+}
+
+fn route_body_limit(route: &HttpRoute<'_>) -> usize {
+    match route {
+        HttpRoute::JsonRpc => MAX_BODY_BYTES,
+        HttpRoute::RestPost { .. } => crate::rest::MAX_GETUTXOS_BODY_BYTES,
+        HttpRoute::EsploraPost { surface, path } => {
+            if *path == "/tx" {
+                MAX_BROADCAST_BODY_BYTES
+            } else if *surface == HttpSurface::EsploraBackend
+                && crate::esplora::admission::is_backend_bulk_post(path)
+            {
+                MAX_BODY_BYTES
+            } else {
+                0
+            }
+        }
+        HttpRoute::Rest { .. }
+        | HttpRoute::EsploraGet { .. }
+        | HttpRoute::Preflight { .. }
+        | HttpRoute::NotFound => 0,
+    }
+}
+
+fn refuse_over_body_limit(
+    stream: &mut TcpStream,
+    route: &HttpRoute<'_>,
+    policy: &PublicPolicy,
+    origin: Option<&str>,
+) -> io::Result<()> {
+    if let HttpRoute::EsploraPost { surface, path } = route {
+        if *path == "/tx" {
+            let allow_origin = if *surface == HttpSurface::EsploraPublic {
+                policy.cors_allow_origin(origin)
+            } else {
+                Some("*".to_owned())
+            };
+            return write_response(
+                stream,
+                &crate::rest::Response {
+                    status: 400,
+                    reason: "Bad Request",
+                    content_type: "text/plain",
+                    body: crate::handlers::tx::BROADCAST_HEX_LIMIT_ERROR
+                        .as_bytes()
+                        .to_vec(),
+                },
+                false,
+                surface.cors_policy(allow_origin),
+            );
+        }
+    }
+    write_status(stream, 400, "Bad Request", b"body too large", false)
 }
 
 fn write_response(
@@ -2293,6 +2591,248 @@ mod tests {
             }
         }
 
+        #[test]
+        fn keep_alive_cap_closes_after_request_budget() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let mut stream = public.connect()?;
+            for index in 0..MAX_CONNECTION_REQUESTS {
+                stream.write_all(
+                    b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )?;
+                let response = read_response(&mut stream)?;
+                assert!(response.starts_with("HTTP/1.1 200"), "{index}: {response}");
+                let last = index + 1 == MAX_CONNECTION_REQUESTS;
+                assert_eq!(
+                    response.contains("Connection: keep-alive"),
+                    !last,
+                    "{index}: {response}"
+                );
+                assert_eq!(
+                    response.contains("Connection: close"),
+                    last,
+                    "{index}: {response}"
+                );
+            }
+            let mut drained = [0_u8; 1];
+            assert_eq!(stream.read(&mut drained)?, 0);
+            Ok(())
+        }
+
+        #[test]
+        fn expired_connection_closes_before_dispatch() -> io::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(Arc::new(Context::new())),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::ZERO,
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(body);
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(&request)?;
+            let mut response = Vec::new();
+            match client.read_to_end(&mut response) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error),
+            }
+            assert!(
+                response.is_empty(),
+                "an expired connection must close without dispatch: {}",
+                String::from_utf8_lossy(&response)
+            );
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
+        struct LifetimeProbeControl;
+
+        impl crate::mining::MiningControl for LifetimeProbeControl {
+            fn get_block_template(
+                &self,
+                _request: crate::mining::BlockTemplateRequest,
+            ) -> Result<crate::mining::BlockTemplateResult, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not template".into(),
+                ))
+            }
+
+            fn get_block_template_cancel(
+                &self,
+                _request: crate::mining::BlockTemplateRequest,
+                cancel: &bitcoin_rs_consensus::latch::LatchReader,
+            ) -> Result<crate::mining::BlockTemplateResult, crate::mining::MiningControlError>
+            {
+                let _ = cancel.closed().recv_timeout(Duration::from_secs(30));
+                if cancel.is_triggered() {
+                    Err(crate::mining::MiningControlError::Unavailable(
+                        "request cancelled".into(),
+                    ))
+                } else {
+                    Err(crate::mining::MiningControlError::Unavailable(
+                        "probe was not cancelled".into(),
+                    ))
+                }
+            }
+
+            fn mining_info(
+                &self,
+            ) -> Result<crate::mining::MiningInfo, crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn network_hash_ps(
+                &self,
+                _lookup: i64,
+                _height: i64,
+            ) -> Result<f64, crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn submit_block(
+                &self,
+                _payload: bitcoin_rs_consensus::primitives::BlockImage,
+            ) -> Result<crate::mining::BlockValidationResult, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn submit_header(
+                &self,
+                _header: bitcoin_rs_consensus::primitives::Header,
+            ) -> Result<(), crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn publish_generation(&self) {}
+
+            fn publish_fee_delta_generation(&self, _fee_delta_sequence: u64) {}
+
+            fn generate(
+                &self,
+                _request: crate::mining::GenerateRequest,
+            ) -> Result<Vec<crate::mining::GeneratedBlock>, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+        }
+
+        #[test]
+        fn lifetime_deadline_cancels_long_poll() -> io::Result<()> {
+            let mut context = Context::new();
+            context.chain.chain_network = bitcoin_rs_consensus::primitives::Network::Regtest;
+            let context = Arc::new(context.with_mining_control(Arc::new(LifetimeProbeControl)));
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(context),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::from_secs(2),
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#;
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(request.as_bytes())?;
+            client.write_all(body)?;
+            let response = read_response(&mut client)?;
+            assert!(
+                response.contains("request cancelled"),
+                "an expired long poll must report cancellation: {response}"
+            );
+            assert!(
+                response.contains("Connection: close"),
+                "an expired connection must retire: {response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(client.read(&mut drained)?, 0);
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
+        #[test]
+        fn lifetime_expiry_during_body_read_closes_with_connection_close() -> io::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(Arc::new(Context::new())),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::from_secs(1),
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(head.as_bytes())?;
+            thread::sleep(Duration::from_secs(4));
+            client.write_all(body)?;
+            let response = read_response(&mut client)?;
+            assert!(
+                response.contains("\"result\""),
+                "a request read past expiry is answered, not dropped: {response}"
+            );
+            assert!(
+                response.contains("Connection: close"),
+                "an expired connection must retire: {response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(client.read(&mut drained)?, 0);
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
         // WF-02
         #[test]
         fn split_listener_routes_are_closed_before_authentication_and_body_upload() -> io::Result<()>
@@ -2425,6 +2965,90 @@ mod tests {
                 b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             )?;
             assert!(!read.starts_with("HTTP/1.1 404 Not Found"), "{read}");
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn broadcast_head_over_limit_refuses_without_reading_body() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let mut stream = public.connect()?;
+            stream.write_all(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+            )?;
+            let response = read_response(&mut stream)?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                response.contains("transaction hex exceeds the broadcast size limit"),
+                "{response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(stream.read(&mut drained)?, 0);
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn broadcast_body_at_limit_reaches_handler() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let hex = "00".repeat(400_000);
+            let head = format!(
+                "POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                hex.len()
+            );
+            let mut request = head.into_bytes();
+            request.extend_from_slice(hex.as_bytes());
+            let response = public.request(&request)?;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                !response.contains("transaction hex exceeds the broadcast size limit"),
+                "{response}"
+            );
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn exhausted_body_budget_refuses_without_reading() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let _held = public
+                .handler
+                .http_body_budget
+                .try_acquire(MAX_INFLIGHT_BODY_BYTES)
+                .expect("full budget");
+            let mut stream = public.connect()?;
+            stream.write_all(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            )?;
+            let response = read_response(&mut stream)?;
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            assert!(
+                response.contains("Access-Control-Allow-Origin:"),
+                "{response}"
+            );
+            Ok(())
+        }
+
+        // API-08
+        #[test]
+        fn public_body_budget_exhaustion_preserves_management_rpc() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let management = RunningServer::start(&context, RpcSurface::Management, 8)?;
+            let _held = public
+                .handler
+                .http_body_budget
+                .try_acquire(MAX_INFLIGHT_BODY_BYTES)
+                .expect("full budget");
+            let refused = public.request(
+                b"POST /api/tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n00",
+            )?;
+            assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+            let response = management.request(&management_request())?;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
             Ok(())
         }
 
@@ -2618,6 +3242,7 @@ mod tests {
             surface,
             PublicPolicy::default(),
             shutdown,
+            MAX_CONNECTION_LIFETIME,
         )
     }
 
@@ -3026,6 +3651,25 @@ mod tests {
         assert_eq!(attempts, 0);
         assert!(handler.is_stopping());
         Ok(())
+    }
+
+    #[test]
+    fn watcher_ignores_transient_peek_errors() {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, Interrupted, TimedOut, WouldBlock};
+        assert!(peek_ends_watch(&Ok(0)));
+        assert!(!peek_ends_watch(&Ok(1)));
+        for kind in [Interrupted, WouldBlock, TimedOut] {
+            assert!(
+                !peek_ends_watch(&Err(io::Error::new(kind, "transient"))),
+                "{kind:?}"
+            );
+        }
+        for kind in [ConnectionReset, BrokenPipe] {
+            assert!(
+                peek_ends_watch(&Err(io::Error::new(kind, "fatal"))),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -3718,7 +4362,11 @@ mod tests {
         let at_limit = (0..MAX_BATCH_ELEMENTS)
             .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"getblockcount","params":[]}))
             .collect::<Vec<_>>();
-        let accepted = handle_decoded_json(&handler, &Value::from(at_limit));
+        let accepted = handle_decoded_json(
+            &handler,
+            &Value::from(at_limit),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(accepted.status, 200, "a batch at the limit is served");
         assert_eq!(
             accepted
@@ -3740,7 +4388,11 @@ mod tests {
             "method": "setnetworkactive",
             "params": [false],
         }));
-        let refused = handle_decoded_json(&handler, &Value::from(too_many));
+        let refused = handle_decoded_json(
+            &handler,
+            &Value::from(too_many),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(
             refused.status, 400,
             "an over-limit batch is refused as a request error"
@@ -4795,7 +5447,11 @@ mod tests {
         let at_limit_minus_one = (0..MAX_BATCH_ELEMENTS - 1)
             .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"getblockcount","params":[]}))
             .collect::<Vec<_>>();
-        let accepted = handle_decoded_json(&handler, &Value::from(at_limit_minus_one));
+        let accepted = handle_decoded_json(
+            &handler,
+            &Value::from(at_limit_minus_one),
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(accepted.status, 200);
         assert_eq!(
             accepted
@@ -4814,7 +5470,11 @@ mod tests {
             {"jsonrpc":"2.0","id":"duplicate-id","method":"getblockcount","params":[]},
             {"jsonrpc":"2.0","id":"duplicate-id","method":"getblockcount","params":[]}
         ]);
-        let response = handle_decoded_json(&handler, &batch);
+        let response = handle_decoded_json(
+            &handler,
+            &batch,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(response.status, 200);
         let items = response
             .body
@@ -4837,7 +5497,11 @@ mod tests {
     fn rejects_non_object_members_in_batch_as_invalid_request() {
         let handler = Handler::new(Arc::new(Context::new()));
         let batch = json!([1, "not-an-object", true, Value::new_null()]);
-        let response = handle_decoded_json(&handler, &batch);
+        let response = handle_decoded_json(
+            &handler,
+            &batch,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(response.status, 200);
         let items = response
             .body
@@ -4866,12 +5530,20 @@ mod tests {
         valid_tx_hex.push_str("ffffffff00ffffffff010100000000000000015100000000");
 
         let array_params = json!({"jsonrpc":"2.0","id":1,"method":"decoderawtransaction","params":[valid_tx_hex.as_str()]});
-        let resp_arr = handle_decoded_json(&handler, &array_params);
+        let resp_arr = handle_decoded_json(
+            &handler,
+            &array_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp_arr.status, 200);
         assert!(resp_arr.body.as_ref().expect("body").get("error").is_none());
 
         let object_params = json!({"jsonrpc":"2.0","id":2,"method":"decoderawtransaction","params":{"hexstring":valid_tx_hex.as_str()}});
-        let resp_obj = handle_decoded_json(&handler, &object_params);
+        let resp_obj = handle_decoded_json(
+            &handler,
+            &object_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp_obj.status, 200);
         assert!(resp_obj.body.as_ref().expect("body").get("error").is_none());
         assert_eq!(
@@ -4881,7 +5553,11 @@ mod tests {
 
         let primitive_params =
             json!({"jsonrpc":"2.0","id":3,"method":"getblockcount","params":123});
-        let resp = handle_decoded_json(&handler, &primitive_params);
+        let resp = handle_decoded_json(
+            &handler,
+            &primitive_params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
         assert_eq!(resp.status, 400);
         assert_eq!(
             resp.body
