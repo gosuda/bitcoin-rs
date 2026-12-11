@@ -472,9 +472,15 @@ mod readiness_tests {
         let opened = Instant::now() + Duration::from_secs(60);
         while state.derived_index.lifecycle_is_opening() {
             if Instant::now() >= opened {
+                let _ = state.bounded_index_shutdown(Duration::from_secs(2));
                 return Err(TestError::Timeout("the released index open never resumed"));
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if state.derived_index.lifecycle_is_failed() {
+            return Err(TestError::ExpectationFailed(
+                "the released index open failed",
+            ));
         }
         state.bounded_index_shutdown(Duration::from_secs(2))?;
         Ok(())
