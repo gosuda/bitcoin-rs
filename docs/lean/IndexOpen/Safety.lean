@@ -8,6 +8,8 @@ Models derived-index worker and helper thread phases, joined cancellation,
 store acquisition, error/panic diagnostics, startup timeouts, host teardown
 deadlines, and checkpoint gating under EMB-01.
 
+Scope: one open attempt. Owner/generation arbitration across namespace reuse is enforced by the Rust NamespaceRegistry claim/release/reclaim owner checks and its tests, not by this transition model.
+
 Design model only: specifies the state machine and invariant safety.
 Not an implementation refinement proof or physical durability proof.
 -/
