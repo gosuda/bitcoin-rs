@@ -380,16 +380,41 @@ fn peer_info_wire(
 }
 
 pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    params_array(params)?;
-    let added = ctx.network.p2p.added_nodes();
-    let entries = added
-        .into_iter()
-        .map(|addr| v31::AddedNode {
+    super::ensure_at_most_params(params, 1)?;
+    let array = params_array(params)?;
+    let node = array
+        .first()
+        .filter(|value| !value.is_null())
+        .map(|_| required_str(params, 0, "node is required"))
+        .transpose()?;
+    let sessions = ctx.network.peer_table.sessions();
+    let mut entries = Vec::new();
+    for addr in ctx.network.p2p.added_nodes() {
+        if node.is_some_and(|node| node != addr.to_string()) {
+            continue;
+        }
+        let addresses = sessions
+            .iter()
+            .filter(|session| !session.lease.is_cancelled() && session.endpoint == Some(addr))
+            .map(|session| v31::AddedNodeAddress {
+                address: addr.to_string(),
+                connected: if session.lease.is_inbound() {
+                    "inbound"
+                } else {
+                    "outbound"
+                }
+                .to_owned(),
+            })
+            .collect::<Vec<_>>();
+        entries.push(v31::AddedNode {
             added_node: addr.to_string(),
-            connected: false,
-            addresses: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+            connected: !addresses.is_empty(),
+            addresses,
+        });
+    }
+    if node.is_some() && entries.is_empty() {
+        return Err(RpcError::NotFound("Node not found in added nodes"));
+    }
     typed_to_sonic(&v31::GetAddedNodeInfo(entries))
 }
 

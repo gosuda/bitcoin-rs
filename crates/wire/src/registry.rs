@@ -238,7 +238,7 @@ declare_rows! {
     "disconnectnode", SurfaceKind::Rpc, Status::Deviation, "", CORE_VERSION, "Targets handshake-complete sessions only; nodeid is the unsigned 64-bit getpeerinfo id, alone or with an empty address, and reaches anonymous inbound sessions; address alone also accepts the tor-inbound-N:0 handle; address with nodeid is accepted as a conjunction where Core rejects the pair; readiness and selection are atomic under the peer-table lock, so a same-address replacement is never disconnected in place of the named session (crates/wire/src/handlers/network.rs).", "0.4.0", Some(network::disconnectnode), ["address", "nodeid"];
     "getconnectioncount", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::getconnectioncount);
     "getnettotals", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::getnettotals);
-    "getaddednodeinfo", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::getaddednodeinfo);
+    "getaddednodeinfo", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::getaddednodeinfo), ["node"];
     "listbanned", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "Pinned v22 shape; the pre-v22 ban_reason field is replaced by ban_duration and time_remaining.", "0.4.0", Some(network::listbanned);
     "setban", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::setban), ["subnet", "command", "bantime", "absolute"];
     "clearbanned", SurfaceKind::Rpc, Status::ImplementedUnverified, "", CORE_VERSION, "", "0.4.0", Some(network::clearbanned);
