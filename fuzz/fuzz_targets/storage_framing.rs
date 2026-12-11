@@ -180,13 +180,14 @@ fuzz_target!(|data: &[u8]| {
                 return;
             };
             let _ = MemoryKvStore::from_bytes(&image);
+            let at = u.arbitrary::<u8>().ok();
             let Ok(rest) = u.bytes(u.len()) else {
                 return;
             };
             let _ = MemoryKvStore::from_bytes(rest);
             let mut mutated = image;
             if !mutated.is_empty() {
-                let Ok(at) = u.arbitrary::<u8>() else {
+                let Some(at) = at else {
                     return;
                 };
                 let at = usize::from(at) % mutated.len();
@@ -202,11 +203,11 @@ fuzz_target!(|data: &[u8]| {
                 decode_block_file_max_height(&encode_block_file_max_height(height)),
                 Some(height)
             );
+            let _ = block_file_round_trip(&mut u);
             let Ok(rest) = u.bytes(u.len()) else {
                 return;
             };
             let _ = decode_block_file_max_height(rest);
-            let _ = block_file_round_trip(&mut u);
         }
     }
 });
