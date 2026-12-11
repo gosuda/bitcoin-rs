@@ -1919,48 +1919,35 @@ mod tests {
         );
         Ok(())
     }
-    struct FailingBodyStore;
-
-    impl BlockBodyStore for FailingBodyStore {
-        fn persist_block_body(
-            &self,
-            _height: u32,
-            _hash: Hash256,
-            _body: &[u8],
-        ) -> Result<(), bitcoin_rs_storage::StorageError> {
-            Err(bitcoin_rs_storage::StorageError::backend(
-                "persist unavailable",
-            ))
-        }
-
-        fn load_block_body(
-            &self,
-            _height: u32,
-            _hash: Hash256,
-        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
-            Ok(None)
-        }
-
-        fn sync(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
-            Ok(())
-        }
-    }
-
     // SYNC-04
     #[test]
-    fn failed_body_persist_stays_retryable_before_mutation() -> TestResult {
-        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+    fn unusable_body_store_persist_during_reorg_preflight_closes_for_recovery() -> TestResult {
+        use crate::test_fixtures::handles_with_store;
+        use bitcoin_rs_storage::block_body::IndexedBlockBodyStore;
+        use bitcoin_rs_storage::{FlatFileBlockStore, KvStore, PersistFault, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(dir.path().join("index"))?);
+        let files = Arc::new(FlatFileBlockStore::open(dir.path())?);
+        let mut chain = handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(&index),
+        );
+        chain.block_body_store = Some(Arc::new(IndexedBlockBodyStore::new(
+            Arc::clone(&index),
+            Arc::clone(&files),
+        )));
         let genesis = Network::Regtest.genesis_block();
         let genesis_time = genesis.header.time;
         let genesis_hash = genesis.block_hash();
         let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
         chain.apply_block(&BlockImage::from_local(genesis))?;
         chain.apply_block(&BlockImage::from_local(applied.clone()))?;
-        chain.block_body_store = Some(Arc::new(FailingBodyStore));
         let applied_hash = Hash256::from(applied.block_hash());
         let mut fork = Vec::new();
         let mut prev = genesis_hash;
-        for height in 1..=10u32 {
+        for height in 1..=2u32 {
             let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
             prev = block.block_hash();
             fork.push(block);
@@ -1985,6 +1972,8 @@ mod tests {
                 BlockImage::from_local(block.clone()),
             );
         }
+        let shutdown = chain.shutdown_reader();
+        index.arm_persist_fault(PersistFault::FailApply);
         let mut observer = CountingObserver {
             disconnected: 0,
             connected: 0,
@@ -1998,26 +1987,36 @@ mod tests {
         );
         let error = match result {
             Err(error) => error,
-            Ok(()) => panic!("a failed body persist must refuse the branch switch"),
+            Ok(()) => panic!("an unusable block body store must refuse the branch switch"),
         };
         assert!(
-            matches!(error, ReorgError::BodyPersist { .. }),
-            "a failed body persist must surface as a persist error, not a read error: {error:?}"
+            matches!(
+                error,
+                ReorgError::BodyPersist {
+                    source: StorageError::Io(_),
+                    ..
+                }
+            ),
+            "an injected index write failure during preflight must surface as BodyPersist(Io): {error:?}"
         );
         assert!(
-            !error.requires_recovery(),
-            "a pre-mutation persist failure must stay retryable: {error:?}"
+            error.requires_recovery(),
+            "an unusable storage body persist failure must require recovery: {error:?}"
         );
         assert!(
-            !chain.is_closed_for_recovery(),
-            "a pre-mutation persist failure must leave admission open"
+            chain.is_closed_for_recovery(),
+            "an unusable storage body persist failure must close chainstate admission"
+        );
+        assert!(
+            shutdown.is_triggered(),
+            "an unusable storage body persist failure must trip the shutdown latch"
         );
         assert_eq!(observer.disconnected, 0);
+        assert_eq!(observer.connected, 0);
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(applied_hash)
         );
-        chain.block_body_store = Some(Arc::new(MapBodyStore::default()));
         let mut retried = CountingObserver {
             disconnected: 0,
             connected: 0,
@@ -2030,12 +2029,16 @@ mod tests {
             |_, outcome| outcome,
         );
         assert!(
-            retried_result.is_ok(),
-            "a healed store must let the refused switch proceed: {retried_result:?}"
+            matches!(
+                retried_result,
+                Err(ReorgError::Unavailable(ref source))
+                    if matches!(**source, ApplyError::Shutdown)
+            ),
+            "a closed chainstate must refuse later branch switches without retrying storage: {retried_result:?}"
         );
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
-            Some(target_hash)
+            Some(applied_hash)
         );
         Ok(())
     }
