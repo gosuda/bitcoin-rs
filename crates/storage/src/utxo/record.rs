@@ -241,7 +241,7 @@ impl UtxoRecord {
         outputs: &[OwnedUtxoOut],
         framing: RecordFraming,
     ) -> Result<Self, UtxoError> {
-        let buf = encode_record(
+        let (buf, _) = encode_record(
             txid,
             outputs.len().min(INLINE_CAPACITY),
             &owned_parts(outputs),
@@ -252,6 +252,23 @@ impl UtxoRecord {
 
     pub fn from_owned_outputs(txid: Hash256, outputs: &[OwnedUtxoOut]) -> Result<Self, UtxoError> {
         Self::from_owned_outputs_with_framing(txid, outputs, RecordFraming::B)
+    }
+
+    pub fn from_validated_owned_outputs(
+        txid: Hash256,
+        outputs: &[OwnedUtxoOut],
+    ) -> Result<Self, UtxoError> {
+        if !outputs.windows(2).all(|pair| pair[0].vout < pair[1].vout) {
+            return Err(UtxoError::CorruptRecord);
+        }
+        let (buf, has_special) = encode_record(
+            txid,
+            outputs.len().min(INLINE_CAPACITY),
+            &owned_parts(outputs),
+            RecordFraming::B,
+        )?;
+        let decompressed = decompressed_from_outputs(outputs, has_special)?;
+        Ok(Self { buf, decompressed })
     }
 
     pub(crate) fn key(&self) -> UtxoKey {
@@ -620,7 +637,7 @@ impl UtxoRecord {
         outputs: &[OutputParts<'_>],
         framing: RecordFraming,
     ) -> Result<Self, UtxoError> {
-        let buf = encode_record(txid, inline_len, outputs, framing)?;
+        let (buf, _) = encode_record(txid, inline_len, outputs, framing)?;
         Self::from_encoded(buf)
     }
 }
@@ -727,6 +744,33 @@ fn owned_parts(outputs: &[OwnedUtxoOut]) -> Vec<OutputParts<'_>> {
     outputs.iter().map(OutputParts::from_owned).collect()
 }
 
+fn decompressed_from_outputs(
+    outputs: &[OwnedUtxoOut],
+    has_special: bool,
+) -> Result<Option<Arc<DecompressedScripts>>, UtxoError> {
+    if !has_special {
+        return Ok(None);
+    }
+    let total: usize = outputs
+        .iter()
+        .map(|output| output.script_pubkey.len())
+        .sum();
+    let mut data = Vec::with_capacity(total);
+    let mut spans = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let script = output.script_pubkey.as_slice();
+        spans.push((
+            u32::try_from(data.len()).map_err(|_| UtxoError::CorruptRecord)?,
+            u32::try_from(script.len()).map_err(|_| UtxoError::CorruptRecord)?,
+        ));
+        data.extend_from_slice(script);
+    }
+    Ok(Some(Arc::new(DecompressedScripts {
+        spans: spans.into_boxed_slice(),
+        data: data.into_boxed_slice(),
+    })))
+}
+
 #[cfg(test)]
 fn append_parts<'a>(
     parts: &mut Vec<OutputParts<'a>>,
@@ -816,7 +860,7 @@ fn encode_record(
     inline_len: usize,
     outputs: &[OutputParts<'_>],
     framing: RecordFraming,
-) -> Result<Box<[u8]>, UtxoError> {
+) -> Result<(Box<[u8]>, bool), UtxoError> {
     let output_count = u32::try_from(outputs.len())
         .map_err(|_| UtxoError::RecordTooLarge { len: outputs.len() })?;
     if inline_len > INLINE_CAPACITY || inline_len > outputs.len() {
@@ -865,13 +909,14 @@ fn encode_record(
     for len in &payload_lens {
         push_dir_entry(&mut buf, u64::from(*len), len_width)?;
     }
+    let mut has_special = false;
     for output in outputs {
-        write_payload(&mut buf, output, framing)?;
+        has_special |= write_payload(&mut buf, output, framing)?;
     }
     if buf.len() != payload_len {
         return Err(UtxoError::CorruptRecord);
     }
-    Ok(buf.into_boxed_slice())
+    Ok((buf.into_boxed_slice(), has_special))
 }
 
 fn amount_parts(value: u64) -> (u64, bool) {
@@ -885,7 +930,7 @@ fn write_payload(
     buf: &mut Vec<u8>,
     output: &OutputParts<'_>,
     framing: RecordFraming,
-) -> Result<(), UtxoError> {
+) -> Result<bool, UtxoError> {
     use crate::utxo::compress::write_varint_at;
 
     let script_len = output.script.len();
@@ -913,9 +958,10 @@ fn write_payload(
 
     buf.extend_from_slice(prologue.get(..at).ok_or_else(UtxoError::corrupt)?);
 
-    match framing {
+    let special = match framing {
         RecordFraming::V5Plain => {
             buf.extend_from_slice(output.script);
+            false
         }
         RecordFraming::B => {
             let mut script_varint = [0_u8; crate::utxo::compress::VARINT_MAX_LEN];
@@ -925,6 +971,7 @@ fn write_payload(
                         .ok_or_else(UtxoError::corrupt)?;
                     buf.extend_from_slice(&script_varint[..len]);
                     buf.extend_from_slice(special_data);
+                    tag < crate::utxo::compress::SCRIPT_SPECIAL_SCRIPTS_COUNT
                 }
                 None => {
                     let tag = u64::try_from(script_len)
@@ -935,11 +982,12 @@ fn write_payload(
                         .ok_or_else(UtxoError::corrupt)?;
                     buf.extend_from_slice(&script_varint[..len]);
                     buf.extend_from_slice(output.script);
+                    false
                 }
             }
         }
-    }
-    Ok(())
+    };
+    Ok(special)
 }
 
 fn validate_encoded(
@@ -2140,6 +2188,46 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn validated_outputs_encode_like_the_validating_builder(
+            txid_bytes in proptest::prelude::any::<[u8; 32]>(),
+            raw_outputs in proptest::collection::vec(arbitrary_output_strategy(), 0..8),
+            stride in 1_u32..=3,
+        ) {
+            let txid = Hash256::from_le_bytes(&txid_bytes);
+            let outputs: Vec<OwnedUtxoOut> = raw_outputs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (val, script, coinbase, height))| {
+                    let vout = u32::try_from(index).expect("index") * stride;
+                    OwnedUtxoOut::new(vout, val, script, coinbase, height)
+                })
+                .collect();
+
+            let validating = UtxoRecord::from_owned_outputs(txid, &outputs).expect("validating builder");
+            let trusted = UtxoRecord::from_validated_owned_outputs(txid, &outputs).expect("trusted builder");
+            prop_assert_eq!(trusted.bytes(), validating.bytes());
+            prop_assert_eq!(trusted.framing(), RecordFraming::B);
+            prop_assert_eq!(trusted.outputs().collect::<Vec<_>>(), validating.outputs().collect::<Vec<_>>());
+
+            let revalidated = UtxoRecord::from_encoded(trusted.bytes().to_vec().into_boxed_slice())
+                .expect("trusted bytes must pass validate_encoded");
+            prop_assert_eq!(&revalidated, &trusted);
+        }
+    }
+
+    #[test]
+    fn validated_builder_rejects_unsorted_or_duplicate_vouts() {
+        let out = |vout| OwnedUtxoOut::new(vout, 42, vec![0x51], false, 1);
+        for outputs in [vec![out(1), out(0)], vec![out(0), out(0)]] {
+            assert!(matches!(
+                UtxoRecord::from_validated_owned_outputs(Hash256::default(), &outputs),
+                Err(UtxoError::CorruptRecord)
+            ));
+        }
     }
 
     const PACKED_HEIGHT_JUST_ABOVE_U32: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x20];
