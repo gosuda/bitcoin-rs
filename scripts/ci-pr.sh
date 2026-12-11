@@ -140,7 +140,7 @@ test_crates_storage() {
   profile "test: bitcoin-rs-index (parse-once)" \
     cargo_test -p bitcoin-rs-index --test parse_once
   profile "test: bitcoin-rs-index (bulk script allocation)" \
-    cargo_test -p bitcoin-rs-index --test bulk_script_allocation
+    cargo test --locked -p bitcoin-rs-index --test bulk_script_allocation
 }
 
 test_crates_consensus_chain() {
