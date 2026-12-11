@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +46,17 @@ pub struct RestoreReport {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "mempool snapshot {} was renamed into place but its directory sync failed; crash durability is uncertain: {error}",
+    live.display()
+)]
+struct PostRenameSyncFailed {
+    live: PathBuf,
+    #[source]
+    error: io::Error,
 }
 
 fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -326,6 +337,10 @@ pub struct PreparedSnapshot {
 
 impl PreparedSnapshot {
     pub fn publish(self) -> io::Result<()> {
+        self.publish_with_sync(crate::fee_history::sync_dir)
+    }
+
+    pub(crate) fn publish_with_sync(self, sync: crate::fee_history::SyncDir) -> io::Result<()> {
         check_deadline(self.deadline)?;
         let data_dir = self
             .file
@@ -357,11 +372,8 @@ impl PreparedSnapshot {
         }
         check_deadline(self.deadline)?;
         self.file.persist(&live).map_err(|error| error.error)?;
-        if let Err(error) = crate::fee_history::sync_dir(&data_dir) {
-            log::warn!(
-                "mempool snapshot published but directory sync failed; crash durability is uncertain: {error}"
-            );
-        }
+        sync(&data_dir)
+            .map_err(|error| io::Error::new(error.kind(), PostRenameSyncFailed { live, error }))?;
         Ok(())
     }
 }
@@ -980,7 +992,8 @@ mod tests {
             let sequence = target.read().sequence_number();
             let chain = AncestorReads {
                 calls: std::sync::atomic::AtomicUsize::new(0),
-                expire_at: None,
+                entered: None,
+                release: Mutex::new(None),
             };
             let mut attempts = 0;
             let error = restore_family(&members, &target, &chain, Instant::now(), &mut attempts)
@@ -1188,6 +1201,36 @@ mod tests {
             NOW - 10,
             chain,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_directory_sync_fails_snapshot_publication() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, child) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        admit(&source, &child, &chain)?;
+        let prepared = prepare(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let error = prepared
+            .publish_with_sync(|_| Err(io::Error::other("directory sync unavailable")))
+            .err()
+            .ok_or("a failed directory sync must fail publication")?;
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let cause = std::error::Error::source(&error)
+            .ok_or("the publication error keeps the failed sync as its cause")?;
+        assert_eq!(cause.to_string(), "directory sync unavailable");
+        assert_ne!(
+            error.to_string(),
+            cause.to_string(),
+            "the publication error adds post-rename context around the sync cause"
+        );
         Ok(())
     }
 
@@ -2374,19 +2417,30 @@ mod tests {
         Ok(())
     }
 
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    const DEADLINE_ATTEMPTS: usize = 8;
+
+    enum ReadSignal {
+        Entered,
+        Returned,
+    }
+
     struct AncestorReads {
         calls: std::sync::atomic::AtomicUsize,
-        expire_at: Option<Instant>,
+        entered: Option<std::sync::mpsc::Sender<ReadSignal>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl AdmissionChain for AncestorReads {
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(deadline) = self.expire_at {
-                while Instant::now() < deadline {
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                }
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(ReadSignal::Entered);
+            }
+            let guard = self.release.lock();
+            if let Some(release) = guard.as_ref() {
+                let _ = release.recv_timeout(HANG_GUARD);
             }
             Some(ChainAdmissionSnapshot::default())
         }
@@ -2448,16 +2502,50 @@ mod tests {
             .iter()
             .map(|row| (row.txid, row))
             .collect();
-        let expires = Instant::now() + Duration::from_secs(1);
-        let chain = AncestorReads {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            expire_at: Some(expires),
-        };
-        let error = build_restore_graph(&snapshot, &positions, &chain, expires)
-            .err()
-            .ok_or("deadline must stop graph construction")?;
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(chain.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        Ok(())
+        for _ in 0..DEADLINE_ATTEMPTS {
+            let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let chain = AncestorReads {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                entered: Some(signal_tx.clone()),
+                release: Mutex::new(Some(release_rx)),
+            };
+            let expiry = std::sync::OnceLock::<Instant>::new();
+            let (entered, error) = std::thread::scope(
+                |scope| -> Result<(bool, io::Error), crate::test_error::TestError> {
+                    let runner = scope.spawn(|| {
+                        let expires = Instant::now() + Duration::from_millis(100);
+                        let _ = expiry.set(expires);
+                        let result = build_restore_graph(&snapshot, &positions, &chain, expires);
+                        let _ = signal_tx.send(ReadSignal::Returned);
+                        result
+                    });
+                    let entered =
+                        matches!(signal_rx.recv_timeout(HANG_GUARD)?, ReadSignal::Entered);
+                    if entered {
+                        let expires = *expiry
+                            .get()
+                            .ok_or("runner shares its expiry before signaling entry")?;
+                        std::thread::sleep(expires.saturating_duration_since(Instant::now()));
+                    }
+                    let _ = release_tx.send(());
+                    match runner.join().map_err(|_| "runner thread panicked")? {
+                        Ok(_) => Err("deadline must stop graph construction".into()),
+                        Err(error) => Ok((entered, error)),
+                    }
+                },
+            )?;
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let calls = chain.calls.load(std::sync::atomic::Ordering::Relaxed);
+            if entered {
+                assert_eq!(calls, 1);
+                return Ok(());
+            }
+            assert_eq!(
+                calls, 0,
+                "a deadline that expires before the first read leaves no read to measure"
+            );
+        }
+        Err("the deadline expired before the first chain read in every attempt".into())
     }
 }
