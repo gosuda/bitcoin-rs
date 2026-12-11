@@ -200,7 +200,7 @@ class FetchGoldenTests(unittest.TestCase):
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(self.block_path.read_bytes(), b"block bytes")
 
-    def test_retried_raw_transfer_publishes_only_the_complete_body(self):
+    def test_raw_output_rewrite_replaces_partial_bytes(self):
         result = self.run_fetch("partial_retry")
         self.assertEqual(result.returncode, 0, result.stderr)
         for height in HEIGHTS:
