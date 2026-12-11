@@ -102,6 +102,7 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
             "GITHUB_REPOSITORY",
             "GITHUB_RUN_ID",
             "GITHUB_STEP_SUMMARY",
+            "BITCOIN_RS_NIGHTLY",
         ):
             environment.pop(key, None)
         return subprocess.run(
@@ -129,6 +130,21 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         published = self.output / "corpus" / TARGET
         digest = hashlib.sha1(content).hexdigest()
         self.assertEqual((published / digest).read_bytes(), content)
+
+    def test_caller_bare_nightly_override_uses_pinned_toolchain(self):
+        prior = os.environ.get("BITCOIN_RS_NIGHTLY")
+
+        def restore_prior():
+            if prior is None:
+                os.environ.pop("BITCOIN_RS_NIGHTLY", None)
+            else:
+                os.environ["BITCOIN_RS_NIGHTLY"] = prior
+
+        self.addCleanup(restore_prior)
+        os.environ["BITCOIN_RS_NIGHTLY"] = "nightly"
+        self._add_seed(b"worker seed")
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_oversized_seed_is_not_published(self):
         self._add_seed(b"x" * (BUDGET + 1))
