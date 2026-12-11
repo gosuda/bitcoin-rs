@@ -4706,6 +4706,8 @@ mod tests {
         // ARCH-09, RCV-04
         #[test]
         fn undo_persist_failure_leaves_utxo_tip_and_tree_untouched() -> TestResult {
+            use std::time::Duration;
+
             let genesis = Network::Regtest.genesis_block();
             let utxo = Arc::new(UtxoSet::new());
             let handles = handles(Network::Regtest, Arc::clone(&utxo));
@@ -4776,7 +4778,7 @@ mod tests {
                 waiter: Some(waiter),
             };
             let parked = events_rx
-                .recv()
+                .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| TestError::Exhausted("the waiter must park before the failure"))?;
             assert!(
                 matches!(parked, WaiterEvent::Parked),
@@ -4808,7 +4810,7 @@ mod tests {
                 "the failure wake must follow the shutdown latch"
             );
             let observed = match events_rx
-                .recv()
+                .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| TestError::Exhausted("the failure wake must release the waiter"))?
             {
                 WaiterEvent::Finished(observed) => observed,
