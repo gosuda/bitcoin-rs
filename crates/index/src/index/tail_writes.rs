@@ -3,11 +3,18 @@ use super::error::IndexError;
 use super::prepared::PreparedBlock;
 use super::rows::IndexRowBytes;
 use super::write::IndexWriter;
-use crate::segment::format::SCRIPT_STATS_VALUE_LEN;
-use crate::segment::tail::{self, PreparedTail, TailWriterState};
+use crate::segment::format::{
+    FILTER_HEADER_PREFIX_LEN, FILTER_KEY_LEN, SCRIPT_DICT_KEY_LEN, SCRIPT_DICT_VALUE_LEN,
+    SCRIPT_POST_KEY_LEN, SCRIPT_STATS_KEY_LEN, SCRIPT_STATS_VALUE_LEN, SPEND_DIR_KEY_LEN,
+    TX_DIR_KEY_LEN, TX_DIR_VALUE_LEN, TX_ORDINAL_KEY_LEN, TX_ORDINAL_VALUE_LEN,
+};
+use crate::segment::tail::{
+    self, HASH_OP_LEN, LOG_HEADER_LEN, PreparedTail, STATS_OP_LEN, TailWriterState,
+    is_coinbase_marker,
+};
 use crate::segment::{self, SealedGen, sealed_generations};
 use bitcoin_rs_storage::{
-    BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore, PrefixScanLimit,
+    BufferedWriteBatch, ColumnFamily, CommittedBlock, KvSnapshot, KvStore, PrefixScanLimit,
 };
 use std::collections::BTreeMap;
 
@@ -351,10 +358,10 @@ fn owned_tail_log_ranges(
     Ok(ranges)
 }
 
-/// Upper bound on the bytes one block's tail append writes. The append runs
-/// on a scratch state that takes every state-dependent branch at its widest:
-/// ordinals take the widest varint, and each stats row is charged the prior
-/// value its undo-log entry may carry.
+/// Upper bound on the bytes one block's tail append writes. Every row the
+/// append can write is counted at its widest: ordinals take the widest
+/// varint, dictionary rows count every occurrence, and each stats row is
+/// charged the prior value its undo-log entry may carry.
 pub(super) fn planned_tail_bytes(
     block: &CommittedBlock,
     prepared: &PreparedTail,
@@ -366,45 +373,146 @@ pub(super) fn planned_tail_bytes(
     {
         return Ok(IndexRowBytes::ZERO);
     }
-    let mut batch = BufferedWriteBatch::default();
-    let mut state = TailWriterState::new();
-    state.next_ordinal = u32::MAX;
-    tail::append_prepared_tail_block(&mut batch, block, prepared, &mut state, None)?;
-    let mut bytes = IndexRowBytes::ZERO;
-    let mut stats_rows = 0usize;
-    for op in batch.into_ops() {
-        let BatchOp::Put { cf, key, value } = op else {
+    let needs_directory = prepared.capabilities.contains(IndexCapability::TxLookup)
+        || prepared
+            .capabilities
+            .contains(IndexCapability::ScriptHistory);
+    let needs_history = prepared
+        .capabilities
+        .contains(IndexCapability::ScriptHistory);
+    let needs_filter = prepared
+        .capabilities
+        .contains(IndexCapability::CompactFilters);
+    let mut txs = 0usize;
+    let mut spends = 0usize;
+    let mut occurrences = 0usize;
+    for (tx_index, tx) in block.txs.iter().enumerate() {
+        txs = txs.checked_add(1).ok_or(IndexError::MutationSizeOverflow)?;
+        if !needs_history {
             continue;
-        };
-        if cf == ColumnFamily::ScriptStats {
-            stats_rows += 1;
         }
-        let family = match cf {
-            ColumnFamily::TxDir => &mut bytes.tx_lookup,
-            ColumnFamily::ScriptDict
-            | ColumnFamily::ScriptPost
-            | ColumnFamily::SpendDir
-            | ColumnFamily::ScriptStats => &mut bytes.script_history,
-            ColumnFamily::Filters => &mut bytes.filters,
-            ColumnFamily::IdxMeta => &mut bytes.tail_log,
-            _ => continue,
-        };
-        let added = key
-            .len()
-            .checked_add(value.len())
-            .ok_or(IndexError::MutationSizeOverflow)?;
-        *family = family
-            .checked_add(added)
+        for (input, hash) in tx.inputs.iter().zip(prepared.inputs[tx_index].iter()) {
+            if is_coinbase_marker(&input.txid, input.vout) {
+                continue;
+            }
+            spends = spends
+                .checked_add(1)
+                .ok_or(IndexError::MutationSizeOverflow)?;
+            if hash.is_some() {
+                occurrences = occurrences
+                    .checked_add(1)
+                    .ok_or(IndexError::MutationSizeOverflow)?;
+            }
+        }
+        for _ in tx
+            .outputs
+            .iter()
+            .zip(prepared.outputs[tx_index].iter())
+            .flat_map(|(_, hash)| hash)
+        {
+            occurrences = occurrences
+                .checked_add(1)
+                .ok_or(IndexError::MutationSizeOverflow)?;
+        }
+    }
+    let widest_posting =
+        crate::segment::format::encode_posting_items(&[crate::segment::format::PostingItem {
+            delta_ordinal: u32::MAX,
+            flags: crate::segment::format::POSTING_FLAG_SPENDING,
+        }])
+        .len();
+    let mul = |count: usize, width: usize| {
+        count
+            .checked_mul(width)
+            .ok_or(IndexError::MutationSizeOverflow)
+    };
+    let tx_lookup = if needs_directory {
+        mul(
+            txs,
+            TX_DIR_KEY_LEN + TX_DIR_VALUE_LEN + TX_ORDINAL_KEY_LEN + TX_ORDINAL_VALUE_LEN,
+        )?
+    } else {
+        0
+    };
+    let posting_row = SCRIPT_POST_KEY_LEN
+        .checked_add(widest_posting)
+        .ok_or(IndexError::MutationSizeOverflow)?;
+    let script_history = if needs_history {
+        mul(spends, SPEND_DIR_KEY_LEN)?
+            .checked_add(mul(
+                occurrences,
+                posting_row
+                    + SCRIPT_DICT_KEY_LEN
+                    + SCRIPT_DICT_VALUE_LEN
+                    + SCRIPT_STATS_KEY_LEN
+                    + SCRIPT_STATS_VALUE_LEN,
+            )?)
+            .ok_or(IndexError::MutationSizeOverflow)?
+    } else {
+        0
+    };
+    let filters = if needs_filter {
+        FILTER_KEY_LEN
+            .checked_add(FILTER_HEADER_PREFIX_LEN)
+            .and_then(|prefix| prefix.checked_add(prepared.filter_bytes.len()))
+            .ok_or(IndexError::MutationSizeOverflow)?
+    } else {
+        0
+    };
+    let entry = |key_len: usize| {
+        1usize
+            .checked_add(4)
+            .and_then(|prefix| prefix.checked_add(key_len))
+            .ok_or(IndexError::MutationSizeOverflow)
+    };
+    let mut tail_log = tail::LOG_PREFIX
+        .len()
+        .checked_add(4)
+        .and_then(|key| key.checked_add(LOG_HEADER_LEN + HASH_OP_LEN))
+        .ok_or(IndexError::MutationSizeOverflow)?;
+    if needs_filter {
+        tail_log = tail_log
+            .checked_add(entry(FILTER_KEY_LEN)?)
             .ok_or(IndexError::MutationSizeOverflow)?;
     }
-    let prior_log_bytes = stats_rows
+    if needs_directory {
+        tail_log = tail_log
+            .checked_add(mul(
+                txs,
+                entry(TX_DIR_KEY_LEN)? + entry(TX_ORDINAL_KEY_LEN)?,
+            )?)
+            .ok_or(IndexError::MutationSizeOverflow)?;
+    }
+    if needs_history {
+        for (count, key_len) in [
+            (spends, SPEND_DIR_KEY_LEN),
+            (occurrences, SCRIPT_DICT_KEY_LEN),
+            (occurrences, SCRIPT_POST_KEY_LEN),
+        ] {
+            tail_log = tail_log
+                .checked_add(mul(count, entry(key_len)?)?)
+                .ok_or(IndexError::MutationSizeOverflow)?;
+        }
+        let stats_op =
+            usize::try_from(STATS_OP_LEN).map_err(|_| IndexError::MutationSizeOverflow)?;
+        tail_log = tail_log
+            .checked_add(mul(occurrences, stats_op)?)
+            .ok_or(IndexError::MutationSizeOverflow)?;
+    }
+    let prior_log_bytes = occurrences
         .checked_mul(STATS_PRIOR_LOG_BYTES)
         .ok_or(IndexError::MutationSizeOverflow)?;
-    bytes.tail_log = bytes
-        .tail_log
+    tail_log = tail_log
         .checked_add(prior_log_bytes)
         .ok_or(IndexError::MutationSizeOverflow)?;
-    Ok(bytes)
+    Ok(IndexRowBytes {
+        tx_lookup,
+        script_history,
+        script_live: 0,
+        headers: 0,
+        filters,
+        tail_log,
+    })
 }
 
 #[cfg(test)]
@@ -2505,5 +2613,415 @@ mod rollback_retire_tests {
                 run(bounds, snapshot_base, &steps)?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod planned_tail_bytes_tests {
+    use super::super::capability::IndexCapability;
+    use super::super::rows::IndexRowBytes;
+    use super::super::{IndexCapabilities, IndexError};
+    use super::planned_tail_bytes;
+    use crate::segment::format::spend_txid_prefix;
+    use crate::segment::tail::{self, PreparedTail, TailWriterState};
+    use bitcoin_rs_storage::committed_facts::{CreatedOutput, SpentPrevout, TxFacts};
+    use bitcoin_rs_storage::{
+        BatchOp, BufferedWriteBatch, ColumnFamily, CommittedBlock, FactsScript,
+    };
+    use std::collections::HashSet;
+
+    const STATS_PRIOR_LOG_BYTES: usize = super::STATS_PRIOR_LOG_BYTES;
+
+    fn appended_family_bytes(
+        block: &CommittedBlock,
+        prepared: &PreparedTail,
+        state: &mut TailWriterState,
+    ) -> Result<IndexRowBytes, IndexError> {
+        let mut batch = BufferedWriteBatch::default();
+        tail::append_prepared_tail_block(&mut batch, block, prepared, state, None)?;
+        let mut bytes = IndexRowBytes::ZERO;
+        let mut stats_rows = 0usize;
+        for op in batch.into_ops() {
+            let BatchOp::Put { cf, key, value } = op else {
+                continue;
+            };
+            if cf == ColumnFamily::ScriptStats {
+                stats_rows += 1;
+            }
+            let family = match cf {
+                ColumnFamily::TxDir => &mut bytes.tx_lookup,
+                ColumnFamily::ScriptDict
+                | ColumnFamily::ScriptPost
+                | ColumnFamily::SpendDir
+                | ColumnFamily::ScriptStats => &mut bytes.script_history,
+                ColumnFamily::Filters => &mut bytes.filters,
+                ColumnFamily::IdxMeta => &mut bytes.tail_log,
+                _ => continue,
+            };
+            let added = key
+                .len()
+                .checked_add(value.len())
+                .ok_or(IndexError::MutationSizeOverflow)?;
+            *family = family
+                .checked_add(added)
+                .ok_or(IndexError::MutationSizeOverflow)?;
+        }
+        let prior_log_bytes = stats_rows
+            .checked_mul(STATS_PRIOR_LOG_BYTES)
+            .ok_or(IndexError::MutationSizeOverflow)?;
+        bytes.tail_log = bytes
+            .tail_log
+            .checked_add(prior_log_bytes)
+            .ok_or(IndexError::MutationSizeOverflow)?;
+        Ok(bytes)
+    }
+
+    fn script(seed: u64, kind: u8) -> Vec<u8> {
+        match kind {
+            0 => Vec::new(),
+            1 => vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+            _ => {
+                let mut out = vec![0x00, 0x14];
+                out.extend_from_slice(&seed.to_le_bytes());
+                out.extend_from_slice(&seed.wrapping_mul(0x9E3779B97F4A7C15).to_le_bytes());
+                out.extend_from_slice(&[seed.to_le_bytes()[0]; 4]);
+                out
+            }
+        }
+    }
+
+    fn created(vout: u32, script: &[u8]) -> CreatedOutput {
+        CreatedOutput {
+            vout,
+            value: u64::from(vout).saturating_add(1),
+            script: FactsScript::copy_from_slice(script),
+        }
+    }
+
+    fn spent(txid: [u8; 32], vout: u32, script: &[u8]) -> SpentPrevout {
+        SpentPrevout {
+            txid,
+            vout,
+            value: 1,
+            script: FactsScript::copy_from_slice(script),
+            height: 0,
+            coinbase: false,
+        }
+    }
+
+    fn txid(seed: u64) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&seed.to_le_bytes());
+        id[8..16].copy_from_slice(&seed.wrapping_mul(0xD1B54A32D192ED03).to_le_bytes());
+        id
+    }
+
+    fn block(height: u32, txs: Vec<TxFacts>) -> CommittedBlock {
+        CommittedBlock {
+            height,
+            hash: txid(
+                u64::from(height)
+                    .wrapping_mul(0x9E3779B97F4A7C15)
+                    .wrapping_add(1),
+            ),
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs,
+        }
+    }
+
+    fn shapes() -> Vec<CommittedBlock> {
+        let mut blocks = Vec::new();
+        blocks.push(block(
+            0,
+            vec![TxFacts {
+                txid: txid(1),
+                offset: 0,
+                len: 1,
+                inputs: Vec::new(),
+                outputs: vec![created(0, &script(7, 2))],
+            }],
+        ));
+        let fund_txid = txid(11);
+        let fund_script = script(12, 2);
+        blocks.push(block(
+            1,
+            vec![
+                TxFacts {
+                    txid: txid(10),
+                    offset: 0,
+                    len: 1,
+                    inputs: Vec::new(),
+                    outputs: vec![created(0, &script(9, 2))],
+                },
+                TxFacts {
+                    txid: fund_txid,
+                    offset: 1,
+                    len: 1,
+                    inputs: Vec::new(),
+                    outputs: vec![created(0, &fund_script)],
+                },
+                TxFacts {
+                    txid: txid(12),
+                    offset: 2,
+                    len: 1,
+                    inputs: vec![spent(fund_txid, 0, &fund_script)],
+                    outputs: vec![created(0, &fund_script)],
+                },
+            ],
+        ));
+        blocks.push(block(
+            2,
+            vec![TxFacts {
+                txid: txid(20),
+                offset: 0,
+                len: 1,
+                inputs: Vec::new(),
+                outputs: vec![
+                    created(0, &script(0, 1)),
+                    created(1, &script(0, 0)),
+                    created(2, &script(21, 2)),
+                ],
+            }],
+        ));
+        let mut reuse = Vec::new();
+        for tx in 0..50_u64 {
+            let pool = script(tx % 3, 2);
+            let prev = txid(100 + tx);
+            reuse.push(TxFacts {
+                txid: txid(1_000 + tx),
+                offset: 0,
+                len: 1,
+                inputs: vec![spent(prev, 0, &pool)],
+                outputs: vec![created(0, &pool), created(1, &script(tx, 2))],
+            });
+        }
+        blocks.push(block(3, reuse));
+        blocks.push(block(
+            4,
+            vec![TxFacts {
+                txid: txid(40),
+                offset: 0,
+                len: 1,
+                inputs: vec![
+                    SpentPrevout {
+                        txid: [0u8; 32],
+                        vout: u32::MAX,
+                        value: 0,
+                        script: FactsScript::default(),
+                        height: 4,
+                        coinbase: true,
+                    },
+                    spent(txid(41), 0, &script(42, 2)),
+                ],
+                outputs: vec![created(0, &script(43, 2))],
+            }],
+        ));
+        let mut prefix_a = txid(50);
+        let mut prefix_b = txid(51);
+        prefix_b[..8].copy_from_slice(&prefix_a[..8]);
+        prefix_a[8] = 0xA0;
+        prefix_b[8] = 0xB0;
+        blocks.push(block(
+            5,
+            vec![TxFacts {
+                txid: txid(52),
+                offset: 0,
+                len: 1,
+                inputs: vec![
+                    spent(prefix_a, 3, &script(53, 2)),
+                    spent(prefix_b, 3, &script(53, 2)),
+                ],
+                outputs: vec![created(0, &script(54, 2))],
+            }],
+        ));
+        blocks
+    }
+
+    fn heavy_block() -> CommittedBlock {
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut txs = Vec::with_capacity(800);
+        txs.push(TxFacts {
+            txid: txid(900_000),
+            offset: 0,
+            len: 1,
+            inputs: Vec::new(),
+            outputs: vec![created(0, &script(1, 2))],
+        });
+        for tx in 1..800_u64 {
+            let mut inputs = Vec::with_capacity(2);
+            for input in 0..2 {
+                let draw = next();
+                if draw % 50 == 0 {
+                    inputs.push(spent(txid(700_000 + tx * 2 + input), 0, &[]));
+                } else {
+                    let reuse = draw % 10 < 3;
+                    let seed = if reuse {
+                        draw % 64
+                    } else {
+                        800_000 + tx * 2 + input
+                    };
+                    inputs.push(spent(txid(700_000 + tx * 2 + input), 0, &script(seed, 2)));
+                }
+            }
+            let draw = next();
+            let outputs = if draw % 47 == 0 {
+                vec![created(0, &script(0, 1))]
+            } else {
+                let seed = if draw % 10 < 3 {
+                    draw % 64
+                } else {
+                    900_000 + tx
+                };
+                vec![created(0, &script(seed, 2)), created(1, &script(tx, 2))]
+            };
+            txs.push(TxFacts {
+                txid: txid(900_000 + tx),
+                offset: 0,
+                len: 1,
+                inputs,
+                outputs,
+            });
+        }
+        block(6, txs)
+    }
+
+    const CAPABILITY_CASES: [IndexCapabilities; 7] = [
+        IndexCapabilities::ALL,
+        IndexCapabilities::HISTORICAL,
+        IndexCapabilities::TX_LOOKUP,
+        IndexCapabilities::SCRIPT_HISTORY,
+        IndexCapabilities::COMPACT_FILTERS,
+        IndexCapabilities::TX_AND_SCRIPTS,
+        IndexCapabilities::SCRIPT_LIVE,
+    ];
+
+    fn assert_covers(planned: IndexRowBytes, actual: IndexRowBytes, context: &str) {
+        assert!(
+            planned.tx_lookup >= actual.tx_lookup,
+            "{context}: planned tx_lookup {} < actual {}",
+            planned.tx_lookup,
+            actual.tx_lookup
+        );
+        assert!(
+            planned.script_history >= actual.script_history,
+            "{context}: planned script_history {} < actual {}",
+            planned.script_history,
+            actual.script_history
+        );
+        assert!(
+            planned.filters >= actual.filters,
+            "{context}: planned filters {} < actual {}",
+            planned.filters,
+            actual.filters
+        );
+        assert!(
+            planned.tail_log >= actual.tail_log,
+            "{context}: planned tail_log {} < actual {}",
+            planned.tail_log,
+            actual.tail_log
+        );
+    }
+
+    // PRJ-05
+    #[test]
+    fn planned_tail_bytes_covers_appended_bytes() -> Result<(), crate::portable::TestError> {
+        let mut blocks = shapes();
+        blocks.push(heavy_block());
+        for (shape, block) in blocks.iter().enumerate() {
+            for capabilities in CAPABILITY_CASES {
+                let prepared = PreparedTail::for_capabilities(block, capabilities);
+                let planned = planned_tail_bytes(block, &prepared)?;
+                let context = std::format!("shape {shape} capabilities {capabilities:?}");
+                let needs_history = capabilities.contains(IndexCapability::ScriptHistory);
+                let mut expected_spends = 0usize;
+                let mut expected_occurrences = 0usize;
+                let mut distinct_hashes = HashSet::new();
+                let mut deduped_spends = 0usize;
+                if needs_history {
+                    for (tx_index, tx) in block.txs.iter().enumerate() {
+                        let mut seen = HashSet::new();
+                        for (input, hash) in tx.inputs.iter().zip(prepared.inputs[tx_index].iter())
+                        {
+                            if tail::is_coinbase_marker(&input.txid, input.vout) {
+                                continue;
+                            }
+                            expected_spends += 1;
+                            if seen.insert((spend_txid_prefix(&input.txid), input.vout)) {
+                                deduped_spends += 1;
+                            }
+                            if let Some(hash) = hash {
+                                expected_occurrences += 1;
+                                distinct_hashes.insert(*hash);
+                            }
+                        }
+                        for hash in tx
+                            .outputs
+                            .iter()
+                            .zip(prepared.outputs[tx_index].iter())
+                            .flat_map(|(_, hash)| hash)
+                        {
+                            expected_occurrences += 1;
+                            distinct_hashes.insert(*hash);
+                        }
+                    }
+                }
+                let dict_slack = expected_occurrences - distinct_hashes.len();
+                let spend_slack = expected_spends - deduped_spends;
+                if capabilities == IndexCapabilities::SCRIPT_LIVE {
+                    assert_eq!(
+                        planned,
+                        IndexRowBytes::ZERO,
+                        "{context}: a ScriptLive-only prepare plans no tail bytes"
+                    );
+                    continue;
+                }
+                let mut state = TailWriterState::new();
+                state.next_ordinal = u32::MAX;
+                let fresh = appended_family_bytes(block, &prepared, &mut state)?;
+                assert_covers(planned, fresh, &context);
+                assert_eq!(
+                    planned.script_history - fresh.script_history,
+                    dict_slack * 44 + spend_slack * 28,
+                    "{context}: history slack is only repeated dictionary rows and duplicate spend keys"
+                );
+                assert_eq!(
+                    planned.tail_log - fresh.tail_log,
+                    dict_slack * 45 + spend_slack * 33,
+                    "{context}: log slack is only repeated dictionary rows and duplicate spend keys"
+                );
+                assert_eq!(
+                    planned.tx_lookup, fresh.tx_lookup,
+                    "{context}: the directory count is exact"
+                );
+                assert_eq!(
+                    planned.filters, fresh.filters,
+                    "{context}: the filter row is exact"
+                );
+                let mut warm = TailWriterState::new();
+                if shape > 0 {
+                    for prior in &blocks[..shape] {
+                        let prior_prepared = PreparedTail::for_capabilities(prior, capabilities);
+                        let mut batch = BufferedWriteBatch::default();
+                        tail::append_prepared_tail_block(
+                            &mut batch,
+                            prior,
+                            &prior_prepared,
+                            &mut warm,
+                            None,
+                        )?;
+                    }
+                }
+                let warmed = appended_family_bytes(block, &prepared, &mut warm)?;
+                assert_covers(planned, warmed, &context);
+            }
+        }
+        Ok(())
     }
 }
