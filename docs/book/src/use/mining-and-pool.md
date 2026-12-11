@@ -93,7 +93,7 @@ A regtest startup looks like this, with your own paths, address, script, and key
 ```
 bitcoin-rs --network regtest --data-dir /var/lib/bitcoin-rs \
   --txindex=true \
-  --mining-payout-address <regtest-address> \ # optional; omit for a reward script with no address form
+  --mining-payout-address <regtest-address> \
   --pool --pool-datadir /var/lib/bitcoin-rs-pool \
   --pool-v1-bind 127.0.0.1:3333 \
   --pool-sv2-bind 127.0.0.1:3336 \
