@@ -3419,6 +3419,66 @@ mod tests {
             );
             Ok(())
         }
+
+        #[test]
+        fn manual_prune_reads_the_standing_height_under_the_transition_fence()
+        -> Result<(), TestError> {
+            use bitcoin_rs_storage::KvStore;
+            use bitcoin_rs_storage::pruning::block_body_key;
+            use std::sync::atomic::AtomicU32;
+
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let (store, block_files) = body_rows(&dir.path().join("node"), 10)?;
+            let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
+            let lease = retention
+                .acquire(6)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            let service = Arc::new(super::super::storage::NodePruneService::new(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(400)),
+                Arc::clone(&retention),
+            )?);
+            let later_request = Arc::downgrade(&service);
+            service.set_before_execute(move || {
+                let Some(service) = later_request.upgrade() else {
+                    panic!("prune service released");
+                };
+                let later = service
+                    .prune_to_height(10)
+                    .unwrap_or_else(|error| panic!("later manual prune failed: {error}"));
+                assert_eq!(later.pruneheight, 10, "the later request prunes first");
+                drop(lease);
+            });
+
+            let first = service
+                .prune_to_height(5)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
+
+            assert_eq!(
+                first.pruneheight, 10,
+                "a request that enters the fence after a higher one reports the higher prune height"
+            );
+            assert_eq!(service.status().pruneheight, Some(10));
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &block_body_key(9, hash)
+                    )?
+                    .is_none(),
+                "manual prune entering the fence second must execute the standing height 10"
+            );
+            Ok(())
+        }
     }
     mod recovery {
         use super::*;

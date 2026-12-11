@@ -306,6 +306,12 @@ impl BlockBodySource for StoredBlockBodySource {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PruneSelection {
+    Manual(u32),
+    Automatic(u32),
+}
+
 pub(super) struct NodePruneService<S: KvStore> {
     store: Arc<S>,
     block_files: Arc<FlatFileBlockStore>,
@@ -314,6 +320,8 @@ pub(super) struct NodePruneService<S: KvStore> {
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     automatic_target_bytes: Option<u64>,
+    #[cfg(test)]
+    before_execute: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<S: KvStore> NodePruneService<S> {
@@ -352,17 +360,38 @@ impl<S: KvStore> NodePruneService<S> {
             durable_tip_height,
             retention,
             automatic_target_bytes,
+            #[cfg(test)]
+            before_execute: Mutex::new(None),
         })
     }
 
-    fn execute_prune_height(
+    #[cfg(test)]
+    pub(in crate::state) fn set_before_execute(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_execute.lock() = Some(Box::new(hook));
+    }
+
+    fn execute_prune(
         &self,
-        height: u32,
+        selection: PruneSelection,
     ) -> core::result::Result<PruneResult, PruneServiceError> {
+        #[cfg(test)]
+        {
+            let hook = self.before_execute.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.authority
             .prune_at_applied_tip(|tip| {
                 let applied_tip_height =
                     tip.ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
+                let height = match selection {
+                    PruneSelection::Manual(requested_height) => self
+                        .pruneheight
+                        .lock()
+                        .map_or(requested_height, |standing| standing.max(requested_height)),
+                    PruneSelection::Automatic(selected_height) => selected_height,
+                };
                 let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
                 let staged = bitcoin_rs_storage::pruning::prune_to_height(
                     &*self.store,
@@ -401,11 +430,7 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         &self,
         requested_height: u32,
     ) -> core::result::Result<PruneResult, PruneServiceError> {
-        let updated_pruneheight = self
-            .pruneheight
-            .lock()
-            .map_or(requested_height, |height| height.max(requested_height));
-        self.execute_prune_height(updated_pruneheight)
+        self.execute_prune(PruneSelection::Manual(requested_height))
     }
 
     fn prune_to_target(&self) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
@@ -444,7 +469,9 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             return Ok(None);
         }
         match selected_height {
-            Some(height) => self.execute_prune_height(height).map(Some),
+            Some(height) => self
+                .execute_prune(PruneSelection::Automatic(height))
+                .map(Some),
             None => Ok(None),
         }
     }
