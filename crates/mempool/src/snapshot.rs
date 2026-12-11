@@ -2397,10 +2397,16 @@ mod tests {
     }
 
     const HANG_GUARD: Duration = Duration::from_secs(30);
+    const DEADLINE_ATTEMPTS: usize = 8;
+
+    enum ReadSignal {
+        Entered,
+        Returned,
+    }
 
     struct AncestorReads {
         calls: std::sync::atomic::AtomicUsize,
-        entered: Option<std::sync::mpsc::Sender<()>>,
+        entered: Option<std::sync::mpsc::Sender<ReadSignal>>,
         release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
@@ -2409,7 +2415,7 @@ mod tests {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(entered) = &self.entered {
-                let _ = entered.send(());
+                let _ = entered.send(ReadSignal::Entered);
             }
             let guard = self.release.lock();
             if let Some(release) = guard.as_ref() {
@@ -2475,35 +2481,50 @@ mod tests {
             .iter()
             .map(|row| (row.txid, row))
             .collect();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let chain = AncestorReads {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            entered: Some(entered_tx),
-            release: Mutex::new(Some(release_rx)),
-        };
-        let expiry = std::sync::OnceLock::<Instant>::new();
-        let error =
-            std::thread::scope(|scope| -> Result<io::Error, crate::test_error::TestError> {
-                let runner = scope.spawn(|| {
-                    let expires = Instant::now() + Duration::from_millis(100);
-                    let _ = expiry.set(expires);
-                    build_restore_graph(&snapshot, &positions, &chain, expires)
-                });
-                entered_rx.recv_timeout(HANG_GUARD)?;
-                let expires = *expiry
-                    .get()
-                    .ok_or("runner shares its expiry before signaling entry")?;
-                std::thread::sleep(expires.saturating_duration_since(Instant::now()));
-                let _ = release_tx.send(());
-                Ok(runner
-                    .join()
-                    .map_err(|_| "runner thread panicked")?
-                    .err()
-                    .ok_or("deadline must stop graph construction")?)
-            })?;
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(chain.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        Ok(())
+        for _ in 0..DEADLINE_ATTEMPTS {
+            let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let chain = AncestorReads {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                entered: Some(signal_tx.clone()),
+                release: Mutex::new(Some(release_rx)),
+            };
+            let expiry = std::sync::OnceLock::<Instant>::new();
+            let (entered, error) = std::thread::scope(
+                |scope| -> Result<(bool, io::Error), crate::test_error::TestError> {
+                    let runner = scope.spawn(|| {
+                        let expires = Instant::now() + Duration::from_millis(100);
+                        let _ = expiry.set(expires);
+                        let result = build_restore_graph(&snapshot, &positions, &chain, expires);
+                        let _ = signal_tx.send(ReadSignal::Returned);
+                        result
+                    });
+                    let entered =
+                        matches!(signal_rx.recv_timeout(HANG_GUARD)?, ReadSignal::Entered);
+                    if entered {
+                        let expires = *expiry
+                            .get()
+                            .ok_or("runner shares its expiry before signaling entry")?;
+                        std::thread::sleep(expires.saturating_duration_since(Instant::now()));
+                    }
+                    let _ = release_tx.send(());
+                    match runner.join().map_err(|_| "runner thread panicked")? {
+                        Ok(_) => Err("deadline must stop graph construction".into()),
+                        Err(error) => Ok((entered, error)),
+                    }
+                },
+            )?;
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let calls = chain.calls.load(std::sync::atomic::Ordering::Relaxed);
+            if entered {
+                assert_eq!(calls, 1);
+                return Ok(());
+            }
+            assert_eq!(
+                calls, 0,
+                "a deadline that expires before the first read leaves no read to measure"
+            );
+        }
+        Err("the deadline expired before the first chain read in every attempt".into())
     }
 }
