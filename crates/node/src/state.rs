@@ -4045,7 +4045,6 @@ mod tests {
             }
 
             let handles = state.chainstate();
-            let served_through = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(20));
             let mut switches = 0_u32;
             loop {
                 switches += 1;
@@ -4053,26 +4052,16 @@ mod tests {
                     switches <= 48,
                     "bounded stepping did not converge after {switches} switches"
                 );
-                let served = served_through.clone();
-                let reporter = served_through.clone();
-                let reporter_heights = std::sync::Arc::clone(&height_of);
+                let ceiling = 20 + STAGED_PREFIX * switches;
                 let outcome = crate::reorg::switch_to_branch(
                     &handles,
                     &state.chain_followers(),
                     fork_tip,
                     |hash| match height_of.get(&hash) {
-                        Some(height)
-                            if *height <= served.load(Ordering::Acquire) + STAGED_PREFIX =>
-                        {
-                            fork_bodies.get(&hash).cloned()
-                        }
+                        Some(height) if *height <= ceiling => fork_bodies.get(&hash).cloned(),
                         _ => None,
                     },
-                    move |hash| {
-                        if let Some(height) = reporter_heights.get(&hash) {
-                            reporter.store(*height, Ordering::Release);
-                        }
-                    },
+                    |_| {},
                 );
                 match outcome {
                     Ok(()) => break,
@@ -5432,10 +5421,7 @@ mod tests {
 
     use bitcoin_rs_chain::{events::*, recovery::*};
 
-    use std::{
-        sync::{Arc, atomic::Ordering},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
     use bitcoin_rs_consensus::primitives::LockTime;

@@ -383,7 +383,13 @@ impl CommitAuthority {
         self.coins.append_window(&mut batch, &coin_delta)?;
         let stats = self.batch_stats(&coin_delta)?;
         if let Some(stats) = &stats {
-            self.coins.append_stats(&mut batch, stats, next_head);
+            self.coins.append_stats_at(
+                &mut batch,
+                stats,
+                next_head,
+                next_head.height,
+                next_head.chain_tx_count,
+            );
         }
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
