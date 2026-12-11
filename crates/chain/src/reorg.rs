@@ -239,14 +239,12 @@ impl ReorgError {
             | Self::OperatorInvalidation(_)
             | Self::OperatorPublication(_)
             | Self::RestorationFailed { .. }
+            | Self::BodyPersist { .. }
             | Self::TransitionSettlement { .. } => true,
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
             Self::InvalidatedCleanup { source, .. } => source.requires_recovery(),
-            Self::BodyPersist { source, .. } => {
-                matches!(source, StorageError::BodyAppendRecovery(_))
-            }
             Self::UnknownBlock(_)
             | Self::CannotInvalidateGenesis
             | Self::NoValidTip
