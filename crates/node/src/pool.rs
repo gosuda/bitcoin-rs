@@ -255,6 +255,9 @@ impl PoolService {
     }
 
     pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(RunError::PoolShutdownDeadlineExceeded);
+        }
         self.cancel.trigger();
         let mut failure = None;
         if let Some(server) = self.v1.as_mut() {
@@ -293,24 +296,28 @@ impl PoolService {
                 failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
         }
-        if Instant::now() < deadline {
-            self.core.drain_outbox();
-        }
-        while Instant::now() < deadline {
-            match self.host.drain_one_block_record() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    failure = Some(error.into());
-                    break;
+        if !self.abandoned.load(Ordering::Acquire) {
+            if Instant::now() < deadline {
+                self.core.drain_outbox_until(&|| {
+                    self.abandoned.load(Ordering::Acquire) || Instant::now() >= deadline
+                });
+            }
+            while Instant::now() < deadline {
+                match self.host.drain_one_block_record() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        failure = Some(error.into());
+                        break;
+                    }
                 }
             }
-        }
-        if self.host.pending_block_records() != 0 {
-            failure = Some(RunError::PoolUnrecordedFoundBlocks);
-        }
-        if self.core.pending_ledger_writes() != 0 {
-            failure = Some(RunError::PoolUnrecordedAccountingWork);
+            if self.host.pending_block_records() != 0 {
+                failure = Some(RunError::PoolUnrecordedFoundBlocks);
+            }
+            if self.core.pending_ledger_writes() != 0 {
+                failure = Some(RunError::PoolUnrecordedAccountingWork);
+            }
         }
         if let Some(error) = failure {
             return Err(error);
@@ -321,16 +328,20 @@ impl PoolService {
 
 impl Drop for PoolService {
     fn drop(&mut self) {
+        if self.abandoned.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(error) = self.shutdown(Instant::now() + Duration::from_secs(10)) {
-            tracing::error!(%error, "pool shutdown failed");
+            log::error!("pool shutdown failed: {error}");
         }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             if worker.is_finished() {
                 if worker.join().is_err() {
-                    tracing::error!("pool reconciliation worker panicked during final join");
+                    log::error!("pool reconciliation worker panicked during final join");
                 }
             } else {
+                self.abandoned.store(true, Ordering::Release);
                 drop(worker);
             }
         }
@@ -1000,6 +1011,20 @@ mod tests {
         Ok(())
     }
 
+    fn prepared_service(
+        directory: &Path,
+        port: u16,
+    ) -> Result<(crate::state::NodeState, super::PoolService), TestError> {
+        let pool_datadir = directory.join("pool");
+        let config = enabled_pool_config(directory.join("node"), &pool_datadir, port)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let service = super::PoolService::prepare(&state, &control)?
+            .ok_or(TestError::Missing("enabled pool must prepare a service"))?;
+        Ok((state, service))
+    }
+
     fn enabled_pool_config(
         node_datadir: std::path::PathBuf,
         pool_datadir: &Path,
@@ -1387,14 +1412,7 @@ mod tests {
     #[test]
     fn shutdown_detaches_a_blocked_reconcile_worker() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let pool_datadir = directory.path().join("pool");
-        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 1)?;
-        let state = crate::state::NodeState::open(config, None)?;
-        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
-            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
-        let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
-            panic!("enabled pool must prepare a service");
-        };
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         service.worker = Some(
@@ -1435,6 +1453,116 @@ mod tests {
                 TestError::Timeout("drop must return promptly after a detached shutdown")
             })?;
         let _ = release_tx.send(());
+        Ok(())
+    }
+
+    // POOL-09
+    #[test]
+    fn abandoned_worker_keeps_later_shutdown_out_of_the_ledger() -> TestResult {
+        use super::ledger::BlockRecordOutcome;
+
+        let directory = tempfile::tempdir()?;
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
+        let found = found_block()?;
+        let conflict = ShareCredit {
+            header_hash: Hash256::from(found.share.hash).to_le_bytes(),
+            job: 0,
+            account: MinerId(7),
+            extranonce: found.share.extranonce.clone(),
+            nonce: found.share.header.nonce,
+            version: found.share.header.version,
+            ntime: found.share.header.time,
+            work: 1,
+        };
+        service.host.ledger_store().record_share(&conflict)?;
+        let permit = service
+            .host
+            .try_reserve_block_slot()
+            .ok_or(TestError::Missing("a free block record slot"))?;
+        let (outcome, charge) = permit.record_or_enqueue(
+            MinerId(42),
+            &found,
+            &Err(MiningControlError::Rejected("stale candidate".into())),
+        );
+        assert!(
+            matches!(outcome, BlockRecordOutcome::Queued),
+            "a block that conflicts with a recorded share must wait in the queue"
+        );
+        assert!(charge.is_none(), "a rejected submission keeps no waiter");
+        let host = Arc::clone(&service.host);
+        assert_eq!(host.pending_block_records(), 1);
+        let worker_host = Arc::clone(&service.host);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        service.worker = Some(
+            std::thread::Builder::new()
+                .name("pool-reconcile-in-ledger-write".into())
+                .spawn(move || {
+                    let write = worker_host.ledger_store().begin_write();
+                    let _ = entered_tx.send(write.is_ok());
+                    let _ = release_rx.recv();
+                    drop(write);
+                    drop(worker_host);
+                    let _ = exited_tx.send(());
+                })?,
+        );
+        let holds_writer = entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                TestError::Timeout("the synthetic worker never reached its ledger write")
+            })?;
+        assert!(
+            holds_writer,
+            "the synthetic worker must hold the ledger writer"
+        );
+        service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "shutdown with a worker blocked past the deadline succeeded",
+            ))?;
+        assert!(
+            service.worker.is_none(),
+            "the deadline path must detach the worker"
+        );
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let witness = std::thread::Builder::new()
+            .name("pool-shutdown-witness".into())
+            .spawn(move || {
+                let again = service
+                    .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                let _ = result_tx.send(again);
+                drop(service);
+                let _ = done_tx.send(());
+            })?;
+        let returned = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = release_tx.send(());
+        witness.join().map_err(|_| TestError::ThreadPanicked)?;
+        exited_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                TestError::Timeout("the synthetic worker never released the ledger writer")
+            })?;
+        returned.map_err(|_| {
+            TestError::Timeout("a later shutdown waited for the abandoned worker's ledger write")
+        })?;
+        let again = result_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .map_err(|_| TestError::Timeout("the later shutdown reported no result"))?;
+        assert!(
+            matches!(
+                again,
+                Err(crate::run::RunError::PoolShutdownDeadlineExceeded)
+            ),
+            "a later shutdown after abandonment must report the deadline, not {again:?}"
+        );
+        assert_eq!(
+            host.pending_block_records(),
+            1,
+            "a later shutdown after abandonment must not touch the queued block record"
+        );
         Ok(())
     }
 }
