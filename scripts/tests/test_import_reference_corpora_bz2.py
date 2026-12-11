@@ -10,6 +10,7 @@ against the bz2 reference implementation.
 import bz2
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -49,6 +50,19 @@ class Bz2CapTests(unittest.TestCase):
         self.fail(
             f"expansion past the cap returned {len(result)} bytes instead of raising"
         )
+
+    def test_large_bomb_never_materializes_full_blob(self):
+        payload = bytes(8 * 1024 * 1024)
+        path = self._write_bz2("big-bomb.bz2", payload)
+        corpora._BZ2_MAX_BYTES = 1024
+        tracemalloc.start()
+        try:
+            with self.assertRaises(corpora.Bz2LimitError):
+                corpora._bz2(path)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 2 * 1024 * 1024)
 
     def test_legitimate_payload_round_trips_under_cap(self):
         payload = b"0123456789abcdef" * 256

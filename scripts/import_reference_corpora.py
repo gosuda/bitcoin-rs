@@ -1006,10 +1006,16 @@ def _bz2(path: Path) -> bytes:
             stop = pos + _BZ2_READ_BYTES
             if stop > end:
                 stop = end
-            out += decoder.decompress(pending[pos:stop])
-            if len(out) > _BZ2_MAX_BYTES:
-                raise Bz2LimitError(f"refusing to expand {path} past {_BZ2_MAX_BYTES} bytes")
+            data = pending[pos:stop]
             pos = stop
+            while True:
+                allowance = _BZ2_MAX_BYTES + 1 - len(out)
+                out += decoder.decompress(data, allowance)
+                if len(out) > _BZ2_MAX_BYTES:
+                    raise Bz2LimitError(f"refusing to expand {path} past {_BZ2_MAX_BYTES} bytes")
+                if decoder.eof or decoder.needs_input:
+                    break
+                data = b""
         if not decoder.eof:
             raise ValueError(f"truncated bzip2 stream in {path}")
         rest = decoder.unused_data + pending[pos:]
