@@ -35,6 +35,7 @@ from ibd_bench import (  # noqa: E402
     _require_genesis_corpus_work,
     _require_terminal_tip,
     _run_binary_p2p_arm,
+    _scrape_metrics,
     _seed_boundary,
     build_version_payload,
     compare_reports,
@@ -1419,6 +1420,44 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             published = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertEqual(published["schema"], COMPARE_SCHEMA)
             self.assertIn("`local-indexed`", md_out.read_text(encoding="utf-8"))
+
+
+class ScrapeMetricsTests(unittest.TestCase):
+    def scrape(self, status: int, body: bytes) -> dict[str, float]:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            return _scrape_metrics("127.0.0.1", server.server_address[1])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_non_200_metrics_response_is_rejected(self) -> None:
+        for status in (503, 500, 404):
+            with self.subTest(status=status), self.assertRaises(ContractError):
+                self.scrape(status, b"Service Unavailable\n")
+
+    def test_metrics_response_without_samples_is_rejected(self) -> None:
+        for body in (b"", b"# HELP ibd_bench_metric a help line\n", b"<html>proxy error</html>\n"):
+            with self.subTest(body=body), self.assertRaises(ContractError):
+                self.scrape(200, body)
+
+    def test_metrics_response_with_samples_is_accepted(self) -> None:
+        self.assertEqual(self.scrape(200, b"ibd_bench_stub_metric 1\n"), {"ibd_bench_stub_metric": 1.0})
 
 
 if __name__ == "__main__":

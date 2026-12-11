@@ -63,11 +63,18 @@ for t in "$@"; do
     kind) binary kind "$gh/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64" aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d ;;
     kubeconform) tool kubeconform "$gh/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
     corpus) checkout="${FUZZ_CORPUS_CHECKOUT:-/tmp/fuzz-corpus}"
+      corpus_url="$gh/gosuda/bitcoin-rs-fuzz-corpus.git"
+      owned="$checkout/.git/bitcoin-rs-ci-corpus"
       if [ -d "$checkout/.git" ]; then
+        [ -f "$owned" ] || { echo "refusing to reset a fuzz corpus checkout this script did not clone: $checkout" >&2; exit 2; }
+        [ "$(git -C "$checkout" remote get-url origin)" = "$corpus_url" ] || { echo "refusing to reset a fuzz corpus checkout with a foreign origin: $checkout" >&2; exit 2; }
+        corpus_status="$(git -C "$checkout" status --porcelain)" || { echo "refusing to reset a fuzz corpus checkout with unreadable status: $checkout" >&2; exit 2; }
+        [ -z "$corpus_status" ] || { echo "refusing to reset a fuzz corpus checkout with local changes: $checkout" >&2; exit 2; }
         retry git -C "$checkout" fetch -q --depth 1 origin HEAD || exit 2
         git -C "$checkout" reset -q --hard FETCH_HEAD || exit 2
       else
-        retry git clone -q --depth 1 "$gh/gosuda/bitcoin-rs-fuzz-corpus.git" "$checkout" || exit 2
+        retry git clone -q --depth 1 "$corpus_url" "$checkout" || exit 2
+        touch "$owned" || exit 2
       fi ;;
     nightly)
       pin="${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"

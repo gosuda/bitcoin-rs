@@ -51,14 +51,14 @@ jobs:
           persist-credentials: false
       - name: Lockfile drift
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/[^/]+/Cargo\.toml|fuzz/|Cargo\.toml$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/[^/]+/Cargo\.toml|fuzz/|Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh nightly
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
           cargo +"${NIGHTLY_TOOLCHAIN}" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
       - name: Fuzz targets build
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|.*Cargo\.toml$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|.*Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt nightly fuzz
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
