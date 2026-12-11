@@ -389,6 +389,7 @@ dependencies = [
  "crossbeam-channel",
  "hashbrown 0.17.1",
  "hkdf",
+ "log",
  "metrics",
  "parking_lot 0.13.0",
  "rustix",
