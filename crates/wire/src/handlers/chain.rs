@@ -62,8 +62,10 @@ pub(crate) fn getblockchaininfo(ctx: &Arc<Context>, params: &Value) -> Result<Va
         size_on_disk: progress.size_on_disk,
         pruned: progress.pruned,
         prune_height: progress.prune_height.map(i64::from),
-        automatic_pruning: None,
-        prune_target_size: None,
+        automatic_pruning: progress.automatic_pruning,
+        prune_target_size: progress
+            .prune_target_size
+            .and_then(|bytes| i64::try_from(bytes).ok()),
         signet_challenge: None,
         warnings: ctx
             .chain
@@ -3868,6 +3870,7 @@ mod pruneblockchain_tests {
                 status: crate::context::PruneStatus {
                     pruned: true,
                     pruneheight: None,
+                    ..Default::default()
                 },
                 result_pruneheight: None,
             }));
@@ -3912,6 +3915,7 @@ mod pruneblockchain_tests {
             status: crate::context::PruneStatus {
                 pruned: true,
                 pruneheight: Some(150),
+                ..Default::default()
             },
             result_pruneheight: Some(150),
         }));
@@ -3934,6 +3938,7 @@ mod pruneblockchain_tests {
             status: crate::context::PruneStatus {
                 pruned: true,
                 pruneheight: Some(42),
+                ..Default::default()
             },
             result_pruneheight: None,
         }));
