@@ -2151,15 +2151,15 @@ mod handler_smoke {
     fn excess_and_wrong_typed_params_are_rejected() -> Result<(), TestError> {
         let ctx = Arc::new(Context::new());
         let handler = Handler::new(Arc::clone(&ctx));
-        let assert_err = |method: &str, params: sonic_rs::Value, code: i64| {
-            match handler.dispatch(method, &params) {
-                Err(err) => assert_eq!(
-                    err.code(),
-                    code,
-                    "{method} {params:?} must fail with {code}"
-                ),
-                Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
-            }
+        let assert_err = |method: &str, params: sonic_rs::Value, code: i64| match handler
+            .dispatch(method, &params)
+        {
+            Err(err) => assert_eq!(
+                err.code(),
+                code,
+                "{method} {params:?} must fail with {code}"
+            ),
+            Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
         };
         assert_err("getmemoryinfo", json!([123]), -3);
         assert_err("getmemoryinfo", json!(["stats", "x"]), -32602);
@@ -2211,16 +2211,16 @@ mod handler_smoke {
         ctx.network
             .peer_table
             .register(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), lease.clone());
-        ctx.network.peer_table.publish_info(
-            bitcoin_rs_p2p::PeerEndpoint::Ip(addr),
-            &lease,
-            info,
-        );
+        ctx.network
+            .peer_table
+            .publish_info(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), &lease, info);
         let ctx = Arc::new(ctx);
         let handler = Handler::new(Arc::clone(&ctx));
         handler.dispatch("addnode", &json!(["127.0.0.1:8333", "add"]))?;
         let result = handler.dispatch("getaddednodeinfo", &json!([]))?;
-        let entries = result.as_array().ok_or("getaddednodeinfo must answer an array")?;
+        let entries = result
+            .as_array()
+            .ok_or("getaddednodeinfo must answer an array")?;
         assert_eq!(entries.len(), 1, "one added node: {result}");
         let entry = &entries[0];
         assert_eq!(
@@ -2241,7 +2241,9 @@ mod handler_smoke {
             Some("127.0.0.1:8333")
         );
         assert_eq!(
-            addresses[0].get("connected").and_then(JsonValueTrait::as_str),
+            addresses[0]
+                .get("connected")
+                .and_then(JsonValueTrait::as_str),
             Some("outbound")
         );
         let filtered = handler.dispatch("getaddednodeinfo", &json!(["127.0.0.1:8333"]))?;
@@ -2252,10 +2254,7 @@ mod handler_smoke {
                 .len(),
             1
         );
-        let named = handler.dispatch(
-            "getaddednodeinfo",
-            &json!({"node": "127.0.0.1:8333"}),
-        )?;
+        let named = handler.dispatch("getaddednodeinfo", &json!({"node": "127.0.0.1:8333"}))?;
         assert_eq!(
             named
                 .as_array()
@@ -2594,7 +2593,9 @@ mod handler_smoke {
         }
         match handler.dispatch("getindexinfo", &json!(["basic block filter index"])) {
             Err(RpcError::Internal(_)) => {}
-            Err(err) => panic!("filter errors must propagate for the named filter index, got {err:?}"),
+            Err(err) => {
+                panic!("filter errors must propagate for the named filter index, got {err:?}")
+            }
             Ok(value) => {
                 panic!("filter errors must propagate for the named filter index: {value}")
             }
@@ -3214,10 +3215,7 @@ mod manifest_coverage {
                 longs.insert(chunk[..end].to_owned());
             }
         }
-        assert!(
-            !longs.is_empty(),
-            "option_rows must declare CLI longs"
-        );
+        assert!(!longs.is_empty(), "option_rows must declare CLI longs");
         for entry in manifest::MANIFEST {
             assert!(
                 !entry.notes.contains("zmqpub") && !entry.notes.contains("enablezmq"),

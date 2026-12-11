@@ -1270,10 +1270,12 @@ pub(crate) fn getindexinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
             .compact_filters
             .as_ref()
             .map(|filters| {
-                filters.filter_index_info().map(|info| v31::GetIndexInfoName {
-                    synced: info.synced,
-                    best_block_height: info.best_block_height,
-                })
+                filters
+                    .filter_index_info()
+                    .map(|info| v31::GetIndexInfoName {
+                        synced: info.synced,
+                        best_block_height: info.best_block_height,
+                    })
             })
             .transpose()?
     {
