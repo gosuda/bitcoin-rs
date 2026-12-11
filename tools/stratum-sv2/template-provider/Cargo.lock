@@ -409,6 +409,7 @@ dependencies = [
  "bytes",
  "cap-fs-ext",
  "cap-std",
+ "chacha20 0.10.2",
  "crossbeam-utils",
  "hashbrown 0.17.1",
  "metrics",
