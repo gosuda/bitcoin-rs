@@ -2396,9 +2396,9 @@ mod listener_ban {
             Arc::new(AtomicBool::new(true)),
             bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
         );
+        let wait_started = Instant::now();
         let server = ServeGuard::spawn(DELAYED_ACCEPT, listener, shared);
 
-        let wait_started = Instant::now();
         wait_for_disconnect(&mut client, Duration::from_secs(5))?;
         assert!(
             wait_started.elapsed() >= Duration::from_secs(1),
@@ -2428,9 +2428,9 @@ mod listener_ban {
             Arc::new(AtomicBool::new(false)),
             bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
         );
+        let wait_started = Instant::now();
         let server = ServeGuard::spawn(DELAYED_ACCEPT, listener, shared);
 
-        let wait_started = Instant::now();
         wait_for_disconnect(&mut client, Duration::from_secs(5))?;
         assert!(
             wait_started.elapsed() >= Duration::from_secs(1),
