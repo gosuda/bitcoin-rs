@@ -531,13 +531,21 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
             "v2transport conflicts with this node's -v2transport setting; per-dial transport selection is not supported (see -v2transport)".to_owned(),
         ));
     }
+    if command == "remove" {
+        let addr = bitcoin_rs_p2p::PeerEndpoint::from_str(node).ok();
+        if !ctx.network.p2p.remove_node(node, addr) {
+            return Err(RpcError::ClientNodeNotAdded(
+                "Error: Node has not been added.",
+            ));
+        }
+        return Ok(Value::new_null());
+    }
     let addr = if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(node) {
         endpoint
-    } else if command != "remove"
-        && node
-            .to_ascii_lowercase()
-            .rsplit_once(':')
-            .is_some_and(|(host, _)| host.ends_with(".i2p"))
+    } else if node
+        .to_ascii_lowercase()
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| host.ends_with(".i2p"))
     {
         ctx.network
             .p2p
@@ -563,9 +571,6 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
                 .p2p
                 .add_node_onetry(addr, node)
                 .map_err(control_error_to_rpc_error)?;
-        }
-        "remove" => {
-            ctx.network.p2p.remove_node(addr);
         }
         _ => {
             return Err(RpcError::InvalidParams(
@@ -1985,15 +1990,22 @@ mod admin_rpc_tests {
     #[test]
     fn addnode_binds_named_arguments_in_cores_order() {
         let ctx = Arc::new(Context::new());
+        let add = || {
+            addnode(&ctx, &json!(["127.0.0.1:8333", "add"]))
+                .unwrap_or_else(|err| panic!("addnode add failed: {err}"))
+        };
+        add();
         let named = addnode(
             &ctx,
             &json!({"node": "127.0.0.1:8333", "command": "remove"}),
         )
         .unwrap_or_else(|err| panic!("named addnode failed: {err}"));
+        add();
         let positional = addnode(&ctx, &json!(["127.0.0.1:8333", "remove"]))
             .unwrap_or_else(|err| panic!("positional addnode failed: {err}"));
         assert_eq!(named, positional);
 
+        add();
         let prefixed = addnode(
             &ctx,
             &json!({"args": ["127.0.0.1:8333"], "command": "remove"}),
@@ -2391,6 +2403,45 @@ mod ban_state_tests {
             "the reported address must name the live session"
         );
         assert!(lease.is_cancelled());
+    }
+
+    #[test]
+    fn addnode_removes_an_i2p_name_by_the_added_string() {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
+                    i2p_sam: Some(
+                        "127.0.0.1:7656"
+                            .parse()
+                            .unwrap_or_else(|error| panic!("SAM addr: {error}")),
+                    ),
+                    ..bitcoin_rs_p2p::overlay::OverlayConfig::default()
+                },
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let endpoint =
+            bitcoin_rs_p2p::PeerEndpoint::new(bitcoin_rs_p2p::PeerAddress::I2p([7; 32]), 8333);
+        p2p.add_node(endpoint, "peername.i2p:8333")
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let mut ctx = Context::new();
+        ctx.network.p2p = Arc::clone(&p2p);
+        let ctx = Arc::new(ctx);
+
+        let _ = addnode(&ctx, &json!(["peername.i2p:8333", "remove"]))
+            .unwrap_or_else(|err| panic!("addnode remove failed: {err}"));
+        assert!(p2p.added_nodes().is_empty());
+        match getaddednodeinfo(&ctx, &json!(["peername.i2p:8333"])) {
+            Err(err) => assert_eq!(err.code(), -24),
+            Ok(value) => panic!("removed node must not be reported, got {value}"),
+        }
+        for absent in ["peername.i2p:8333", "never-added.invalid:8333"] {
+            let err = addnode(&ctx, &json!([absent, "remove"]))
+                .err()
+                .unwrap_or_else(|| panic!("removing an absent node must fail: {absent}"));
+            assert_eq!(err.code(), -24);
+        }
     }
 
     #[test]

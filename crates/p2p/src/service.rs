@@ -1158,10 +1158,14 @@ impl P2pService {
         }
     }
 
-    pub fn remove_node(&self, addr: PeerEndpoint) {
-        self.added_nodes
-            .write()
-            .retain(|node| node.endpoint.to_canonical() != addr.to_canonical());
+    pub fn remove_node(&self, name: &str, addr: Option<PeerEndpoint>) -> bool {
+        let mut added = self.added_nodes.write();
+        let before = added.len();
+        added.retain(|node| {
+            node.name != name
+                && addr.is_none_or(|addr| node.endpoint.to_canonical() != addr.to_canonical())
+        });
+        added.len() != before
     }
 
     pub fn disconnect(&self, addr: impl Into<crate::PeerRemote>) -> bool {
@@ -2863,7 +2867,8 @@ mod tests {
             Err(P2pControlError::AlreadyAdded)
         );
         assert_eq!(service.added_nodes().len(), 1);
-        service.remove_node(endpoint);
+        assert!(service.remove_node("peername.i2p:8333", Some(endpoint)));
+        assert!(!service.remove_node("peername.i2p:8333", Some(endpoint)));
         assert!(service.added_nodes().is_empty());
     }
 
@@ -2885,7 +2890,7 @@ mod tests {
             Err(P2pControlError::AlreadyAdded)
         );
         assert_eq!(service.added_nodes().as_slice()[0].name, "127.0.0.1:8333");
-        service.remove_node(mapped);
+        assert!(service.remove_node("[::ffff:127.0.0.1]:8333", Some(mapped)));
         assert!(service.added_nodes().is_empty());
     }
 
