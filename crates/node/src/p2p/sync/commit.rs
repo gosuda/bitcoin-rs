@@ -102,7 +102,7 @@ impl BlockSync {
                 open.blocks.iter().map(DrainedBlock::payload).collect();
             self.chain.connect_window(&payloads)
         };
-        let (applied, failed, failed_hash, failed_disposition) = match connected {
+        let (applied, failed, failed_hash, failed_disposition, evicted) = match connected {
             Ok(durable) => {
                 for block in &open.blocks[held..] {
                     applied_hashes.push(block.hash);
@@ -113,7 +113,7 @@ impl BlockSync {
                 let total = open.blocks.len();
                 open.blocks.drain(..durable.min(total));
                 open.last_connect = Some(Instant::now());
-                (total - held, 0, None, None)
+                (total - held, 0, None, None, Vec::new())
             }
             Err(error) => {
                 let outcome = self.handle_commit_window_error(
@@ -122,10 +122,10 @@ impl BlockSync {
                     held,
                     &mut applied_hashes,
                 );
-                self.scheduler
-                    .lock()
-                    .stager
-                    .restore_many(open.blocks.drain(outcome.restore_from..));
+                let evicted = self.scheduler.lock().stager.restore_many(
+                    next_expected_hash,
+                    open.blocks.drain(outcome.restore_from..),
+                );
                 open.blocks.clear();
                 if error.disposition == WindowApplyDisposition::Permanent {
                     self.purge_invalidated(&error.invalidated);
@@ -140,6 +140,7 @@ impl BlockSync {
                     1,
                     outcome.failed_hash,
                     Some(error.disposition),
+                    evicted,
                 )
             }
         };
@@ -153,6 +154,7 @@ impl BlockSync {
             &applied_hashes,
             failed_hash,
             failed_disposition,
+            &evicted,
             started,
         );
         (applied, failed)
@@ -272,6 +274,7 @@ impl BlockSync {
         applied_hashes: &[Hash256],
         failed_hash: Option<Hash256>,
         failed_disposition: Option<WindowApplyDisposition>,
+        evicted: &[Hash256],
         started: Instant,
     ) {
         if !applied_hashes.is_empty() || failed_hash.is_some() {
@@ -279,16 +282,19 @@ impl BlockSync {
                 disposition != WindowApplyDisposition::Permanent
                     && disposition != WindowApplyDisposition::Fatal
             });
-            if let Some(hash) = failed_hash.filter(|_| retryable) {
-                let failed_height = {
+            for hash in failed_hash
+                .into_iter()
+                .chain(evicted.iter().copied())
+                .filter(|_| retryable)
+            {
+                let height = {
                     let tree = self.chain.block_tree();
                     tree.height_of_hash(hash)
                 };
-                self.scheduler.lock().window.requeue_for_retry(
-                    &hash,
-                    failed_height,
-                    Instant::now(),
-                );
+                self.scheduler
+                    .lock()
+                    .window
+                    .requeue_for_retry(&hash, height, Instant::now());
             }
             self.advance_expected_apply_cache(applied_hashes, failed_hash.is_some());
             metrics::histogram!("node.sync.apply_buffered_blocks_seconds")

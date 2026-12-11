@@ -194,6 +194,15 @@ pub trait MiningControl: Send + Sync {
         request: BlockTemplateRequest,
     ) -> Result<BlockTemplateResult, MiningControlError>;
 
+    fn get_block_template_cancel(
+        &self,
+        request: BlockTemplateRequest,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<BlockTemplateResult, MiningControlError> {
+        let _ = cancel;
+        self.get_block_template(request)
+    }
+
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError>;
 
     fn network_hash_ps(&self, lookup: i64, height: i64) -> Result<f64, MiningControlError>;
