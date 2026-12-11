@@ -6603,8 +6603,6 @@ mod live_rows {
     }
 }
 mod live_rows_oracle {
-    //! Stored live rows for committed facts match an independent model: `PRJ-05`.
-
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
 
