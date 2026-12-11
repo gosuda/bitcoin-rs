@@ -34,6 +34,7 @@ pub fn live_registry() -> impl Iterator<Item = &'static str> {
 #[derive(Debug)]
 pub struct Handler {
     ctx: Arc<Context>,
+    pub(crate) http_body_budget: crate::server::HttpBodyBudget,
     stop: bitcoin_rs_consensus::latch::LatchWriter,
     blocking_requests: parking_lot::Mutex<(usize, usize)>,
     blocking_requests_changed: parking_lot::Condvar,
@@ -44,6 +45,7 @@ impl Handler {
     pub fn new(ctx: Arc<Context>) -> Self {
         Self {
             ctx,
+            http_body_budget: crate::server::HttpBodyBudget::default(),
             stop: bitcoin_rs_consensus::latch::LatchWriter::new(),
             blocking_requests: parking_lot::Mutex::new((0, 16)),
             blocking_requests_changed: parking_lot::Condvar::new(),
@@ -70,6 +72,10 @@ impl Handler {
         self.stop.reader().is_triggered()
     }
 
+    pub(crate) fn stop_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.stop.reader()
+    }
+
     pub(crate) fn stop(&self) {
         self.stop.trigger();
         if let Some(owner) = &self.ctx.chain.active_tip_wait {
@@ -83,6 +89,19 @@ impl Handler {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.dispatch_with_cancel(
+            method,
+            params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        )
+    }
+
+    pub(crate) fn dispatch_with_cancel(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Value, RpcError> {
         let row = crate::registry::REGISTRY
             .iter()
             .find(|row| row.entry.name == method);
@@ -119,6 +138,7 @@ impl Handler {
             crate::registry::Dispatch::Cancellable(handler) => {
                 handler(&self.ctx, params, &cancellation)
             }
+            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, cancel),
         }
     }
 }
@@ -179,19 +199,20 @@ pub(crate) fn bind_named_params<'a>(
 
     let mut values = Vec::new();
     let mut first_named = None;
-    for (index, name) in names.iter().enumerate() {
-        if let Some(value) = params.get(*name) {
-            first_named.get_or_insert((index, *name));
+    for (index, group) in names.iter().enumerate() {
+        if let Some(value) = named_argument(params, group)? {
+            first_named.get_or_insert((index, *group));
             values.resize(index, Value::new_null());
             values.push(value.clone());
         }
     }
     if let Some(args) = params.get("args").and_then(|value| value.as_array()) {
-        if let Some((index, name)) = first_named
+        if let Some((index, group)) = first_named
             && args.len() > index
         {
             return Err(RpcError::InvalidParameter(format!(
-                "Parameter {name} specified twice both as positional and named argument"
+                "Parameter {} specified twice both as positional and named argument",
+                primary_name(group)
             )));
         }
         let mut prefixed = args.to_vec();
@@ -201,7 +222,12 @@ pub(crate) fn bind_named_params<'a>(
     if let Some(key) = object
         .iter()
         .map(|(key, _)| key)
-        .filter(|key| *key != "args" && !names.contains(key))
+        .filter(|key| {
+            *key != "args"
+                && !names
+                    .iter()
+                    .any(|group| group.split('|').any(|alias| alias == *key))
+        })
         .min()
     {
         return Err(RpcError::InvalidParameter(format!(
@@ -209,6 +235,25 @@ pub(crate) fn bind_named_params<'a>(
         )));
     }
     Ok(Cow::Owned(Value::from(values)))
+}
+
+fn named_argument<'a>(params: &'a Value, group: &str) -> Result<Option<&'a Value>, RpcError> {
+    let mut found = None;
+    for alias in group.split('|') {
+        if let Some(value) = params.get(alias) {
+            if found.replace(value).is_some() {
+                return Err(RpcError::InvalidParameter(format!(
+                    "Parameter {} specified multiple times",
+                    primary_name(group)
+                )));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn primary_name(group: &str) -> &str {
+    group.split('|').next().unwrap_or(group)
 }
 
 pub(crate) fn ensure_unique_named_params(object: &sonic_rs::Object) -> Result<(), RpcError> {

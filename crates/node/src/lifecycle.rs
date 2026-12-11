@@ -339,6 +339,8 @@ fn bind_rpc_with_pool(
 
 #[cfg(test)]
 type BeforeBootstrapGenesis = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
+#[cfg(test)]
+type BeforeAdmissionCheck = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
 
 #[cfg(test)]
 std::thread_local! {
@@ -347,6 +349,10 @@ std::thread_local! {
     static BEFORE_BOOTSTRAP_GENESIS: std::cell::Cell<Option<BeforeBootstrapGenesis>> =
         const { std::cell::Cell::new(None) };
     static BEFORE_CLEAN_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_INDEX_SHUTDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ADMISSION_CHECK: std::cell::RefCell<Option<BeforeAdmissionCheck>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -381,8 +387,44 @@ fn run_before_clean_checkpoint_hook() {
     });
 }
 
+#[cfg(test)]
+fn inject_before_index_shutdown(hook: impl FnOnce() + 'static) {
+    BEFORE_INDEX_SHUTDOWN.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_before_index_shutdown_hook() {
+    BEFORE_INDEX_SHUTDOWN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+fn inject_before_admission_check(
+    hook: impl FnOnce(&bitcoin_rs_consensus::latch::LatchReader) + 'static,
+) {
+    BEFORE_ADMISSION_CHECK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+#[cfg(test)]
+fn run_before_admission_check_hook(pending: Option<&LatchReader>) {
+    BEFORE_ADMISSION_CHECK.with(|slot| {
+        if let (Some(hook), Some(pending)) = (slot.borrow_mut().take(), pending) {
+            hook(pending);
+        }
+    });
+}
+
 #[cfg(not(test))]
 const fn run_before_clean_checkpoint_hook() {}
+
+#[cfg(not(test))]
+const fn run_before_index_shutdown_hook() {}
 
 #[cfg(test)]
 fn inject_before_recovery_recheck(hook: impl FnOnce() + 'static) {
@@ -449,26 +491,30 @@ impl NodeServices {
             return Ok(());
         }
         self.teardown_started = true;
-        let drain_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+        let teardown_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         let mut first_error = None;
+        if let Some(state) = state.as_ref() {
+            state.request_shutdown();
+            state.p2p().shutdown();
+        }
+        let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
         let state = state.map(|state| {
-            if let Err(error) = state.bounded_index_shutdown(
-                drain_deadline.saturating_duration_since(std::time::Instant::now()),
-            ) {
-                set_first_error(&mut first_error, error.into());
+            if producers_quiescent {
+                run_before_index_shutdown_hook();
+                if let Err(error) = state.bounded_index_shutdown(
+                    teardown_deadline.saturating_duration_since(std::time::Instant::now()),
+                ) {
+                    set_first_error(&mut first_error, error.into());
+                }
             }
             &*state
         });
         shutdown::mark_shutdown_stage();
         #[cfg(feature = "pool")]
-        if let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(drain_deadline) {
+        if producers_quiescent && let Some(mut pool) = self.pool.take() {
+            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
                 set_first_error(&mut first_error, error);
             }
-        }
-        if let Some(state) = state {
-            state.request_shutdown();
-            state.p2p().shutdown();
         }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         if let Some(state) = state {
@@ -488,13 +534,20 @@ impl NodeServices {
         }
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
-        if let Some(state) = state {
+        if producers_quiescent && let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
         run_before_recovery_recheck_hook();
-        let closed_for_recovery =
-            state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
-        publish_clean_checkpoint_if_eligible(state, mode, closed_for_recovery, &mut first_error);
+        let closed_for_recovery = producers_quiescent
+            && state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
+        if producers_quiescent {
+            publish_clean_checkpoint_if_eligible(
+                state,
+                mode,
+                closed_for_recovery,
+                &mut first_error,
+            );
+        }
         if let Some(state) = state {
             let history = state.mempool_reader().read().estimator_history();
             bitcoin_rs_mempool::fee_history::save(state.data_dir(), &history);
@@ -516,12 +569,12 @@ impl NodeServices {
         Ok(())
     }
 
-    fn join_core_services(
+    fn join_commit_producers(
         &mut self,
-        state: Option<&NodeState>,
         first_error: &mut Option<RunError>,
         deadline: std::time::Instant,
-    ) {
+    ) -> bool {
+        let mut quiescent = true;
         if let Some(handle) = self.event_loop.take() {
             match join_with_deadline(handle, deadline, "event loop") {
                 JoinOutcome::Joined(Ok(())) => {}
@@ -529,6 +582,7 @@ impl NodeServices {
                     set_first_error(first_error, RunError::EventLoopPanicked);
                 }
                 JoinOutcome::TimedOut => {
+                    quiescent = false;
                     set_first_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
@@ -546,7 +600,7 @@ impl NodeServices {
                     set_first_error(first_error, RunError::ClosedForRecovery);
                 }
                 JoinOutcome::TimedOut => {
-                    log::error!("chain writer did not exit within the shutdown deadline");
+                    quiescent = false;
                     set_first_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
@@ -556,6 +610,15 @@ impl NodeServices {
                 }
             }
         }
+        quiescent
+    }
+
+    fn join_core_services(
+        &mut self,
+        state: Option<&NodeState>,
+        first_error: &mut Option<RunError>,
+        deadline: std::time::Instant,
+    ) {
         for handle in self.rpc_threads.drain(..) {
             match join_with_deadline(handle, deadline, "rpc listener") {
                 JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("rpc listener exited cleanly"),
@@ -857,6 +920,16 @@ impl Drop for StartupGuard {
     }
 }
 
+fn trigger_admitted(
+    admission: &std::sync::Mutex<()>,
+    latch: &bitcoin_rs_consensus::latch::LatchWriter,
+) {
+    let _admitted = admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    latch.trigger();
+}
+
 pub(crate) fn start_node(
     config: NodeConfig,
     runtime: RuntimeInputs,
@@ -866,11 +939,59 @@ pub(crate) fn start_node(
     bitcoin_rs_consensus::trace::register_probes();
     cap_global_thread_pool();
     let injected_shutdown = runtime.shutdown;
-    let state = NodeState::open(config, runtime.mempool_observer.as_ref())?;
+    let external_shutdown = if injected_shutdown.is_some() || install_signals {
+        Some(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new()))
+    } else {
+        None
+    };
+    let admission = Arc::new(std::sync::Mutex::new(()));
+    let mut early_forwarder = None;
+    let mut early_signal_handler = None;
+    if let Some(requested) = &external_shutdown {
+        if let Some(rx) = injected_shutdown {
+            let forwarder_stop = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
+            let stop = forwarder_stop.reader();
+            let trigger = Arc::clone(requested);
+            let gate = Arc::clone(&admission);
+            let worker = std::thread::Builder::new()
+                .name("bitcoin-rs-shutdown-forwarder".into())
+                .spawn(move || {
+                    crossbeam_channel::select! {
+                        recv(rx) -> _ => trigger_admitted(&gate, &trigger),
+                        recv(stop.closed()) -> _ => {}
+                    }
+                })?;
+            early_forwarder = Some((worker, forwarder_stop));
+        } else if install_signals {
+            let trigger = Arc::clone(requested);
+            let gate = Arc::clone(&admission);
+            early_signal_handler = Some(crate::signal::ShutdownHandler::install(move || {
+                trigger_admitted(&gate, &trigger)
+            })?);
+        }
+    }
+    let state = match NodeState::open(config, runtime.mempool_observer.as_ref()) {
+        Ok(state) => state,
+        Err(error) => {
+            if let Some((handle, stop)) = early_forwarder.take() {
+                stop.trigger();
+                if handle.join().is_err() {
+                    log::error!("shutdown forwarder panicked during startup rollback");
+                }
+            }
+            return Err(error.into());
+        }
+    };
     let mut guard = StartupGuard {
         state: Some(state),
         services: NodeServices::default(),
     };
+    if let Some((worker, stop)) = early_forwarder {
+        guard.services.shutdown_forwarder = Some((worker, stop));
+    }
+    if let Some(handler) = early_signal_handler {
+        guard.services.signal_handler = Some(handler);
+    }
     {
         let Some(state) = guard.state.as_mut() else {
             panic!("state recorded above");
@@ -883,31 +1004,7 @@ pub(crate) fn start_node(
     tracing::info!(config = ?state.config(), "bitcoin-rs node booting");
     init_metrics_services(state, &mut guard.services)?;
 
-    let external_shutdown = if injected_shutdown.is_some() || install_signals {
-        let requested = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
-        let pending = requested.reader();
-        if let Some(rx) = injected_shutdown {
-            let forwarder_stop = Arc::new(state.shutdown_reader().child());
-            let stop = forwarder_stop.reader();
-            let worker = std::thread::Builder::new()
-                .name("bitcoin-rs-shutdown-forwarder".into())
-                .spawn(move || {
-                    crossbeam_channel::select! {
-                        recv(rx) -> _ => requested.trigger(),
-                        recv(stop.closed()) -> _ => {}
-                    }
-                })?;
-            guard.services.shutdown_forwarder = Some((worker, forwarder_stop));
-        } else {
-            guard.services.signal_handler =
-                Some(crate::signal::ShutdownHandler::install(move || {
-                    requested.trigger()
-                })?);
-        }
-        Some(pending)
-    } else {
-        None
-    };
+    let external_shutdown = external_shutdown.map(|writer| writer.reader());
     let block_body_source = state.block_body_source()?;
     let chainstate = state.chainstate();
     let recent_block = crate::p2p::RecentBlockSlot::new(state.block_memory());
@@ -1058,11 +1155,29 @@ pub(crate) fn start_node(
     let pool_handles = bitcoin_rs_wire::context::PoolHandles::default();
     let RpcBindings { context, listeners } =
         bind_rpc_with_pool(state, &mining_control, block_body_source, pool_handles)?;
-    start_rpc_listeners(state, listeners, &mut guard.services)?;
     #[cfg(feature = "pool")]
     if let Some(pool) = guard.services.pool.as_mut() {
         pool.start()?;
     }
+    if let Some(pending) = &external_shutdown {
+        let state_shutdown = state.shutdown_writer();
+        guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
+            state_shutdown.trigger();
+            chainstate.request_shutdown();
+        }));
+    }
+    let _admission = admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    run_before_admission_check_hook(external_shutdown.as_ref());
+    if external_shutdown
+        .as_ref()
+        .is_some_and(LatchReader::is_triggered)
+    {
+        return Ok(guard.finish(context));
+    }
+    start_rpc_listeners(state, listeners, &mut guard.services)?;
     let peer_ready: Arc<dyn Fn(bitcoin_rs_p2p::PeerSource) + Send + Sync> =
         Arc::new(move |source: bitcoin_rs_p2p::PeerSource| {
             peer_ready_sync.on_peer_ready(source);
@@ -1090,13 +1205,6 @@ pub(crate) fn start_node(
                 });
             })?,
     );
-    if let Some(pending) = external_shutdown {
-        let state_shutdown = state.shutdown_writer();
-        guard.services.external_shutdown_hook = Some(pending.on_cancel(move || {
-            state_shutdown.trigger();
-            chainstate.request_shutdown();
-        }));
-    }
     Ok(guard.finish(context))
 }
 fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Result<(), RunError> {
@@ -2550,6 +2658,61 @@ mod tests {
     }
 
     #[test]
+    fn teardown_stuck_chain_writer_times_out_and_preserves_checkpoint() -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let chain = state.chainstate();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake, worker) = chain.spawn_network_writer({
+            let release = Arc::clone(&release);
+            move || {
+                release.store(true, Ordering::Release);
+                let _ = release_rx.recv();
+            }
+        })?;
+        wake.send(())
+            .map_err(|_| TestError::Missing("chain writer wake receiver"))?;
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        while !release.load(Ordering::Acquire) {
+            if std::time::Instant::now() > deadline {
+                return Err(TestError::Timeout("chain writer never started"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut services = NodeServices::default();
+        services.chain_writer = Some(worker);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let teardown = std::thread::Builder::new()
+            .name("teardown-witness".to_owned())
+            .spawn(move || {
+                let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                let _ = result_tx.send(result);
+            })?;
+        match result_rx.recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND) {
+            Ok(Err(RunError::ShutdownJoinTimeout { worker })) => {
+                assert_eq!(worker, "chain writer");
+            }
+            Ok(Ok(())) => {
+                return Err(TestError::UnexpectedSuccess(
+                    "teardown with a stuck chain writer succeeded",
+                ));
+            }
+            Ok(Err(error)) => {
+                panic!("teardown with a stuck chain writer reported the wrong error: {error:?}");
+            }
+            Err(_) => {
+                return Err(TestError::Timeout("teardown with a stuck chain writer"));
+            }
+        }
+        assert_eq!(std::fs::read(&current)?, previous);
+        let _ = release_tx.send(());
+        teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+        Ok(())
+    }
+
+    #[test]
     fn teardown_metrics_panic_reports_failure_and_preserves_checkpoint() -> Result<(), TestError> {
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
@@ -2650,6 +2813,128 @@ mod tests {
             );
             node.shutdown_blocking()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_request_waits_out_startup_admission() -> Result<(), TestError> {
+        struct ClearAdmissionWitness;
+        impl Drop for ClearAdmissionWitness {
+            fn drop(&mut self) {
+                BEFORE_ADMISSION_CHECK.with(|slot| drop(slot.take()));
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-admission"));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        let (observed_tx, observed_rx) = crossbeam_channel::bounded(1);
+        let _clear_witness = ClearAdmissionWitness;
+        inject_before_admission_check(move |pending| {
+            assert_eq!(shutdown_tx.try_send(()), Ok(()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(observed_tx.try_send(pending.is_triggered()), Ok(()));
+        });
+        let node = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        )?;
+        let triggered_during_admission = observed_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("admission hook never reported"))?;
+        assert!(
+            !triggered_during_admission,
+            "a request delivered during admission must wait for the admission section to end"
+        );
+        node.shutdown_blocking()?;
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn failed_state_open_releases_the_shutdown_forwarder() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"file")?;
+        let config = isolated_config(&blocked.join("node"));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        let result = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        );
+        assert!(
+            result.is_err(),
+            "a data dir under a regular file must fail to open"
+        );
+        assert!(
+            matches!(
+                shutdown_tx.try_send(()),
+                Err(crossbeam_channel::TrySendError::Disconnected(()))
+            ),
+            "the forwarder must have exited and dropped its receiver before startup returned"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_shutdown_request_skips_service_starts_after_genesis() -> Result<(), TestError> {
+        struct ClearStartupWitness;
+        impl Drop for ClearStartupWitness {
+            fn drop(&mut self) {
+                BEFORE_BOOTSTRAP_GENESIS.with(|slot| drop(slot.take()));
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-startup-skip"));
+        let genesis = config.network.genesis_block_hash();
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        let _clear_witness = ClearStartupWitness;
+        BEFORE_BOOTSTRAP_GENESIS.with(|slot| {
+            slot.set(Some(Box::new(move |pending| {
+                assert_eq!(shutdown_tx.try_send(()), Ok(()));
+                assert_eq!(
+                    pending.closed().recv_timeout(WITNESS_BOUND),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                    "the real forwarder must record shutdown before genesis"
+                );
+            })));
+        });
+        let node = start_node(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+        )?;
+        assert_eq!(
+            node.state
+                .durable_head()
+                .load()?
+                .map(|head| (head.tip, head.height)),
+            Some((genesis, 0))
+        );
+        assert!(node.state.shutdown_reader().is_triggered());
+        assert!(node.state.chainstate().shutdown_reader().is_triggered());
+        let services = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?;
+        assert!(
+            services.rpc_threads.is_empty(),
+            "a shutdown requested during startup must not start rpc listeners"
+        );
+        assert!(
+            services.event_loop.is_none(),
+            "a shutdown requested during startup must not start the event loop"
+        );
+        assert!(
+            services.maintenance_worker.is_none(),
+            "a shutdown requested during startup must not start maintenance"
+        );
+        assert!(
+            !node.state.p2p().test_workers_started(),
+            "a shutdown requested during startup must not start p2p workers"
+        );
+        node.shutdown_blocking()?;
         Ok(())
     }
 
@@ -2836,6 +3121,82 @@ mod tests {
             worker_joined_before_checkpoint.load(Ordering::Acquire),
             "the derived-index worker must be stopped and joined before the \
          clean checkpoint publishes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn teardown_stops_writer_commits_once_index_shutdown_begins() -> Result<(), TestError> {
+        struct GatedCommit;
+        impl bitcoin_rs_chain::mutation::ConnectObserver for GatedCommit {
+            type Change = ();
+            type Error = std::convert::Infallible;
+            fn begin(&self) -> Result<Self::Change, bitcoin_rs_chain::ApplyError> {
+                Ok(())
+            }
+            fn connected(
+                &self,
+                _: &BlockImage,
+                _: &bitcoin_rs_chain::ConnectOutcome,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn finish(&self, _: Self::Change) -> Result<(), bitcoin_rs_chain::ApplyError> {
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-writer-stop"));
+        let mut state = NodeState::open(config, None)?;
+        let (_current, _previous) = seed_checkpoint(&state)?;
+        let genesis_tip = state
+            .durable_head()
+            .load()?
+            .map(|head| (head.tip, head.height));
+        let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        let chain = state.chainstate();
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (done_tx, done_rx) = mpsc::sync_channel(0);
+        let writer = thread::Builder::new()
+            .name("bitcoin-rs-teardown-writer-probe".into())
+            .spawn(move || {
+                assert!(
+                    release_rx.recv().is_ok(),
+                    "teardown must signal index shutdown start"
+                );
+                let committed = chain.connect_window(&[&child], &GatedCommit).is_ok();
+                assert!(
+                    done_tx.send(committed).is_ok(),
+                    "teardown waits for the gated commit"
+                );
+            })?;
+        inject_before_index_shutdown(move || {
+            assert!(
+                release_tx.send(()).is_ok(),
+                "the gated writer must be waiting for index shutdown"
+            );
+            assert!(
+                done_rx.recv().is_ok(),
+                "the gated writer must answer before teardown continues"
+            );
+        });
+        let mut services = NodeServices::default();
+        let teardown_result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        writer.join().map_err(|_| TestError::ThreadPanicked)?;
+        teardown_result?;
+        assert_eq!(
+            state
+                .durable_head()
+                .load()?
+                .map(|head| (head.tip, head.height)),
+            genesis_tip,
+            "no commit may land after index shutdown begins"
         );
         Ok(())
     }

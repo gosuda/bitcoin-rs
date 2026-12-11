@@ -482,6 +482,9 @@ impl FlatFileBlockStore {
         #[cfg(feature = "test-seam")]
         let power_loss = PowerLoss::load(&blocks_dir)?;
 
+        #[cfg(feature = "test-seam")]
+        let power_loss = PowerLoss::load(&blocks_dir)?;
+
         let usage = AtomicU64::new(measure_blocks_dir(&blocks_dir)?);
 
         Ok(Self {

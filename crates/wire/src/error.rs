@@ -35,6 +35,8 @@ pub enum RpcError {
     #[error("{0}")]
     ClientInInitialDownload(String),
     #[error("{0}")]
+    ClientNodeNotAdded(&'static str),
+    #[error("{0}")]
     Misc(String),
     #[error("{0}")]
     CoreInternal(String),
@@ -56,6 +58,7 @@ impl RpcError {
     pub(crate) const CORE_DESERIALIZATION_ERROR: i64 = -22;
     pub(crate) const CORE_CLIENT_NOT_CONNECTED: i64 = -9;
     pub(crate) const CORE_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
+    pub(crate) const CORE_CLIENT_NODE_NOT_ADDED: i64 = -24;
 
     #[must_use]
     pub const fn code(&self) -> i64 {
@@ -73,6 +76,7 @@ impl RpcError {
             Self::InvalidParameter(_) | Self::ScanInProgress(_) => Self::CORE_INVALID_PARAMETER,
             Self::ClientNotConnected(_) => Self::CORE_CLIENT_NOT_CONNECTED,
             Self::ClientInInitialDownload(_) => Self::CORE_CLIENT_IN_INITIAL_DOWNLOAD,
+            Self::ClientNodeNotAdded(_) => Self::CORE_CLIENT_NODE_NOT_ADDED,
             Self::MethodDisabled(_) | Self::Internal(_) | Self::CoreInternal(_) => {
                 Self::INTERNAL_ERROR
             }

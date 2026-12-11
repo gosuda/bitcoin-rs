@@ -2106,6 +2106,187 @@ mod handler_smoke {
     }
 
     #[test]
+    fn named_tx_inspection_params_match_positional_forms() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let txid = "00".repeat(32);
+        let assert_same = |method: &str, positional: sonic_rs::Value, named: sonic_rs::Value| {
+            let positional = handler.dispatch(method, &positional);
+            let named = handler.dispatch(method, &named);
+            match (named, positional) {
+                (Ok(named), Ok(positional)) => assert_eq!(
+                    named, positional,
+                    "{method}: named and positional forms disagree"
+                ),
+                (Err(named), Err(positional)) => assert_eq!(
+                    named.code(),
+                    positional.code(),
+                    "{method}: named and positional errors disagree"
+                ),
+                (named, positional) => panic!(
+                    "{method}: named and positional forms disagree: {named:?} vs {positional:?}"
+                ),
+            }
+        };
+        assert_same(
+            "getrawtransaction",
+            json!([txid.clone()]),
+            json!({"txid": txid.clone()}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()]]),
+            json!({"txids": [txid.clone()]}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()], null]),
+            json!({"txids": [txid.clone()], "blockhash": null}),
+        );
+        assert_same("verifytxoutproof", json!(["00"]), json!({"proof": "00"}));
+        Ok(())
+    }
+
+    #[test]
+    fn excess_and_wrong_typed_params_are_rejected() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let assert_err = |method: &str, params: sonic_rs::Value, code: i64| match handler
+            .dispatch(method, &params)
+        {
+            Err(err) => assert_eq!(
+                err.code(),
+                code,
+                "{method} {params:?} must fail with {code}"
+            ),
+            Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
+        };
+        assert_err("getmemoryinfo", json!([123]), -3);
+        assert_err("getmemoryinfo", json!(["stats", "x"]), -32602);
+        assert_err("getblockhash", json!([0, 1]), -32602);
+        let genesis = Network::Mainnet.genesis_block_hash().to_string();
+        assert_err("getblock", json!([genesis.clone(), 1, "x"]), -32602);
+        let txid = "00".repeat(32);
+        assert_err(
+            "getrawtransaction",
+            json!([txid.clone(), 0, null, "x"]),
+            -32602,
+        );
+        assert_err("estimaterawfee", json!([2, 3]), -8);
+        assert_err("estimaterawfee", json!([2, 0.95, 1]), -32602);
+        handler.dispatch("getmemoryinfo", &json!([]))?;
+        handler.dispatch("getmemoryinfo", &json!(["stats"]))?;
+        handler.dispatch("getblockhash", &json!([0]))?;
+        handler.dispatch("estimaterawfee", &json!([2]))?;
+        handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
+        assert_err("getblock", json!([genesis, 1]), -5);
+        assert_err("getrawtransaction", json!([txid.clone(), 0, null]), -5);
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbosity": 2}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbose": 1}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid, "verbose": 1, "verbosity": 1}),
+            -8,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn getaddednodeinfo_projects_connected_sessions() -> Result<(), TestError> {
+        let ctx = Context::new();
+        let addr: SocketAddr = "127.0.0.1:8333".parse()?;
+        let info = bitcoin_rs_p2p::PeerInfo {
+            wtxid_relay: false,
+            relay_transactions: true,
+            compact_block_relay: false,
+            send_headers: false,
+            endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(addr)),
+            network: bitcoin_rs_p2p::PeerEndpoint::Ip(addr).net(),
+            addr: addr.into(),
+            version: 70_016,
+            services: 0,
+            user_agent: "/test/".to_owned(),
+            start_height: 0,
+            best_known_height: 0,
+            conn_time: 0,
+            inbound: false,
+            addr_bind: bitcoin_rs_p2p::TransportRemote::new(addr),
+            time_offset: 0,
+            counters: Arc::new(bitcoin_rs_p2p::PeerCounters::default()),
+            transport: bitcoin_rs_p2p::TransportProtocol::V1,
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = bitcoin_rs_p2p::PeerLease::new(tx);
+        ctx.network
+            .peer_table
+            .register(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), lease.clone());
+        ctx.network
+            .peer_table
+            .publish_info(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), &lease, info);
+        let ctx = Arc::new(ctx);
+        let handler = Handler::new(Arc::clone(&ctx));
+        handler.dispatch("addnode", &json!(["127.0.0.1:8333", "add"]))?;
+        let result = handler.dispatch("getaddednodeinfo", &json!([]))?;
+        let entries = result
+            .as_array()
+            .ok_or("getaddednodeinfo must answer an array")?;
+        assert_eq!(entries.len(), 1, "one added node: {result}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("addednode").and_then(JsonValueTrait::as_str),
+            Some("127.0.0.1:8333")
+        );
+        assert_eq!(
+            entry.get("connected").and_then(JsonValueTrait::as_bool),
+            Some(true)
+        );
+        let addresses = entry
+            .get("addresses")
+            .and_then(|value| value.as_array())
+            .ok_or("connected entries carry addresses")?;
+        assert_eq!(addresses.len(), 1, "one live session: {entry}");
+        assert_eq!(
+            addresses[0].get("address").and_then(JsonValueTrait::as_str),
+            Some("127.0.0.1:8333")
+        );
+        assert_eq!(
+            addresses[0]
+                .get("connected")
+                .and_then(JsonValueTrait::as_str),
+            Some("outbound")
+        );
+        let filtered = handler.dispatch("getaddednodeinfo", &json!(["127.0.0.1:8333"]))?;
+        assert_eq!(
+            filtered
+                .as_array()
+                .ok_or("filtered answer must be an array")?
+                .len(),
+            1
+        );
+        let named = handler.dispatch("getaddednodeinfo", &json!({"node": "127.0.0.1:8333"}))?;
+        assert_eq!(
+            named
+                .as_array()
+                .ok_or("named answer must be an array")?
+                .len(),
+            1
+        );
+        match handler.dispatch("getaddednodeinfo", &json!(["127.0.0.2:8333"])) {
+            Err(err) => assert_eq!(err.code(), -24),
+            Ok(value) => panic!("unknown added node must error, got {value}"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn getblockchaininfo_reports_the_apply_halt_fact() -> Result<(), TestError> {
         let mut ctx = Context::new();
         let closed = bitcoin_rs_consensus::latch::LatchWriter::new();
@@ -2422,11 +2603,20 @@ mod handler_smoke {
 
         let txindex = handler.dispatch("getindexinfo", &json!(["txindex"]))?;
         assert!(txindex.get("txindex").is_some(), "txindex must be present");
-        let all = handler.dispatch("getindexinfo", &json!([]))?;
-        assert!(
-            all.get("txindex").is_some(),
-            "no-param request includes txindex"
-        );
+        match handler.dispatch("getindexinfo", &json!([])) {
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
+            Err(err) => panic!("a failing filter index must surface, got {err:?}"),
+            Ok(value) => panic!("a failing filter index must fail the unfiltered request: {value}"),
+        }
+        match handler.dispatch("getindexinfo", &json!(["basic block filter index"])) {
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
+            Err(err) => {
+                panic!("filter errors must propagate for the named filter index, got {err:?}")
+            }
+            Ok(value) => {
+                panic!("filter errors must propagate for the named filter index: {value}")
+            }
+        }
         let unknown = handler.dispatch("getindexinfo", &json!(["unknown"]))?;
         assert!(
             unknown.get("txindex").is_none(),
