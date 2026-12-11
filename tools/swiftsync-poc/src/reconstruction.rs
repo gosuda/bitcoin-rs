@@ -42,10 +42,9 @@ pub fn reconstruct(chain: &Chain, snapshot: Option<&Path>) -> Result<Reconstruct
         .map_err(|e| Error::from(UtxoError::Storage(e)))?
     {
         let (_key, val) = pair.map_err(|e| Error::from(UtxoError::Storage(e)))?;
-        let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
-            val.into_boxed_slice(),
-        )
-        .map_err(Error::from)?;
+        let record =
+            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(val.into_boxed_slice())
+                .map_err(Error::from)?;
         set.insert_parsed_record(record);
     }
     let height = chain.height();
