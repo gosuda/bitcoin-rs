@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitcoin_rs_consensus::primitives::{Hash256, Header};
 use bytes::Bytes;
+use hashbrown::{HashMap, HashSet};
 
 use crate::block_file::BlockFilePosition;
 use crate::coins::{CoinStore, WindowDelta};
@@ -50,6 +51,81 @@ fn stage_operator_headers(batch: &mut crate::BufferedWriteBatch, headers: &[Oper
             header,
         );
     }
+}
+
+fn decode_operator_header(bytes: &[u8; Header::LEN]) -> Result<Header, StorageError> {
+    bitcoin_rs_consensus::primitives::deserialize(bytes)
+        .map_err(|_| StorageError::InvalidOperation("invalid operator header record"))
+}
+
+fn stage_unreferenced_operator_header_deletes(
+    batch: &mut crate::BufferedWriteBatch,
+    existing_roots: &[OperatorHeader],
+    saved_headers: &[OperatorHeader],
+    cleared: &[Hash256],
+    retained: &[OperatorHeader],
+) -> Result<(), StorageError> {
+    if saved_headers.is_empty() {
+        return Ok(());
+    }
+    let cleared_set: HashSet<Hash256> = cleared.iter().copied().collect();
+    let mut surviving_roots = HashMap::new();
+    for (hash, bytes) in existing_roots {
+        if !cleared_set.contains(hash) {
+            surviving_roots.insert(*hash, decode_operator_header(bytes)?);
+        }
+    }
+    for (hash, bytes) in retained {
+        surviving_roots.insert(*hash, decode_operator_header(bytes)?);
+    }
+    if surviving_roots.is_empty() {
+        for (hash, _) in saved_headers {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+        return Ok(());
+    }
+    let mut saved_parents = HashMap::with_capacity(saved_headers.len());
+    let mut children: HashMap<Hash256, Vec<Hash256>> = HashMap::new();
+    for (hash, bytes) in saved_headers {
+        let header = decode_operator_header(bytes)?;
+        let parent = header.prev_blockhash.0;
+        saved_parents.insert(*hash, parent);
+        children.entry(parent).or_default().push(*hash);
+    }
+    let mut keep = HashSet::new();
+    let mut stack = Vec::new();
+    for (&root, header) in &surviving_roots {
+        keep.insert(root);
+        let mut parent = header.prev_blockhash.0;
+        while let Some(&grandparent) = saved_parents.get(&parent) {
+            if !keep.insert(parent) {
+                break;
+            }
+            parent = grandparent;
+        }
+        stack.push(root);
+        while let Some(current) = stack.pop() {
+            if let Some(kids) = children.get(&current) {
+                for &kid in kids {
+                    if keep.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+    }
+    for (hash, _) in saved_headers {
+        if !keep.contains(hash) {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -441,6 +517,15 @@ impl CommitAuthority {
         for (hash, header) in retained {
             stage_operator_invalidation(&mut batch, *hash, header);
         }
+        let existing_roots = self.operator_invalid_roots()?;
+        let saved_headers = self.operator_headers()?;
+        stage_unreferenced_operator_header_deletes(
+            &mut batch,
+            &existing_roots,
+            &saved_headers,
+            cleared,
+            retained,
+        )?;
         self.commit_operator_invalidations(batch)
     }
 
@@ -639,5 +724,130 @@ mod tests {
             .unwrap_or_else(|| panic!("head row is present"));
         let stored = DurableHead::decode(&row);
         assert_eq!(stored.as_ref(), Some(&next));
+    }
+
+    fn header_with_parent(prev: Hash256, nonce: u32) -> OperatorHeader {
+        let mut header: Header =
+            bitcoin_rs_consensus::primitives::deserialize(&[0_u8; Header::LEN])
+                .unwrap_or_else(|_| panic!("zeroed header bytes deserialize"));
+        header.prev_blockhash = bitcoin_rs_consensus::primitives::BlockHash(prev);
+        header.nonce = nonce;
+        (Hash256::from(header.compute_hash()), header.to_bytes())
+    }
+
+    #[test]
+    fn reconsider_blocks_removes_unreferenced_headers_and_preserves_shared_ancestors() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let shared_parent = header_with_parent(genesis, 1);
+        let left_root = header_with_parent(shared_parent.0, 2);
+        let left_child = header_with_parent(left_root.0, 3);
+        let right_root = header_with_parent(shared_parent.0, 4);
+        let right_child = header_with_parent(right_root.0, 5);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                left_root.0,
+                &left_root.1,
+                &[shared_parent, left_root, left_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate left root: {e}"));
+        authority
+            .invalidate_side_branch(
+                right_root.0,
+                &right_root.1,
+                &[shared_parent, right_root, right_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate right root: {e}"));
+
+        authority
+            .reconsider_blocks(&[left_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider left root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_root.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([shared_parent.0, right_root.0, right_child.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
+    }
+
+    #[test]
+    fn reconsider_blocks_keeps_ancestors_and_subtree_of_retained_sibling_root() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let parent = header_with_parent(genesis, 11);
+        let left_child = header_with_parent(parent.0, 12);
+        let right_sibling = header_with_parent(parent.0, 13);
+        let right_grandchild = header_with_parent(right_sibling.0, 14);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                parent.0,
+                &parent.1,
+                &[parent, left_child, right_sibling, right_grandchild],
+            )
+            .unwrap_or_else(|e| panic!("invalidate parent: {e}"));
+
+        authority
+            .reconsider_blocks(&[parent.0], &[right_sibling])
+            .unwrap_or_else(|e| panic!("reconsider parent retaining sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_sibling.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([parent.0, right_sibling.0, right_grandchild.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_sibling.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
     }
 }
