@@ -470,33 +470,42 @@ impl NodeServices {
             state.request_shutdown();
             state.p2p().shutdown();
         }
-        self.join_commit_producers(&mut first_error);
+        let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
         let state = state.map(|state| {
-            run_before_index_shutdown_hook();
-            if let Err(error) = state.bounded_index_shutdown(
-                teardown_deadline.saturating_duration_since(std::time::Instant::now()),
-            ) {
-                set_first_error(&mut first_error, error.into());
+            if producers_quiescent {
+                run_before_index_shutdown_hook();
+                if let Err(error) = state.bounded_index_shutdown(
+                    teardown_deadline.saturating_duration_since(std::time::Instant::now()),
+                ) {
+                    set_first_error(&mut first_error, error.into());
+                }
             }
             &*state
         });
         shutdown::mark_shutdown_stage();
         #[cfg(feature = "pool")]
-        if let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(teardown_deadline) {
+        if producers_quiescent && let Some(mut pool) = self.pool.take() {
+            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
                 set_first_error(&mut first_error, error);
             }
         }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
-        if let Some(state) = state {
+        if producers_quiescent && let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
         run_before_recovery_recheck_hook();
-        let closed_for_recovery =
-            state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
-        publish_clean_checkpoint_if_eligible(state, mode, closed_for_recovery, &mut first_error);
+        let closed_for_recovery = producers_quiescent
+            && state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
+        if producers_quiescent {
+            publish_clean_checkpoint_if_eligible(
+                state,
+                mode,
+                closed_for_recovery,
+                &mut first_error,
+            );
+        }
         if let Some(state) = state {
             let history = state.mempool_reader().read().estimator_history();
             bitcoin_rs_mempool::fee_history::save(state.data_dir(), &history);
@@ -518,18 +527,48 @@ impl NodeServices {
         Ok(())
     }
 
-    fn join_commit_producers(&mut self, first_error: &mut Option<RunError>) {
+    fn join_commit_producers(
+        &mut self,
+        first_error: &mut Option<RunError>,
+        deadline: std::time::Instant,
+    ) -> bool {
+        let mut quiescent = true;
         if let Some(handle) = self.event_loop.take() {
-            if handle.join().is_err() {
-                set_first_error(first_error, RunError::EventLoopPanicked);
+            match join_with_deadline(handle, deadline, "event loop") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    set_first_error(first_error, RunError::EventLoopPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    quiescent = false;
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "event loop",
+                        },
+                    );
+                }
             }
         }
-        if let Some(handle) = self.chain_writer.take()
-            && handle.join().is_err()
-        {
-            log::error!("chain writer panicked");
-            set_first_error(first_error, RunError::ClosedForRecovery);
+        if let Some(handle) = self.chain_writer.take() {
+            match join_with_deadline(handle, deadline, "chain writer") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    log::error!("chain writer panicked");
+                    set_first_error(first_error, RunError::ClosedForRecovery);
+                }
+                JoinOutcome::TimedOut => {
+                    quiescent = false;
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "chain writer",
+                        },
+                    );
+                }
+            }
         }
+        quiescent
     }
 
     fn join_core_services(
@@ -2506,6 +2545,61 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(std::fs::read(current)?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn teardown_stuck_chain_writer_times_out_and_preserves_checkpoint() -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let chain = state.chainstate();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake, worker) = chain.spawn_network_writer({
+            let release = Arc::clone(&release);
+            move || {
+                release.store(true, Ordering::Release);
+                let _ = release_rx.recv();
+            }
+        })?;
+        wake.send(())
+            .map_err(|_| TestError::Missing("chain writer wake receiver"))?;
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        while !release.load(Ordering::Acquire) {
+            if std::time::Instant::now() > deadline {
+                return Err(TestError::Timeout("chain writer never started"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut services = NodeServices::default();
+        services.chain_writer = Some(worker);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let teardown = std::thread::Builder::new()
+            .name("teardown-witness".to_owned())
+            .spawn(move || {
+                let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                let _ = result_tx.send(result);
+            })?;
+        match result_rx.recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND) {
+            Ok(Err(RunError::ShutdownJoinTimeout { worker })) => {
+                assert_eq!(worker, "chain writer");
+            }
+            Ok(Ok(())) => {
+                return Err(TestError::UnexpectedSuccess(
+                    "teardown with a stuck chain writer succeeded",
+                ));
+            }
+            Ok(Err(error)) => {
+                panic!("teardown with a stuck chain writer reported the wrong error: {error:?}");
+            }
+            Err(_) => {
+                return Err(TestError::Timeout("teardown with a stuck chain writer"));
+            }
+        }
+        assert_eq!(std::fs::read(&current)?, previous);
+        let _ = release_tx.send(());
+        teardown.join().map_err(|_| TestError::ThreadPanicked)?;
         Ok(())
     }
 
