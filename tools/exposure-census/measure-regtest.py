@@ -72,7 +72,11 @@ def main():
                                 os.killpg(child.pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-                            child.communicate()
+                            child.stdout.close()
+                            try:
+                                child.wait(timeout=_POST_KILL_WAIT_S)
+                            except subprocess.TimeoutExpired:
+                                pass
                         print(
                             f"census child exceeded the {args.timeout_seconds:g}s timeout",
                             file=sys.stderr,
