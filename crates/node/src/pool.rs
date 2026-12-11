@@ -242,11 +242,11 @@ impl PoolService {
                         if abandoned.load(Ordering::Acquire) {
                             break;
                         }
-                        core.drain_outbox();
+                        core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
                         std::thread::park_timeout(Duration::from_millis(250));
                     }
                     if !abandoned.load(Ordering::Acquire) {
-                        core.drain_outbox();
+                        core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
                         while !abandoned.load(Ordering::Acquire) && matches!(host.drain_one_block_record(), Ok(true)) {}
                     }
                 })?,
