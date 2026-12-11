@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin_rs_index::{CapabilityState, DerivedIndexCapabilitySource};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -378,6 +378,23 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 const MAX_SCRAPE_WORKERS: usize = 16;
 
+const SCRAPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+const SCRAPE_CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// accept(2) reports an already-pending failure of the peer connection with these errnos; Linux documents them as retryable, not as listener failures.
+#[cfg(unix)]
+const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 8] = [
+    rustix::io::Errno::PROTO,
+    rustix::io::Errno::NOPROTOOPT,
+    rustix::io::Errno::NETDOWN,
+    rustix::io::Errno::NETUNREACH,
+    rustix::io::Errno::HOSTDOWN,
+    rustix::io::Errno::HOSTUNREACH,
+    rustix::io::Errno::NONET,
+    rustix::io::Errno::OPNOTSUPP,
+];
+
 fn accept_error_is_transient(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     match error.kind() {
@@ -394,6 +411,9 @@ fn accept_error_is_transient(error: &std::io::Error) -> bool {
                         || code == rustix::io::Errno::NFILE.raw_os_error()
                         || code == rustix::io::Errno::NOMEM.raw_os_error()
                         || code == rustix::io::Errno::NOBUFS.raw_os_error()
+                        || PENDING_NETWORK_ERRNOS
+                            .iter()
+                            .any(|errno| errno.raw_os_error() == code)
                 })
             }
             #[cfg(not(unix))]
@@ -420,6 +440,7 @@ fn serve_metrics_accept_loop(
     mut accept: impl FnMut() -> std::io::Result<(TcpStream, SocketAddr)>,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     while !cancel.is_triggered() {
         match accept() {
             Ok((stream, _)) => {
@@ -431,17 +452,22 @@ fn serve_metrics_accept_loop(
                     log::warn!("metrics scrape shed: scrape worker pool saturated");
                     continue;
                 }
+                workers.retain(|worker| !worker.is_finished());
                 let handle = handle.clone();
                 let worker_in_flight = Arc::clone(&in_flight);
+                let cancel_worker = cancel.clone();
                 let spawned = thread::Builder::new()
                     .name("bitcoin-rs-metrics-scrape".into())
                     .spawn(move || {
-                        serve_scrape_connection(stream, &handle);
+                        serve_scrape_connection(stream, &handle, &cancel_worker);
                         worker_in_flight.fetch_sub(1, Ordering::Relaxed);
                     });
-                if spawned.is_err() {
-                    in_flight.fetch_sub(1, Ordering::Relaxed);
-                    log::warn!("metrics scrape worker spawn failed");
+                match spawned {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        in_flight.fetch_sub(1, Ordering::Relaxed);
+                        log::warn!("metrics scrape worker spawn failed");
+                    }
                 }
             }
             Err(error) if accept_error_is_transient(&error) => {
@@ -456,27 +482,37 @@ fn serve_metrics_accept_loop(
             }
         }
     }
+
+    for worker in workers {
+        if worker.join().is_err() {
+            log::error!("metrics scrape worker panicked");
+        }
+    }
 }
 
-fn serve_scrape_connection(stream: TcpStream, handle: &PrometheusHandle) {
+fn serve_scrape_connection(
+    stream: TcpStream,
+    handle: &PrometheusHandle,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) {
     let mut stream = stream;
     if stream.set_nodelay(true).is_err() {
         log::warn!("metrics scrape could not set nodelay");
     }
-    if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
+    if let Err(error) = stream.set_read_timeout(Some(SCRAPE_CANCEL_POLL)) {
         log::warn!("metrics scrape could not set read timeout: {error}");
         return;
     }
-    if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(2))) {
+    if let Err(error) = stream.set_write_timeout(Some(SCRAPE_REQUEST_TIMEOUT)) {
         log::warn!("metrics scrape could not set write timeout: {error}");
         return;
     }
-    serve_scrape(&mut stream, handle);
+    if await_scrape_request(&mut stream, cancel) {
+        serve_scrape(&mut stream, handle);
+    }
 }
 
 fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
-    let mut buf = [0_u8; 1024];
-    let _ = stream.read(&mut buf);
     let body = handle.render();
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -484,6 +520,36 @@ fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+fn await_scrape_request(
+    stream: &mut TcpStream,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> bool {
+    let deadline = Instant::now() + SCRAPE_REQUEST_TIMEOUT;
+    let mut buf = [0_u8; 1024];
+    loop {
+        if cancel.is_triggered() {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => return true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 pub(crate) const TXINDEX_READINESS_GAUGE: &str = "node.capability.txindex_readiness";
@@ -1125,6 +1191,67 @@ mod tests {
         worker
             .join()
             .unwrap_or_else(|_| panic!("accept loop panicked"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_network_accept_errors_are_transient() {
+        use std::io;
+        for errno in super::PENDING_NETWORK_ERRNOS {
+            let error = io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(
+                super::accept_error_is_transient(&error),
+                "accept errno {errno:?} must not stop the metrics listener"
+            );
+        }
+        let denied = io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+        assert!(
+            !super::accept_error_is_transient(&denied),
+            "a broken listener must still stop the metrics server"
+        );
+    }
+
+    #[test]
+    fn accept_loop_joins_parked_scrape_workers_before_returning() {
+        use std::io;
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let mut client = TcpStream::connect(addr)
+            .unwrap_or_else(|error| panic!("connect parked client: {error}"));
+        let (parked, parked_peer) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept parked connection: {error}"));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let mut parked = Some(parked);
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || match parked.take() {
+                Some(connection) => Ok((connection, parked_peer)),
+                None => {
+                    cancel.trigger();
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            });
+        });
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap_or_else(|error| panic!("parked client read timeout: {error}"));
+        let mut response = [0_u8; 32];
+        match client.read(&mut response) {
+            Ok(0) => {}
+            other => {
+                panic!("a parked scrape must be closed once the accept loop returns: {other:?}")
+            }
+        }
     }
 
     #[test]
