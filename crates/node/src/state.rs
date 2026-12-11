@@ -3213,8 +3213,8 @@ mod tests {
         }
 
         #[test]
-        fn invalidate_preflights_first_replacement_body_before_disconnect() -> Result<(), TestError>
-        {
+        fn invalidate_without_replacement_body_commits_invalidation_and_disconnects()
+        -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
             let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
             config.data_dir = dir.path().join("node-invalidate-preflight");
@@ -3239,13 +3239,8 @@ mod tests {
                 2,
             )?;
             state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
-                block_two,
+                block_two.clone(),
             ))?;
-            let before = state
-                .chainstate()
-                .applied_tip()
-                .load_full()
-                .ok_or(TestError::Missing("active tip"))?;
 
             let replacement = regtest_fixture::mined_regtest_child_at_time(
                 genesis.block_hash(),
@@ -3271,21 +3266,35 @@ mod tests {
                 Hash256::from(block_one.block_hash()),
             );
 
-            assert!(matches!(
-                result,
-                Err(crate::reorg::ReorgError::MissingBody {
-                    hash,
-                    height: 1,
-                }) if hash == Hash256::from(replacement.block_hash())
-            ));
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => panic!("explicit invalidation must commit: {error:?}"),
+            };
+            for hash in [block_one.block_hash(), block_two.block_hash()] {
+                let hash = Hash256::from(hash);
+                assert!(
+                    outcome.invalid.contains(&hash),
+                    "the invalidated branch must be marked: {hash}"
+                );
+            }
             assert_eq!(
                 state
                     .chainstate()
                     .applied_tip()
                     .load_full()
                     .map(|tip| tip.hash),
-                Some(before.hash),
-                "missing first replacement body must be discovered before disconnect"
+                Some(Hash256::from(genesis.block_hash())),
+                "explicit invalidation must disconnect to the fork point"
+            );
+            assert_eq!(
+                state
+                    .chainstate()
+                    .block_tree()
+                    .read()
+                    .tip()
+                    .map(|tip| tip.hash),
+                Some(Hash256::from(replacement.block_hash())),
+                "explicit invalidation must publish the new header target"
             );
             Ok(())
         }

@@ -70,16 +70,29 @@ where
         };
         let plan = current_reorg_plan(handles, target)?;
         let mut no_staged_body = |_| None;
-        let prepared = prepare_branches(handles, plan.as_ref(), &mut no_staged_body)?;
+        let (prepared, progress, outcome) =
+            match prepare_branches(handles, plan.as_ref(), &mut no_staged_body) {
+                Ok(prepared) => {
+                    let (progress, outcome) = execute_streamed_plan(
+                        &transition,
+                        observer,
+                        &prepared.disconnect_nodes,
+                        &prepared.connect_nodes[..prepared.connect_limit()],
+                        &prepared.connect,
+                        &mut no_staged_body,
+                    );
+                    (prepared, progress, outcome)
+                }
+                Err(ReorgError::MissingBody { .. }) => invalidate_without_branch_switch(
+                    &transition,
+                    handles,
+                    observer,
+                    plan.as_ref(),
+                    &mut no_staged_body,
+                )?,
+                Err(error) => return Err(error),
+            };
         let _retention = &prepared.retention;
-        let (progress, outcome) = execute_streamed_plan(
-            &transition,
-            observer,
-            &prepared.disconnect_nodes,
-            &prepared.connect_nodes[..prepared.connect_limit()],
-            &prepared.connect,
-            &mut no_staged_body,
-        );
         if progress.disconnected == prepared.disconnect_nodes.len()
             && !outcome.as_ref().is_err_and(ReorgError::requires_recovery)
         {
@@ -142,6 +155,48 @@ where
             Err(error.with_fallback_cleanup(invalidated.invalid, invalidated.demoted_tip))
         }
     }
+}
+
+fn invalidate_without_branch_switch<O, F>(
+    transition: &ChainTransition<'_>,
+    handles: &Chainstate,
+    observer: &mut O,
+    plan: Option<&ReorgPlan>,
+    staged_body: &mut F,
+) -> core::result::Result<
+    (
+        PreparedBranches,
+        LoadedPlanProgress,
+        core::result::Result<(), ReorgError>,
+    ),
+    ReorgError,
+>
+where
+    O: ReorgObserver + ?Sized,
+    F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
+{
+    let disconnect_nodes = match plan {
+        Some(plan) => branch_nodes(handles, &plan.disconnect)?,
+        None => Vec::new(),
+    };
+    preflight_disconnect_bodies(handles, &disconnect_nodes, staged_body)?;
+    let retention = retention_lease_for(handles, &disconnect_nodes, &[])?;
+    let prepared = PreparedBranches {
+        disconnect_nodes,
+        connect_nodes: Vec::new(),
+        connect: Vec::new(),
+        missing_connect: None,
+        retention,
+    };
+    let (progress, outcome) = execute_streamed_plan(
+        transition,
+        observer,
+        &prepared.disconnect_nodes,
+        &[],
+        &[],
+        staged_body,
+    );
+    Ok((prepared, progress, outcome))
 }
 
 fn embed_cleanup(
@@ -1766,6 +1821,69 @@ mod tests {
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(applied_hash)
+        );
+        Ok(())
+    }
+    #[test]
+    fn invalidate_block_without_branch_bodies_commits_the_invalidation() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore {
+            bodies: Mutex::new(HashMap::new()),
+        });
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        let mut applied = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=3u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + height, height)?;
+            prev = block.block_hash();
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+            applied.push(block);
+        }
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=2u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 100 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let b1_hash = Hash256::from(fork[0].block_hash());
+        let b1_image = BlockImage::from_local(fork[0].clone());
+        store.persist_block_body(1, b1_hash, b1_image.bytes())?;
+        let tip_hash = Hash256::from(
+            fork.last()
+                .ok_or(TestError::Missing("fork tip"))?
+                .block_hash(),
+        );
+        let invalidated_hash = Hash256::from(applied[0].block_hash());
+        let mut observer = NoopObserver;
+        let result = invalidate_block(&chain, &mut observer, invalidated_hash, |_, outcome| {
+            outcome
+        });
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("explicit invalidation must commit: {error:?}"),
+        };
+        for block in &applied {
+            let hash = Hash256::from(block.block_hash());
+            assert!(
+                outcome.invalid.contains(&hash),
+                "the invalidated branch must be marked: {hash} missing from {outcome:?}"
+            );
+        }
+        assert_eq!(outcome.demoted_tip, None);
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(genesis_hash.into()),
+        );
+        assert_eq!(
+            chain.block_tree.read().tip().map(|tip| tip.hash),
+            Some(tip_hash)
         );
         Ok(())
     }
