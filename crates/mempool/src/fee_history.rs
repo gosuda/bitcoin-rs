@@ -56,6 +56,8 @@ pub(crate) fn sync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) type SyncDir = fn(&Path) -> io::Result<()>;
+
 pub fn load(data_dir: &Path, mempool: &RwLock<Mempool>) {
     let path = data_dir.join(HISTORY_FILE);
     let bytes = match read_history(&path) {
@@ -94,9 +96,29 @@ pub fn load(data_dir: &Path, mempool: &RwLock<Mempool>) {
 }
 
 pub fn save(data_dir: &Path, history_bytes: &[u8]) {
+    match save_with_sync(data_dir, history_bytes, sync_dir) {
+        Ok(Some(bytes)) => tracing::info!(
+            path = %data_dir.join(HISTORY_FILE).display(),
+            bytes,
+            "saved fee-estimator history"
+        ),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            path = %data_dir.join(HISTORY_FILE).display(),
+            %error,
+            "failed to save fee-estimator history; the node still shuts down cleanly"
+        ),
+    }
+}
+
+pub(crate) fn save_with_sync(
+    data_dir: &Path,
+    history_bytes: &[u8],
+    sync: SyncDir,
+) -> io::Result<Option<usize>> {
     let temp_path = data_dir.join(HISTORY_TEMP);
     let live_path = data_dir.join(HISTORY_FILE);
-    let result = (|| -> std::io::Result<Option<usize>> {
+    (|| -> std::io::Result<Option<usize>> {
         match std::fs::remove_file(&temp_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -130,28 +152,9 @@ pub fn save(data_dir: &Path, history_bytes: &[u8]) {
         std::io::Write::write_all(&mut file, history_bytes)?;
         file.sync_all()?;
         std::fs::rename(&temp_path, &live_path)?;
-        if let Err(error) = sync_dir(data_dir) {
-            tracing::warn!(
-                path = %live_path.display(),
-                %error,
-                "saved fee-estimator history; the directory entry is not synced"
-            );
-        }
+        sync(data_dir)?;
         Ok(Some(history_bytes.len()))
-    })();
-    match result {
-        Ok(Some(bytes)) => tracing::info!(
-            path = %live_path.display(),
-            bytes,
-            "saved fee-estimator history"
-        ),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(
-            path = %live_path.display(),
-            %error,
-            "failed to save fee-estimator history; the node still shuts down cleanly"
-        ),
-    }
+    })()
 }
 
 #[cfg(test)]
@@ -205,6 +208,17 @@ mod tests {
 
     fn save_pool(data_dir: &Path, mempool: &RwLock<Mempool>) {
         save(data_dir, &mempool.read().estimator_history());
+    }
+
+    #[test]
+    fn failed_directory_sync_is_reported_as_a_save_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = seeded_pool().read().estimator_history();
+        let error = save_with_sync(dir.path(), &bytes, |_| {
+            Err(io::Error::other("directory sync unavailable"))
+        })
+        .expect_err("a failed directory sync must fail the save");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 
     #[test]
