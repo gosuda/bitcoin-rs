@@ -2642,7 +2642,9 @@ mod tests {
         let header = seed_headers(2)[1];
         let mut txs = Vec::with_capacity(tx_count);
         if tx_count > 0 {
-            txs.push(test_tx(0xC0));
+            let mut coinbase = test_tx(0xC0);
+            coinbase.inputs[0].witness = vec![vec![0x51; 32]].into();
+            txs.push(coinbase);
             for index in 1..tx_count {
                 let byte = u8::try_from(index & 0xFF)?;
                 let mut tx = test_tx(byte);
