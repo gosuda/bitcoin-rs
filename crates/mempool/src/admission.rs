@@ -579,7 +579,7 @@ impl MempoolGateway {
             } else {
                 None
             };
-            let confirmed = if snapshot.is_some() {
+            let confirmed = if peer && snapshot.is_some() {
                 let Some(confirmed) = chain.is_confirmed(txid) else {
                     continue;
                 };
@@ -2104,6 +2104,41 @@ mod tests {
             Ok(SubmitOutcome::AlreadyConfirmed)
         );
         assert_eq!(gateway.read().sequence_number(), 0);
+        let now = unix_time_secs();
+        assert!(matches!(
+            gateway.submit_transaction(child, AdmissionOrigin::Rpc, None, now, &chain),
+            Ok(SubmitOutcome::Committed(_))
+        ));
+    }
+
+    struct UnreadableConfirmation(Coins);
+    impl AdmissionChain for UnreadableConfirmation {
+        fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+            self.0.snapshot(tx)
+        }
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            None
+        }
+    }
+
+    #[test]
+    fn unreadable_confirmation_blocks_peers_but_not_rpc() {
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        let chain = UnreadableConfirmation(Coins(vec![(
+            child.inputs[0].previous_output,
+            parent.outputs[0].clone(),
+        )]));
+        assert_eq!(
+            gateway.submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &chain
+            ),
+            Err(SubmitError::RetryExhausted)
+        );
         let now = unix_time_secs();
         assert!(matches!(
             gateway.submit_transaction(child, AdmissionOrigin::Rpc, None, now, &chain),
