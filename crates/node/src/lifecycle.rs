@@ -2573,6 +2573,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn teardown_stuck_chain_writer_times_out_and_preserves_checkpoint() -> Result<(), TestError> {
         let temp = tempfile::tempdir()?;
