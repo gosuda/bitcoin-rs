@@ -1245,7 +1245,7 @@ mod tests {
         let (wake_tx, queued_rx) = crossbeam_channel::bounded(1);
         let ticking = Arc::clone(&sync);
         let worker = std::thread::spawn(move || {
-            crate::sync::gate_next_connect_sub_window(move || {
+            crate::sync::gate_connect_sub_windows(move || {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
             });

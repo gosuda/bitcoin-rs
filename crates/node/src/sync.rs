@@ -43,16 +43,18 @@ pub struct SyncEndpoint {
     pub(crate) refuse_next_close: core::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
 std::thread_local! {
     static CONNECT_SUB_WINDOW_GATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-pub(crate) fn gate_next_connect_sub_window(gate: impl FnMut() + 'static) {
+pub(crate) fn gate_connect_sub_windows(gate: impl FnMut() + 'static) {
     CONNECT_SUB_WINDOW_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
 }
 
+#[cfg(test)]
 fn pass_connect_sub_window_gate() {
     CONNECT_SUB_WINDOW_GATE.with(|slot| {
         if let Some(gate) = slot.borrow_mut().as_mut() {
@@ -100,6 +102,7 @@ impl SyncEndpoint {
         let shutdown = self.handles.shutdown_reader();
         let mut start = epoch.len().min(payloads.len());
         loop {
+            #[cfg(test)]
             pass_connect_sub_window_gate();
             if shutdown.is_triggered() {
                 break;
