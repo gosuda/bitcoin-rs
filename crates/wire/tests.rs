@@ -7371,6 +7371,9 @@ mod mining_coinbase_template {
     }
 
     impl bitcoin_rs_mempool::AdmissionChain for ReorgCoins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<bitcoin_rs_mempool::ChainAdmissionSnapshot> {
             Some(bitcoin_rs_mempool::ChainAdmissionSnapshot {
                 prevouts: tx
@@ -8219,6 +8222,9 @@ mod mining_overhaul_resource_bounds {
 
     struct Chain(Vec<(OutPoint, TxOut)>);
     impl AdmissionChain for Chain {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),
@@ -9523,6 +9529,9 @@ mod mining_pool_jobs {
     struct Coins(HashMap<OutPoint, TxOut>);
 
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             let prevouts = tx
                 .inputs
@@ -12971,6 +12980,9 @@ mod mining_pool_sv2 {
     struct Coins(HashMap<OutPoint, TxOut>);
 
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             let prevouts = tx
                 .inputs

@@ -560,6 +560,9 @@ mod adversarial_mempool {
     struct EmptyChain;
 
     impl AdmissionChain for EmptyChain {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot::default())
         }
@@ -1324,6 +1327,9 @@ mod policy_contract {
     struct EmptyChain;
 
     impl AdmissionChain for EmptyChain {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot::default())
         }
@@ -1711,6 +1717,9 @@ mod policy_contract {
     }
 
     impl AdmissionChain for MetaChain {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.prevouts.clone(),

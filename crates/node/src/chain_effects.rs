@@ -746,6 +746,9 @@ mod tests {
     }
 
     impl AdmissionChain for AdmissionCoins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.prevouts.read().clone(),

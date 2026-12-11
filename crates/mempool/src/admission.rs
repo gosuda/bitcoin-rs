@@ -48,9 +48,7 @@ pub trait AdmissionChain: Send + Sync {
     fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot>;
 
     /// Reports whether the chain still holds live outputs for `txid`; `None` means the chain cannot answer.
-    fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
-        Some(false)
-    }
+    fn is_confirmed(&self, txid: Txid) -> Option<bool>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -804,6 +802,9 @@ mod tests {
 
     struct Coins(Vec<(OutPoint, TxOut)>);
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),
@@ -818,6 +819,9 @@ mod tests {
 
     struct Unavailable;
     impl AdmissionChain for Unavailable {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             None
         }
@@ -1026,6 +1030,9 @@ mod tests {
         use bitcoin_rs_consensus::script::VerifyFlags;
         struct NextBlock(VerifyFlags);
         impl AdmissionChain for NextBlock {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
                 Some(ChainAdmissionSnapshot {
                     prevouts: Vec::new(),
@@ -1083,6 +1090,9 @@ mod tests {
         const UNKNOWN_LEAF_VERSION: u8 = 0xc2;
         struct P2mrCoin(OutPoint, TxOut);
         impl AdmissionChain for P2mrCoin {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
                 Some(ChainAdmissionSnapshot {
                     prevouts: vec![(self.0, self.1.clone())],
@@ -1610,6 +1620,9 @@ mod tests {
     ) -> Result<(), crate::test_error::TestError> {
         struct MutableCoins(Mutex<Coins>, AtomicUsize);
         impl AdmissionChain for MutableCoins {
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                self.0.lock().is_confirmed(txid)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 self.0.lock().snapshot(tx)
@@ -1990,6 +2003,9 @@ mod tests {
         reads: AtomicUsize,
     }
     impl AdmissionChain for ParentArrivesDuringPreparation {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             let parent = self.parent.lock().take();
@@ -2033,6 +2049,9 @@ mod tests {
         reads: AtomicUsize,
     }
     impl AdmissionChain for TipChangesDuringPreparation {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             let first = self.reads.fetch_add(1, Ordering::Relaxed) == 0;
             let mut coin = self.coin.clone();
@@ -2214,6 +2233,9 @@ mod tests {
     }
 
     impl AdmissionChain for ReplaceOrphanDuringSnapshot {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             let replacement = self.replacement.lock().take();
             if let Some(replacement) = replacement {
@@ -2659,6 +2681,9 @@ mod tests {
             every_time: bool,
         }
         impl AdmissionChain for ChangingRead {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 let read = self.reads.fetch_add(1, Ordering::SeqCst);
                 if read == 0 || self.every_time {
@@ -2980,6 +3005,9 @@ mod tests {
     }
 
     impl AdmissionChain for InputStructureChain {
+        fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+            self.coins.is_confirmed(txid)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

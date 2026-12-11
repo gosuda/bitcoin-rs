@@ -492,6 +492,9 @@ mod tests {
             moved: std::sync::atomic::AtomicBool,
         }
         impl AdmissionChain for Moving<'_> {
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                self.coins.is_confirmed(txid)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 if !self.moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.gateway.prioritise(self.txid, -100_000).ok()?;
@@ -501,6 +504,9 @@ mod tests {
         }
         struct Unavailable(std::sync::atomic::AtomicUsize);
         impl AdmissionChain for Unavailable {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 None
@@ -843,6 +849,9 @@ mod tests {
 
     struct Coins(Vec<(OutPoint, TxOut)>);
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),
@@ -1168,6 +1177,9 @@ mod tests {
             marker: bitcoin_rs_consensus::primitives::Txid,
         }
         impl AdmissionChain for MovingChain<'_> {
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                self.chain.is_confirmed(txid)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 self.gateway.prioritise(self.marker, 1).ok()?;
                 self.chain.snapshot(tx)
