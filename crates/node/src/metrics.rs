@@ -438,6 +438,28 @@ fn wait_accept_backoff(cancel: &bitcoin_rs_consensus::latch::LatchReader) -> boo
     }
 }
 
+struct ScrapeSlot {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for ScrapeSlot {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    for worker in core::mem::take(workers) {
+        if worker.is_finished() {
+            if worker.join().is_err() {
+                log::error!("metrics scrape worker panicked");
+            }
+        } else {
+            workers.push(worker);
+        }
+    }
+}
+
 fn serve_metrics_accept_loop(
     handle: &PrometheusHandle,
     cancel: &bitcoin_rs_consensus::latch::LatchReader,
@@ -456,15 +478,17 @@ fn serve_metrics_accept_loop(
                     log::warn!("metrics scrape shed: scrape worker pool saturated");
                     continue;
                 }
-                workers.retain(|worker| !worker.is_finished());
+                reap_finished_workers(&mut workers);
                 let handle = handle.clone();
                 let worker_in_flight = Arc::clone(&in_flight);
                 let cancel_worker = cancel.clone();
                 let spawned = thread::Builder::new()
                     .name("bitcoin-rs-metrics-scrape".into())
                     .spawn(move || {
+                        let _slot = ScrapeSlot {
+                            in_flight: worker_in_flight,
+                        };
                         serve_scrape_connection(stream, &handle, &cancel_worker);
-                        worker_in_flight.fetch_sub(1, Ordering::Relaxed);
                     });
                 match spawned {
                     Ok(worker) => workers.push(worker),
@@ -1301,5 +1325,72 @@ mod tests {
         worker
             .join()
             .unwrap_or_else(|_| panic!("accept loop panicked"));
+    }
+
+    #[test]
+    fn scrape_slot_releases_the_pool_slot_while_unwinding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let slot_in_flight = Arc::clone(&in_flight);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _slot = super::ScrapeSlot {
+                in_flight: slot_in_flight,
+            };
+            panic!("probe panic while holding a scrape slot");
+        }));
+        assert!(outcome.is_err(), "the probe panic must unwind");
+        assert_eq!(
+            in_flight.load(Ordering::Relaxed),
+            0,
+            "unwinding must drop the slot and release the pool slot"
+        );
+    }
+
+    #[test]
+    fn reap_finished_workers_joins_finished_scrape_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let parked_flag = Arc::new(AtomicBool::new(false));
+        let parked_flag_worker = Arc::clone(&parked_flag);
+        let parked_worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+            parked_flag_worker.store(true, Ordering::Relaxed);
+        });
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let returned_worker = thread::spawn(move || {
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("finished worker never signalled done: {error}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !returned_worker.is_finished() {
+            if Instant::now() >= deadline {
+                panic!("returned worker never finished");
+            }
+            thread::yield_now();
+        }
+        let mut workers = vec![parked_worker, returned_worker];
+        super::reap_finished_workers(&mut workers);
+        assert_eq!(workers.len(), 1, "the finished worker must be reaped");
+        assert!(
+            !parked_flag.load(Ordering::Relaxed),
+            "the parked worker must still be parked"
+        );
+        release_tx
+            .send(())
+            .unwrap_or_else(|error| panic!("release parked worker: {error}"));
+        let parked_worker = workers
+            .pop()
+            .unwrap_or_else(|| panic!("the parked worker must remain"));
+        parked_worker
+            .join()
+            .unwrap_or_else(|_| panic!("parked scrape worker panicked"));
+        assert!(
+            parked_flag.load(Ordering::Relaxed),
+            "releasing the parked worker must let it run to completion"
+        );
     }
 }
