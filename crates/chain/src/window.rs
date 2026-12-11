@@ -12,6 +12,7 @@ use crate::quarantine::RejectionCategory;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Txid};
 use rayon::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) enum PublishMode<'a> {
     Now,
@@ -377,37 +378,52 @@ impl Drop for EpochState {
 
 pub(crate) struct WindowPrevouts {
     charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
-    bytes: u64,
+    bytes: AtomicU64,
 }
 
 impl WindowPrevouts {
     fn new(charge: Option<bitcoin_rs_storage::budget::ChargeHandle>) -> Self {
-        Self { charge, bytes: 0 }
+        Self {
+            charge,
+            bytes: AtomicU64::new(0),
+        }
     }
 
-    pub(crate) fn admit(&mut self, bytes: u64) -> bool {
+    pub(crate) fn admit(&self, bytes: u64) -> bool {
         let Some(charge) = self.charge.as_ref() else {
             return true;
         };
         if charge.charge(bytes).is_err() {
             return false;
         }
-        self.bytes += bytes;
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
         true
     }
 
-    pub(crate) fn release(&mut self, bytes: u64) {
+    pub(crate) fn release(&self, bytes: u64) {
         if let Some(charge) = self.charge.as_ref() {
             charge.release(bytes);
         }
-        self.bytes = self.bytes.saturating_sub(bytes);
+        let mut current = self.bytes.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
 impl Drop for WindowPrevouts {
     fn drop(&mut self) {
         if let Some(charge) = self.charge.as_ref() {
-            charge.release(self.bytes);
+            charge.release(self.bytes.load(Ordering::Relaxed));
         }
     }
 }
@@ -824,7 +840,14 @@ fn prepare_window<'a>(
     let parsed: Vec<core::result::Result<_, ApplyError>> = payloads
         .par_iter()
         .copied()
-        .map(|payload| parse_block_for_apply(payload, handles.validation_engine))
+        .map(|payload| {
+            parse_block_for_apply(payload, handles.validation_engine).map(|(source, facts)| {
+                let facts = facts.with_witness_merkle_root();
+                let legacy_sigop_cost =
+                    bitcoin_rs_consensus::verify_block::block_image_legacy_sigop_cost(payload);
+                (source, facts, legacy_sigop_cost)
+            })
+        })
         .collect();
     metrics::histogram!("node.window.parse_seconds").record(parse_started.elapsed().as_secs_f64());
 
@@ -850,7 +873,7 @@ fn prepare_window<'a>(
         .zip(&scan_required)
         .filter(|(_, required)| **required)
         .filter_map(|(parsed, _)| parsed.as_ref().ok())
-        .flat_map(|(_, facts)| facts.txids().iter().copied())
+        .flat_map(|(_, facts, _)| facts.txids().iter().copied())
         .collect();
     window_txids.sort_unstable();
     window_txids.dedup();
@@ -871,7 +894,7 @@ fn prepare_window<'a>(
         .zip(scan_required)
         .enumerate()
     {
-        let Ok((script_source, facts)) = parsed else {
+        let Ok((script_source, facts, legacy_sigop_cost)) = parsed else {
             return Ok(None);
         };
         let tx_plan = plan_block_transactions(payload, facts.txids());
@@ -893,6 +916,7 @@ fn prepare_window<'a>(
                 break;
             }
         }
+        let bip30_duplicate_visible = scan_required.then_some(duplicates_visible);
         if index > 0
             && duplicates_visible
             && !bitcoin_rs_consensus::bip30::is_bip30_exception(context.height, context.hash)
@@ -955,9 +979,11 @@ fn prepare_window<'a>(
         }
         prepared.push(PreparedApply {
             script_source,
+            legacy_sigop_cost: Some(legacy_sigop_cost),
             view,
             tx_plan,
             resolved,
+            bip30_duplicate_visible,
         });
     }
     metrics::histogram!("node.window.prepare_seconds")
@@ -1038,9 +1064,14 @@ fn window_commitments_match(payloads: &[&BlockImage], prepared: &mut [PreparedAp
             return false;
         }
         if unit.view.facts().has_witness() {
-            let commitment_matches = {
-                let wtxids = unit.view.witness_ids();
-                bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
+            let commitment_matches = match unit.view.facts().witness_merkle_root() {
+                Some(root) => bitcoin_rs_consensus::block_image_witness_commitment_matches_root(
+                    payload, &root,
+                ),
+                None => {
+                    let wtxids = unit.view.witness_ids();
+                    bitcoin_rs_consensus::block_image_witness_commitment_matches(payload, wtxids)
+                }
             };
             if !commitment_matches {
                 return false;
@@ -1063,7 +1094,7 @@ fn prove_window_scripts<'a, 'h>(
     prepared: &mut [PreparedApply<'a>],
     contexts: &[BlockValidationContext],
 ) -> Option<WindowScriptProof<'h>> {
-    let mut prevouts = WindowPrevouts::new(handles.prevout_charge.clone());
+    let prevouts = WindowPrevouts::new(handles.prevout_charge.clone());
     let mut takes = handles
         .script_cache
         .as_deref()
@@ -1071,8 +1102,10 @@ fn prove_window_scripts<'a, 'h>(
     let mut take_starts = Vec::with_capacity(prepared.len());
     let mut skipped = vec![false; prepared.len()];
     let checks_started = quanta::Instant::now();
-    let mut units = Vec::with_capacity(prepared.len());
-    for (index, ((&payload, unit), context)) in payloads
+    let prepared_len = prepared.len();
+    let mut take_decisions: Vec<Option<bitcoin_rs_consensus::WindowCacheDecisions>> =
+        Vec::with_capacity(prepared_len);
+    for (index, ((_, unit), context)) in payloads
         .iter()
         .zip(prepared.iter_mut())
         .zip(contexts)
@@ -1084,42 +1117,80 @@ fn prove_window_scripts<'a, 'h>(
         if handles.scripts_verified_upstream(BlockProvenance::Network, context.height, context.hash)
         {
             skipped[index] = true;
+            take_decisions.push(None);
             continue;
         }
-        let Ok(resolved) = resolve_block_prevouts(
-            Arc::clone(&unit.resolved),
-            payload,
-            &unit.tx_plan,
-            context.height,
-            unit.view.txids(),
-            Some(&mut prevouts),
-        ) else {
-            if let Some(takes) = takes.take() {
-                takes.rollback();
-            }
-            for unit in prepared.iter_mut() {
-                unit.view.set_resolved(Vec::new());
-            }
-            return None;
+        take_decisions.push(
+            takes
+                .as_mut()
+                .map(|takes| takes.decide(unit.view.order_wtxids(), context.flags)),
+        );
+    }
+    let outcomes: Vec<Option<Result<bitcoin_rs_consensus::verify_tx::BlockScriptChecks<'_>, ()>>> =
+        payloads
+            .par_iter()
+            .zip(prepared.par_iter_mut())
+            .zip(contexts.par_iter())
+            .zip(take_decisions.par_iter())
+            .enumerate()
+            .map(|(index, (((payload, unit), context), decisions))| {
+                if skipped[index] {
+                    return None;
+                }
+                let resolved = match resolve_block_prevouts(
+                    Arc::clone(&unit.resolved),
+                    payload,
+                    &unit.tx_plan,
+                    context.height,
+                    unit.view.txids(),
+                    Some(&prevouts),
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(_) => return Some(Err(())),
+                };
+                unit.view.set_resolved(resolved);
+                let prepared_checks = match decisions {
+                    Some(decisions) => {
+                        bitcoin_rs_consensus::verify_tx::prepare_block_script_checks_decided(
+                            &mut unit.view,
+                            context.height,
+                            context.locktime_cutoff,
+                            context.flags,
+                            &unit.script_source,
+                            decisions,
+                        )
+                    }
+                    None => bitcoin_rs_consensus::verify_tx::prepare_block_script_checks(
+                        &mut unit.view,
+                        context.height,
+                        context.locktime_cutoff,
+                        context.flags,
+                        &unit.script_source,
+                        None,
+                    ),
+                };
+                match prepared_checks {
+                    Ok(checks) => Some(Ok(checks)),
+                    Err(_) => Some(Err(())),
+                }
+            })
+            .collect();
+    let mut units = Vec::with_capacity(prepared_len);
+    for outcome in outcomes {
+        let Some(result) = outcome else {
+            continue;
         };
-        unit.view.set_resolved(resolved);
-        if let Ok(checks) = bitcoin_rs_consensus::verify_tx::prepare_block_script_checks(
-            &mut unit.view,
-            context.height,
-            context.locktime_cutoff,
-            context.flags,
-            &unit.script_source,
-            takes.as_mut(),
-        ) {
-            units.push(checks);
-        } else {
-            if let Some(takes) = takes.take() {
-                takes.rollback();
+        match result {
+            Ok(checks) => units.push(checks),
+            Err(()) => {
+                if let Some(takes) = takes.take() {
+                    takes.rollback();
+                }
+                for unit in prepared.iter_mut() {
+                    unit.view.set_resolved(Vec::new());
+                }
+                return None;
             }
-            for unit in prepared.iter_mut() {
-                unit.view.set_resolved(Vec::new());
-            }
-            return None;
         }
     }
     let checks_us = checks_started.elapsed().as_micros();

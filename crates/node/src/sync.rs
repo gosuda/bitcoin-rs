@@ -43,6 +43,26 @@ pub struct SyncEndpoint {
     pub(crate) refuse_next_close: core::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CONNECT_SUB_WINDOW_GATE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn gate_connect_sub_windows(gate: impl FnMut() + 'static) {
+    CONNECT_SUB_WINDOW_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
+}
+
+#[cfg(test)]
+fn pass_connect_sub_window_gate() {
+    CONNECT_SUB_WINDOW_GATE.with(|slot| {
+        if let Some(gate) = slot.borrow_mut().as_mut() {
+            gate();
+        }
+    });
+}
+
 impl SyncEndpoint {
     #[must_use]
     pub fn new(
@@ -79,8 +99,14 @@ impl SyncEndpoint {
             None => slot.insert(self.handles.hold_epoch(self.followers.clone())?),
         };
         let mut settled = 0;
+        let shutdown = self.handles.shutdown_reader();
         let mut start = epoch.len().min(payloads.len());
         loop {
+            #[cfg(test)]
+            pass_connect_sub_window_gate();
+            if shutdown.is_triggered() {
+                break;
+            }
             let end = start
                 + bitcoin_rs_chain::window_len_within(
                     payloads[start..]
@@ -145,6 +171,16 @@ impl SyncEndpoint {
 
     pub(crate) fn closed_for_recovery(&self) -> bool {
         self.handles.is_closed_for_recovery()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_shutdown(&self) {
+        self.handles.request_shutdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.handles.shutdown_reader()
     }
 
     pub(crate) fn network(&self) -> Network {

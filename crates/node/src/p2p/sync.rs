@@ -1202,6 +1202,112 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn shutdown_between_connect_sub_windows_abandons_the_rest_of_the_tick() -> TestResult {
+        let genesis = Network::Regtest.genesis_block();
+        let block1 = regtest_fixture::mined_block_with_prev_hash(
+            genesis.block_hash(),
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )
+        .or_fail("regtest fixture block");
+        let block2 = regtest_fixture::mined_block_with_prev_hash(
+            block1.block_hash(),
+            2,
+            vec![regtest_fixture::coinbase(2)],
+        )
+        .or_fail("regtest fixture block");
+        let mut tree = BlockTree::new();
+        tree.insert_node(None, genesis.header, NodeStatus::HeaderValid)?;
+        let SyncHarness {
+            sync,
+            peers,
+            block_tree,
+            applied_tip,
+            inbound_blocks_tx,
+            inbound_headers_tx: _inbound_headers_tx,
+        } = SyncHarness::new(tree);
+        sync.install_budget(super::default_sync_budget(Network::Regtest));
+        let addr = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8333,
+        ));
+        let _rx = connect_peer(&peers, synthetic_peer(addr, 0));
+        let source = current_source(&peers, addr);
+        sync.tick();
+        assert_applied_genesis(&applied_tip, &block_tree)?;
+        let mut first = bitcoin_rs_p2p::InboundBlock::from_local(block1);
+        first.source = Some(source);
+        inbound_blocks_tx.send(first)?;
+        let sync = Arc::new(sync);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake_tx, queued_rx) = crossbeam_channel::bounded(1);
+        let ticking = Arc::clone(&sync);
+        let worker = std::thread::spawn(move || {
+            crate::sync::gate_connect_sub_windows(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            let shutdown = ticking.chain.shutdown_reader();
+            while !shutdown.is_triggered() {
+                crossbeam_channel::select_biased! {
+                    recv(shutdown.closed()) -> _ => break,
+                    recv(queued_rx) -> work => {
+                        if work.is_err() || shutdown.is_triggered() {
+                            break;
+                        }
+                        ticking.tick();
+                    }
+                }
+            }
+        });
+        wake_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("tick thread did not start"))?;
+        if entered_rx.recv_timeout(Duration::from_secs(30)).is_err() {
+            sync.chain.request_shutdown();
+            let _ = release_tx.send(());
+            let _ = worker.join();
+            return Err(std::io::Error::other("the first block did not apply").into());
+        }
+        let mut second = bitcoin_rs_p2p::InboundBlock::from_local(block2);
+        second.source = Some(source);
+        inbound_blocks_tx.send(second)?;
+        wake_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("the second wake did not queue"))?;
+        release_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("tick thread ended before first release"))?;
+        if entered_rx.recv_timeout(Duration::from_secs(30)).is_err() {
+            sync.chain.request_shutdown();
+            let _ = release_tx.send(());
+            let _ = worker.join();
+            return Err(std::io::Error::other("the second block did not reach apply").into());
+        }
+        sync.chain.request_shutdown();
+        release_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("tick thread ended before second release"))?;
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("tick thread panicked"))?;
+        let applied = applied_tip
+            .load_full()
+            .ok_or_else(|| std::io::Error::other("missing applied tip"))?;
+        assert_eq!(
+            applied.height, 1,
+            "the second block must not apply after shutdown"
+        );
+        assert_eq!(
+            sync.chain.connected_tip().map(|tip| tip.height),
+            Some(1),
+            "no further block may stage after shutdown"
+        );
+        Ok(())
+    }
+
     // BUD-06
     #[test]
     fn staged_images_charge_follows_retained_images() -> TestResult {
@@ -16660,7 +16766,9 @@ mod tests {
             drop(held);
             drop(listeners);
             service.shutdown();
-            service.join().expect("clean join");
+            service
+                .join(Instant::now() + Duration::from_secs(10))
+                .expect("clean join");
         }
 
         #[test]
