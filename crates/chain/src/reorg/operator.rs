@@ -64,9 +64,6 @@ where
                 crate::quarantine::RejectionCategory::OperatorInvalidated,
                 "invalidateblock".to_owned(),
             );
-            if disconnect.is_empty() {
-                return Ok(());
-            }
             activate_available_branch(transition, observer)
         });
         if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {

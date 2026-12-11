@@ -1360,6 +1360,33 @@ mod tests {
     }
 
     #[test]
+    fn invalidating_a_side_tip_activates_its_heavier_available_parent() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let hash = genesis.block_hash();
+        let time = genesis.header.time;
+        let applied = mined_regtest_child_at_time(hash, time + 1, 1)?;
+        let b1 = mined_regtest_child_at_time(hash, time + 20, 1)?;
+        let b2 = mined_regtest_child_at_time(b1.block_hash(), time + 21, 2)?;
+        let b3 = mined_regtest_child_at_time(b2.block_hash(), time + 22, 3)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+        apply_headers(&chain, &[&b1, &b2, &b3])?;
+        for (height, block) in [(1, &b1), (2, &b2)] {
+            let image = BlockImage::from_local(block.clone());
+            store.persist_block_body(height, block.block_hash().0, image.bytes())?;
+        }
+        invalidate_block(&chain, &mut NoopObserver, b3.block_hash().0, |_, outcome| outcome)?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(b2.block_hash().0)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn failed_alternative_keeps_the_explicit_invalidation_cleanup_on_the_error() -> TestResult {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         let store = Arc::new(MapBodyStore::default());
