@@ -144,14 +144,14 @@ The registry row for a method owns its notes. These codes are the recurring diff
 
 - `-32601` covers wallet methods and every unimplemented Core method. Bitcoin-rs has no wallet, so `getnewaddress`, `getbalance`, `signrawtransactionwithwallet`, and similar names answer method not found.
 - Pool methods return `-32603` with `Pool service is disabled` when the `pool` feature is compiled but the service is off. They return `-32601` when the feature is absent.
-- `-32602` covers some missing-parameter and unbound-object shape errors where Core returns `-1` help text or `-3` for a hole created by named arguments (`gettxspendingprevout` declares this deviation); excess positional arguments return Core `-1`.
+- `-32602` covers some missing-parameter and unbound-object shape errors where Core returns `-1` help text or `-3` for a hole created by named arguments (`gettxspendingprevout` declares this deviation); excess positional or `args`-prefix arguments return Core `-1`.
 - `-32603` covers disabled features and internal unavailability. `compressrawtransaction` without `--compressed-transactions` and a transaction-index lookup that is still catching up both use it.
 - `-5` is transaction not found. Without `--txindex`, `getrawtransaction` on a confirmed transaction answers `{"code":-5,"message":"not found: transaction not found"}`.
 - `-22`, `-25`, and `-26` keep Core's deserialization, verification-error, and verification-rejected codes. The unsigned broadcast above used `-26`.
 
 `getblock` verbosity 2 and 3 also differ: fees and prevouts come from retained certified undo, so an old stale body whose receipt is no longer retained omits those fields.
 
-`stop` is a `Deviation` row. It answers `bitcoin-rs stopping` instead of Core's `Bitcoin Core stopping`, and any argument is refused with `-1` (`method does not accept parameters`), so Core's hidden numeric wait argument does nothing.
+`stop` is a `Deviation` row. It answers `bitcoin-rs stopping` instead of Core's `Bitcoin Core stopping`, and any positional argument is refused with `-1` (`method does not accept parameters`), while a non-empty named object is refused with `-32602`, so Core's hidden numeric wait argument does nothing.
 
 ## What owns compatibility
 

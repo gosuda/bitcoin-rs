@@ -1448,6 +1448,23 @@ mod tests {
     }
 
     #[test]
+    fn stop_refuses_positional_and_named_arguments_with_documented_codes() {
+        let ctx = Arc::new(Context::new());
+
+        let positional = match stop(&ctx, &json!([1])) {
+            Err(error) => error,
+            Ok(_) => panic!("stop with a positional argument must fail"),
+        };
+        assert_eq!(positional.code(), -1);
+
+        let named = match stop(&ctx, &json!({"wait": 1})) {
+            Err(error) => error,
+            Ok(_) => panic!("stop with a named-object argument must fail"),
+        };
+        assert_eq!(named.code(), -32602);
+    }
+
+    #[test]
     fn stop_rejects_arguments() {
         let ctx = Arc::new(Context::new().with_shutdown_request(|| ()));
         let error = match stop(&ctx, &json!([1000])) {
