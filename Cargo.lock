@@ -430,6 +430,7 @@ name = "bitcoin-rs-e2e"
 version = "0.15.0"
 dependencies = [
  "bitcoin",
+ "bitcoin-rs-consensus",
  "bitcoin-rs-storage",
  "sonic-rs",
  "tempfile",

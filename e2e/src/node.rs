@@ -453,11 +453,10 @@ fn requests_p2p_listener(config: &str, extra_args: &[&str]) -> bool {
         let Ok(addr) = entry.parse::<SocketAddr>() else {
             return true;
         };
-        if addr.is_ipv4() {
-            onlynet.is_empty() || onlynet.contains(&"ipv4")
-        } else {
-            onlynet.is_empty() || onlynet.contains(&"ipv6")
-        }
+        let network = bitcoin_rs_consensus::primitives::PeerEndpoint::from(addr)
+            .address()
+            .network();
+        onlynet.is_empty() || onlynet.contains(&network.name())
     })
 }
 
@@ -1209,7 +1208,6 @@ mod tests {
             true
         ));
 
-        // Isolated listeners stay spawnable when no p2p listener is expected.
         assert!(spawn_ready(
             Kind::Core,
             rpc_addr,
@@ -1249,6 +1247,14 @@ mod tests {
         ));
         assert!(requests_p2p_listener(
             "p2p_listen = [\"[::1]:37681\"]\nonlynet = [\"ipv6\"]\n",
+            &[]
+        ));
+        assert!(!requests_p2p_listener(
+            "p2p_listen = [\"[::ffff:127.0.0.1]:37681\"]\nonlynet = [\"ipv6\"]\n",
+            &[]
+        ));
+        assert!(requests_p2p_listener(
+            "p2p_listen = [\"[::ffff:127.0.0.1]:37681\"]\nonlynet = [\"ipv4\"]\n",
             &[]
         ));
     }
