@@ -9,6 +9,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[lib]
+name = "bitcoin_rs_fuzz_harness"
+path = "harness/lib.rs"
+
 [dependencies]
 libfuzzer-sys = "0.4"
 bitcoin = { version = ">=0.32.9, <0.33", default-features = false, features = [

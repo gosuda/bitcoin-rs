@@ -59,6 +59,7 @@ TRIPLE_COUNT = re.compile(r"(\d+)\s+clauses?,\s*(\d+)\s+with\s+(?:tagged\s+)?pro
 LONE_GAP_COUNT = re.compile(r"(\d+)\s+gap clauses?")
 LANE_LABELS = frozenset({"services", "node-runtime"})
 ACTION_PATH = re.compile(r"\.github/actions/[A-Za-z0-9_.\-/]+")
+ACTION_USE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?([^'\"\s#]+)")
 FEATURE_VALUE = re.compile(r"--features\s+([^\s]+)")
 PACKAGE_SELECT = re.compile(r"(?:^|\s)(?:-p|--package)\s+([A-Za-z0-9_.\-]+)")
 PACKAGE_EXCLUDE = re.compile(r"(?:^|\s)--exclude\s+([A-Za-z0-9_.\-]+)")
@@ -309,22 +310,55 @@ def clippy_lane_findings(
     return findings
 
 
+def workflow_action_uses(lane_text: str) -> frozenset[str]:
+    """Return the action paths that a workflow's live `uses:` fields name."""
+    uses: set[str] = set()
+    run_block_indent: int | None = None
+    with_indent: int | None = None
+    for line in lane_text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if run_block_indent is not None:
+            if indent > run_block_indent:
+                continue
+            run_block_indent = None
+        if with_indent is not None:
+            if indent > with_indent:
+                continue
+            with_indent = None
+        candidate = stripped
+        candidate_indent = indent
+        if len(candidate) > 1 and candidate.startswith("-") and candidate[1] in " \t":
+            candidate = candidate[1:].lstrip()
+            candidate_indent = indent + (len(stripped) - len(candidate))
+        if candidate.startswith("run:"):
+            remainder = candidate[len("run:"):].lstrip()
+            if remainder.startswith(("|", ">")):
+                run_block_indent = candidate_indent
+                continue
+        elif candidate.startswith("with:"):
+            remainder = candidate[len("with:"):].lstrip()
+            if not remainder or remainder.startswith("#"):
+                with_indent = candidate_indent
+                continue
+        match = ACTION_USE.match(line)
+        if match:
+            uses.add(match.group(1).removeprefix("./"))
+    return frozenset(uses)
+
+
 def uncredited_action_findings(
     visible: list[tuple[int, str]], lane_texts: tuple[str, ...]
 ) -> list[tuple[int, str]]:
-    """Flag .github/actions paths that no main CI lane references."""
+    """Flag .github/actions paths that no main CI workflow `uses:` field names."""
     findings: list[tuple[int, str]] = []
+    used = frozenset().union(*(workflow_action_uses(lane) for lane in lane_texts))
     for line_no, line in visible:
         for match in ACTION_PATH.finditer(line):
             action = match.group(0)
-            credited = any(
-                re.search(
-                    rf"(?<![A-Za-z0-9_.\-]){re.escape(action)}(?![A-Za-z0-9_.\-])",
-                    lane,
-                )
-                for lane in lane_texts
-            )
-            if not credited:
+            if action not in used:
                 findings.append((line_no, action))
     return findings
 

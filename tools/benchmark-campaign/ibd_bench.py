@@ -714,8 +714,13 @@ def _scrape_metrics(host: str, port: int) -> dict[str, float]:
     try:
         conn.request("GET", "/metrics")
         resp = conn.getresponse()
+        if resp.status != http.client.OK:
+            raise ContractError(f"metrics endpoint returned HTTP {resp.status}")
         body = resp.read().decode("utf-8", errors="replace")
-        return parse_prometheus_text(body)
+        metrics = parse_prometheus_text(body)
+        if not metrics:
+            raise ContractError("metrics endpoint returned no samples")
+        return metrics
     finally:
         conn.close()
 
@@ -951,6 +956,8 @@ def _run_binary_p2p_arm(
 
                 try:
                     prom_metrics = _scrape_metrics("127.0.0.1", metrics_port)
+                except ContractError:
+                    raise
                 except Exception as error:
                     raise ContractError(
                         "metrics scrape failed on "

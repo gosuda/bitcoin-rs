@@ -52,6 +52,7 @@ pub(crate) fn getmempoolinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value
 }
 
 pub(crate) fn getmempoolentry(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 1)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let response = {
         let pool = ctx.mempool.gateway.read();
@@ -258,6 +259,7 @@ fn spending_prevout_arguments(params: &Value) -> Result<Cow<'_, Value>, RpcError
 }
 
 pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let verbose = optional_bool(params, 0, false)?;
     let include_sequence = optional_bool(params, 1, false)?;
     if verbose && include_sequence {
@@ -289,6 +291,7 @@ pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn getmempoolancestors(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let verbose = optional_bool(params, 1, false)?;
     let txids = {
@@ -316,6 +319,7 @@ pub(crate) fn getmempoolancestors(ctx: &Arc<Context>, params: &Value) -> Result<
 }
 
 pub(crate) fn getmempooldescendants(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let verbose = optional_bool(params, 1, false)?;
     let txids = {
@@ -1070,18 +1074,18 @@ mod spentby_tests {
     )]
     fn gettxspendingprevout_rejects_argument_count_with_local_shape_errors() {
         let handler = crate::Handler::new(Arc::new(Context::new()));
-        for params in [
-            json!([]),
-            json!([[], {}, false]),
-            json!({}),
-            json!({"args": [[], {}, false]}),
+        for (params, expected_code) in [
+            (json!([]), RpcError::INVALID_PARAMS),
+            (json!({}), RpcError::INVALID_PARAMS),
+            (json!([[], {}, false]), -1),
+            (json!({"args": [[], {}, false]}), -1),
         ] {
             assert_eq!(
                 handler
                     .dispatch("gettxspendingprevout", &params)
                     .expect_err("invalid argument count")
                     .code(),
-                RpcError::INVALID_PARAMS
+                expected_code
             );
         }
     }
