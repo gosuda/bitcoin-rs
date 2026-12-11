@@ -14,7 +14,7 @@ bitcoin-rs-node = { path = "../../../crates/node", default-features = false }
 bitcoin-rs-wire = { path = "../../../crates/wire" }
 bitcoin-rs-consensus = { path = "../../../crates/consensus", default-features = false }
 crossbeam-channel = "0.5"
-futures-executor = "=0.3.32"
+futures-executor = "=0.3.34"
 # SRI protocol plumbing only: Noise_XX transport (`network`) and the SV2
 # codec/frame types (`core`). `bitcoin-core-sv2`, `config`, `sv1` and every
 # role bundle stay disabled. The node is embedded through its production API.
