@@ -6956,6 +6956,115 @@ mod tests {
             Ok(())
         }
 
+        // BUD-07, SYNC-03
+        #[test]
+        fn fatal_settlement_keeps_the_restored_epoch_within_the_stager_budget() -> TestResult {
+            let held = super::super::RECEIVED_BLOCK_BUDGET;
+            let (mut tree, mut blocks) = mined_chain(u32::try_from(held)?, 0)?;
+            let invalid_height = u32::try_from(held.saturating_add(1))?;
+            let tip = blocks.last().ok_or("missing mined tip block")?;
+            let invalid = regtest_fixture::mined_block_with_prev_hash(
+                tip.block_hash(),
+                invalid_height,
+                vec![
+                    regtest_fixture::coinbase(invalid_height),
+                    regtest_fixture::coinbase(99),
+                ],
+            )?;
+            let child =
+                regtest_fixture::mined_regtest_child_at(invalid.block_hash(), invalid_height + 1)?;
+            let tip_id = tree.tip_id().ok_or("missing mined tip header")?;
+            let invalid_id =
+                tree.insert_node(Some(tip_id), invalid.header, NodeStatus::HeaderValid)?;
+            tree.insert_node(Some(invalid_id), child.header, NodeStatus::HeaderValid)?;
+            let child_hash = Hash256::from(child.block_hash());
+            blocks.push(invalid);
+            blocks.push(child);
+            let retained = |block: &Block| {
+                let image = BlockImage::from_local(block.clone());
+                image.bytes().len() + image.retained_heap_bytes()
+            };
+            let mut budget = super::super::default_sync_budget(Network::Regtest);
+            budget.max_retained_bytes = blocks[..held]
+                .iter()
+                .map(&retained)
+                .sum::<usize>()
+                .saturating_add(retained(&blocks[0]))
+                - 1;
+            let abandoned_bytes: usize = blocks[1..].iter().map(&retained).sum();
+            assert!(
+                blocks.len() > held && abandoned_bytes > budget.max_retained_bytes,
+                "fixture: the abandoned epoch must exceed both staged budgets"
+            );
+
+            let chain_tip = tree.tip_handle();
+            let block_tree = Arc::new(RwLock::new(tree));
+            let applied_tip = Arc::new(ArcSwapOption::empty());
+            let (_headers_tx, headers_rx) = unbounded();
+            let (_blocks_tx, blocks_rx) = unbounded();
+            let mut chain =
+                fixture_endpoint(chain_tip, Arc::clone(&applied_tip), Arc::clone(&block_tree));
+            chain.commit_fixture_epoch = false;
+            let chain = Arc::new(chain);
+            let sync = BlockSync::new(
+                Arc::clone(&chain),
+                Arc::new(PeerTable::new()),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::syncing_ibd_latch(),
+            );
+            sync.install_budget(budget);
+            chain.bootstrap_genesis();
+
+            for block in &blocks[..held] {
+                stage_body(&sync, block);
+            }
+            assert_eq!(
+                sync.apply_buffered_blocks(None),
+                (held, 0),
+                "the first pass connects into the live epoch"
+            );
+            assert_eq!(
+                sync.open_epoch.lock().blocks.len(),
+                held,
+                "fixture: the live epoch holds the first pass above the durable head"
+            );
+
+            chain.fail_next_commit();
+            for block in &blocks[held..] {
+                stage_body(&sync, block);
+            }
+            assert_eq!(
+                sync.apply_buffered_blocks(None),
+                (0, 1),
+                "the refused commit abandons the epoch"
+            );
+            assert!(
+                chain.closed_for_recovery(),
+                "a fatal settlement must close the chain for recovery"
+            );
+
+            let scheduler = sync.scheduler.lock();
+            let stager = &scheduler.stager;
+            assert!(
+                stager.received_len() <= budget.max_received_blocks,
+                "a fatal restoration left {} staged bodies above the {} budget",
+                stager.received_len(),
+                budget.max_received_blocks
+            );
+            assert!(
+                stager.retained_attributed_bytes() <= budget.max_retained_bytes,
+                "a fatal restoration left {} staged retained bytes above the {} budget",
+                stager.retained_attributed_bytes(),
+                budget.max_retained_bytes
+            );
+            assert!(
+                stager.contains(&child_hash),
+                "eviction removes the oldest restored body first"
+            );
+            Ok(())
+        }
+
         #[test]
         fn drain_inbound_blocks_keeps_oversized_burst_within_received_budget() -> TestResult {
             let fixture = deterministic_proxy_fixture()?;
@@ -9251,7 +9360,12 @@ mod tests {
                 restored[0].payload().bytes().as_ref(),
                 consensus_bytes(&fixture.blocks[2])
             );
-            fixture.sync.scheduler.lock().stager.restore_many(restored);
+            fixture
+                .sync
+                .scheduler
+                .lock()
+                .stager
+                .restore_many(None, restored);
 
             stage_body(&fixture.sync, &fixture.blocks[1]);
             assert_eq!(fixture.sync.apply_buffered_blocks(None), (3, 0));
@@ -15467,6 +15581,45 @@ mod tests {
             assert!(
                 !sync.scheduler.lock().stager.contains(&orphan_hash),
                 "a body whose header resolves off-branch must not survive the drain"
+            );
+            Ok(())
+        }
+
+        // P2P-10
+        #[test]
+        fn retired_source_staged_header_stays_below_the_work_floor() -> TestResult {
+            let floor = ChainWork::from(1_000u64);
+            let mut tree = BlockTree::new();
+            let genesis = genesis_header();
+            tree.insert_node(None, genesis, NodeStatus::HeaderValid)?;
+            let SyncHarness { sync, peers, .. } =
+                SyncHarness::with_chain_work(tree, crate::p2p::sync::syncing_ibd_latch(), floor);
+            sync.chain.bootstrap_genesis();
+            let peer = test_addr(9721, 0)?;
+            let _rx = connect_peer(&peers, synthetic_peer(peer, 2));
+            let fork_block = regtest_fixture::mined_block_with_prev_hash(
+                genesis.compute_hash(),
+                1,
+                vec![regtest_fixture::coinbase(72)],
+            )
+            .or_fail("regtest fixture");
+            let fork_hash = Hash256::from(fork_block.block_hash());
+            let _ = sync.scheduler.lock().stager.insert_with_credit(
+                fork_hash,
+                None,
+                BlockImage::from_local(fork_block),
+                None,
+                Instant::now(),
+                None,
+            );
+            assert!(
+                sync.scheduler.lock().stager.contains(&fork_hash),
+                "the detached body must stage before the drain"
+            );
+            sync.tick();
+            assert!(
+                sync.chain.block_tree().lookup(fork_hash).is_none(),
+                "a retired peer's below-floor header must not reach the tree through its staged body"
             );
             Ok(())
         }
