@@ -653,7 +653,7 @@ impl Drop for RpcStop {
 
 /// A `shutdown` on a duplicated handle does not wake a pending `recv` on
 /// Windows; the deadline stream substitutes the wake with a capped poll.
-#[cfg(windows)]
+/// The connection watch reuses the same cap so a parked peek rechecks shutdown, disconnect, and the lifetime deadline on every platform.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 struct RequestDeadlineStream {
@@ -736,20 +736,20 @@ impl Read for RequestDeadlineStream {
 
 const DISCONNECT_WATCH_STACK_BYTES: usize = 256 * 1_024;
 
-struct DisconnectWatch {
+struct ConnectionWatch {
     disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     socket: Option<TcpStream>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl DisconnectWatch {
+impl ConnectionWatch {
     fn spawn(
         socket: &TcpStream,
         disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
         shutdown: bitcoin_rs_consensus::latch::LatchReader,
+        deadline: Instant,
     ) -> Option<Self> {
         let peek = socket.try_clone().ok()?;
-        #[cfg(windows)]
         peek.set_read_timeout(Some(CANCEL_POLL)).ok()?;
         let waker = peek.try_clone().ok()?;
         let handle = {
@@ -757,7 +757,7 @@ impl DisconnectWatch {
             thread::Builder::new()
                 .name("rpc-conn-watch".to_owned())
                 .stack_size(DISCONNECT_WATCH_STACK_BYTES)
-                .spawn(move || disconnect_watch(peek, disconnect, shutdown))
+                .spawn(move || connection_watch(peek, disconnect, shutdown, deadline))
                 .ok()?
         };
         Some(Self {
@@ -768,7 +768,7 @@ impl DisconnectWatch {
     }
 }
 
-impl Drop for DisconnectWatch {
+impl Drop for ConnectionWatch {
     fn drop(&mut self) {
         self.disconnect.trigger();
         if let Some(socket) = self.socket.take() {
@@ -780,15 +780,20 @@ impl Drop for DisconnectWatch {
     }
 }
 
-fn disconnect_watch(
+fn connection_watch(
     stream: TcpStream,
     disconnect: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    deadline: Instant,
 ) {
     let cancelled = disconnect.reader();
     let mut probe = [0_u8; 1];
     loop {
         if shutdown.is_triggered() || cancelled.is_triggered() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            disconnect.trigger();
             return;
         }
         let probed = stream.peek(&mut probe);
@@ -831,15 +836,16 @@ fn serve_connection_with_policy(
     let shutdown_watch = shutdown.clone();
     let mut reader = BufReader::new(RequestDeadlineStream::new(stream, idle_timeout, shutdown));
     let disconnect = Arc::new(handler.stop_reader().child());
-    let _watch = DisconnectWatch::spawn(
+    let born = Instant::now();
+    let deadline = born + connection_lifetime;
+    let _watch = ConnectionWatch::spawn(
         reader.get_mut().socket_mut(),
         Arc::clone(&disconnect),
         shutdown_watch,
+        deadline,
     )
     .ok_or_else(|| io::Error::other("disconnect watch unavailable"))?;
     let cancel = disconnect.reader();
-    let born = Instant::now();
-    let deadline = born + connection_lifetime;
     let mut served = 0_usize;
     loop {
         if served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline {
@@ -967,11 +973,8 @@ fn serve_connection_with_policy(
                 }
             }
         };
-        if Instant::now() >= deadline {
-            return Ok(());
-        }
         served += 1;
-        let expired = served >= MAX_CONNECTION_REQUESTS;
+        let expired = served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline;
         let request = HttpRequest {
             keep_alive: request.keep_alive && !expired,
             ..request
@@ -987,6 +990,7 @@ fn serve_connection_with_policy(
             rest_enabled,
             &policy,
             &cancel,
+            deadline,
         )? {
             return Ok(());
         }
@@ -1092,6 +1096,7 @@ fn dispatch_http_request(
     rest_enabled: bool,
     policy: &PublicPolicy,
     cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    deadline: Instant,
 ) -> io::Result<bool> {
     let keep_alive = request.keep_alive;
     match classify(&request.method, &request.path) {
@@ -1170,7 +1175,7 @@ fn dispatch_http_request(
         }
         HttpRoute::JsonRpc => {
             let response = handle_json_with_cancel(handler, &request.body, cancel);
-            let keep_alive = keep_alive && !response.close;
+            let keep_alive = keep_alive && !response.close && Instant::now() < deadline;
             if let Some(body) = response.body.as_ref() {
                 write_json(stream, response.status, response.reason, body, keep_alive)?;
             } else {
@@ -2653,6 +2658,177 @@ mod tests {
                 "an expired connection must close without dispatch: {}",
                 String::from_utf8_lossy(&response)
             );
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
+        struct LifetimeProbeControl;
+
+        impl crate::mining::MiningControl for LifetimeProbeControl {
+            fn get_block_template(
+                &self,
+                _request: crate::mining::BlockTemplateRequest,
+            ) -> Result<crate::mining::BlockTemplateResult, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not template".into(),
+                ))
+            }
+
+            fn get_block_template_cancel(
+                &self,
+                _request: crate::mining::BlockTemplateRequest,
+                cancel: &bitcoin_rs_consensus::latch::LatchReader,
+            ) -> Result<crate::mining::BlockTemplateResult, crate::mining::MiningControlError>
+            {
+                let _ = cancel.closed().recv_timeout(Duration::from_secs(30));
+                if cancel.is_triggered() {
+                    Err(crate::mining::MiningControlError::Unavailable(
+                        "request cancelled".into(),
+                    ))
+                } else {
+                    Err(crate::mining::MiningControlError::Unavailable(
+                        "probe was not cancelled".into(),
+                    ))
+                }
+            }
+
+            fn mining_info(
+                &self,
+            ) -> Result<crate::mining::MiningInfo, crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn network_hash_ps(
+                &self,
+                _lookup: i64,
+                _height: i64,
+            ) -> Result<f64, crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn submit_block(
+                &self,
+                _payload: bitcoin_rs_consensus::primitives::BlockImage,
+            ) -> Result<crate::mining::BlockValidationResult, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn submit_header(
+                &self,
+                _header: bitcoin_rs_consensus::primitives::Header,
+            ) -> Result<(), crate::mining::MiningControlError> {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
+            fn publish_generation(&self) {}
+
+            fn publish_fee_delta_generation(&self, _fee_delta_sequence: u64) {}
+
+            fn generate(
+                &self,
+                _request: crate::mining::GenerateRequest,
+            ) -> Result<Vec<crate::mining::GeneratedBlock>, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+        }
+
+        #[test]
+        fn lifetime_deadline_cancels_long_poll() -> io::Result<()> {
+            let mut context = Context::new();
+            context.chain.chain_network = bitcoin_rs_consensus::primitives::Network::Regtest;
+            let context = Arc::new(context.with_mining_control(Arc::new(LifetimeProbeControl)));
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(context),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::from_secs(2),
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#;
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(request.as_bytes())?;
+            client.write_all(body)?;
+            let response = read_response(&mut client)?;
+            assert!(
+                response.contains("request cancelled"),
+                "an expired long poll must report cancellation: {response}"
+            );
+            assert!(
+                response.contains("Connection: close"),
+                "an expired connection must retire: {response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(client.read(&mut drained)?, 0);
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
+        #[test]
+        fn lifetime_expiry_during_body_read_closes_with_connection_close() -> io::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(Arc::new(Context::new())),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::from_secs(1),
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(head.as_bytes())?;
+            thread::sleep(Duration::from_secs(4));
+            client.write_all(body)?;
+            let response = read_response(&mut client)?;
+            assert!(
+                response.contains("\"result\""),
+                "a request read past expiry is answered, not dropped: {response}"
+            );
+            assert!(
+                response.contains("Connection: close"),
+                "an expired connection must retire: {response}"
+            );
+            let mut drained = [0_u8; 1];
+            assert_eq!(client.read(&mut drained)?, 0);
             server.join().expect("server thread")?;
             Ok(())
         }
