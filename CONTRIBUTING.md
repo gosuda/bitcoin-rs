@@ -61,9 +61,10 @@ pre-commit hooks, and this guide all invoke:
 ```
 
 In CI the test lanes run under cargo-nextest's pooled scheduler and link
-with mold (`.github/actions/test-deps` installs both); where nextest is not
-installed the script falls back to `cargo test --no-fail-fast`, so local
-runs and hooks need no extra tooling.
+with mold (`bash scripts/ci-setup.sh apt nextest` installs both: `apt`
+provides mold and `nextest` fetches the pinned cargo-nextest); where
+nextest is not installed the script falls back to `cargo test --no-fail-fast`,
+so local runs and hooks need no extra tooling.
 
 Plain `cargo test --workspace` and `cargo clippy --workspace` also enable the
 library defaults, which are now kernel-free (the `kernel` feature is an opt-in

@@ -37,8 +37,7 @@ finish() {
   fi
 }
 
-# CI test lanes install cargo-nextest (.github/workflows/ci.yml,
-# .github/actions/test-deps): its pooled scheduler runs test binaries
+# CI test lanes install cargo-nextest via `bash scripts/ci-setup.sh apt nextest`: its pooled scheduler runs test binaries
 # concurrently instead of serially, which removes the long tail of
 # process-harness binaries on the 4-vCPU runners. There are no doctests in
 # the tree, so the two runners execute the same tests. Environments without
