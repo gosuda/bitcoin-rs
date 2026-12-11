@@ -30,23 +30,19 @@ pub(super) fn parse_block_for_apply(
     (
         bitcoin_rs_consensus::kernel::BlockScriptSource,
         bitcoin_rs_consensus::BlockFacts,
-        u32,
     ),
     ApplyError,
 > {
     let facts = bitcoin_rs_consensus::BlockFacts::from_image(payload);
-    let legacy_sigop_cost =
-        bitcoin_rs_consensus::verify_block::block_image_legacy_sigop_cost(payload);
     match engine {
         bitcoin_rs_consensus::ValidationEngine::Native => Ok((
             bitcoin_rs_consensus::kernel::BlockScriptSource::Native,
             facts,
-            legacy_sigop_cost,
         )),
         bitcoin_rs_consensus::ValidationEngine::Kernel => {
             let parsed = bitcoin_rs_consensus::kernel::BlockParse::parse(payload.bytes(), engine)
                 .map_err(ApplyError::Consensus)?;
-            Ok((parsed.into_script_source(), facts, legacy_sigop_cost))
+            Ok((parsed.into_script_source(), facts))
         }
     }
 }
@@ -57,7 +53,7 @@ pub(super) fn prepare_apply<'b, S: bitcoin_rs_storage::utxo::contract::OutputSou
     engine: bitcoin_rs_consensus::ValidationEngine,
     charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
 ) -> core::result::Result<PreparedApply<'b>, ApplyError> {
-    let (script_source, facts, legacy_sigop_cost) = parse_block_for_apply(payload, engine)?;
+    let (script_source, facts) = parse_block_for_apply(payload, engine)?;
     let tx_plan = plan_block_transactions(payload, facts.txids());
     let view = bitcoin_rs_consensus::BlockView::from_image(payload, facts);
     let resolved = Arc::new(ResolvedUtxoView::resolve_charged(
@@ -68,7 +64,7 @@ pub(super) fn prepare_apply<'b, S: bitcoin_rs_storage::utxo::contract::OutputSou
         view,
         tx_plan,
         resolved,
-        legacy_sigop_cost,
+        legacy_sigop_cost: None,
         bip30_duplicate_visible: None,
     })
 }

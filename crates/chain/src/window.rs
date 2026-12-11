@@ -840,7 +840,14 @@ fn prepare_window<'a>(
     let parsed: Vec<core::result::Result<_, ApplyError>> = payloads
         .par_iter()
         .copied()
-        .map(|payload| parse_block_for_apply(payload, handles.validation_engine))
+        .map(|payload| {
+            parse_block_for_apply(payload, handles.validation_engine).map(|(source, facts)| {
+                let facts = facts.with_witness_merkle_root();
+                let legacy_sigop_cost =
+                    bitcoin_rs_consensus::verify_block::block_image_legacy_sigop_cost(payload);
+                (source, facts, legacy_sigop_cost)
+            })
+        })
         .collect();
     metrics::histogram!("node.window.parse_seconds").record(parse_started.elapsed().as_secs_f64());
 
@@ -972,7 +979,7 @@ fn prepare_window<'a>(
         }
         prepared.push(PreparedApply {
             script_source,
-            legacy_sigop_cost,
+            legacy_sigop_cost: Some(legacy_sigop_cost),
             view,
             tx_plan,
             resolved,
@@ -1096,7 +1103,8 @@ fn prove_window_scripts<'a, 'h>(
     let mut skipped = vec![false; prepared.len()];
     let checks_started = quanta::Instant::now();
     let prepared_len = prepared.len();
-    let mut take_hits: Vec<Vec<bool>> = Vec::with_capacity(prepared_len);
+    let mut take_decisions: Vec<Option<bitcoin_rs_consensus::WindowCacheDecisions>> =
+        Vec::with_capacity(prepared_len);
     for (index, ((_, unit), context)) in payloads
         .iter()
         .zip(prepared.iter_mut())
@@ -1109,27 +1117,23 @@ fn prove_window_scripts<'a, 'h>(
         if handles.scripts_verified_upstream(BlockProvenance::Network, context.height, context.hash)
         {
             skipped[index] = true;
-            take_hits.push(Vec::new());
+            take_decisions.push(None);
             continue;
         }
-        take_hits.push(match takes.as_mut() {
-            Some(takes) => unit
-                .view
-                .take_order_wtxids()
-                .iter()
-                .map(|wtxid| takes.take(*wtxid, context.flags))
-                .collect(),
-            None => vec![false; unit.view.tx_count()],
-        });
+        take_decisions.push(
+            takes
+                .as_mut()
+                .map(|takes| takes.decide(unit.view.order_wtxids(), context.flags)),
+        );
     }
     let outcomes: Vec<Option<Result<bitcoin_rs_consensus::verify_tx::BlockScriptChecks<'_>, ()>>> =
         payloads
             .par_iter()
             .zip(prepared.par_iter_mut())
             .zip(contexts.par_iter())
-            .zip(take_hits.par_iter())
+            .zip(take_decisions.par_iter())
             .enumerate()
-            .map(|(index, (((payload, unit), context), hits))| {
+            .map(|(index, (((payload, unit), context), decisions))| {
                 if skipped[index] {
                     return None;
                 }
@@ -1145,14 +1149,27 @@ fn prove_window_scripts<'a, 'h>(
                     Err(_) => return Some(Err(())),
                 };
                 unit.view.set_resolved(resolved);
-                match bitcoin_rs_consensus::verify_tx::prepare_block_script_checks_decided(
-                    &mut unit.view,
-                    context.height,
-                    context.locktime_cutoff,
-                    context.flags,
-                    &unit.script_source,
-                    hits,
-                ) {
+                let prepared_checks = match decisions {
+                    Some(decisions) => {
+                        bitcoin_rs_consensus::verify_tx::prepare_block_script_checks_decided(
+                            &mut unit.view,
+                            context.height,
+                            context.locktime_cutoff,
+                            context.flags,
+                            &unit.script_source,
+                            decisions,
+                        )
+                    }
+                    None => bitcoin_rs_consensus::verify_tx::prepare_block_script_checks(
+                        &mut unit.view,
+                        context.height,
+                        context.locktime_cutoff,
+                        context.flags,
+                        &unit.script_source,
+                        None,
+                    ),
+                };
+                match prepared_checks {
                     Ok(checks) => Some(Ok(checks)),
                     Err(_) => Some(Err(())),
                 }

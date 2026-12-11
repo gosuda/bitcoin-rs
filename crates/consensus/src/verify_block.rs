@@ -767,6 +767,7 @@ fn commitment_matches_root(commitment: &[u8], root: &[u8; 32], nonce: &[u8]) -> 
     &double_sha256(&buffer).to_le_bytes()[..] == commitment
 }
 
+#[must_use]
 pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
     if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
         return false;

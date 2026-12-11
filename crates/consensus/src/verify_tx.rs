@@ -7,7 +7,9 @@ use crate::block_view::{BlockView, BlockViewSource};
 use crate::kernel::BlockScriptSource;
 use crate::script::PreparedTransaction;
 use crate::script::VerifyFlags;
-use crate::script_cache::{ScriptExecutionCache, WindowCacheTakes};
+use crate::script_cache::{
+    ScriptExecutionCache, WindowCacheDecisions, WindowCacheTakes, wtxid_order_hash,
+};
 use crate::sigops::transaction_sigop_cost_view;
 use rayon::prelude::*;
 
@@ -398,7 +400,7 @@ enum ScriptCacheLookup<'a, 'b> {
         wtxids: Vec<Wtxid>,
     },
     ReadForMining(&'b ScriptExecutionCache),
-    Decided(&'a [bool]),
+    Decided(&'a WindowCacheDecisions),
 }
 
 pub fn prepare_block_script_checks<'tx, 'checks>(
@@ -484,11 +486,21 @@ pub fn prepare_block_script_checks_decided<'tx, 'checks>(
     locktime_cutoff: u32,
     flags: VerifyFlags,
     script_source: &'checks BlockScriptSource,
-    hits: &[bool],
+    decisions: &WindowCacheDecisions,
 ) -> Result<BlockScriptChecks<'checks>, ConsensusError>
 where
     'tx: 'checks,
 {
+    if decisions.flags() != flags {
+        return Err(ConsensusError::Kernel(
+            "internal: script-cache decisions were taken under different verify flags".to_owned(),
+        ));
+    }
+    if decisions.order() != wtxid_order_hash(view.order_wtxids()) {
+        return Err(ConsensusError::Kernel(
+            "internal: script-cache decisions do not match the block wtxid order".to_owned(),
+        ));
+    }
     let (source, resolved) = view.parts_mut();
     let tx_count = match source {
         BlockViewSource::Txs(txs) => txs.len(),
@@ -500,10 +512,10 @@ where
             actual: resolved.len(),
         });
     }
-    if tx_count != hits.len() {
+    if tx_count != decisions.len() {
         return Err(ConsensusError::PrevoutMatrixSize {
             expected: tx_count,
-            actual: hits.len(),
+            actual: decisions.len(),
         });
     }
     let (prepared, checks) = prepare_block_input_checks(
@@ -513,7 +525,7 @@ where
         locktime_cutoff,
         flags,
         script_source,
-        ScriptCacheLookup::Decided(hits),
+        ScriptCacheLookup::Decided(decisions),
     );
     Ok(BlockScriptChecks {
         prepared,
@@ -656,7 +668,7 @@ fn prepare_block_input_checks<'b>(
             ScriptCacheLookup::ReadForMining(cache) => {
                 matches!(tx, TxView::View(tx) if cache.contains(tx.wtxid(), flags))
             }
-            ScriptCacheLookup::Decided(hits) => hits[tx_index],
+            ScriptCacheLookup::Decided(decisions) => decisions.hit(tx_index),
         };
         if hit {
             let post_error = finalize_tx_value_and_sigops(tx, &prep, flags).err();

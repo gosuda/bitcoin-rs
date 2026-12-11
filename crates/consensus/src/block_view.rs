@@ -57,10 +57,6 @@ impl BlockFacts {
         let total = len_u64(parsed.consumed_len());
         let weight = stripped.saturating_mul(3).saturating_add(total);
         let (merkle_root, merkle_mutated) = merkle_root_and_mutation(&txids);
-        let witness_merkle_root = has_witness
-            .then_some(wtxids.as_deref())
-            .flatten()
-            .and_then(witness_merkle_root_of);
 
         Self {
             txids,
@@ -68,7 +64,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
-            witness_merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -104,10 +100,6 @@ impl BlockFacts {
         let total = len_u64(image.bytes().len());
         let weight = stripped.saturating_mul(3).saturating_add(total);
         let (merkle_root, merkle_mutated) = merkle_root_and_mutation(&txids);
-        let witness_merkle_root = has_witness
-            .then_some(wtxids.as_deref())
-            .flatten()
-            .and_then(witness_merkle_root_of);
 
         Self {
             txids,
@@ -115,7 +107,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
-            witness_merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -180,6 +172,14 @@ impl BlockFacts {
     #[must_use]
     pub const fn witness_merkle_root(&self) -> Option<Txid> {
         self.witness_merkle_root
+    }
+
+    #[must_use]
+    pub fn with_witness_merkle_root(mut self) -> Self {
+        if self.has_witness {
+            self.witness_merkle_root = self.wtxids.as_deref().and_then(witness_merkle_root_of);
+        }
+        self
     }
 
     #[must_use]
@@ -302,11 +302,16 @@ impl<'b> BlockView<'b> {
             .unwrap_or_else(|| unreachable!("witness IDs were just computed"))
     }
 
-    pub fn take_order_wtxids(&mut self) -> Vec<Wtxid> {
-        match self.facts().wtxids().map(<[Wtxid]>::to_vec) {
-            Some(wtxids) => wtxids,
-            None if self.facts().has_witness() => self.witness_ids().to_vec(),
-            None => self.txids().iter().map(|txid| Wtxid(txid.0)).collect(),
+    #[must_use]
+    pub fn order_wtxids(&mut self) -> OrderWtxids<'_> {
+        if self.facts.has_witness() && self.facts.wtxids().is_none() {
+            if let BlockViewSource::Txs(txs) = self.source {
+                self.facts.or_insert_wtxids_from(txs);
+            }
+        }
+        match self.facts.wtxids() {
+            Some(wtxids) => OrderWtxids(OrderWtxidsInner::Wtxids(wtxids.iter())),
+            None => OrderWtxids(OrderWtxidsInner::Txids(self.facts.txids().iter())),
         }
     }
 
@@ -321,6 +326,38 @@ impl<'b> BlockView<'b> {
 
     pub(crate) fn parts_mut(&mut self) -> (BlockViewSource<'b>, &mut Vec<Vec<Option<TxOut>>>) {
         (self.source, &mut self.resolved)
+    }
+}
+
+pub struct OrderWtxids<'v>(OrderWtxidsInner<'v>);
+
+enum OrderWtxidsInner<'v> {
+    Wtxids(core::slice::Iter<'v, Wtxid>),
+    Txids(core::slice::Iter<'v, Txid>),
+}
+
+impl Iterator for OrderWtxids<'_> {
+    type Item = Wtxid;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            OrderWtxidsInner::Wtxids(iter) => iter.next().copied(),
+            OrderWtxidsInner::Txids(iter) => iter.next().map(|txid| Wtxid(txid.0)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for OrderWtxids<'_> {
+    fn len(&self) -> usize {
+        match &self.0 {
+            OrderWtxidsInner::Wtxids(iter) => iter.len(),
+            OrderWtxidsInner::Txids(iter) => iter.len(),
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::primitives::Wtxid;
 use crate::script::VerifyFlags;
 use parking_lot::Mutex;
@@ -86,6 +88,24 @@ impl<'a> WindowCacheTakes<'a> {
         hit
     }
 
+    pub fn decide(
+        &mut self,
+        wtxids: impl ExactSizeIterator<Item = Wtxid>,
+        flags: VerifyFlags,
+    ) -> WindowCacheDecisions {
+        let mut hasher = Sha256::new();
+        let mut hits = Vec::with_capacity(wtxids.len());
+        for wtxid in wtxids {
+            hasher.update(wtxid.as_bytes());
+            hits.push(self.take(wtxid, flags));
+        }
+        WindowCacheDecisions {
+            order: hasher.finalize().into(),
+            flags,
+            hits,
+        }
+    }
+
     pub fn rollback(self) {
         self.rollback_to(0);
     }
@@ -99,6 +119,44 @@ impl<'a> WindowCacheTakes<'a> {
             self.cache.insert(wtxid, flags);
         }
     }
+}
+
+pub struct WindowCacheDecisions {
+    order: [u8; 32],
+    flags: VerifyFlags,
+    hits: Vec<bool>,
+}
+
+impl WindowCacheDecisions {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.hits.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    pub(crate) fn hit(&self, index: usize) -> bool {
+        self.hits[index]
+    }
+
+    pub(crate) fn order(&self) -> [u8; 32] {
+        self.order
+    }
+
+    pub(crate) fn flags(&self) -> VerifyFlags {
+        self.flags
+    }
+}
+
+pub(crate) fn wtxid_order_hash(wtxids: impl IntoIterator<Item = Wtxid>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for wtxid in wtxids {
+        hasher.update(wtxid.as_bytes());
+    }
+    hasher.finalize().into()
 }
 
 fn evict_oldest_live(inner: &mut Inner) {

@@ -95,9 +95,11 @@ mod bip113_tests {
     }
 }
 
-pub use block_view::{BlockFacts, BlockView, BlockViewSource};
+pub use block_view::{BlockFacts, BlockView, BlockViewSource, OrderWtxids};
 pub use engine::ValidationEngine;
-pub use script_cache::{SCRIPT_EXECUTION_CACHE_ENTRIES, ScriptExecutionCache, WindowCacheTakes};
+pub use script_cache::{
+    SCRIPT_EXECUTION_CACHE_ENTRIES, ScriptExecutionCache, WindowCacheDecisions, WindowCacheTakes,
+};
 pub use signet::check_signet_block_solution;
 pub use sigops::{transaction_sigop_cost, transaction_sigop_cost_view};
 pub use verify_block::{

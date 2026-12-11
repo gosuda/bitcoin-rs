@@ -1364,7 +1364,7 @@ mod tests {
         }
 
         #[test]
-        fn carried_bip30_verdict_decides_without_coin_reads() -> TestResult {
+        fn carried_bip30_verdict_replaces_the_coin_scan() -> TestResult {
             let (chain, funding, parent) = funded_chain()?;
             let spend_tx = spend(vec![input(
                 OutPoint::new(funding.txid(), 0),
@@ -1397,7 +1397,7 @@ mod tests {
                         ..
                     }))
                 ),
-                "a carried duplicate verdict must reject without reading coins"
+                "a carried duplicate verdict must reject the block"
             );
             chain.apply_block(&image)?;
             crate::connect::check_bip30_and_bip34(
@@ -2657,7 +2657,7 @@ struct BlockRules<'a, 'b> {
     intent: ApplyIntent,
     scope: ApplyScope<'b>,
     transactions_proven: bool,
-    legacy_sigop_cost: u32,
+    legacy_sigop_cost: Option<u32>,
     bip30_duplicate_visible: Option<bool>,
 }
 
@@ -2674,13 +2674,16 @@ impl BlockRules<'_, '_> {
         }
         let block_rules_started = quanta::Instant::now();
         let block_rules_result = if self.transactions_proven {
+            let legacy_sigop_cost = self.legacy_sigop_cost.unwrap_or_else(|| {
+                bitcoin_rs_consensus::verify_block::block_image_legacy_sigop_cost(self.image)
+            });
             bitcoin_rs_consensus::verify_block::verify_block_image_rules_proven(
                 self.image,
                 bitcoin_rs_consensus::BlockRuleContext {
                     segwit_active: self.softfork.segwit_active,
                 },
                 view.facts(),
-                self.legacy_sigop_cost,
+                legacy_sigop_cost,
             )
         } else {
             bitcoin_rs_consensus::verify_block_image_rules(
