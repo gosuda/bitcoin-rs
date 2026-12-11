@@ -1500,41 +1500,51 @@ mod tests {
             let shutdown_thread = std::thread::spawn(move || {
                 let _ = done_tx.send(node.shutdown_blocking());
             });
-            let trigger = shutdown_observed
-                .closed()
-                .recv_timeout(SHUTDOWN_TRIGGER_HANG_GUARD);
-            if matches!(trigger, Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
-                return Err(TestError::Timeout("node shutdown never triggered"));
-            }
-            if idle_since.elapsed() + IDLE_CONNECTION_RELEASE_BOUND
-                >= crate::lifecycle::RPC_IDLE_TIMEOUT
-            {
-                return Err(TestError::Liveness(
-                    "shutdown trigger arrived after the RPC idle timeout; the close reason is ambiguous"
-                        .to_owned(),
-                ));
-            }
-            client.set_read_timeout(Some(IDLE_CONNECTION_RELEASE_BOUND))?;
-            let mut probe = [0_u8; 1];
-            match client.read(&mut probe) {
-                Ok(0) => {}
-                Ok(_) => {
-                    return Err(TestError::ExpectationFailed(
-                        "the server closed the idle connection without sending",
+            let probe_result: Result<(), TestError> = (|| {
+                let trigger = shutdown_observed
+                    .closed()
+                    .recv_timeout(SHUTDOWN_TRIGGER_HANG_GUARD);
+                if matches!(trigger, Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
+                    return Err(TestError::Timeout("node shutdown never triggered"));
+                }
+                if idle_since.elapsed() + IDLE_CONNECTION_RELEASE_BOUND
+                    >= crate::lifecycle::RPC_IDLE_TIMEOUT
+                {
+                    return Err(TestError::Liveness(
+                        "shutdown trigger arrived after the RPC idle timeout; the close reason is ambiguous"
+                            .to_owned(),
                     ));
                 }
-                Err(error) => {
-                    return Err(TestError::message(format!(
+                client.set_read_timeout(Some(IDLE_CONNECTION_RELEASE_BOUND))?;
+                let mut probe = [0_u8; 1];
+                match client.read(&mut probe) {
+                    Ok(0) => Ok(()),
+                    Ok(_) => Err(TestError::ExpectationFailed(
+                        "the server closed the idle connection without sending",
+                    )),
+                    Err(error) => Err(TestError::message(format!(
                         "the server kept the idle connection past shutdown: {error}"
-                    )));
+                    ))),
                 }
+            })();
+            let finish_result = done_rx.recv_timeout(SHUTDOWN_FINISH_HANG_GUARD);
+            let join_result = if matches!(
+                finish_result,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ) {
+                None
+            } else {
+                Some(
+                    shutdown_thread
+                        .join()
+                        .map_err(|_| TestError::ThreadPanicked),
+                )
+            };
+            probe_result?;
+            if let Some(join_result) = join_result {
+                join_result?;
             }
-            done_rx
-                .recv_timeout(SHUTDOWN_FINISH_HANG_GUARD)
-                .map_err(|_| TestError::Timeout("node shutdown never finished"))??;
-            shutdown_thread
-                .join()
-                .map_err(|_| TestError::ThreadPanicked)?;
+            finish_result.map_err(|_| TestError::Timeout("node shutdown never finished"))??;
 
             let reopened = NodeState::open(config, None)?;
             drop(reopened);
