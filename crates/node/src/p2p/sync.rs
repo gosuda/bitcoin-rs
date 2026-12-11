@@ -8830,8 +8830,27 @@ mod tests {
 
                 for round in 0..3_usize {
                     if round == 2 {
+                        sync.scheduler
+                            .lock()
+                            .window
+                            .seed_front_cadence_for_test(150, Instant::now());
                         sync.tick();
+                        sync.scheduler
+                            .lock()
+                            .window
+                            .backdate_stall_for_test(Duration::from_millis(120));
                         sync.tick();
+                        {
+                            let scheduler = sync.scheduler.lock();
+                            assert_eq!(
+                                scheduler.window.stall_timeout(),
+                                Duration::from_millis(100)
+                            );
+                            assert!(
+                                scheduler.window.stalling_peer().is_some(),
+                                "the mid-gap wake must observe the running stall episode"
+                            );
+                        }
                         assert_eq!(
                             peers.len(),
                             8,
