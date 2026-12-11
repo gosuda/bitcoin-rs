@@ -135,6 +135,8 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib incompatible_populated_index_reopens_without_writing_obsolete_rows
   profile "test: bitcoin-rs-index (worker failure isolation)" \
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib unusable_worker_makes_queries_unavailable
+  profile "test: bitcoin-rs-index (integration suite)" \
+    cargo_test -p bitcoin-rs-index --test suite
 }
 
 test_crates_consensus_chain() {
