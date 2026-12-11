@@ -2106,6 +2106,48 @@ mod handler_smoke {
     }
 
     #[test]
+    fn named_tx_inspection_params_match_positional_forms() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let txid = "00".repeat(32);
+        let assert_same = |method: &str, positional: sonic_rs::Value, named: sonic_rs::Value| {
+            let positional = handler.dispatch(method, &positional);
+            let named = handler.dispatch(method, &named);
+            match (named, positional) {
+                (Ok(named), Ok(positional)) => assert_eq!(
+                    named, positional,
+                    "{method}: named and positional forms disagree"
+                ),
+                (Err(named), Err(positional)) => assert_eq!(
+                    named.code(),
+                    positional.code(),
+                    "{method}: named and positional errors disagree"
+                ),
+                (named, positional) => panic!(
+                    "{method}: named and positional forms disagree: {named:?} vs {positional:?}"
+                ),
+            }
+        };
+        assert_same(
+            "getrawtransaction",
+            json!([txid.clone()]),
+            json!({"txid": txid.clone()}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()]]),
+            json!({"txids": [txid.clone()]}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()], null]),
+            json!({"txids": [txid.clone()], "blockhash": null}),
+        );
+        assert_same("verifytxoutproof", json!(["00"]), json!({"proof": "00"}));
+        Ok(())
+    }
+
+    #[test]
     fn getblockchaininfo_reports_the_apply_halt_fact() -> Result<(), TestError> {
         let mut ctx = Context::new();
         let closed = bitcoin_rs_consensus::latch::LatchWriter::new();
