@@ -86,6 +86,7 @@ pub(crate) enum Action {
     HostReportsAbandonment,
     HostCleanCompletion,
     PublishCheckpoint,
+    ReclaimPoisonedNamespace,
     Stutter,
 }
 
@@ -111,6 +112,7 @@ pub(crate) fn step(state: &State, action: Action) -> State {
                 && !state.shutdown_requested
                 && state.helper_phase == HelperPhase::Absent
                 && state.host_outcome == HostOutcome::Pending
+                && !state.poisoned
             {
                 next.worker_phase = WorkerPhase::Opening;
                 next.helper_phase = HelperPhase::Running;
@@ -255,6 +257,15 @@ pub(crate) fn step(state: &State, action: Action) -> State {
                 next.checkpoint_published = true;
             }
         }
+        Action::ReclaimPoisonedNamespace => {
+            if state.poisoned
+                && (state.helper_phase == HelperPhase::Exited
+                    || state.helper_phase == HelperPhase::Joined)
+                && !state.store_held
+            {
+                next.poisoned = false;
+            }
+        }
         Action::Stutter => {}
     }
     next
@@ -310,10 +321,12 @@ fn is_abandoned_valid(state: &State) -> bool {
 }
 
 fn is_poison_coherence_valid(state: &State) -> bool {
-    if state.worker_phase == WorkerPhase::Abandoned && !state.poisoned {
+    let exit_proven =
+        state.helper_phase == HelperPhase::Exited || state.helper_phase == HelperPhase::Joined;
+    if state.worker_phase == WorkerPhase::Abandoned && !state.poisoned && !exit_proven {
         return false;
     }
-    if state.host_outcome == HostOutcome::Failed && !state.poisoned {
+    if state.host_outcome == HostOutcome::Failed && !state.poisoned && !exit_proven {
         return false;
     }
     true

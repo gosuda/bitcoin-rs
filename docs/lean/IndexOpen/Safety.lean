@@ -77,6 +77,7 @@ inductive Action
   | hostReportsAbandonment
   | hostCleanCompletion
   | publishCheckpoint
+  | reclaimPoisonedNamespace
   | stutter
 
 def step (s : State) : Action → State
@@ -89,7 +90,7 @@ def step (s : State) : Action → State
       { s with workerPhase := workerStopped }
     else s
   | .spawnHelper =>
-    if s.workerPhase = workerIdle ∧ s.shutdownRequested = 0 ∧ s.helperPhase = helperAbsent ∧ s.hostOutcome = hostPending then
+    if s.workerPhase = workerIdle ∧ s.shutdownRequested = 0 ∧ s.helperPhase = helperAbsent ∧ s.hostOutcome = hostPending ∧ s.poisoned = 0 then
       { s with workerPhase := workerOpening, helperPhase := helperRunning }
     else s
   | .nativeStoreAcquire =>
@@ -162,6 +163,10 @@ def step (s : State) : Action → State
     if s.hostOutcome = hostClean ∧ s.checkpointPublished = 0 ∧ s.poisoned = 0 then
       { s with checkpointPublished := 1 }
     else s
+  | .reclaimPoisonedNamespace =>
+    if s.poisoned = 1 ∧ (s.helperPhase = helperExited ∨ s.helperPhase = helperJoined) ∧ s.storeHeld = 0 then
+      { s with poisoned := 0 }
+    else s
   | .stutter => s
 
 def safety (s : State) : Prop :=
@@ -183,8 +188,8 @@ def safety (s : State) : Prop :=
       s.storeHeld = 0 ∧ s.resultKind = resultNone)
   ∧ (s.poisoned = 1 ∨ s.workerPhase = workerAbandoned ∨ s.hostOutcome = hostFailed →
       s.hostOutcome ≠ hostClean ∧ s.checkpointPublished = 0)
-  ∧ (s.workerPhase = workerAbandoned → s.poisoned = 1)
-  ∧ (s.hostOutcome = hostFailed → s.poisoned = 1)
+  ∧ (s.workerPhase = workerAbandoned → s.poisoned = 1 ∨ s.helperPhase = helperExited ∨ s.helperPhase = helperJoined)
+  ∧ (s.hostOutcome = hostFailed → s.poisoned = 1 ∨ s.helperPhase = helperExited ∨ s.helperPhase = helperJoined)
   ∧ (s.storeHeld = 1 →
       s.helperPhase = helperRunning ∨ s.helperPhase = helperExited ∨ s.helperPhase = helperJoined)
   ∧ (s.helperPhase = helperAbsent →
@@ -240,7 +245,7 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     dsimp only [step]
     split
     · rename_i hguard
-      refine ⟨?_, ?_, h3, h4, h5, h6, h7, h8, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h16, ?_, ?_⟩
+      refine ⟨?_, ?_, h3, h4, h5, h6, h7, h8, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · show workerOpening ≤ workerAbandoned
         decide
       · show helperRunning ≤ helperJoined
@@ -248,12 +253,12 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
       · intro hw
         nomatch hw
       · intro hc
-        have hbad : 0 = 1 := hguard.2.2.2.symm.trans hc
+        have hbad : 0 = 1 := hguard.2.2.2.1.symm.trans hc
         nomatch hbad
       · intro hw
         nomatch hw
       · intro hcp
-        have hbad : 0 = 1 := hguard.2.2.2.symm.trans (h12 hcp).1
+        have hbad : 0 = 1 := hguard.2.2.2.1.symm.trans (h12 hcp).1
         nomatch hbad
       · intro hp2
         nomatch hp2.1
@@ -264,6 +269,9 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
         · exact h14 (Or.inr (Or.inr hp3))
       · intro hw
         nomatch hw
+      · intro hf
+        have hbad : 0 = 2 := hguard.2.2.2.1.symm.trans hf
+        nomatch hbad
       · intro _
         exact Or.inl rfl
       · intro hh
@@ -377,7 +385,7 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     · rename_i hguard
       split
       · rename_i hab
-        refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, h15, h16, ?_, ?_⟩
+        refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, ?_, ?_, ?_, ?_⟩
         · show helperExited ≤ helperJoined
           decide
         · show 0 ≤ 1
@@ -396,11 +404,15 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
             nomatch hbad
         · intro hp2
           nomatch hp2.2
+        · intro _
+          exact Or.inr (Or.inl rfl)
+        · intro _
+          exact Or.inr (Or.inl rfl)
         · intro hh
           nomatch hh
         · intro hh
           nomatch hh
-      · refine ⟨h1, ?_, h3, h4, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, h15, h16, ?_, ?_⟩
+      · refine ⟨h1, ?_, h3, h4, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, ?_, ?_, ?_, ?_⟩
         · show helperExited ≤ helperJoined
           decide
         · intro hwp
@@ -420,6 +432,10 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
             nomatch hbad
         · intro hp2
           nomatch hp2.2
+        · intro _
+          exact Or.inr (Or.inl rfl)
+        · intro _
+          exact Or.inr (Or.inl rfl)
         · intro _
           exact Or.inr (Or.inl rfl)
         · intro hh
@@ -551,7 +567,7 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
   case workerJoinHelper =>
     dsimp only [step]
     split
-    · refine ⟨h1, ?_, h3, h4, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, h15, h16, ?_, ?_⟩
+    · refine ⟨h1, ?_, h3, h4, h5, h6, h7, h8, ?_, h10, ?_, ?_, ?_, h14, ?_, ?_, ?_, ?_⟩
       · show helperJoined ≤ helperJoined
         decide
       · intro hwp
@@ -562,6 +578,10 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
         exact ⟨(h12 hcp).1, (h12 hcp).2.1, (h12 hcp).2.2.1, Or.inr rfl⟩
       · intro hp2
         nomatch hp2.2
+      · intro _
+        exact Or.inr (Or.inr rfl)
+      · intro _
+        exact Or.inr (Or.inr rfl)
       · intro _
         exact Or.inr (Or.inr rfl)
       · intro hh
@@ -633,9 +653,9 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
           · have hbad : 1 = 5 := hguard.1.symm.trans (h10 (h12 h1).1)
             nomatch hbad
       · intro _
-        rfl
+        exact Or.inl rfl
       · intro _
-        rfl
+        exact Or.inl rfl
     · exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18⟩
   case hostDeadlineExpire =>
     dsimp only [step]
@@ -661,9 +681,9 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
           · have hbad : 0 = 1 := hguard.1.symm.trans (h12 h1).1
             nomatch hbad
       · intro _
-        rfl
+        exact Or.inl rfl
       · intro _
-        rfl
+        exact Or.inl rfl
     · exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18⟩
   case hostReportsAbandonment =>
     dsimp only [step]
@@ -689,9 +709,9 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
           · have hbad : 0 = 1 := hguard.1.symm.trans (h12 h1).1
             nomatch hbad
       · intro _
-        rfl
+        exact Or.inl rfl
       · intro _
-        rfl
+        exact Or.inl rfl
     · exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18⟩
   case hostCleanCompletion =>
     dsimp only [step]
@@ -734,12 +754,36 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
         · have hbad : 1 = 2 := hguard.1.symm.trans hp3
           nomatch hbad
     · exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18⟩
+  case reclaimPoisonedNamespace =>
+    dsimp only [step]
+    split
+    · rename_i hguard
+      refine ⟨h1, h2, h3, h4, h5, ?_, h7, h8, h9, h10, h11, ?_, h13, ?_, ?_, ?_, h17, h18⟩
+      · show 0 ≤ 1
+        decide
+      · intro hcp
+        exact ⟨(h12 hcp).1, rfl, (h12 hcp).2.2.1, (h12 hcp).2.2.2⟩
+      · intro hord
+        rcases hord with hp1 | hp2 | hp3
+        · nomatch hp1
+        · exact h14 (Or.inr (Or.inl hp2))
+        · exact h14 (Or.inr (Or.inr hp3))
+      · intro _
+        rcases hguard.2.1 with hh | hh
+        · exact Or.inr (Or.inl hh)
+        · exact Or.inr (Or.inr hh)
+      · intro _
+        rcases hguard.2.1 with hh | hh
+        · exact Or.inr (Or.inl hh)
+        · exact Or.inr (Or.inr hh)
+    · exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18⟩
 
 -- EMB-01
-/-- Poison and host failure are monotonic across single steps. -/
-theorem poison_and_failure_monotonic (s : State) (a : Action) (_h : safety s) :
-    (s.poisoned = 1 → (step s a).poisoned = 1) ∧
-    (s.hostOutcome = hostFailed → (step s a).hostOutcome = hostFailed) := by
+/-- Host teardown failure and worker abandonment are monotonic across single steps;
+    poison is clearable by `reclaimPoisonedNamespace` after proven writer exit. -/
+theorem failure_and_abandonment_monotonic (s : State) (a : Action) (_h : safety s) :
+    (s.hostOutcome = hostFailed → (step s a).hostOutcome = hostFailed) ∧
+    (s.workerPhase = workerAbandoned → (step s a).workerPhase = workerAbandoned) := by
   cases a
   case stutter =>
     dsimp only [step]
@@ -749,10 +793,24 @@ theorem poison_and_failure_monotonic (s : State) (a : Action) (_h : safety s) :
     split <;> exact ⟨id, id⟩
   case preSpawnStop =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 0 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case spawnHelper =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 0 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case nativeStoreAcquire =>
     dsimp only [step]
     split <;> exact ⟨id, id⟩
@@ -770,32 +828,77 @@ theorem poison_and_failure_monotonic (s : State) (a : Action) (_h : safety s) :
     split <;> exact ⟨id, id⟩
   case workerReceiveOpened =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 1 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case workerStartServing =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 2 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case workerHandleFailed =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 1 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case workerCancelDuringOpening =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 1 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case workerCancelFromReadyOrServing =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        rcases hguard.1 with hr | hs
+        · have hbad : 6 = 2 := h.symm.trans hr
+          nomatch hbad
+        · have hbad : 6 = 3 := h.symm.trans hs
+          nomatch hbad
+    · exact ⟨id, id⟩
   case workerJoinHelper =>
     dsimp only [step]
     split <;> exact ⟨id, id⟩
   case workerCleanStop =>
     dsimp only [step]
-    split <;> exact ⟨id, id⟩
+    split
+    · rename_i hguard
+      refine ⟨?_, ?_⟩
+      · exact id
+      · intro h
+        have hbad : 6 = 4 := h.symm.trans hguard.1
+        nomatch hbad
+    · exact ⟨id, id⟩
   case workerStartupTimeout =>
     dsimp only [step]
     split
     · refine ⟨?_, ?_⟩
+      · exact id
       · intro _
         rfl
-      · exact id
     · exact ⟨id, id⟩
   case hostDeadlineExpire =>
     dsimp only [step]
@@ -803,8 +906,7 @@ theorem poison_and_failure_monotonic (s : State) (a : Action) (_h : safety s) :
     · refine ⟨?_, ?_⟩
       · intro _
         rfl
-      · intro _
-        rfl
+      · exact id
     · exact ⟨id, id⟩
   case hostReportsAbandonment =>
     dsimp only [step]
@@ -812,21 +914,173 @@ theorem poison_and_failure_monotonic (s : State) (a : Action) (_h : safety s) :
     · refine ⟨?_, ?_⟩
       · intro _
         rfl
-      · intro _
-        rfl
+      · exact id
     · exact ⟨id, id⟩
   case hostCleanCompletion =>
     dsimp only [step]
     split
     · rename_i hguard
       refine ⟨?_, ?_⟩
-      · exact id
-      · intro hf
-        have hbad : 0 = 2 := hguard.1.symm.trans hf
+      · intro h
+        have hbad : 2 = 0 := h.symm.trans hguard.1
         nomatch hbad
+      · exact id
     · exact ⟨id, id⟩
   case publishCheckpoint =>
     dsimp only [step]
     split <;> exact ⟨id, id⟩
+  case reclaimPoisonedNamespace =>
+    dsimp only [step]
+    split <;> exact ⟨id, id⟩
+
+-- EMB-01
+/-- Only `reclaimPoisonedNamespace` can clear poison in one step. -/
+theorem poison_cleared_only_by_reclaim (s : State) (a : Action) (_h : safety s) :
+    s.poisoned = 1 → (step s a).poisoned = 1 ∨ a = .reclaimPoisonedNamespace := by
+  intro hp
+  cases a
+  case stutter =>
+    dsimp only [step]
+    exact Or.inl hp
+  case requestShutdown =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case preSpawnStop =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case spawnHelper =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case nativeStoreAcquire =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case helperPostSuccess =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case helperPostFailed =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case helperPostPanicked =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case helperExit =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerReceiveOpened =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerStartServing =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerHandleFailed =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerCancelDuringOpening =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerCancelFromReadyOrServing =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerJoinHelper =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerCleanStop =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case workerStartupTimeout =>
+    dsimp only [step]
+    split
+    · exact Or.inl rfl
+    · exact Or.inl hp
+  case hostDeadlineExpire =>
+    dsimp only [step]
+    split
+    · exact Or.inl rfl
+    · exact Or.inl hp
+  case hostReportsAbandonment =>
+    dsimp only [step]
+    split
+    · exact Or.inl rfl
+    · exact Or.inl hp
+  case hostCleanCompletion =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case publishCheckpoint =>
+    dsimp only [step]
+    split
+    · exact Or.inl hp
+    · exact Or.inl hp
+  case reclaimPoisonedNamespace =>
+    exact Or.inr rfl
+
+-- EMB-01
+/-- Reclaim clears poison only after the owner's writer provably exited:
+    the helper left `Running` and the store is dropped. -/
+theorem reclaim_requires_proven_writer_exit (s : State) (_h : safety s)
+    (hp : s.poisoned = 1) (hc : (step s .reclaimPoisonedNamespace).poisoned = 0) :
+    (s.helperPhase = helperExited ∨ s.helperPhase = helperJoined) ∧ s.storeHeld = 0 := by
+  have hstep : step s .reclaimPoisonedNamespace =
+      if s.poisoned = 1 ∧ (s.helperPhase = helperExited ∨ s.helperPhase = helperJoined) ∧ s.storeHeld = 0
+      then { s with poisoned := 0 } else s := by
+    dsimp only [step]
+  rw [hstep] at hc
+  by_cases hguard : s.poisoned = 1 ∧ (s.helperPhase = helperExited ∨ s.helperPhase = helperJoined) ∧ s.storeHeld = 0
+  · exact ⟨hguard.2.1, hguard.2.2⟩
+  · rw [ite_eq_right hguard] at hc
+    omega
+
+-- EMB-01
+/-- A new claim cannot succeed while a writer of that generation may hold the store:
+    the spawn step is a no-op then. -/
+theorem claim_blocked_while_writer_may_hold_store (s : State) (h : safety s)
+    (hw : s.helperPhase ≠ helperAbsent ∨ s.storeHeld = 1 ∨ s.poisoned = 1) :
+    step s .spawnHelper = s := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hstore, _⟩ := h
+  dsimp only [step]
+  split
+  · rename_i hguard
+    rcases hw with hh | hs | hp
+    · exact absurd hguard.2.2.1 hh
+    · have hne : s.helperPhase ≠ helperAbsent := by
+        intro he
+        have hd := hstore hs
+        rw [he] at hd
+        revert hd
+        decide
+      exact absurd hguard.2.2.1 hne
+    · exact absurd hp (by omega)
+  · rfl
 
 end IndexOpen
