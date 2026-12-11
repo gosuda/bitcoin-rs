@@ -2310,11 +2310,51 @@ mod tests {
             .as_array()
             .expect("txids array");
         assert!(txids.is_empty());
-        assert!(
-            value
-                .get("mempool_sequence")
-                .and_then(Value::as_u64)
-                .is_some()
+        assert_eq!(
+            value.get("mempool_sequence").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let genesis = regtest_genesis();
+        let coinbase = genesis.txs.first().expect("genesis coinbase").clone();
+        let txid = coinbase.txid();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            let vsize = u32::try_from(coinbase.vsize()).expect("vsize fits u32");
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(coinbase.clone()),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .expect("insert mempool entry");
+        }
+
+        let response = route(
+            &ctx,
+            "/rest/mempool/contents.json",
+            "verbose=false&mempool_sequence=true",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value =
+            sonic_rs::from_slice::<Value>(&response.body).expect("mempool contents JSON");
+        let txids = value
+            .get("txids")
+            .expect("txids")
+            .as_array()
+            .expect("txids array");
+        assert_eq!(txids.len(), 1);
+        let txid_text = txid.to_string();
+        assert_eq!(
+            txids.first().and_then(|entry| entry.as_str()),
+            Some(txid_text.as_str())
+        );
+        assert_eq!(
+            value.get("mempool_sequence").and_then(Value::as_u64),
+            Some(2)
         );
     }
 }
