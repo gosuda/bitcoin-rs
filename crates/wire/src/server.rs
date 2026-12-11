@@ -397,6 +397,7 @@ impl RpcServer {
                     surface,
                     policy,
                     connection_shutdown,
+                    MAX_CONNECTION_LIFETIME,
                 ) {
                     debug!(%error, "rpc connection closed with error");
                 }
@@ -824,6 +825,7 @@ fn serve_connection_with_policy(
     surface: RpcSurface,
     policy: PublicPolicy,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    connection_lifetime: Duration,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(idle_timeout))?;
     let shutdown_watch = shutdown.clone();
@@ -837,9 +839,14 @@ fn serve_connection_with_policy(
     .ok_or_else(|| io::Error::other("disconnect watch unavailable"))?;
     let cancel = disconnect.reader();
     let born = Instant::now();
+    let deadline = born + connection_lifetime;
     let mut served = 0_usize;
     loop {
-        reader.get_mut().reset_deadline(idle_timeout);
+        if served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        reader.get_mut().reset_deadline(idle_timeout.min(remaining));
         if reader.fill_buf()?.is_empty() {
             return Ok(());
         }
@@ -960,9 +967,11 @@ fn serve_connection_with_policy(
                 }
             }
         };
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
         served += 1;
-        let expired =
-            served >= MAX_CONNECTION_REQUESTS || born.elapsed() >= MAX_CONNECTION_LIFETIME;
+        let expired = served >= MAX_CONNECTION_REQUESTS;
         let request = HttpRequest {
             keep_alive: request.keep_alive && !expired,
             ..request
@@ -2605,6 +2614,49 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn expired_connection_closes_before_dispatch() -> io::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept()?;
+                serve_connection_with_policy(
+                    stream,
+                    &Auth::basic("alice", "secret"),
+                    &Handler::new(Arc::new(Context::new())),
+                    false,
+                    Duration::from_secs(5),
+                    RpcSurface::Shared,
+                    PublicPolicy::default(),
+                    bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+                    Duration::ZERO,
+                )
+            });
+            let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(body);
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(30)))?;
+            client.write_all(&request)?;
+            let mut response = Vec::new();
+            match client.read_to_end(&mut response) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error),
+            }
+            assert!(
+                response.is_empty(),
+                "an expired connection must close without dispatch: {}",
+                String::from_utf8_lossy(&response)
+            );
+            server.join().expect("server thread")?;
+            Ok(())
+        }
+
         // WF-02
         #[test]
         fn split_listener_routes_are_closed_before_authentication_and_body_upload() -> io::Result<()>
@@ -3014,6 +3066,7 @@ mod tests {
             surface,
             PublicPolicy::default(),
             shutdown,
+            MAX_CONNECTION_LIFETIME,
         )
     }
 
