@@ -1122,6 +1122,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod power_loss;
+
     use super::*;
 
     use crate::chain::regtest_fixture::{
