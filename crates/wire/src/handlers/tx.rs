@@ -442,7 +442,7 @@ fn proof_from_single_record(
     }
     let bytes = match ctx.chain.block_body_bytes(record) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(RpcError::Misc(block_unavailable_error(ctx))),
+        Ok(None) => return Err(RpcError::Misc(ctx.chain.block_unavailable_reason().to_owned())),
         Err(_) => {
             return Err(RpcError::CoreInternal(
                 "Can't read block from disk".to_owned(),
@@ -450,14 +450,6 @@ fn proof_from_single_record(
         }
     };
     proof_from_body(&bytes, wanted)
-}
-
-fn block_unavailable_error(ctx: &Context) -> String {
-    if ctx.chain.prune_status().pruned {
-        "Block not available (pruned data)".to_owned()
-    } else {
-        "Block not available (not fully downloaded)".to_owned()
-    }
 }
 
 fn proof_from_body(bytes: &[u8], wanted: &hashbrown::HashSet<Txid>) -> Result<Value, RpcError> {
