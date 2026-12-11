@@ -109,14 +109,14 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[st
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
-                os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             try:
                 proc.communicate(timeout=POST_KILL_WAIT_SECS)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
+                    os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.communicate()
@@ -163,14 +163,14 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
         stdout, stderr = proc.communicate(timeout=args.timeout)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the group: create_cache + its nodes
+            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:
             stdout, stderr = proc.communicate(timeout=POST_KILL_WAIT_SECS)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)  # the group: create_cache + its nodes
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             stdout, stderr = proc.communicate()
