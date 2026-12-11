@@ -173,10 +173,12 @@ pub fn prune_to_height<S: crate::KvStore>(
     let mut batch = store.new_batch();
     let staged = stage_block_and_undo_prune(store, &mut batch, block_files, policy, &reservation)?;
     before_commit(staged.pruned_below)?;
+    let stored_pruneheight =
+        load_pruneheight(store)?.map_or(pruneheight, |persisted| persisted.max(pruneheight));
     batch.put(
         crate::ColumnFamily::UtxoMeta,
         PRUNEHEIGHT_METADATA_KEY,
-        &pruneheight.to_be_bytes(),
+        &stored_pruneheight.to_be_bytes(),
     );
     let executed =
         ExecutedFrontier::reconstruct(store)?.advance(ExecutedFrontier::new(staged.pruned_below));
@@ -199,7 +201,7 @@ pub fn prune_to_height<S: crate::KvStore>(
         ) {
             (Ok(Some(persisted)), Ok(Some(persisted_height)), Ok(Some(persisted_receipt)))
                 if persisted.get() >= executed.get()
-                    && persisted_height == pruneheight
+                    && persisted_height == stored_pruneheight
                     && persisted_receipt == receipt =>
             {
                 reservation.commit(persisted.get());
@@ -275,6 +277,41 @@ pub fn reclaim_staged_flat_block_files<S: crate::KvStore>(
         store.write(batch)?;
     }
     Ok(())
+}
+
+pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+) -> Result<(), PruneError> {
+    let frontier = ExecutedFrontier::reconstruct(store)?;
+    if frontier.height() == 0 {
+        return Ok(());
+    }
+    let prefix_len = block_pruner::BLOCK_FILE_PREFIX_BYTES.len();
+    let current_file_number = block_files.current_file_number();
+    let mut file_numbers = Vec::new();
+    for row in store.iter_prefix(
+        block_pruner::BLOCK_DATA_CF,
+        block_pruner::BLOCK_FILE_PREFIX_BYTES,
+    )? {
+        let (key, value) = row?;
+        if key.len() != prefix_len + 4 {
+            continue;
+        }
+        if !crate::decode_block_file_max_height(&value)
+            .is_some_and(|max_height| max_height < frontier.height())
+        {
+            continue;
+        }
+        let mut file_number_encoded = [0_u8; size_of::<u32>()];
+        file_number_encoded.copy_from_slice(&key[prefix_len..]);
+        let file_number = u32::from_be_bytes(file_number_encoded);
+        if file_number == current_file_number {
+            continue;
+        }
+        file_numbers.push(file_number);
+    }
+    reclaim_staged_flat_block_files(store, block_files, &file_numbers)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
