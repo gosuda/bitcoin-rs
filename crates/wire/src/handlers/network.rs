@@ -402,21 +402,19 @@ pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Val
         }
         let addresses = sessions
             .iter()
-            .filter(|session| {
-                !session.lease.is_cancelled()
-                    && session
-                        .endpoint
-                        .map(bitcoin_rs_p2p::PeerEndpoint::to_canonical)
-                        == Some(canonical)
-            })
-            .map(|session| v31::AddedNodeAddress {
-                address: record.endpoint.to_string(),
-                connected: if session.lease.is_inbound() {
-                    "inbound"
-                } else {
-                    "outbound"
-                }
-                .to_owned(),
+            .filter_map(|session| {
+                let endpoint = session.endpoint?;
+                (!session.lease.is_cancelled() && endpoint.to_canonical() == canonical).then(|| {
+                    v31::AddedNodeAddress {
+                        address: endpoint.to_string(),
+                        connected: if session.lease.is_inbound() {
+                            "inbound"
+                        } else {
+                            "outbound"
+                        }
+                        .to_owned(),
+                    }
+                })
             })
             .collect::<Vec<_>>();
         entries.push(v31::AddedNode {
@@ -2334,6 +2332,65 @@ mod ban_state_tests {
                 .unwrap_or_else(|| panic!("removed node must not be reported: {spelling}"));
             assert_eq!(err.code(), -24);
         }
+    }
+
+    #[test]
+    fn getaddednodeinfo_reports_the_connected_session_address() {
+        use bitcoin_rs_p2p::PeerLease;
+        use crossbeam_channel::unbounded;
+
+        let ctx = Context::new();
+        let session: SocketAddr = "127.0.0.1:8333"
+            .parse()
+            .unwrap_or_else(|error| panic!("session addr: {error}"));
+        let (tx, _rx) = unbounded();
+        let lease = PeerLease::new(tx);
+        let endpoint = bitcoin_rs_p2p::PeerEndpoint::Ip(session);
+        ctx.network.peer_table.register(endpoint, lease.clone());
+        let info = bitcoin_rs_p2p::PeerInfo {
+            addr: session.into(),
+            endpoint: Some(endpoint),
+            network: endpoint.net(),
+            version: 70016,
+            wtxid_relay: false,
+            relay_transactions: true,
+            compact_block_relay: false,
+            send_headers: false,
+            services: 9,
+            user_agent: String::new(),
+            start_height: 0,
+            best_known_height: 0,
+            conn_time: 0,
+            inbound: false,
+            addr_bind: bitcoin_rs_p2p::TransportRemote::new(session),
+            time_offset: 0,
+            counters: Arc::new(bitcoin_rs_p2p::PeerCounters::default()),
+            transport: bitcoin_rs_p2p::TransportProtocol::V1,
+        };
+        assert!(ctx.network.peer_table.publish_info(endpoint, &lease, info));
+        let ctx = Arc::new(ctx);
+        let _ = addnode(&ctx, &json!(["[::ffff:127.0.0.1]:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+
+        let result = getaddednodeinfo(&ctx, &json!(["[::ffff:127.0.0.1]:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(address) = result
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.get("addresses"))
+            .and_then(|value| value.as_array())
+            .and_then(|addresses| addresses.first())
+            .and_then(|address| address.get("address"))
+            .and_then(JsonValueTrait::as_str)
+        else {
+            panic!("expected one connected address: {result:?}");
+        };
+        assert_eq!(address, "127.0.0.1:8333");
+        assert!(
+            disconnectnode(&ctx, &json!([address])).is_ok(),
+            "the reported address must name the live session"
+        );
+        assert!(lease.is_cancelled());
     }
 
     #[test]
