@@ -64,7 +64,7 @@ jobs:
           exists=false
           out=""
           for attempt in 1 2 3; do
-            if out="$(helm show chart "oci://ghcr.io/${OWNER}/charts/bitcoin-rs" --version "$version" 2>&1)"; then
+            if out="$(timeout 120 helm show chart "oci://ghcr.io/${OWNER}/charts/bitcoin-rs" --version "$version" 2>&1)"; then
               remote_version="$(printf '%s\n' "$out" | sed -n 's/^version: //p' | head -n 1)"
               if [ "$remote_version" != "$version" ]; then
                 echo "$out" >&2
@@ -86,7 +86,7 @@ jobs:
             delay="${HELM_RETRY_DELAY:-5}"
             pushed=false
             for attempt in 1 2 3; do
-              if helm push "dist/bitcoin-rs-${version}.tgz" "oci://ghcr.io/${OWNER}/charts"; then
+              if timeout 120 helm push "dist/bitcoin-rs-${version}.tgz" "oci://ghcr.io/${OWNER}/charts"; then
                 pushed=true
                 break
               fi
