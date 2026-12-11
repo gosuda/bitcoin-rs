@@ -3264,7 +3264,7 @@ mod tests {
             )?;
 
             state.publish_checkpoint()?;
-            let witness_path = data_dir.join("applied-tip-witness.json");
+            let witness_path = bitcoin_rs_storage::recovery_evidence::witness_path(&data_dir);
             assert!(
                 witness_path.exists(),
                 "witness file must exist after checkpoint publication"

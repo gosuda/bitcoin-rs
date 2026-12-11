@@ -81,8 +81,9 @@ pub enum NodeOpenError {
         #[source]
         source: bitcoin_rs_storage::recovery_evidence::EvidenceError,
     },
-    #[error("read applied-tip witness")]
+    #[error("read applied-tip witness {path}")]
     WitnessRead {
+        path: PathBuf,
         #[source]
         source: bitcoin_rs_storage::recovery_evidence::EvidenceError,
     },
@@ -348,7 +349,10 @@ impl NodeState {
             .to_string_be();
         let witness =
             bitcoin_rs_storage::recovery_evidence::read_witness(&config.data_dir, &genesis_hex)
-                .map_err(|source| NodeOpenError::WitnessRead { source })?;
+                .map_err(|source| NodeOpenError::WitnessRead {
+                    path: bitcoin_rs_storage::recovery_evidence::witness_path(&config.data_dir),
+                    source,
+                })?;
         if let Some(witness) = witness {
             if bitcoin_rs_storage::recovery_evidence::checkpoint_fallback(
                 &witness,

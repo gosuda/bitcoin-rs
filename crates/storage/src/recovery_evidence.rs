@@ -250,6 +250,11 @@ fn write_sidecar(
     result
 }
 
+#[must_use]
+pub fn witness_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WITNESS_FILE)
+}
+
 pub fn read_witness(
     dir: &Path,
     genesis_hash: &str,
