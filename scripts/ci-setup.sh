@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single pinned nightly for every toolchain-flag caller. Dated toolchains stay
-# available upstream; the bare `nightly` alias floats and breaks reruns.
 BITCOIN_RS_NIGHTLY_PIN="nightly-2026-11-13"
 
-# Bounded retries for transient network and host failures. Each attempt is
-# one simple command so a final failure still trips `set -e`.
-# CI_RETRY_DELAY overrides the pause between attempts (tests set it to 0).
 retry() {
   local attempts=3 delay="${CI_RETRY_DELAY:-2}" n=1
   while :; do
@@ -22,9 +17,6 @@ retry() {
   done
 }
 
-# Flags for every CI download: retry transient failures with backoff, bound
-# the whole transfer, and abort stalled connections. Same retry shape as
-# scripts/install-bitcoind.sh plus timeouts.
 CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 600 --connect-timeout 10 --max-time 600 --speed-limit 1024 --speed-time 30)
 
 if [ "$1" = changed ]; then
@@ -35,8 +27,6 @@ if [ "$1" = changed ]; then
   exit
 fi
 
-# Print the pinned nightly for callers that must resolve the toolchain in
-# the same step (GITHUB_ENV only takes effect in later steps).
 if [ "$1" = nightly-pin ]; then
   printf '%s\n' "${BITCOIN_RS_NIGHTLY:-$BITCOIN_RS_NIGHTLY_PIN}"
   exit 0
