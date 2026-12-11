@@ -48,10 +48,11 @@ from ibd_bench import (  # noqa: E402
 )
 from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 
-_CHATTY_NODE = '''import http.server, json, sys
+_CHATTY_NODE = '''import http.server, json, sys, threading
 args = sys.argv[1:]
 assert "--v2transport=false" in args
 rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
+metrics = args[args.index("--metrics-bind") + 1].rsplit(":", 1)
 if CHATTER_BYTES:
     sys.stdout.write("x" * CHATTER_BYTES)
     sys.stdout.flush()
@@ -72,6 +73,26 @@ class Rpc(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class Metrics(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/metrics":
+            self.send_error(404, "no metrics endpoint")
+            return
+        body = b"ibd_bench_stub_metric 1\\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+if SERVE_METRICS:
+    threading.Thread(
+        target=http.server.HTTPServer((metrics[0], int(metrics[1])), Metrics).serve_forever,
+        daemon=True,
+    ).start()
 http.server.HTTPServer((rpc[0], int(rpc[1])), Rpc).serve_forever()
 '''
 
@@ -1022,7 +1043,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             node = Path(tmp) / "reject-first-rpc"
             node.write_text(
                 f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n"
-                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = True\n{_CHATTY_NODE}",
+                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = True\nSERVE_METRICS = False\n{_CHATTY_NODE}",
                 encoding="utf-8",
             )
             node.chmod(0o700)
@@ -1057,7 +1078,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             node = Path(tmp) / "chatty-node"
             node.write_text(
                 f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n"
-                f"CHATTER_BYTES = 4 << 20\nREJECT_FIRST_AUTH = False\n{_CHATTY_NODE}",
+                f"CHATTER_BYTES = 4 << 20\nREJECT_FIRST_AUTH = False\nSERVE_METRICS = True\n{_CHATTY_NODE}",
                 encoding="utf-8",
             )
             node.chmod(0o700)
@@ -1074,6 +1095,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                 timeout_s=20.0,
             )
         self.assertIsInstance(run["tip_wall_ns"], int)
+        self.assertEqual(run["prometheus_metrics"], {"ibd_bench_stub_metric": 1.0})
 
     def test_bounded_command_stops_the_process_group_on_timeout(self) -> None:
         from ibd_bench import _run_bounded
@@ -1243,6 +1265,35 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertTrue(_pid_dead(harness_pid))
             self.assertTrue(_wait_pid_dead(grandchild_pid))
             self.assertFalse(output.exists())
+
+    def test_metrics_scrape_failure_fails_the_run(self) -> None:
+        corpus = ArchiveCorpus(
+            network="regtest", magic=bytes.fromhex("fabfb5da"), genesis_hash_le=b"",
+            blocks_by_hash_le={}, ordered_hashes_le=[], headers_by_height={},
+            ordered_hashes_by_height={}, heights_by_hash_le={}, start_height=0,
+            stop_height=0, stop_hash_hex="ab" * 32, total_payload_bytes=0, total_txs=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / "rpc-only-node"
+            node.write_text(
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\n"
+                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = False\nSERVE_METRICS = False\n{_CHATTY_NODE}",
+                encoding="utf-8",
+            )
+            node.chmod(0o700)
+            with self.assertRaisesRegex(ContractError, "metrics scrape failed"):
+                _run_binary_p2p_arm(
+                    node,
+                    corpus,
+                    dbcache_mb=16,
+                    backend="rocksdb",
+                    txindex=False,
+                    scriptindex="off",
+                    blockfilterindex=False,
+                    engine=None,
+                    seed_datadir=None,
+                    timeout_s=20.0,
+                )
 
     def test_compare_cli_publishes_json_and_markdown(self) -> None:
         skip_unless_tempdir_publishable(self)

@@ -931,8 +931,11 @@ def _run_binary_p2p_arm(
 
                 try:
                     prom_metrics = _scrape_metrics("127.0.0.1", metrics_port)
-                except Exception:
-                    prom_metrics = {}
+                except Exception as error:
+                    raise ContractError(
+                        "metrics scrape failed on "
+                        f"127.0.0.1:{metrics_port}: {type(error).__name__}"
+                    ) from error
                 proc_stats = _read_proc_metrics(proc.pid)
             finally:
                 if proc is not None:
