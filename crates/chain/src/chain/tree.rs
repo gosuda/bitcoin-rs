@@ -721,7 +721,6 @@ impl BlockTree {
     }
 
     pub fn replayable_side_nodes(&self, tip: NodeId) -> Result<Vec<NodeId>, ChainError> {
-        let tip_work = self.node(tip)?.chainwork;
         let mut kept = vec![false; self.nodes.capacity()];
         let mut cursor = Some(tip);
         while let Some(id) = cursor {
@@ -739,7 +738,6 @@ impl BlockTree {
                 .ok_or(ChainError::UnknownNode { id: parent })?;
             if kept[index]
                 || node.status == NodeStatus::Invalid
-                || node.chainwork > tip_work
                 || !kept.get(parent_index).copied().unwrap_or(false)
             {
                 continue;
