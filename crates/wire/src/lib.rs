@@ -33,6 +33,11 @@ pub use server::{PublicPolicy, RpcServer, RpcSurface};
 #[cfg(feature = "test-seam")]
 pub use server::{handle_json, read_http_request};
 
+#[cfg(feature = "test-seam")]
+pub use compressed_tx::{
+    CodecError, Limit, LookupError, PrevoutResolver, ResolvedPrevout, decompress_transaction,
+};
+
 #[cfg(test)]
 pub(crate) mod test_error {
     #[derive(Debug, thiserror::Error)]
