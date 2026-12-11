@@ -317,10 +317,10 @@ impl PoolService {
                     }
                     self.v1.take();
                 }
-                Err(_) => {
+                Err(error) => {
                     server.abandon();
                     self.abandoned.store(true, Ordering::Release);
-                    failure = Some(RunError::PoolShutdownDeadlineExceeded);
+                    failure = Some(error.into());
                 }
             }
         }
@@ -330,11 +330,11 @@ impl PoolService {
                 Ok(()) => {
                     self.v2.take();
                 }
-                Err(_) => {
+                Err(error) => {
                     server.abandon();
                     self.abandoned.store(true, Ordering::Release);
                     if failure.is_none() {
-                        failure = Some(RunError::PoolShutdownDeadlineExceeded);
+                        failure = Some(error);
                     }
                 }
             }
