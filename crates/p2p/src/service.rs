@@ -141,6 +141,8 @@ impl P2pServiceConfig {
 pub enum P2pServiceError {
     #[error("p2p service is already started")]
     AlreadyStarted,
+    #[error("p2p service start rollback left a worker running; the service cannot start again")]
+    StartRollbackDetached,
     #[error("spawn p2p worker: {0}")]
     Spawn(#[from] io::Error),
     #[error(transparent)]
@@ -175,9 +177,8 @@ pub fn join_with_deadline<T>(
 ) -> JoinOutcome<T> {
     while !handle.is_finished() {
         if Instant::now() >= deadline {
-            tracing::warn!(
-                worker,
-                "worker did not exit within the shutdown deadline; detaching its join handle"
+            log::warn!(
+                "worker {worker} did not exit within the shutdown deadline; detaching its join handle"
             );
             return JoinOutcome::TimedOut;
         }
@@ -253,19 +254,33 @@ impl Workers {
         addresses.lock().clear();
     }
 
-    fn join_all(&mut self, deadline: Instant) {
+    fn join_all(&mut self, deadline: Instant) -> bool {
+        let mut joined = true;
         for handle in self.overlay_threads.drain(..) {
-            let _ = join_with_deadline(handle, deadline, "p2p overlay worker");
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p overlay worker"),
+                JoinOutcome::Joined(_)
+            );
         }
         for handle in self.listeners.drain(..) {
-            let _ = join_with_deadline(handle, deadline, "p2p listener");
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p listener"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.outbound.take() {
-            let _ = join_with_deadline(handle, deadline, "p2p outbound drain");
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p outbound drain"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.bootstrap.take() {
-            let _ = join_with_deadline(handle, deadline, "p2p bootstrap worker");
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p bootstrap worker"),
+                JoinOutcome::Joined(_)
+            );
         }
+        joined
     }
 
     fn teardown(
@@ -273,9 +288,9 @@ impl Workers {
         peer_table: &crate::PeerTable,
         addresses: &Mutex<Vec<crate::PeerEndpoint>>,
         deadline: Instant,
-    ) {
+    ) -> bool {
         self.cancel(peer_table, addresses);
-        self.join_all(deadline);
+        self.join_all(deadline)
     }
 }
 
@@ -414,6 +429,7 @@ pub struct P2pService {
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     worker_shutdown: Mutex<Arc<bitcoin_rs_consensus::latch::LatchWriter>>,
     network_active: Arc<AtomicBool>,
+    start_rollback_detached: AtomicBool,
     peer_table: Arc<crate::PeerTable>,
     banned: BannedReader,
     address_book: Arc<crate::addrman::AddressBook>,
@@ -472,6 +488,7 @@ impl P2pService {
             shutdown,
             worker_shutdown: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             network_active: Arc::new(AtomicBool::new(true)),
+            start_rollback_detached: AtomicBool::new(false),
             peer_table: Arc::new(crate::PeerTable::new()),
             session_cancel: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             banned,
@@ -525,6 +542,9 @@ impl P2pService {
         extras: crate::listener::ListenerExtras,
     ) -> Result<(), P2pServiceError> {
         let mut slot = self.workers.lock();
+        if self.start_rollback_detached.load(Ordering::Acquire) {
+            return Err(P2pServiceError::StartRollbackDetached);
+        }
         if slot.is_some() {
             return Err(P2pServiceError::AlreadyStarted);
         }
@@ -546,14 +566,21 @@ impl P2pService {
                 Ok(())
             }
             Err(error) => {
-                workers.teardown(
-                    &self.peer_table,
-                    &self.overlay_addresses,
+                self.roll_back_failed_start(
+                    &mut workers,
                     Instant::now() + WORKER_TEARDOWN_JOIN_BUDGET,
                 );
                 Err(error)
             }
         }
+    }
+
+    fn roll_back_failed_start(&self, workers: &mut Workers, deadline: Instant) -> bool {
+        let detached = !workers.teardown(&self.peer_table, &self.overlay_addresses, deadline);
+        if detached {
+            self.start_rollback_detached.store(true, Ordering::Release);
+        }
+        detached
     }
 
     fn start_workers(
@@ -2146,6 +2173,42 @@ mod tests {
             .join(Instant::now() + Duration::from_secs(10))
             .expect("failed start must leave the service joinable");
         drop(occupied);
+    }
+
+    #[test]
+    fn detached_start_rollback_refuses_a_later_start() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let wedged = std::thread::Builder::new()
+            .name("bitcoin-rs-p2p-bootstrap".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged bootstrap worker");
+        let mut workers = Workers {
+            bootstrap: Some(wedged),
+            ..Workers::default()
+        };
+        assert!(
+            service.roll_back_failed_start(&mut workers, Instant::now()),
+            "an expired rollback deadline must detach the wedged worker"
+        );
+        let error = service
+            .start(
+                None,
+                None,
+                &idle_ready(),
+                crate::listener::ListenerExtras::default(),
+            )
+            .expect_err("a detached rollback must refuse a later start");
+        assert!(
+            matches!(error, P2pServiceError::StartRollbackDetached),
+            "start must report the detached rollback, got {error:?}"
+        );
+        let _ = release_tx.send(());
     }
 
     #[test]

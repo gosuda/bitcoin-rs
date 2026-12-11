@@ -422,10 +422,12 @@ impl NodeServices {
             return Ok(());
         }
         self.teardown_started = true;
-        let deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+        let drain_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         let mut first_error = None;
         let state = state.map(|state| {
-            if let Err(error) = state.bounded_index_shutdown(DRAIN_DEADLINE) {
+            if let Err(error) = state.bounded_index_shutdown(
+                drain_deadline.saturating_duration_since(std::time::Instant::now()),
+            ) {
                 set_first_error(&mut first_error, error.into());
             }
             &*state
@@ -433,7 +435,7 @@ impl NodeServices {
         shutdown::mark_shutdown_stage();
         #[cfg(feature = "pool")]
         if let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
+            if let Err(error) = pool.shutdown(drain_deadline) {
                 set_first_error(&mut first_error, error);
             }
         }
@@ -441,9 +443,9 @@ impl NodeServices {
             state.request_shutdown();
             state.p2p().shutdown();
         }
-
-        self.join_core_services(state, &mut first_error, deadline);
-        self.join_bootstrap_and_signal_workers(state, &mut first_error, deadline);
+        let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+        self.join_core_services(state, &mut first_error, join_deadline);
+        self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
         if let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
