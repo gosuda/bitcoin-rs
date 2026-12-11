@@ -189,9 +189,12 @@ impl PrevoutResolver for HarnessResolver {
 }
 
 pub fn check(data: &[u8]) {
-    let Some((resolver, body)) = HarnessResolver::parse(data) else {
-        return;
-    };
+    let (resolver, body) = HarnessResolver::parse(data).unwrap_or((
+        HarnessResolver {
+            descriptors: Vec::new(),
+        },
+        data,
+    ));
     let mut first_resolver = resolver.clone();
     let first = decompress_transaction(body, &mut first_resolver);
     let mut second_resolver = resolver;
