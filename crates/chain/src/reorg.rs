@@ -1132,6 +1132,8 @@ mod tests {
     use bitcoin_rs_storage::block_body::BlockBodyStore;
     use bitcoin_rs_storage::utxo::UtxoSet;
 
+    use parking_lot::Mutex;
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1259,7 +1261,7 @@ mod tests {
     }
 
     struct MapBodyStore {
-        bodies: std::sync::Mutex<HashMap<(u32, Hash256), Vec<u8>>>,
+        bodies: Mutex<HashMap<(u32, Hash256), Vec<u8>>>,
     }
 
     impl BlockBodyStore for MapBodyStore {
@@ -1269,10 +1271,7 @@ mod tests {
             hash: Hash256,
             body: &[u8],
         ) -> Result<(), bitcoin_rs_storage::StorageError> {
-            self.bodies
-                .lock()
-                .expect("map store lock")
-                .insert((height, hash), body.to_vec());
+            self.bodies.lock().insert((height, hash), body.to_vec());
             Ok(())
         }
 
@@ -1281,12 +1280,7 @@ mod tests {
             height: u32,
             hash: Hash256,
         ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
-            Ok(self
-                .bodies
-                .lock()
-                .expect("map store lock")
-                .get(&(height, hash))
-                .cloned())
+            Ok(self.bodies.lock().get(&(height, hash)).cloned())
         }
 
         fn sync(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
@@ -1298,7 +1292,7 @@ mod tests {
     fn failed_alternative_keeps_the_explicit_invalidation_cleanup_on_the_error() -> TestResult {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         let store = Arc::new(MapBodyStore {
-            bodies: std::sync::Mutex::new(HashMap::new()),
+            bodies: Mutex::new(HashMap::new()),
         });
         chain.block_body_store = Some(store.clone());
         let genesis = Network::Regtest.genesis_block();
@@ -1323,7 +1317,12 @@ mod tests {
         }
         let mut observer = NoopObserver;
         let result = invalidate_block(&chain, &mut observer, applied_hash, |_, outcome| outcome);
-        let error = result.expect_err("the permanent-invalid alternative must fail");
+        let error = match result {
+            Err(error) => error,
+            Ok(outcome) => panic!(
+                "the permanent-invalid alternative must fail, got {outcome:?}"
+            ),
+        };
         let invalidated = match &error {
             ReorgError::ConnectFailed { invalidated, .. } => invalidated.clone(),
             other => panic!("expected ConnectFailed, got {other:?}"),
@@ -1450,7 +1449,7 @@ mod tests {
         use std::cell::Cell;
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
         let store = Arc::new(MapBodyStore {
-            bodies: std::sync::Mutex::new(HashMap::new()),
+            bodies: Mutex::new(HashMap::new()),
         });
         chain.block_body_store = Some(store.clone());
         let genesis = Network::Regtest.genesis_block();
