@@ -2858,7 +2858,7 @@ mod tests {
                 matches!(service.prune_to_target(), Ok(None)),
                 "manual pruning must run no automatic pass"
             );
-            assert_eq!(service.status().pruneheight, None);
+            assert_eq!(service.status().pruneheight, status.pruneheight);
             Ok(())
         }
 
@@ -3477,6 +3477,88 @@ mod tests {
                     .is_none(),
                 "manual prune entering the fence second must execute the standing height 10"
             );
+            Ok(())
+        }
+
+        #[test]
+        fn automatic_prune_publishes_the_executed_frontier() -> Result<(), TestError> {
+            use bitcoin_rs_storage::KvStore;
+            use bitcoin_rs_storage::pruning::{ExecutedFrontier, block_body_key, load_pruneheight};
+            use std::sync::atomic::AtomicU32;
+
+            const BODY_LEN: u32 = 6000;
+            const LEASE_FLOOR: u32 = 30;
+
+            let dir = tempfile::tempdir()?;
+            let mut authority_config =
+                crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            authority_config.data_dir = dir.path().join("authority");
+            authority_config.p2p.listen.clear();
+            let authority_state = NodeState::open(authority_config, None)?;
+            publish_applied_tip_height(&authority_state, 400);
+            let (store, block_files) = body_rows(&dir.path().join("node"), BODY_LEN)?;
+            let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
+            let lease = retention
+                .acquire(LEASE_FLOOR)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            let service = Arc::new(super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                Arc::clone(&block_files),
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(400)),
+                Arc::clone(&retention),
+                Some(2 * 1024 * 1024),
+            )?);
+
+            let result = service
+                .prune_to_target()
+                .map_err(|error| TestError::message(error.to_string()))?
+                .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
+            let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
+            let frontier = ExecutedFrontier::reconstruct(&*store)
+                .map_err(|error| TestError::message(error.to_string()))?
+                .height();
+            let selected = load_pruneheight(&*store)
+                .map_err(|error| TestError::message(error.to_string()))?
+                .ok_or_else(|| TestError::message("no requested prune height"))?;
+            drop(lease);
+
+            assert!(
+                frontier > 0 && frontier < selected,
+                "the lease must limit deletion: executed {frontier}, requested {selected}"
+            );
+            assert_eq!(frontier, LEASE_FLOOR);
+            assert_eq!(result.pruneheight, frontier);
+            assert_eq!(service.status().pruneheight, Some(frontier));
+            assert!(selected > LEASE_FLOOR);
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &block_body_key(LEASE_FLOOR, hash)
+                    )?
+                    .is_some()
+            );
+            assert!(
+                store
+                    .get(
+                        bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                        &block_body_key(LEASE_FLOOR - 1, hash)
+                    )?
+                    .is_none()
+            );
+
+            let reopened = super::super::storage::NodePruneService::new_with_target(
+                Arc::clone(&store),
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(400)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::seeded(
+                    ExecutedFrontier::new(frontier),
+                )),
+                Some(2 * 1024 * 1024),
+            )?;
+            assert_eq!(reopened.status().pruneheight, Some(frontier));
             Ok(())
         }
     }

@@ -312,11 +312,16 @@ enum PruneSelection {
     Automatic(u32),
 }
 
+struct PruneHeights {
+    requested: Option<u32>,
+    published: Option<u32>,
+}
+
 pub(super) struct NodePruneService<S: KvStore> {
     store: Arc<S>,
     block_files: Arc<FlatFileBlockStore>,
     authority: Arc<bitcoin_rs_chain::Chainstate>,
-    pruneheight: Mutex<Option<u32>>,
+    heights: Mutex<PruneHeights>,
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     automatic_target_bytes: Option<u64>,
@@ -351,12 +356,18 @@ impl<S: KvStore> NodePruneService<S> {
         retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
         automatic_target_bytes: Option<u64>,
     ) -> Result<Self, NodeOpenError> {
-        let pruneheight = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
+        let requested = bitcoin_rs_storage::pruning::load_pruneheight(&*store)?;
+        let executed =
+            bitcoin_rs_storage::pruning::ExecutedFrontier::reconstruct(&*store)?.height();
+        let published = (executed > 0).then_some(executed);
         Ok(Self {
             store,
             block_files,
             authority,
-            pruneheight: Mutex::new(pruneheight),
+            heights: Mutex::new(PruneHeights {
+                requested,
+                published,
+            }),
             durable_tip_height,
             retention,
             automatic_target_bytes,
@@ -387,8 +398,9 @@ impl<S: KvStore> NodePruneService<S> {
                     tip.ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
                 let height = match selection {
                     PruneSelection::Manual(requested_height) => self
-                        .pruneheight
+                        .heights
                         .lock()
+                        .requested
                         .map_or(requested_height, |standing| standing.max(requested_height)),
                     PruneSelection::Automatic(selected_height) => selected_height,
                 };
@@ -413,12 +425,34 @@ impl<S: KvStore> NodePruneService<S> {
                         "failed to reclaim staged flat block files after prune commit; files remain queued: {error}"
                     );
                 }
-                {
-                    let mut published = self.pruneheight.lock();
-                    *published = Some(published.map_or(height, |stored| stored.max(height)));
-                }
+                let reported = {
+                    let mut heights = self.heights.lock();
+                    heights.requested =
+                        Some(heights.requested.map_or(height, |stored| stored.max(height)));
+                    match selection {
+                        PruneSelection::Manual(_) => {
+                            heights.published = Some(
+                                heights
+                                    .published
+                                    .map_or(height, |stored| stored.max(height)),
+                            );
+                            height
+                        }
+                        PruneSelection::Automatic(_) => {
+                            let executed = self.retention.pruned_below();
+                            if executed > 0 {
+                                heights.published = Some(
+                                    heights
+                                        .published
+                                        .map_or(executed, |stored| stored.max(executed)),
+                                );
+                            }
+                            executed
+                        }
+                    }
+                };
                 Ok(PruneResult {
-                    pruneheight: height,
+                    pruneheight: reported,
                 })
             })
             .map_err(|error| PruneServiceError::failed(error.to_string()))?
@@ -479,7 +513,7 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
     fn status(&self) -> PruneStatus {
         PruneStatus {
             pruned: true,
-            pruneheight: *self.pruneheight.lock(),
+            pruneheight: self.heights.lock().published,
             automatic_pruning: Some(self.automatic_target_bytes.is_some()),
             prune_target_size: self.automatic_target_bytes,
         }
