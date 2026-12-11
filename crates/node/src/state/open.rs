@@ -7,6 +7,7 @@ use super::PACKAGE_INGRESS_MAX_BYTES;
 use super::TxIndexSpawn;
 use super::build_derived_index_open_spec;
 use super::derived_index_capabilities;
+use super::storage::AutomaticPruneTrigger;
 use super::storage::NodeStorage;
 use super::storage::StoredBlockBodySource;
 use crate::NodeConfig;
@@ -64,6 +65,8 @@ pub enum NodeOpenError {
     ZmqBind(#[from] bitcoin_rs_wire::zmq::ZmqBindError),
     #[error(transparent)]
     Apply(Box<bitcoin_rs_chain::ApplyError>),
+    #[error("start automatic prune worker")]
+    PruneWorker(#[source] std::io::Error),
     #[error("create data_dir {path}")]
     CreateDataDir {
         path: PathBuf,
@@ -825,6 +828,7 @@ impl NodeState {
                 Arc::clone(&chainstate),
                 Arc::clone(&durable_tip_height),
                 storage.retention(),
+                config.storage.prune_target_mb,
             )?)
         } else {
             None
@@ -844,6 +848,18 @@ impl NodeState {
             config.network,
         ));
         verify_startup_window(&chainstate, &config.data_dir)?;
+        let prune_trigger = if let Some(prune_service) = &prune_service {
+            let trigger = Arc::new(
+                AutomaticPruneTrigger::spawn(Arc::downgrade(prune_service))
+                    .map_err(NodeOpenError::PruneWorker)?,
+            );
+            trigger.request();
+            let hook_trigger = Arc::clone(&trigger);
+            chainstate.set_checkpoint_published_hook(move || hook_trigger.request());
+            Some(trigger)
+        } else {
+            None
+        };
         let shutdown = Arc::new(chainstate.shutdown_reader().child());
         Ok(Self {
             config,
@@ -855,6 +871,7 @@ impl NodeState {
                 derived_index_status,
             ),
             prune_service,
+            prune_trigger,
             mempool_gateway,
             p2p,
             inbound_tx_tx,

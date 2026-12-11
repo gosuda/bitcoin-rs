@@ -8,7 +8,7 @@ use crate::pruning::{PruneError, PruneOutcome, PrunePolicy, row_len_u64};
 
 const BLOCK_BODY_PREFIX: u8 = b'b';
 pub(crate) const BLOCK_BODY_PREFIX_BYTES: &[u8] = b"b";
-const BLOCK_FILE_PREFIX_BYTES: &[u8] = b"blkfile";
+pub(crate) const BLOCK_FILE_PREFIX_BYTES: &[u8] = b"blkfile";
 const BLOCK_FILE_KEY_LEN: usize = 11;
 const HEIGHT_START: usize = 1;
 const HEIGHT_END: usize = 5;
