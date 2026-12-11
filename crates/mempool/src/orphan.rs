@@ -186,7 +186,7 @@ impl OrphanPool {
         let weight = entry.tx.weight();
         let latency = Self::latency_score(&entry.tx);
         for announcer in &entry.announcers {
-            self.refund(announcer, weight, latency);
+            self.refund(announcer, wtxid, weight, latency);
         }
         self.clear_ready(wtxid);
         Some(entry)
@@ -306,7 +306,7 @@ impl OrphanPool {
                 held.announcers.is_empty(),
             )
         };
-        self.refund(&announcer, charge.0, charge.1);
+        self.refund(&announcer, wtxid, charge.0, charge.1);
         if charge.2 {
             self.remove(wtxid);
             return true;
@@ -386,7 +386,7 @@ impl OrphanPool {
         usage.announced.push_back(wtxid);
     }
 
-    fn refund(&mut self, announcer: &PeerToken, weight: u64, latency: u64) {
+    fn refund(&mut self, announcer: &PeerToken, wtxid: Wtxid, weight: u64, latency: u64) {
         let drained = {
             let Some(usage) = self.peer_usage.get_mut(announcer) else {
                 return;
@@ -394,6 +394,7 @@ impl OrphanPool {
             usage.announcements = usage.announcements.saturating_sub(1);
             usage.weight = usage.weight.saturating_sub(weight);
             usage.latency = usage.latency.saturating_sub(latency);
+            usage.announced.retain(|id| *id != wtxid);
             usage.announcements == 0
         };
         if drained {
@@ -590,6 +591,27 @@ mod tests {
         assert_eq!(pool.maintain(121, &live), 1);
         assert!(pool.get(first.wtxid()).is_none());
         assert!(pool.get(changed.wtxid()).is_some());
+    }
+    #[test]
+    fn churned_announcements_leave_no_dead_wtxids() {
+        let parent = tx(9, Txid::default()).txid();
+        let mut pool = OrphanPool::new(DEFAULT_ORPHAN_QUOTA);
+        let anchor = tx(1, parent);
+        pool.insert(Arc::clone(&anchor), source(1), 0);
+        for index in 0..10_000_u64 {
+            let mut raw = [0_u8; 32];
+            raw[..8].copy_from_slice(&index.to_le_bytes());
+            let churn = tx(2, Txid(Hash256::from_le_bytes(&raw)));
+            let wtxid = churn.wtxid();
+            pool.insert(Arc::clone(&churn), source(1), index);
+            assert!(pool.remove(wtxid).is_some());
+        }
+        let Some(usage) = pool.peer_usage.get(&source(1)) else {
+            panic!("the live anchor keeps the peer entry");
+        };
+        assert_eq!(usage.announcements, 1);
+        assert_eq!(usage.announced.len(), 1);
+        assert_eq!(usage.announced.front(), Some(&anchor.wtxid()));
     }
     #[test]
     fn readiness_is_deduplicated_and_removed_with_eviction() {
