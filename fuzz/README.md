@@ -16,7 +16,12 @@ Run this from the repository root. The example shows `p2p_message`, and any targ
 cargo +nightly fuzz run p2p_message
 ```
 
-In-repo seeds under fuzz/seeds/ are read-only starter sets. Copy the target directory to scratch space before replaying it, because libFuzzer writes newly found inputs back into the corpus directory it is given.
+In-repo starter seeds live under `fuzz/seeds/<target>/`. `scripts/run-fuzz-campaign.sh` copies a starter set when the companion corpus has no seed for that target. A manual run must copy the directory first, because libFuzzer writes new inputs back into the corpus directory it is given.
+
+```sh
+cp -a fuzz/seeds/pkgtxns_plan ../pkgtxns_plan-corpus
+cargo +nightly fuzz run pkgtxns_plan ../pkgtxns_plan-corpus
+```
 
 | Target                      | Surface                                                                 |
 |-----------------------------|-------------------------------------------------------------------------|

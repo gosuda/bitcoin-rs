@@ -14,6 +14,7 @@ under fuzz/ so the script's same-filesystem guard holds.
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -150,6 +151,20 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         real.write_bytes(content)
         (self.corpus / hashlib.sha1(content).hexdigest()).symlink_to(real)
         self._assert_refused("non-regular")
+
+    def test_starter_seed_set_seeds_the_campaign(self):
+        starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
+        shutil.rmtree(starter, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, starter, True)
+        starter.mkdir(parents=True)
+        digests = []
+        for content in (b"starter-seed-a", b"starter-seed-b"):
+            digest = hashlib.sha1(content).hexdigest()
+            digests.append(digest)
+            (starter / digest).write_bytes(content)
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self._published_entries(), sorted(digests))
 
 
 if __name__ == "__main__":

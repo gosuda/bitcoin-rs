@@ -1,6 +1,6 @@
 # Fuzz corpus provenance
 
-Seeds live in [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/`; this document solely owns their provenance (`QAC-01` in [qa-corpus.md](../docs/contracts/qa-corpus.md)). Importers publish into `FUZZ_CORPUS_DIR` (default: `corpus/` of a sibling `bitcoin-rs-fuzz-corpus` clone). Sources: [rust-bitcoin/qa-assets](https://github.com/rust-bitcoin/qa-assets) ([CC0-1.0](https://github.com/rust-bitcoin/qa-assets/blob/master/LICENSE), public domain, recorded for provenance) and the upstream reference corpora (`## Reference corpora` below).
+Seeds live in [gosuda/bitcoin-rs-fuzz-corpus](https://github.com/gosuda/bitcoin-rs-fuzz-corpus) under `corpus/<target>/` and in this repository under `fuzz/seeds/<target>/`; this document solely owns their provenance (`QAC-01` in [qa-corpus.md](../docs/contracts/qa-corpus.md)). Importers publish into `FUZZ_CORPUS_DIR` (default: `corpus/` of a sibling `bitcoin-rs-fuzz-corpus` clone). `scripts/run-fuzz-campaign.sh` copies a starter set into the campaign corpus when the companion corpus has no seed for that target. Sources: [rust-bitcoin/qa-assets](https://github.com/rust-bitcoin/qa-assets) ([CC0-1.0](https://github.com/rust-bitcoin/qa-assets/blob/master/LICENSE), public domain, recorded for provenance) and the upstream reference corpora (`## Reference corpora` below).
 
 | Field | Value |
 |---|---|
@@ -18,6 +18,7 @@ Ownership: the target-to-corpus mapping below is owned here. `scripts/import-qa-
 |---|---|---|---|
 | p2p_message | qa-assets | fuzz_corpora/p2p_deserialize_raw_net_msg | 24-byte envelope stripped; header command mapped to the harness selector byte; payload kept as-is (harness rebuilds magic/length/checksum) |
 | p2p_message | btcd | wire/testdata/*.blk, wire/testdata/megatx.bin.bz2, blockchain/testdata/277647.dat.bz2 | payload prefixed with the `block`/`tx` selector byte; over-bound payloads truncated to the seed bound (the harness accepts arbitrary prefixes) |
+| bip324_transport | in-repo fuzz/seeds/bip324_transport/ | hand-built terminator-less and mutated-key handshake probes | probes are fed to fresh initiator and responder advance loops; unauthenticated bytes must never establish a session |
 | pkgtxns_plan | in-repo fuzz/seeds/pkgtxns_plan/ | hand-built valid legacy and segwit packages plus empty, over-count, truncated, and trailing-byte mutations | payloads are raw pkgtxns wire payloads (varint count plus consensus transactions); the harness replays them directly |
 | stratum_sv1 | in-repo fuzz/seeds/stratum_sv1/ | hand-built subscribe, authorize, and notify lines plus deep-nesting, truncated, non-JSON, and invalid-UTF8 mutations | lines are replayed through decode_line plus ClientRequest::parse exactly as the session framer calls them |
 | stratum_sv2 | in-repo fuzz/seeds/stratum_sv2/ | hand-built zero, patterned, setup-like, and short frames | bytes are split into extension type, message type, channel bit, and bounded payload and fed to ProtocolSession::handle exactly as Connection::feed dispatches them |

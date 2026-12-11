@@ -202,6 +202,12 @@ run_single_campaign() {
        ! find "${target_corpus}" -maxdepth 1 -type f -print -quit | grep -q .; then
         cp -a "${ref_seed_dir}/${target}/." "${target_corpus}/"
     fi
+    local starter_seed_dir="${REPO_ROOT}/fuzz/seeds/${target}"
+    if [[ -d "${starter_seed_dir}" ]] &&
+       [[ "$(cd "${starter_seed_dir}" && pwd -P)" != "$(cd "${target_corpus}" && pwd -P)" ]] &&
+       ! find "${target_corpus}" -maxdepth 1 -type f -print -quit | grep -q .; then
+        cp -a "${starter_seed_dir}/." "${target_corpus}/"
+    fi
 
     if ! find "${target_corpus}" -maxdepth 1 -type f -print -quit | grep -q .; then
         local zero_hash
