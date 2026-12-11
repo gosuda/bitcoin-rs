@@ -95,6 +95,9 @@ class FixtureBook:
             "  cargo clippy --locked -p foo --all-targets -- -D warnings\n"
             "}\n",
         )
+        self.repo_write("CONTRIBUTING.md", "# Contributing\n")
+        self.repo_write(".github/workflows/ci.yml", "name: ci\n")
+        self.repo_write(".depot/workflows/ci.yml", "name: ci\n")
 
     def repo_write(self, rel: str, text: str) -> Path:
         path = self.root / rel
@@ -441,6 +444,32 @@ class ClippyLaneTests(unittest.TestCase):
             [],
         )
 
+    def test_backticked_parenthetical_names_are_checked_as_packages(self) -> None:
+        block = "split into lanes: `services` (`storage`) and `node-runtime` (`node`)."
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            [],
+        )
+
+    def test_unknown_backticked_parenthetical_name_is_reported_once(self) -> None:
+        block = "split into lanes: `services` (`no-such`) and `node-runtime` (`node`)."
+        self.assertEqual(
+            checker.clippy_lane_findings(
+                block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+            ),
+            ["unknown crate name `no-such` in services lane description; use a workspace package name"],
+        )
+
+    def test_excluded_claim_does_not_hide_later_positive_claim(self) -> None:
+        block = NEW_LANE_BLOCK + " The `services` lane checks `bitcoin-rs-node`."
+        findings = checker.clippy_lane_findings(
+            block, LANE_FULL_NAMES, LANE_FEATURES, SERVICES_BODY, NODE_BODY
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertTrue("`bitcoin-rs-node` is listed under services" in findings[0])
+
 
 class ActionCreditTests(unittest.TestCase):
     def test_uncredited_action_is_reported(self) -> None:
@@ -517,6 +546,32 @@ class FailOpenTests(unittest.TestCase):
                 any("no clause counts" in finding.message for finding in findings)
             )
 
+    def test_missing_depot_workflow_does_not_disable_credit_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = self.make_book(root)
+            (root / "CONTRIBUTING.md").write_text(
+                "# Contributing\n\nUses `.github/actions/test-deps` for lanes.\n",
+                encoding="utf-8",
+            )
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            findings: list[checker.Finding] = []
+            checker.check_repo_doc_lints(book, root, findings)
+            self.assertEqual(
+                sorted(
+                    (finding.path, finding.line)
+                    for finding in findings
+                    if finding.path
+                    in (
+                        checker.CONTRIBUTING_REL,
+                        checker.GITHUB_CI_REL,
+                        checker.DEPOT_CI_REL,
+                    )
+                ),
+                sorted([(checker.DEPOT_CI_REL, 1), (checker.CONTRIBUTING_REL, 3)]),
+            )
 
 class LiveDocLintTests(unittest.TestCase):
     """The committed book and contributor guide satisfy the repo doc lints."""
