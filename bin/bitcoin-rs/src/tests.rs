@@ -63,6 +63,26 @@ pub(crate) enum TestError {
     AddrParse(#[from] std::net::AddrParseError),
 }
 
+#[test]
+fn deprecated_rpc_requires_the_bip125_name() -> Result<(), TestError> {
+    for (flag, valid, invalid) in [
+        ("--bitcoin-conf", "deprecatedrpc=bip125", "deprecatedrpc=1"),
+        (
+            "--config",
+            "deprecated_rpc='bip125'",
+            "deprecated_rpc='other'",
+        ),
+    ] {
+        let config = load_file(flag, valid, &[], std::iter::empty())?;
+        assert!(config.rpc.allow_bip125_argument);
+        assert!(load_file(flag, invalid, &[], std::iter::empty()).is_err());
+    }
+    let config = resolved(&["bitcoin-rs"], &[("BITCOIN_RS_DEPRECATED_RPC", "bip125")]);
+    assert!(config.rpc.allow_bip125_argument);
+    assert!(super::load(["bitcoin-rs", "--deprecatedrpc=other"], std::iter::empty()).is_err());
+    Ok(())
+}
+
 fn resolved(args: &[&str], vars: &[(&str, &str)]) -> bitcoin_rs_node::NodeConfig {
     super::load(
         args.iter().copied(),

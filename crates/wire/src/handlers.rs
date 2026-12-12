@@ -585,10 +585,32 @@ mod registry_tests {
         }
         assert_eq!(
             handler
-                .dispatch("createrawtransaction", &json!([[], {}, 0, false]))
-                .expect("supported four-argument creation"),
+                .dispatch("createrawtransaction", &json!([[], {}, 0, null]))
+                .expect("null replaceable is omitted"),
             json!("02000000000000000000")
         );
+    }
+
+    // API-02
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn replaceable_requires_bip125_opt_in() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        for params in [
+            json!([[], {}, 0, true]),
+            json!([[], {}, 0, false]),
+            json!({"inputs": [], "outputs": {}, "replaceable": true}),
+            json!({"args": [[], {}, 0, false]}),
+        ] {
+            let error = handler
+                .dispatch("createrawtransaction", &params)
+                .expect_err("replaceable requires operator opt-in");
+            assert_eq!(error.code(), -32);
+        }
+        let error = handler
+            .dispatch("createrawtransaction", &json!([[], {}, 0, "false"]))
+            .expect_err("type check precedes deprecation");
+        assert_eq!(error.code(), -3);
     }
 
     #[test]

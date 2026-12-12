@@ -235,6 +235,7 @@ fn rpc_context_handles(
     };
     ContextHandles {
         silent_payments: config.rpc.silent_payments,
+        allow_bip125_argument: config.rpc.allow_bip125_argument,
         compressed_transactions: config.rpc.compressed_transactions,
         shutdown_request: Some(shutdown_request),
         chain: ChainHandles {

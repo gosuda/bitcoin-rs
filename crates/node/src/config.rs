@@ -621,6 +621,7 @@ pub struct RpcConfig {
     pub esplora_max_queries: usize,
     pub rest: bool,
     pub silent_payments: bool,
+    pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub auth: Auth,
 }
@@ -1074,6 +1075,7 @@ fn materialize_rpc(
             .unwrap_or(bitcoin_rs_wire::esplora::DEFAULT_MAX_QUERIES.get()),
         rest: settings.rest.unwrap_or(false),
         silent_payments: settings.silent_payments.unwrap_or(false),
+        allow_bip125_argument: settings.deprecated_rpc.is_some(),
         compressed_transactions: settings.compressed_transactions.unwrap_or(false),
         auth,
     }
@@ -1083,6 +1085,16 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     let mut settings = UserConfig::default();
     for layer in layers {
         settings.overlay(layer);
+    }
+    if let Some(value) = &settings.rpc.deprecated_rpc
+        && value != "bip125"
+    {
+        return Err(OptionParseError::InvalidValue {
+            flag: "deprecatedrpc",
+            value: value.clone(),
+            expected: "bip125",
+        }
+        .into());
     }
     let selection = settings.network.unwrap_or(NetworkSelection::Mainnet);
     let mut config = NodeConfig::materialize(&settings, selection);

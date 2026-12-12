@@ -47,7 +47,14 @@ fn version_notice() -> String {
 }
 
 fn main() -> ExitCode {
-    let cli = match <config::CliArgs as clap::Parser>::try_parse() {
+    let args = std::env::args_os().map(|arg| {
+        if arg == "-deprecatedrpc=bip125" {
+            "--deprecatedrpc=bip125".into()
+        } else {
+            arg
+        }
+    });
+    let cli = match <config::CliArgs as clap::Parser>::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
