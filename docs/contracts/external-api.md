@@ -56,7 +56,7 @@ wallet interoperability remain unverified.
 - Excess positional or `args`-prefix arguments return Core `-1` (`RpcError::Misc`), matching Core `RPCHelpMan::IsValidNumArgs` -> `HelpResult` -> `RPC_MISC_ERROR`.
 - `createrawtransaction` consumes only `inputs`, `outputs`, `locktime`, and `replaceable`.
 - The version stays 2.
-- Omitted or null `replaceable` defaults to false; an explicit boolean MUST return `-32` unless the operator enables `--deprecatedrpc=bip125` (Bitcoin Core #35433).
+- Omitted or null `replaceable` defaults to false; an explicit boolean MUST return `-32` unless the operator enables `--deprecatedrpc=bip125` or `-deprecatedrpc=bip125` (Bitcoin Core #35433).
 - A named `version` is unknown (`-8`).
 - A fifth positional or `args`-prefix entry (including null) returns `-1`.
 - Duplicate, collision, and unknown-name validation precedes this arity check.

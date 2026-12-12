@@ -85,6 +85,8 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `rpc_password` | `BITCOIN_RS_RPC_PASSWORD` | `rpcpassword` | unset |
 | `rpc_cookie` | `BITCOIN_RS_RPC_COOKIE` | `rpccookiefile` | unset |
 
+`deprecated_rpc` accepts only the value `bip125`. The command-line forms are `--deprecatedrpc=bip125` and `-deprecatedrpc=bip125`; do not use `1` or `true`, which are refused.
+
 `public_allowed_hosts` and `public_allowed_origins` take TOML arrays of strings; CLI and environment values take comma-separated lists. A blank environment value is an error; unset the variable to keep the file value.
 
 ### Indexes
