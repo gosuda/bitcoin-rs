@@ -377,7 +377,7 @@ mod tests {
 
     fn bip360_p2mr() -> TestResult<RuleProfile> {
         RuleProfile::bip360_p2mr(bitcoin_rs_consensus::primitives::Network::Regtest)
-            .map_err(|_| TestError::Missing("regtest accepts the bip360-p2mr-pqsig profile"))
+            .map_err(|_| TestError::Missing("regtest accepts the P2MR experiment"))
     }
 
     fn assert_mismatch(
@@ -404,6 +404,10 @@ mod tests {
         let experiment = bip360_p2mr()?;
         let dir = tempfile::tempdir()?;
         initialize_data_dir(dir.path(), experiment)?;
+        assert_eq!(
+            std::fs::read(dir.path().join(RULE_PROFILE_FILE))?,
+            b"bip360-p2mr-v0.13.0-pqsig\n"
+        );
         initialize_data_dir(dir.path(), experiment)?;
         assert_mismatch(
             initialize_data_dir(dir.path(), RuleProfile::BITCOIN),
@@ -434,11 +438,16 @@ mod tests {
     #[test]
     fn an_unrecognized_rule_profile_marker_refuses_every_profile() -> TestResult {
         let experiment = bip360_p2mr()?;
-        let p2mr_without_pq_signatures: &[u8] = b"bip360-p2mr\n";
-        for marker in [p2mr_without_pq_signatures, b"bip360-p2mr-v2\n"] {
+        for marker in [
+            b"bip360-p2mr\n".as_slice(),
+            b"bip360-p2mr-pqsig\n",
+            b"bip360-p2mr-v2\n",
+        ] {
             let dir = tempfile::tempdir()?;
             initialize_data_dir(dir.path(), experiment)?;
-            std::fs::write(dir.path().join(RULE_PROFILE_FILE), marker)?;
+            let epoch = std::fs::read(dir.path().join(PROCESS_EPOCH_FILE))?;
+            let path = dir.path().join(RULE_PROFILE_FILE);
+            std::fs::write(&path, marker)?;
             for profile in [experiment, RuleProfile::BITCOIN] {
                 assert!(
                     matches!(
@@ -448,6 +457,8 @@ mod tests {
                     "{} under {profile}",
                     String::from_utf8_lossy(marker).trim_end()
                 );
+                assert_eq!(std::fs::read(&path)?, marker);
+                assert_eq!(std::fs::read(dir.path().join(PROCESS_EPOCH_FILE))?, epoch);
             }
         }
         Ok(())

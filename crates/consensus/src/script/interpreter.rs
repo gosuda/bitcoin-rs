@@ -831,10 +831,6 @@ fn verify_p2mr<'a>(
         return Err(invalid(ScriptErrCode::WitnessProgramMismatch));
     }
 
-    if control.len() == taproot::P2MR_CONTROL_BASE_SIZE {
-        return Ok(());
-    }
-
     verify_taproot_scriptpath(
         checker,
         &view,

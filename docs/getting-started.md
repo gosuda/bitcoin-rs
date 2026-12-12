@@ -369,17 +369,19 @@ Direct `bitcoin-rs-consensus` library callers have no config file, environment, 
 
 `--bip360-p2mr-experiment` (also `BITCOIN_RS_BIP360_P2MR_EXPERIMENT=true` or `bip360_p2mr_experiment = true` in TOML) makes a regtest node enforce the BIP360 Pay-to-Merkle-Root script-path rule from the genesis block. It is off by default. BIP360 is a proposed soft fork that no public network has activated, so this setting is only for tests on your own regtest network.
 
+The experiment follows BIP360 version 0.13.0. For a single-leaf tree, the control block is one byte. The node checks the commitment and applies the same script rules as for a deeper tree. A failing depth-zero script, such as one with a missing required signature, now invalidates a block. The mempool still rejects these depth-zero spends as a relay policy.
+
 - It works only with `--network regtest`. With mainnet, testnet3, testnet4, or signet the node refuses to start.
 - It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.
 - It needs a new, empty data directory. On the first start the node writes a `RULE_PROFILE` file there. From then on that data directory starts only with the experiment on, and a data directory created without the experiment starts only with it off. In both cases startup stops with an error that names both settings; nothing is converted or deleted. Keep a separate data directory for each setting. Do not delete the `RULE_PROFILE` file: without it the node opens the data directory under the default rules with no error.
 - Relay and mining follow the experiment. The mempool accepts new P2MR outputs and P2MR spends, checks their scripts under the experiment rules, and block templates can include them. Leaf arguments may be up to 80 bytes. In a leaf that uses the post-quantum opcodes, each signature opcode allows one argument of up to 8,000 bytes, so put large public keys in the leaf script. The mempool rejects an annex, a P2MR tree with no path node, and an unknown leaf version. Without the experiment, the mempool still rejects version 2 outputs and spends as non-standard.
 - The experiment also runs post-quantum signature checks (ML-DSA-44, SLH-DSA-SHA2-128s, and round-3 Falcon-512 with padded 666-byte signatures, not FIPS 206) in P2MR leaves. These rules come from a third-party draft that is not a BIP, so a spend that uses them can be invalid on any other implementation.
 - It needs a binary built with the `p2mr-pqsig` feature. Other builds refuse to start with the experiment on.
-- The `RULE_PROFILE` file records the profile name `bip360-p2mr-pqsig`. A data directory from an earlier build records `bip360-p2mr`. The node refuses that data directory at startup, with or without the experiment. Use a new, empty data directory.
+- The `RULE_PROFILE` file records `bip360-p2mr-v0.13.0-pqsig`. Earlier builds recorded `bip360-p2mr` or `bip360-p2mr-pqsig`. This build refuses both old markers, with or without the experiment. Keep your old directory unchanged. Do not edit the marker. Start the new experiment in a separate, empty directory.
 
 ```sh
 cargo build --release -p bitcoin-rs --features p2mr-pqsig
-./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr --bip360-p2mr-experiment
+./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr-0.13.0 --bip360-p2mr-experiment
 ```
 
 ## Operator migration: validation engine

@@ -393,7 +393,7 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     match refused {
         Err(bitcoin_rs_e2e::Error::ChildExit { status, .. }) => assert!(!status.success()),
         Err(other) => return Err(other.into()),
-        Ok(_) => panic!("a bip360-p2mr-pqsig datadir opened without the profile"),
+        Ok(_) => panic!("a P2MR experiment datadir opened without the profile"),
     }
     let mut enforcing =
         ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &node_options(true), datadir)?;

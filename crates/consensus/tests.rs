@@ -7278,6 +7278,7 @@ mod script_p2mr_spend_rules {
     fn expected_rejection(error: &str) -> ScriptError {
         match error {
             "invalid signature" => script_error(ScriptErrCode::SchnorrSig),
+            "missing signature" => script_error(ScriptErrCode::InvalidStackOperation),
             "invalid hash type" => script_error(ScriptErrCode::SchnorrSigHashtype),
             "witness program mismatch" => script_error(ScriptErrCode::WitnessProgramMismatch),
             "empty witness" => script_error(ScriptErrCode::WitnessProgramWitnessEmpty),
@@ -7384,13 +7385,7 @@ mod script_p2mr_spend_rules {
                     Err(mismatch()),
                 ));
             }
-            if depth == 0 {
-                cases.push((
-                    "depth-zero spend with an unchecked signature element".to_owned(),
-                    mutated(&|stack| stack.insert(0, vec![0x01; 64])),
-                    Ok(true),
-                ));
-            } else if input.signed {
+            if input.signed {
                 cases.push((
                     "signature bit flipped".to_owned(),
                     mutated(&|stack| stack[0][0] ^= 0x01),
@@ -7408,7 +7403,7 @@ mod script_p2mr_spend_rules {
                     Err(script_error(ScriptErrCode::SchnorrSig)),
                 ));
             }
-            if depth > 0 && control[0] & 0xfe != TAPSCRIPT_LEAF {
+            if control[0] & 0xfe != TAPSCRIPT_LEAF {
                 cases.push((
                     "unknown leaf version under the upgradable leaf policy".to_owned(),
                     input.spend.verify(
@@ -7429,6 +7424,31 @@ mod script_p2mr_spend_rules {
             mismatches.is_empty(),
             "BIP360 mutation mismatches:\n{}",
             mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn depth_zero_future_leaf_checks_the_commitment_before_upgrade_policy() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::taproot::{LeafVersion, TapLeafHash};
+
+        let script = [0x6a];
+        let version = LeafVersion::from_consensus(0xc2).expect("future leaf version");
+        let root = TapLeafHash::from_script(bitcoin::Script::from_bytes(&script), version);
+        let mut program = vec![0x52, 0x20];
+        program.extend_from_slice(&root.to_byte_array());
+        let spend = Spend::single(program, vec![script.to_vec(), vec![0xc3]]);
+        let policy = P2MR_ACTIVE.union(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+        assert_eq!(spend.verify(P2MR_ACTIVE), Ok(true));
+        assert_eq!(
+            spend.verify(policy),
+            Err(script_error(
+                ScriptErrCode::DiscourageUpgradableTaprootVersion
+            ))
+        );
+        assert_eq!(
+            spend.with_program_bit_flipped().verify(policy),
+            Err(script_error(ScriptErrCode::WitnessProgramMismatch))
         );
     }
 
@@ -7686,19 +7706,25 @@ mod script_p2mr_spend_rules {
 
         // SCR-07
         #[test]
-        fn draft_vectors_reach_their_expected_outcomes() {
-            let mismatches: Vec<String> = draft_vectors()
+        fn only_the_pre_013_depth_zero_success_differs_from_the_pq_draft() {
+            let differences: Vec<_> = draft_vectors()
                 .iter()
                 .filter_map(|vector| {
                     let result = vector.spend.verify(vector.flags);
-                    (result != vector.expected)
-                        .then(|| format!("{}: {result:?}, want {:?}", vector.id, vector.expected))
+                    (result != vector.expected).then_some((
+                        vector.id.as_str(),
+                        &vector.expected,
+                        result,
+                    ))
                 })
                 .collect();
-            assert!(
-                mismatches.is_empty(),
-                "draft mismatches:\n{}",
-                mismatches.join("\n")
+            assert_eq!(
+                differences,
+                [(
+                    "p2mr_depth0_anyone_can_spend",
+                    &Ok(true),
+                    Err(script_error(ScriptErrCode::OpReturn)),
+                )]
             );
         }
 

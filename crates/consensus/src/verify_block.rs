@@ -29,7 +29,7 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
-pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr-pqsig";
+pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr-v0.13.0-pqsig";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleProfile {
@@ -146,7 +146,7 @@ pub fn verify_flags(
     if softfork_state.segwit_active {
         flags = flags.union(VerifyFlags::NULLDUMMY);
     }
-    if rule_profile.enforces_bip360_p2mr() {
+    if rule_profile.enforces_bip360_p2mr() && network == Network::Regtest {
         flags = flags
             .union(VerifyFlags::P2MR)
             .union(VerifyFlags::P2MR_PQSIG);
@@ -1556,7 +1556,7 @@ mod tests {
         );
     }
 
-    // SCR-07
+    // FLG-01, SCR-07
     #[cfg(feature = "p2mr-pqsig")]
     #[test]
     fn only_the_bip360_p2mr_profile_adds_p2mr_and_its_signatures_from_genesis() {
@@ -1580,6 +1580,18 @@ mod tests {
                 enforced,
                 bitcoin.union(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG)),
                 "height {height}"
+            );
+        }
+        for network in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+        ] {
+            assert_eq!(
+                verify_flags(network, experiment, 1, hash, state),
+                verify_flags(network, RuleProfile::BITCOIN, 1, hash, state),
+                "{network:?} must not inherit regtest flags"
             );
         }
     }

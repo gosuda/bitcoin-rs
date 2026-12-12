@@ -4621,11 +4621,14 @@ mod tests {
             TxOut, Witness,
         };
         use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError};
+        use bitcoin_rs_consensus::verify_block::BIP360_P2MR_PROFILE_NAME;
         use bitcoin_rs_consensus::{ConsensusError, ScriptEngine};
 
         const OP_TRUE: u8 = 0x51;
         const OP_2: u8 = 0x52;
         const OP_RETURN: u8 = 0x6a;
+        const OP_EQUAL: u8 = 0x87;
+        const DEPTH_ZERO_LEAF: [u8; 2] = [OP_TRUE, OP_EQUAL];
         const P2MR_CONTROL_BYTE: u8 = 0xc1;
         const P2MR_OUTPUT_SATS: u64 = 1_000_000_000;
         const SPEND_FEE_SATS: u64 = 10_000;
@@ -4647,10 +4650,15 @@ mod tests {
                 spend(outpoint, vec![vec![OP_TRUE], self.wrong_control.clone()])
             }
 
-            fn depth_zero(&self) -> Tx {
-                spend(
+            fn depth_zero(&self, argument: u8) -> Tx {
+                paying_to(
                     self.depth_zero,
-                    vec![vec![OP_RETURN], vec![P2MR_CONTROL_BYTE]],
+                    vec![
+                        vec![argument],
+                        DEPTH_ZERO_LEAF.to_vec(),
+                        vec![P2MR_CONTROL_BYTE],
+                    ],
+                    &p2wpkh(),
                 )
             }
         }
@@ -4827,7 +4835,7 @@ mod tests {
             }
             let spent_leaf = tap_leaf(&[OP_TRUE]);
             let sibling_leaf = tap_leaf(&[OP_2]);
-            let depth_zero_leaf = tap_leaf(&[OP_RETURN]);
+            let depth_zero_leaf = tap_leaf(&DEPTH_ZERO_LEAF);
             let two_leaf_root =
                 TapNodeHash::from_node_hashes(spent_leaf.into(), sibling_leaf.into());
             let funding = Tx {
@@ -4936,30 +4944,15 @@ mod tests {
             Ok(())
         }
 
-        fn assert_p2mr_mismatch(error: &ApplyError) {
-            let expected = ScriptError::Invalid {
-                code: ScriptErrCode::WitnessProgramMismatch,
-            }
-            .to_string();
-            match error {
-                ApplyError::Consensus(ConsensusError::Script {
-                    input_index: 0,
-                    reason,
-                    engine: ScriptEngine::Native,
-                }) => assert_eq!(reason, &expected),
-                other => panic!("expected the P2MR script failure, got {other:?}"),
-            }
-        }
-
-        fn assert_wrong_path_refused(outcome: Result<TipSnapshot, TestError>) {
+        fn assert_connect_failure(outcome: Result<TipSnapshot, TestError>, code: ScriptErrCode) {
             match outcome {
                 Err(TestError::Connect(error)) => match *error {
                     crate::ConnectMutationError::NotCommitted(error) => {
-                        assert_p2mr_mismatch(&error);
+                        assert_script_failure(&error, code);
                     }
                     other => panic!("expected the P2MR script failure, got {other:?}"),
                 },
-                other => panic!("the wrong Merkle path must be refused, got {other:?}"),
+                other => panic!("the invalid P2MR spend must be refused, got {other:?}"),
             }
         }
 
@@ -4975,17 +4968,18 @@ mod tests {
                 .ok_or(TestError::Missing("tip"))?;
             let state = open_with(config(dir.path(), true), &prefix)?;
 
+            let mismatch = ScriptErrCode::WitnessProgramMismatch;
             let wrong_path = block(tip_102, 103, 0, vec![spends.wrong_path(spends.two_leaf)])?;
             let before = observe(&state)?;
             match state
                 .chainstate()
                 .validate_block(&BlockImage::from_local(wrong_path.clone()))
             {
-                Err(error) => assert_p2mr_mismatch(&error),
+                Err(error) => assert_script_failure(&error, mismatch),
                 Ok(()) => panic!("a block proposal with a wrong Merkle path must be refused"),
             }
             assert_unchanged(&before, &observe(&state)?);
-            assert_wrong_path_refused(apply(&state, &wrong_path));
+            assert_connect_failure(apply(&state, &wrong_path), mismatch);
             assert_unchanged(&before, &observe(&state)?);
             assert_eq!(
                 state.undo_store().load_undo(103, hash_of(&wrong_path))?,
@@ -5006,7 +5000,7 @@ mod tests {
                         error.disposition,
                         bitcoin_rs_chain::WindowApplyDisposition::Permanent
                     );
-                    assert_p2mr_mismatch(&error.source);
+                    assert_script_failure(&error.source, mismatch);
                 }
                 Ok(outcomes) => {
                     panic!("the window must refuse the wrong Merkle path: {outcomes:?}")
@@ -5014,11 +5008,20 @@ mod tests {
             }
             assert_unchanged(&before, &observe(&state)?);
 
+            let false_leaf = block(tip_102, 103, 0, vec![spends.depth_zero(2)])?;
+            assert_connect_failure(apply(&state, &false_leaf), ScriptErrCode::EvalFalse);
+            assert_unchanged(&before, &observe(&state)?);
+            assert!(coin_exists(&state, &spends.depth_zero)?);
+            assert_eq!(
+                state.undo_store().load_undo(103, hash_of(&false_leaf))?,
+                None
+            );
+
             let spent = block(
                 tip_102,
                 103,
                 0,
-                vec![spends.valid(spends.two_leaf), spends.depth_zero()],
+                vec![spends.valid(spends.two_leaf), spends.depth_zero(1)],
             )?;
             assert_eq!(apply(&state, &spent)?.hash, hash_of(&spent));
             assert!(!coin_exists(&state, &spends.two_leaf)?);
@@ -5057,7 +5060,7 @@ mod tests {
                 vec![spends.wrong_path(spends.after_restart)],
             )?;
             let before = observe(&state)?;
-            assert_wrong_path_refused(apply(&state, &wrong_after_restart));
+            assert_connect_failure(apply(&state, &wrong_after_restart), mismatch);
             assert_unchanged(&before, &observe(&state)?);
             let after_restart = block(parent, 106, 0, vec![spends.valid(spends.after_restart)])?;
             apply(&state, &after_restart)?;
@@ -5094,7 +5097,7 @@ mod tests {
                         disposition,
                         bitcoin_rs_chain::WindowApplyDisposition::Permanent
                     );
-                    assert_p2mr_mismatch(&source);
+                    assert_script_failure(&source, mismatch);
                 }
                 other => panic!("the reorg must stop at the wrong Merkle path, got {other:?}"),
             }
@@ -5146,7 +5149,7 @@ mod tests {
                     &refused,
                     Err(NodeOpenError::DataDir(
                         bitcoin_rs_chain::events::DataDirError::RuleProfileMismatch {
-                            recorded: "bip360-p2mr-pqsig",
+                            recorded: BIP360_P2MR_PROFILE_NAME,
                             configured: "bitcoin",
                             ..
                         }
@@ -5158,18 +5161,15 @@ mod tests {
             Ok(())
         }
 
-        fn assert_pq_sig_failure(error: &ApplyError) {
-            let expected = ScriptError::Invalid {
-                code: ScriptErrCode::PqSig,
-            }
-            .to_string();
+        fn assert_script_failure(error: &ApplyError, code: ScriptErrCode) {
+            let expected = ScriptError::Invalid { code }.to_string();
             match error {
                 ApplyError::Consensus(ConsensusError::Script {
                     input_index: 0,
                     reason,
                     engine: ScriptEngine::Native,
                 }) => assert_eq!(reason, &expected),
-                other => panic!("expected the post-quantum signature failure, got {other:?}"),
+                other => panic!("expected a script failure, got {other:?}"),
             }
         }
 
@@ -5190,13 +5190,8 @@ mod tests {
                 &ml_dsa::Seed::from([0x42; 32]),
             );
             let leaf = ml_dsa_leaf(&signer.verifying_key().encode())?;
-            let sibling = tap_leaf(&[OP_2]);
-            let mut control = vec![P2MR_CONTROL_BYTE];
-            control.extend_from_slice(&sibling.to_byte_array());
-            let pq_output = p2mr_output(TapNodeHash::from_node_hashes(
-                tap_leaf(&leaf).into(),
-                sibling.into(),
-            ));
+            let control = vec![P2MR_CONTROL_BYTE];
+            let pq_output = p2mr_output(tap_leaf(&leaf).into());
             let (prefix, _) = funded_prefix()?;
             let tip_102 = prefix
                 .last()
@@ -5267,7 +5262,7 @@ mod tests {
                         disposition,
                         bitcoin_rs_chain::WindowApplyDisposition::Permanent
                     );
-                    assert_pq_sig_failure(&source);
+                    assert_script_failure(&source, ScriptErrCode::PqSig);
                     for hash in &heavier_hashes {
                         assert!(invalidated.contains(hash), "{hash:?} stays valid");
                     }
@@ -5320,9 +5315,15 @@ mod tests {
                 .map(hash_of)
                 .ok_or(TestError::Missing("tip"))?;
             let state = open_with(config(dir.path(), false), &prefix)?;
-            let wrong_path = block(tip_102, 103, 0, vec![spends.wrong_path(spends.two_leaf)])?;
+            let wrong_path = block(
+                tip_102,
+                103,
+                0,
+                vec![spends.wrong_path(spends.two_leaf), spends.depth_zero(2)],
+            )?;
             assert_eq!(apply(&state, &wrong_path)?.hash, hash_of(&wrong_path));
             assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(!coin_exists(&state, &spends.depth_zero)?);
             drop(state);
 
             let refused = NodeState::open(config(dir.path(), true), None);
@@ -5332,7 +5333,7 @@ mod tests {
                     Err(NodeOpenError::DataDir(
                         bitcoin_rs_chain::events::DataDirError::RuleProfileMismatch {
                             recorded: "bitcoin",
-                            configured: "bip360-p2mr-pqsig",
+                            configured: BIP360_P2MR_PROFILE_NAME,
                             ..
                         }
                     ))
@@ -5692,6 +5693,19 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let state = open_with(config(dir.path(), true), &prefix)?;
             apply(&state, &funded)?;
+            let single_leaf = spends.depth_zero(1);
+            assert_eq!(
+                submit(&state, &single_leaf),
+                non_standard(StandardnessError::NonStandardWitness)
+            );
+            assert_eq!(
+                template_txids(&state, &single_leaf)?.get(1..),
+                Some(&[single_leaf.txid()][..])
+            );
+            assert!(matches!(
+                test_template(&state, &spends.depth_zero(2)),
+                Err(MiningControlError::Rejected(_))
+            ));
             assert_eq!(submit(&state, &forged), Err(SubmitError::Consensus));
             assert!(!state.mempool().read().contains_txid(&forged.txid()));
             assert!(matches!(
@@ -5727,6 +5741,7 @@ mod tests {
             assert_eq!((tip.height, tip.hash), (104, mined_hash));
             assert!(!coin_exists(&state, &pq_outpoint)?);
             assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(coin_exists(&state, &spends.depth_zero)?);
             assert!(coin_exists(&state, &OutPoint::new(pq_spend.txid(), 0))?);
             assert!(coin_exists(&state, &OutPoint::new(p2mr_spend.txid(), 0))?);
             Ok(())
@@ -5741,7 +5756,7 @@ mod tests {
             let Ok(profile) = bitcoin_rs_consensus::verify_block::RuleProfile::bip360_p2mr(
                 crate::Network::Regtest,
             ) else {
-                return Err(TestError::Missing("the regtest bip360-p2mr-pqsig profile"));
+                return Err(TestError::Missing("the regtest P2MR experiment"));
             };
             let rules = bitcoin_rs_consensus::verify_flags(
                 crate::Network::Regtest,

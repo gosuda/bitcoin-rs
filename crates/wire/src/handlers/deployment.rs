@@ -225,7 +225,7 @@ mod tests {
         let mut context = Context::new();
         context.chain.chain_network = Network::Regtest;
         let Ok(profile) = RuleProfile::bip360_p2mr(Network::Regtest) else {
-            panic!("regtest accepts the bip360-p2mr-pqsig profile");
+            panic!("regtest accepts the P2MR experiment");
         };
         context.chain.chain_rule_profile = profile;
         let handler = Handler::new(Arc::new(context));

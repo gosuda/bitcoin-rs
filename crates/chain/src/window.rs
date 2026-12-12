@@ -1364,7 +1364,7 @@ mod cache_tests {
         let network = Network::Regtest;
         let Ok(experiment) = RuleProfile::bip360_p2mr(network) else {
             return Err(TestError::Missing(
-                "regtest must accept the bip360-p2mr-pqsig profile",
+                "regtest must accept the P2MR experiment",
             ));
         };
         let window_flags = |profile: RuleProfile| -> TestResult<VerifyFlags> {
