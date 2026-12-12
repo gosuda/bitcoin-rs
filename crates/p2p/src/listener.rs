@@ -3191,7 +3191,9 @@ pub fn process_compact_wire_message(
                     Some(credit),
                 ),
                 Err(error) => {
-                    tracing::error!(peer_addr = %peer_addr, %error, "compact reconstruction image reservation refused");
+                    log::error!(
+                        "compact reconstruction image reservation refused; peer_addr={peer_addr}; error={error}"
+                    );
                     if let crate::Message::CmpctBlock(cmpct) = message
                         && let Some(header) =
                             crate::compact_blocks::native_header(&cmpct.compact_block.header)
