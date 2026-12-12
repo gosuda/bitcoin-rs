@@ -12469,7 +12469,7 @@ mod silent_payments {
     #[test]
     fn pinned_bip352_public_vectors() -> Result {
         let cases = vectors()?;
-        assert_eq!(cases.len(), 29);
+        assert_eq!(cases.len(), 32);
         for case in cases {
             let (tx, scripts) = vector_tx(&case)?;
             let material = derive(&tx, &scripts)?;
