@@ -890,6 +890,7 @@ impl NodeState {
             block_memory,
             mining_block_memory,
             budget,
+            commit_producer_abandoned: false,
         })
     }
 }

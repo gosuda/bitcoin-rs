@@ -312,6 +312,12 @@ impl BlockSync {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_open_epoch_while<R>(&self, held: impl FnOnce() -> R) -> R {
+        let _open = self.open_epoch.lock();
+        held()
+    }
+
     pub fn install_budget(&self, budget: SyncBudget) {
         *self.scheduler.lock() = SchedulerState {
             window: DownloadWindow::new(budget),
