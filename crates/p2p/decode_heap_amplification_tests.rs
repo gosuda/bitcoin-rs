@@ -424,3 +424,307 @@ fn borrowed_payloads_match_rust_bitcoin_without_length_allocations() -> Result<(
     }
     Ok(())
 }
+
+struct HintPool {
+    txs: Vec<bitcoin_rs_consensus::primitives::Tx>,
+    by_txid: std::collections::HashMap<
+        bitcoin_rs_consensus::primitives::Txid,
+        bitcoin_rs_consensus::primitives::Tx,
+    >,
+    by_wtxid: std::collections::HashMap<
+        bitcoin_rs_consensus::primitives::Wtxid,
+        bitcoin_rs_consensus::primitives::Tx,
+    >,
+}
+
+impl HintPool {
+    fn new(txs: Vec<bitcoin_rs_consensus::primitives::Tx>) -> Self {
+        Self {
+            by_txid: txs.iter().map(|tx| (tx.txid(), tx.clone())).collect(),
+            by_wtxid: txs.iter().map(|tx| (tx.wtxid(), tx.clone())).collect(),
+            txs,
+        }
+    }
+}
+
+impl bitcoin_rs_p2p::compact_blocks::CompactBlockHints for HintPool {
+    fn for_each_identity(
+        &self,
+        f: &mut dyn FnMut(
+            bitcoin_rs_consensus::primitives::Txid,
+            bitcoin_rs_consensus::primitives::Wtxid,
+        ),
+    ) {
+        for tx in &self.txs {
+            f(tx.txid(), tx.wtxid());
+        }
+    }
+
+    fn get_tx_by_txid(
+        &self,
+        txid: bitcoin_rs_consensus::primitives::Txid,
+    ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
+        self.by_txid.get(&txid).cloned()
+    }
+
+    fn get_tx_by_wtxid(
+        &self,
+        wtxid: bitcoin_rs_consensus::primitives::Wtxid,
+    ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
+        self.by_wtxid.get(&wtxid).cloned()
+    }
+}
+
+struct NoHints;
+
+impl bitcoin_rs_p2p::compact_blocks::CompactBlockHints for NoHints {
+    fn for_each_identity(
+        &self,
+        _: &mut dyn FnMut(
+            bitcoin_rs_consensus::primitives::Txid,
+            bitcoin_rs_consensus::primitives::Wtxid,
+        ),
+    ) {
+    }
+
+    fn get_tx_by_txid(
+        &self,
+        _: bitcoin_rs_consensus::primitives::Txid,
+    ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
+        None
+    }
+
+    fn get_tx_by_wtxid(
+        &self,
+        _: bitcoin_rs_consensus::primitives::Wtxid,
+    ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
+        None
+    }
+}
+
+fn native_transaction(transaction: &bitcoin::Transaction) -> bitcoin_rs_consensus::primitives::Tx {
+    bitcoin_rs_consensus::primitives::deserialize(&bitcoin::consensus::encode::serialize(
+        transaction,
+    ))
+    .expect("fixture transaction must decode")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Outputs,
+    WitnessItems,
+    Inputs,
+}
+
+fn txin(
+    previous_output: bitcoin::transaction::OutPoint,
+    witness: bitcoin::Witness,
+) -> bitcoin::transaction::TxIn {
+    bitcoin::transaction::TxIn {
+        previous_output,
+        script_sig: bitcoin::blockdata::script::ScriptBuf::new(),
+        sequence: bitcoin::Sequence::MAX,
+        witness,
+    }
+}
+
+fn shaped_transaction(serial: u32, shape: Shape) -> bitcoin::Transaction {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::blockdata::script::ScriptBuf;
+    use bitcoin::transaction::{OutPoint, TxOut};
+
+    let tag = u8::try_from(serial % 250).unwrap_or(u8::MAX);
+    let outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([tag; 32]), 0);
+    let lock_time = LockTime::from_consensus(serial);
+    match shape {
+        Shape::Outputs => bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time,
+            input: vec![txin(outpoint, bitcoin::Witness::new())],
+            output: (0..100)
+                .map(|_| TxOut {
+                    value: bitcoin::Amount::from_sat(1_000),
+                    script_pubkey: ScriptBuf::from_bytes(vec![0x6a]),
+                })
+                .collect(),
+        },
+        Shape::WitnessItems => {
+            let items: Vec<&[u8]> = vec![&[]; 1_000];
+            bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time,
+                input: vec![txin(outpoint, bitcoin::Witness::from_slice(&items))],
+                output: vec![TxOut {
+                    value: bitcoin::Amount::from_sat(1_000),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            }
+        }
+        Shape::Inputs => bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time,
+            input: (0..45_u32)
+                .map(|vout| {
+                    txin(
+                        OutPoint::new(bitcoin::Txid::from_byte_array([tag; 32]), vout),
+                        bitcoin::Witness::new(),
+                    )
+                })
+                .collect(),
+            output: vec![TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        },
+    }
+}
+
+fn heavy_block(shape: Shape, transactions: usize) -> bitcoin::Block {
+    use bitcoin::blockdata::script::ScriptBuf;
+    use bitcoin::transaction::{OutPoint, TxIn, TxOut};
+
+    let coinbase = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::from_bytes(vec![0x51]),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::new(),
+        }],
+    };
+    let mut block = bitcoin::Block {
+        header: bitcoin::block::Header {
+            version: bitcoin::block::Version::TWO,
+            prev_blockhash: bitcoin::BlockHash::from_byte_array([0; 32]),
+            merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
+            time: 0,
+            bits: bitcoin::CompactTarget::from_consensus(0x20_7f_ff_ff),
+            nonce: 0,
+        },
+        txdata: vec![coinbase],
+    };
+    block.txdata.extend(
+        (0..u32::try_from(transactions).unwrap_or(u32::MAX))
+            .map(|index| shaped_transaction(index, shape)),
+    );
+    block.header.merkle_root = block.compute_merkle_root().expect("fixture merkle root");
+    block
+}
+
+fn retained_transaction_bytes(transaction: &bitcoin_rs_consensus::primitives::Tx) -> usize {
+    core::mem::size_of::<bitcoin_rs_consensus::primitives::Tx>() + transaction.retained_heap_bytes()
+}
+
+#[test]
+fn compact_reconstruction_peak_stays_within_the_materialization_reservation() {
+    use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds, PrefilledTransaction};
+    use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
+    use bitcoin_rs_p2p::compact_blocks::{Outcome, Reconstruction, materialization_reservation};
+
+    let staged_target = 7 * 1024 * 1024;
+    for shape in [Shape::Outputs, Shape::WitnessItems, Shape::Inputs] {
+        let per_transaction =
+            retained_transaction_bytes(&native_transaction(&shaped_transaction(1, shape)));
+        let transactions = staged_target / per_transaction;
+        let block = heavy_block(shape, transactions);
+        let registry: Vec<bitcoin::Transaction> = block.txdata[1..].to_vec();
+        let staged: Vec<_> = registry.iter().map(native_transaction).collect();
+        let staged_bytes: usize = staged.iter().map(retained_transaction_bytes).sum();
+        assert!(staged_bytes <= 7 * 1024 * 1024, "{staged_bytes}");
+
+        let prefilled_bytes: usize = block
+            .txdata
+            .iter()
+            .map(bitcoin::Transaction::total_size)
+            .sum::<usize>();
+        let header = block.header;
+        let complete =
+            |prefilled: Vec<PrefilledTransaction>,
+             short_ids: Vec<bitcoin::bip152::ShortId>,
+             incoming: usize,
+             hints: &dyn bitcoin_rs_p2p::compact_blocks::CompactBlockHints| {
+                let cmpct = CmpctBlock {
+                    compact_block: HeaderAndShortIds {
+                        header,
+                        nonce: 7,
+                        short_ids,
+                        prefilled_txs: prefilled,
+                    },
+                };
+                eprintln!("compact oracle {shape:?}: receiving cmpctblock");
+                let mut reconstruction = Reconstruction::new();
+                let now = std::time::Instant::now();
+                let measurement = Measurement::start();
+                let outcome = reconstruction.receive_cmpctblock(&cmpct, 2, hints, now);
+                let outcome = match outcome {
+                    Outcome::Complete(image) => Some(image),
+                    Outcome::RequestMissing(request) => {
+                        eprintln!(
+                            "compact oracle {shape:?}: missing indexes {}",
+                            request.txs_request.indexes.len()
+                        );
+                        let blocktxn = BlockTxn {
+                            transactions: BlockTransactions {
+                                block_hash: request.txs_request.block_hash,
+                                transactions: registry
+                                    [registry.len() - request.txs_request.indexes.len()..]
+                                    .to_vec(),
+                            },
+                        };
+                        match reconstruction.receive_blocktxn(&blocktxn, now) {
+                            Outcome::Complete(image) => Some(image),
+                            other => panic!("{shape:?}: blocktxn outcome {other:?}"),
+                        }
+                    }
+                    other => panic!("{shape:?}: cmpctblock outcome {other:?}"),
+                };
+                let peak = measurement.peak();
+                drop(measurement);
+                let reservation = materialization_reservation(incoming);
+                assert!(
+                    peak <= reservation,
+                    "{shape:?}: reconstruction peak {peak} exceeded the {reservation}-byte reservation for {incoming} incoming bytes",
+                );
+                assert_eq!(
+                    outcome.expect("reconstructed image").bytes().len(),
+                    bitcoin::consensus::encode::serialize(&block).len()
+                );
+            };
+
+        eprintln!(
+            "compact oracle {shape:?}: built block with {} transactions",
+            block.txdata.len()
+        );
+        let compact = HeaderAndShortIds::from_block(&block, 7, 2, &[0]).expect("compact block");
+        complete(
+            compact.prefilled_txs.clone(),
+            compact.short_ids.clone(),
+            block.txdata[0].total_size(),
+            &HintPool::new(staged.clone()),
+        );
+        let hinted = HintPool::new(staged[..staged.len() - 100].to_vec());
+        complete(
+            compact.prefilled_txs.clone(),
+            compact.short_ids.clone(),
+            registry[registry.len() - 100..]
+                .iter()
+                .map(|tx| tx.total_size())
+                .sum(),
+            &hinted,
+        );
+        let all: Vec<_> = (0..block.txdata.len()).collect();
+        let everything =
+            HeaderAndShortIds::from_block(&block, 7, 2, &all).expect("all prefilled compact block");
+        complete(
+            everything.prefilled_txs,
+            everything.short_ids,
+            prefilled_bytes,
+            &NoHints,
+        );
+    }
+}

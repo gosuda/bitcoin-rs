@@ -725,6 +725,8 @@ mod tests {
     };
     use bytes::Bytes;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     const AMOUNT_CAP: u32 = 20_000;
     const OWNER_CAP: u64 = 20_000;
@@ -1612,6 +1614,217 @@ mod tests {
         ingress.give_back(decoder);
         assert_eq!(budget.total_committed(), 0);
     }
+
+    #[test]
+    fn two_concurrent_compact_reconstructions_fit_the_default_image_lane()
+    -> crate::test_support::TestResult {
+        use bitcoin::bip152::HeaderAndShortIds;
+        use bitcoin::p2p::Magic;
+        use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+        use bitcoin_rs_consensus::primitives::{PeerEndpoint, Tx, Txid, Wtxid};
+        use bitcoin_rs_p2p::compact_blocks::{CompactBlockHints, Reconstruction};
+        use bitcoin_rs_p2p::inbound::block_memory::BlockMemory;
+        use bitcoin_rs_p2p::listener::{
+            ConnectionShared, ListenerExtras, ProductionSink, process_compact_wire_message,
+        };
+        use bitcoin_rs_p2p::{Message, PeerLease};
+
+        struct ParkedHints {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+        }
+
+        impl CompactBlockHints for ParkedHints {
+            fn for_each_identity(&self, _: &mut dyn FnMut(Txid, Wtxid)) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(30));
+            }
+
+            fn get_tx_by_txid(&self, _: Txid) -> Option<Tx> {
+                None
+            }
+
+            fn get_tx_by_wtxid(&self, _: Wtxid) -> Option<Tx> {
+                None
+            }
+        }
+
+        struct AdmitCompact;
+
+        impl bitcoin_rs_p2p::listener::BlockSyncObserver for AdmitCompact {
+            fn announce_block(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) {
+            }
+
+            fn block_not_found(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &[bitcoin::p2p::message_blockdata::Inventory],
+            ) -> bool {
+                false
+            }
+
+            fn block_dropped_locally(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &bitcoin::p2p::message_blockdata::Inventory,
+            ) -> bool {
+                false
+            }
+
+            fn note_header_response_received(&self, _: bitcoin_rs_p2p::PeerSource) {}
+
+            fn owns_body_fetch(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) -> bool {
+                false
+            }
+
+            fn compact_reconstruction_admissible(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &bitcoin_rs_consensus::primitives::Header,
+            ) -> bool {
+                true
+            }
+
+            fn enqueue_owned_body_fetch(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+                _: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                false
+            }
+
+            fn note_stale_tip_heard(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) {
+            }
+
+            fn allow_extra_full_relay_dial(&self) -> bool {
+                false
+            }
+
+            fn is_downloading_bodies(&self, _: bitcoin_rs_p2p::PeerSource) -> bool {
+                false
+            }
+        }
+
+        struct NoHints;
+
+        impl CompactBlockHints for NoHints {
+            fn for_each_identity(&self, _: &mut dyn FnMut(Txid, Wtxid)) {}
+
+            fn get_tx_by_txid(&self, _: Txid) -> Option<Tx> {
+                None
+            }
+
+            fn get_tx_by_wtxid(&self, _: Wtxid) -> Option<Tx> {
+                None
+            }
+        }
+
+        let caps = BudgetCaps::from_chainstate_cache_budget(split_chainstate_cache_budget(
+            64 * 1024 * 1024,
+        ));
+        let budget = Arc::new(NodeBudget::new(caps, 4));
+        let extras = ListenerExtras {
+            block_memory: Some(Arc::new(BlockMemory::new(Arc::new(
+                super::BudgetedIngressLedger::new(Arc::clone(&budget)),
+            )))),
+            block_sync: Some(Arc::new(AdmitCompact)),
+            ..Default::default()
+        };
+        let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
+        let (blocks_tx, blocks_rx) = crossbeam_channel::unbounded();
+        let shared = ConnectionShared::new(
+            Arc::new(bitcoin_rs_p2p::PeerTable::new()),
+            bitcoin_rs_p2p::BannedReader::fixture_empty(),
+            Arc::new(bitcoin_rs_p2p::NetworkActivity::from_shared(Arc::new(
+                AtomicBool::new(true),
+            ))),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+            None,
+            Magic::REGTEST,
+            headers_tx,
+            blocks_tx,
+            None,
+            None,
+            extras,
+        );
+        let parked = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let mut immediate = parked.clone();
+        immediate.header.nonce += 1;
+        let compact = |block: &bitcoin::Block| -> Result<Message, crate::test_support::TestError> {
+            Ok(Message::CmpctBlock(CmpctBlock {
+                compact_block: HeaderAndShortIds::from_block(block, 7, 2, &[0])
+                    .map_err(|_| crate::test_support::TestError::Missing("compact block"))?,
+            }))
+        };
+        let parked_message = compact(&parked)?;
+        let immediate_message = compact(&immediate)?;
+        let (parked_queue, _parked_frames) = bitcoin_rs_p2p::test_support::message_channel();
+        let parked_lease = PeerLease::new(parked_queue);
+        let (immediate_queue, _immediate_frames) = bitcoin_rs_p2p::test_support::message_channel();
+        let immediate_lease = PeerLease::new(immediate_queue);
+        let endpoint = PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(0);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(0);
+        let parked_hints = ParkedHints {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        std::thread::scope(|scope| -> crate::test_support::TestResult {
+            scope.spawn(|| {
+                let mut reconstruction = Reconstruction::new();
+                process_compact_wire_message(
+                    &parked_message,
+                    &mut reconstruction,
+                    Some(2),
+                    Some(&parked_hints),
+                    &ProductionSink::new(&parked_lease, None),
+                    endpoint,
+                    &shared,
+                );
+            });
+            entered_rx.recv_timeout(Duration::from_secs(30))?;
+            let mut reconstruction = Reconstruction::new();
+            process_compact_wire_message(
+                &immediate_message,
+                &mut reconstruction,
+                Some(2),
+                Some(&NoHints),
+                &ProductionSink::new(&immediate_lease, None),
+                endpoint,
+                &shared,
+            );
+            assert_eq!(
+                blocks_rx.len(),
+                1,
+                "the second reconstruction must complete while the first holds its reservation"
+            );
+            release_tx
+                .send(())
+                .map_err(|_| crate::test_support::TestError::ChannelSend("release parked"))?;
+            Ok(())
+        })?;
+        drop(shared);
+        drop(immediate_lease);
+        drop(parked_lease);
+        assert_eq!(blocks_rx.len(), 2);
+        drop(blocks_rx);
+        assert_eq!(budget.total_committed(), 0);
+        Ok(())
+    }
+
     // BUD-07
     #[test]
     fn transfer_reclaims_staged_image_and_retries_once() {
