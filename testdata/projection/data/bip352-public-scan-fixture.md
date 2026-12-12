@@ -1,15 +1,15 @@
 # BIP352 public scan fixture
 
 `bip352-public-scan.json` projects
-[bitcoin/bips receiving vectors](https://github.com/bitcoin/bips/blob/8754690b725e9aa93ca8bd91bf0ac85dc44ce096/bip-0352/send_and_receive_test_vectors.json)
-at `8754690b725e9aa93ca8bd91bf0ac85dc44ce096`.
+[bitcoin/bips receiving vectors](https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0352/send_and_receive_test_vectors.json)
+at `c597d68e983096f623817c9feb1692d46722eb89` (BIP352 1.1.3).
 Upstream source SHA256:
-`f5f9ed4afd76a1b76f3c70b1cbe67532f89abbe559f8e02d7fc3d8ecb93af4a1`.
+`a5ffb35c55829c0bf03a767148781d3e8dbac0a97857b413e9eba036474365a3`.
 BIP352 is BSD-2-Clause; its authors are Josie Baker, Ruben Somsen and
 Sebastian Falbesoner, as identified in the pinned BIP.
 
-Iterate top-level cases and each `receiving` entry in source order (28 cases,
-29 entries). Keep case comment; `given.vin` fields `txid`, `vout`, `scriptSig`,
+Iterate top-level cases and each `receiving` entry in source order (31 cases,
+32 entries). Keep case comment; `given.vin` fields `txid`, `vout`, `scriptSig`,
 `txinwitness`, `prevout`; `given.outputs`; and `expected.input_pub_key_sum` /
 `expected.tweak` (null if absent). No wallet private-key, receiver-key, address,
 label-secret or signature expectation is retained. Never generate expectations

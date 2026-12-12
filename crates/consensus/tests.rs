@@ -6564,6 +6564,176 @@ mod script_core_vectors {
         Witness::from_stack(stack)
     }
 }
+mod script_csv_resign {
+    #![expect(clippy::expect_used, reason = "fixed regression fixtures")]
+
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    use bitcoin::{
+        Amount as BitcoinAmount, OutPoint as BitcoinOutPoint, ScriptBuf,
+        Sequence as BitcoinSequence, Transaction, TxIn as BitcoinTxIn, TxOut as BitcoinTxOut,
+        Witness as BitcoinWitness, absolute, transaction,
+    };
+    use bitcoin_rs_consensus::primitives::{
+        Amount, SEQUENCE_LOCKTIME_TYPE_FLAG, Script, Tx, TxOut, deserialize,
+    };
+    use bitcoin_rs_consensus::script::{
+        Instruction, PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags, instructions,
+        opcode::{OP_CHECKSIG, OP_DROP},
+        push_data, push_int,
+    };
+
+    const OP_CSV: u8 = bitcoin::opcodes::all::OP_CSV.to_u8();
+
+    fn template() -> Transaction {
+        Transaction {
+            version: transaction::Version(2),
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![BitcoinTxIn {
+                previous_output: BitcoinOutPoint::new(bitcoin::Txid::from_byte_array([17; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: BitcoinSequence::MAX,
+                witness: BitcoinWitness::new(),
+            }],
+            output: vec![BitcoinTxOut {
+                value: BitcoinAmount::from_sat(90_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
+                    [42; 20],
+                )),
+            }],
+        }
+    }
+
+    fn native_spend(tx: &Transaction, prevout: &BitcoinTxOut) -> (Tx, TxOut) {
+        let native: Tx = deserialize(&bitcoin::consensus::serialize(tx)).expect("native decode");
+        let native_prevout = TxOut {
+            value: Amount::from_sat(prevout.value.to_sat()),
+            script_pubkey: Script::from_bytes(prevout.script_pubkey.to_bytes()),
+        };
+        (native, native_prevout)
+    }
+
+    #[test]
+    fn time_based_csv_prefix_enforces_lock_boundary_across_resign() {
+        const BASE_RELATIVE_LOCKTIME: u32 = 10;
+        const SEQ_RANDOM_HIGH_BIT: u32 = 1 << 25;
+        const SEQ_RANDOM_LOW_BIT: u32 = 1 << 18;
+        const MATCHING_TIME_SEQUENCE: u32 = BASE_RELATIVE_LOCKTIME | SEQUENCE_LOCKTIME_TYPE_FLAG;
+        const SHORT_TIME_SEQUENCE: u32 = (BASE_RELATIVE_LOCKTIME - 1) | SEQUENCE_LOCKTIME_TYPE_FLAG;
+
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[37; 32]).expect("fixed fixture key");
+        let pubkey = PublicKey::from_secret_key(&secp, &secret);
+        let mut p2pk = push_data(&pubkey.serialize());
+        p2pk.push(OP_CHECKSIG);
+        let prevout = BitcoinTxOut {
+            value: BitcoinAmount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_bytes(p2pk),
+        };
+        let without_csv = VerifyFlags::from_bits_retain(
+            VerifyFlags::MANDATORY.bits() & !VerifyFlags::CHECKSEQUENCEVERIFY.bits(),
+        );
+
+        let sign_p2pk = |tx: &Transaction| {
+            let sighash = SighashCache::new(tx)
+                .legacy_signature_hash(0, &prevout.script_pubkey, EcdsaSighashType::All.to_u32())
+                .expect("independent legacy sighash");
+            let sig = bitcoin::ecdsa::Signature::sighash_all(
+                secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &secret),
+            );
+            push_data(&sig.to_vec())
+        };
+
+        let verify = |tx: &Transaction, flags: VerifyFlags| {
+            let (native, native_prevout) = native_spend(tx, &prevout);
+            let rows = [(native.inputs[0].previous_output, native_prevout)];
+            PreparedTransaction::new(&native, &rows)
+                .expect("ordered complete prevouts")
+                .verify_input(0, flags, None)
+        };
+
+        let resign_preserving_prefix = |tx: &mut Transaction, sequence: u32| {
+            let mut script_sig = {
+                let parsed = instructions(tx.input[0].script_sig.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("valid scriptSig instructions");
+                let [
+                    Instruction::PushBytes(locktime_bytes),
+                    Instruction::Op(OP_CSV),
+                    Instruction::Op(OP_DROP),
+                    Instruction::PushBytes(_),
+                ] = parsed.as_slice()
+                else {
+                    panic!("scriptSig must carry <locktime> OP_CSV OP_DROP <sig>");
+                };
+                let mut prefix = push_data(locktime_bytes);
+                prefix.push(OP_CSV);
+                prefix.push(OP_DROP);
+                prefix
+            };
+            tx.input[0].sequence = BitcoinSequence::from_consensus(sequence);
+            script_sig.extend_from_slice(&sign_p2pk(tx));
+            tx.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
+        };
+
+        for extra_bits in [
+            0,
+            SEQ_RANDOM_LOW_BIT,
+            SEQ_RANDOM_HIGH_BIT,
+            SEQ_RANDOM_HIGH_BIT | SEQ_RANDOM_LOW_BIT,
+        ] {
+            let locktime = MATCHING_TIME_SEQUENCE | extra_bits;
+            let mut tx = template();
+            tx.input[0].sequence = BitcoinSequence::from_consensus(BASE_RELATIVE_LOCKTIME);
+            let mut script_sig = push_int(i64::from(locktime));
+            script_sig.push(OP_CSV);
+            script_sig.push(OP_DROP);
+            script_sig.extend_from_slice(&sign_p2pk(&tx));
+            tx.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
+
+            assert_eq!(
+                verify(&tx, VerifyFlags::MANDATORY),
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::UnsatisfiedLocktime
+                }),
+                "time-based OP_CSV {locktime:#010x} must reject height-based nSequence"
+            );
+            assert_eq!(
+                verify(&tx, without_csv),
+                Ok(true),
+                "initial P2PK signature for {locktime:#010x} must verify without CSV"
+            );
+
+            for short_sequence in [
+                SHORT_TIME_SEQUENCE,
+                SHORT_TIME_SEQUENCE | SEQ_RANDOM_HIGH_BIT | SEQ_RANDOM_LOW_BIT,
+            ] {
+                resign_preserving_prefix(&mut tx, short_sequence);
+                assert_eq!(
+                    verify(&tx, VerifyFlags::MANDATORY),
+                    Err(ScriptError::Invalid {
+                        code: ScriptErrCode::UnsatisfiedLocktime
+                    }),
+                    "OP_CSV {locktime:#010x} must reject nSequence {short_sequence:#010x}"
+                );
+                assert_eq!(
+                    verify(&tx, without_csv),
+                    Ok(true),
+                    "re-signed P2PK signature for {short_sequence:#010x} must verify without CSV"
+                );
+            }
+
+            resign_preserving_prefix(&mut tx, MATCHING_TIME_SEQUENCE);
+            assert_eq!(
+                verify(&tx, VerifyFlags::MANDATORY),
+                Ok(true),
+                "time-based OP_CSV {locktime:#010x} must accept matching time nSequence"
+            );
+        }
+    }
+}
+
 mod script_ecdsa_encoding_order {
     #![expect(clippy::expect_used, reason = "fixed regression fixtures")]
 
