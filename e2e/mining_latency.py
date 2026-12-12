@@ -251,7 +251,7 @@ def start_node(
         config.write_text("p2p_listen = []\ndns_seeds_enabled = false\n")
         launch = [f"--data-dir={directory / 'data'}", f"--config={config}", "--network=regtest",
                   f"--rpc-bind=127.0.0.1:{port}", "--rpc-user=latency", f"--rpc-password={password}",
-                  "--dbcache-mb=64", "--validation-mode=full", "--assume-valid-height=0",
+                  "--dbcache-mb=64", "--validation-mode=full",
                   "--txindex=true", "--scriptindex", "--esplora-enabled=true"]
     else:
         launch = [f"-datadir={directory}", "-regtest", "-server", "-listen=0", "-connect=0",
