@@ -40,7 +40,8 @@ Assessment date: **2026-11-13**. Source re-check date: **2026-12-05**.
 | Input | Revision |
 | --- | --- |
 | Bitcoin-RS default branch `dev` | [`8ac057ac9935615080b028c166a4a38328b9cf91`][baseline] |
-| Bitcoin BIPs | [`c597d68e983096f623817c9feb1692d46722eb89`][bips-snapshot] |
+| Bitcoin BIPs at the assessment re-check | [`c597d68e983096f623817c9feb1692d46722eb89`][bips-snapshot] |
+| BIP360 implementation and vectors | [`c1adae92e056679a24d0849d46a9909e5f3cbf93`][bip360] |
 | ML-DSA specification | [NIST FIPS 204][fips204], final publication |
 | SLH-DSA specification | [NIST FIPS 205][fips205], final publication |
 
@@ -140,22 +141,21 @@ prevout representations. Do not add another UTXO authority.
 
 ### Current proposal status
 
-[BIP360][bip360] is **Draft**, version **0.12.1**, titled
+[BIP360][bip360] is **Draft**, version **0.13.0**, titled
 **Pay-to-Merkle-Root (P2MR)**. It proposes witness version 2 and removes the
 Taproot key path. It does not define PQ signatures.
-Its current depth-zero tree rule succeeds without script authorization.
-A prototype must preserve that distinction and must not present that case as
-a protected single-leaf wallet construction.
-An open proposal, [bitcoin/bips#2388][bips-2388], removes the depth-zero rule.
-It is not merged.
 
-The pinned revision contains [spend-path test vectors][bip360-vectors]: three
-valid transactions and ten invalid spends. One invalid vector has a control
-byte with a zero low bit. The specification text says the bit must be 1 but
-states no failure for it. An open follow-up, [bitcoin/bips#2382][bips-2382],
-adds that failure. No BIP360 rule changed since revision
-`b34d9f751791d4feb22feff4f2ed00bcac83961b`. The text changes are a P2PK example,
-a BIP 350 citation, and typographical corrections.
+[bitcoin/bips#2388][bips-2388] removed automatic success for depth-zero
+trees. For a single leaf, the control block has one byte. The witness
+program must match the TapLeaf hash. The verifier then applies the same
+script rules as for a deeper leaf. Relay policy can still reject the spend.
+
+The pinned [spend-path vectors][bip360-vectors] contain three valid
+transactions and eleven invalid spends. They include a signed depth-zero
+`CHECKSIG` input and a depth-zero spend with a missing signature.
+One invalid vector has a control byte with a zero low bit. The specification
+says the bit must be 1 but states no failure for it.
+[bitcoin/bips#2382][bips-2382] proposes to make the failure explicit.
 
 [BIP361][bip361] is **Draft** and **Informational**.
 It depends on a still unspecified PQ signature BIP.
@@ -164,7 +164,8 @@ legacy-spend conditions with a rescue protocol.
 The proposed timing is about three years for Phase A and two additional years
 for Phase B. Neither timing is an activated Bitcoin schedule.
 Rescue coverage remains an open research question.
-The BIP361 text did not change since that revision.
+At the assessment re-check, the BIP361 text had not changed since
+revision `b34d9f751791d4feb22feff4f2ed00bcac83961b`.
 
 BIP362 (Output Public Key Exposure Classification) has an assigned number.
 Its text is an open pull request, [bitcoin/bips#2294][bips-2294], at revision
@@ -301,7 +302,7 @@ block costs before it selects operational limits.
 
 ### Measured script validation of full blocks on one host
 
-The regtest `bip360-p2mr-pqsig` profile enforces a third-party draft that is
+The regtest P2MR experiment enforces a third-party draft that is
 not a BIP ([bip-adoption.md](policies/bip-adoption.md), #1896). The draft
 charges a validation weight of 150, 1100, or 100 for each ML-DSA-44,
 SLH-DSA-SHA2-128s, or Falcon-512 check. The budget of an input is 50 plus its
@@ -751,10 +752,10 @@ experiment. Legacy sunsets and any hard fork require their own decisions.
 [bip141]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0141.mediawiki
 [bip341]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0341.mediawiki
 [bip342]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0342.mediawiki
-[bip360]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0360.mediawiki
+[bip360]: https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki
 [bip361]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0361.mediawiki
 [bip9]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0009.mediawiki
-[bip360-vectors]: https://github.com/bitcoin/bips/blob/c597d68e983096f623817c9feb1692d46722eb89/bip-0360/ref-impl/common/tests/data/p2mr_spending.json
+[bip360-vectors]: https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360/ref-impl/common/tests/data/p2mr_spending.json
 [bips-2294]: https://github.com/bitcoin/bips/pull/2294
 [bips-2382]: https://github.com/bitcoin/bips/pull/2382
 [bips-2388]: https://github.com/bitcoin/bips/pull/2388

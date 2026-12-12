@@ -8,14 +8,16 @@
 | Marker matches current epoch | Continue startup (no durable head yet starts cold) |
 | Missing marker (implicit epoch `0`), malformed marker, other epoch, or head referencing missing/corrupt bytes | Refuse open with `incompatible_schema`; never open, convert, reset, or repair in place |
 ## Rule profile marker
-`RULE_PROFILE` is an owner-local file in the datadir root. `initialize_data_dir` in `crates/chain/src/events.rs` owns it. It is not authoritative chainstate bytes, so it does not move `CURRENT_SCHEMA`. It records the consensus rule profile that validated the stored history. Only regtest accepts the `bip360-p2mr-pqsig` profile. On each other network, startup refuses the profile before it opens the datadir. The node needs this record because a startup replay of blocks that the datadir already committed (`LocalReplay`) does not run scripts again. A cold replay (`ColdReplay`) runs scripts, but only under the configured profile.
+`RULE_PROFILE` is an owner-local file in the datadir root. `initialize_data_dir` in `crates/chain/src/events.rs` owns it. It is not authoritative chainstate bytes, so it does not move `CURRENT_SCHEMA`. It records the consensus rule profile that validated the stored history. Only regtest accepts the `bip360-p2mr-v0.13.0-pqsig` profile. On each other network, startup refuses the profile before it opens the datadir. The node needs this record because a startup replay of blocks that the datadir already committed (`LocalReplay`) does not run scripts again. A cold replay (`ColdReplay`) runs scripts, but only under the configured profile.
 | Datadir state | Startup action |
 | --- | --- |
 | No `RULE_PROFILE` file | The datadir has the default `bitcoin` profile. Each datadir from before this marker has this state. |
-| Empty datadir and the `bip360-p2mr-pqsig` profile | Write `CURRENT_SCHEMA`, then write `RULE_PROFILE` as the bytes `bip360-p2mr-pqsig` and one newline (temp file, fsync, rename, directory fsync), before any store opens |
+| Empty datadir and the `bip360-p2mr-v0.13.0-pqsig` profile | Write `CURRENT_SCHEMA`, then write `RULE_PROFILE` as the bytes `bip360-p2mr-v0.13.0-pqsig` and one newline (temp file, fsync, rename, directory fsync), before any store opens |
 | Recorded profile equals the configured profile | Continue startup |
 | Recorded profile differs from the configured profile, in either direction | Refuse open with `RuleProfileMismatch`, which names both profiles |
 | Other bytes | Refuse open with `RuleProfileUnrecognized` |
+
+The node treats the old markers `bip360-p2mr` and `bip360-p2mr-pqsig` as unrecognized under both profiles. The earlier rules could accept a depth-zero spend without executing the leaf. BIP360 version 0.13.0 requires script validation at every depth. Keep the old datadir unchanged. Use a new, empty regtest datadir. Do not copy a new marker into an old datadir.
 
 These bytes are the complete format. There is no other version. The node never adds, removes, or rewrites the file in an existing datadir, and it does not migrate or reset data for a profile change. Use a separate datadir for each profile. If the node stops after it writes `CURRENT_SCHEMA` and before it writes `RULE_PROFILE`, the next start with the experiment profile refuses that datadir; use a new datadir. The node cannot detect a removed file: a removed file reads as the default `bitcoin` profile, so the datadir then opens under the default rules with no error. The operator MUST NOT remove, rename, or edit the file. `tools/storage-convert` copies the file byte-for-byte.
 

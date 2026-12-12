@@ -40,9 +40,9 @@ The order is deliberate: cheap facts first, scripts last, and the caller fee cap
 
 1. Already in the pool returns `txn-already-in-mempool` before any resolution.
 2. Missing inputs covers a coinbase transaction, an unresolved outpoint, and an invalid mempool outpoint: `missing-inputs` (`POL-07`).
-3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes, and, under the regtest `bip360-p2mr-pqsig` profile, P2MR outputs), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs:101`).
+3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR outputs), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs:101`).
 4. Dust outputs are refused unless the base and modified fees are both zero, the ephemeral dust case.
-5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, taproot shape, and, under the regtest `bip360-p2mr-pqsig` profile, P2MR shape (`standardness.rs:114`, `POL-07`).
+5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, taproot shape, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR shape (`standardness.rs:114`, `POL-07`). The mempool rejects depth-zero spends even when the leaf script would pass block validation.
 6. Sigop cost above 16,000 is `too-many-sigops`. The gateway computes BIP141 cost from copied resolved outputs; a caller-supplied count never reaches an entry (`POL-04`).
 7. Minimum fee compares the modified fee with the required fee at `min_fee_sat_per_kvb(now)`: `min relay fee not met`.
 8. Caller maximum fee compares the base fee with `CFeeRate::GetFee(vsize)`: `max-fee-exceeded`.

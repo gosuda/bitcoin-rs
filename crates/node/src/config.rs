@@ -2722,7 +2722,7 @@ mod tests {
                         super::ExperimentProfileError::Network { .. }
                     ))
                 ),
-                "{network:?} must refuse the bip360-p2mr-pqsig profile at startup"
+                "{network:?} must refuse the P2MR experiment at startup"
             );
         }
     }

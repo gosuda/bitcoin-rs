@@ -185,13 +185,14 @@ The deviation notes in that registry carry the rationale.
 - Both checks run before sigop cost, fee floors, and script verification, in Core's order.
 - Standardness reads the next-block script flags from the admission request.
 - It keeps no other copy of the rule profile.
-- The `bip360-p2mr-pqsig` rule profile adds `P2MR` and `P2MR_PQSIG` to these flags.
+- The `bip360-p2mr-v0.13.0-pqsig` rule profile adds `P2MR` and `P2MR_PQSIG` to these flags.
 - Without `P2MR`, a witness version 2 output and a witness version 2 prevout stay non-standard.
 - With `P2MR`, a new output with witness version 2 and a 32-byte program is standard.
 - With `P2MR`, a direct witness version 2 prevout with a 32-byte program is standard.
 - A P2SH-wrapped witness version 2 prevout is not a P2MR prevout, and this clause adds no rule for it.
 - For a P2MR spend, witness standardness refuses an annex.
 - It refuses a control block with no path node, which is a depth-zero tree.
+- This restriction is relay policy only. BIP360 version 0.13.0 applies the same script rules at all depths.
 - It also refuses a non-empty witness with fewer than two items, which BIP360 consensus refuses too.
 - An empty witness skips witness standardness, as in Core `IsWitnessStandard`.
 - The standard script pass refuses an empty P2MR witness, which BIP360 consensus refuses too.

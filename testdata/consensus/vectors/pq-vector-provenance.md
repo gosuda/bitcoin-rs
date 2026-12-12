@@ -1,7 +1,7 @@
 # Post-quantum signature vector provenance
 
 These files are evidence for the post-quantum signature opcodes in P2MR leaves.
-The opcodes run only under the regtest `bip360-p2mr-pqsig` rule profile. Do not
+The opcodes run only under the regtest `bip360-p2mr-v0.13.0-pqsig` rule profile. Do not
 regenerate these files from the implementation in this crate.
 
 ## Draft P2MR vectors
@@ -19,6 +19,11 @@ prototype.
 - Content: 41 vectors. The draft generated them with liboqs 0.16.0. Each
   vector spends input 0 of `tx` with the given flags and has an expected
   result.
+
+The test compares all 41 results. Only `p2mr_depth0_anyone_can_spend`
+must differ. The draft expects success under BIP360 version 0.12.0.
+[Version 0.13.0](bip360-vector-provenance.md) executes the committed
+`OP_RETURN` and rejects the spend with `ScriptErrCode::OpReturn`.
 
 ## NIST ACVP subsets
 

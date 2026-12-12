@@ -2297,7 +2297,7 @@ mod tests {
         let tx = Network::Regtest.genesis_block().txs[0].clone();
         let ctx = Context::new();
         let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
-            panic!("regtest accepts the bip360-p2mr-pqsig profile");
+            panic!("regtest accepts the P2MR experiment");
         };
         let flags = |profile| {
             ChainAdmissionView::new(
