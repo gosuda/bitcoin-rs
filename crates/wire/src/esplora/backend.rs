@@ -133,14 +133,44 @@ fn bulk_response_limit() -> Response {
     )
 }
 
-pub(super) fn get(handler: &Handler, ctx: &Context, path: &str, query: &str) -> Option<Response> {
-    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-    Some(match parts.as_slice() {
-        ["internal", "mempool", "txs"] => internal_mempool_txs(ctx, None, query),
-        ["internal", "mempool", "txs", last] => internal_mempool_txs(ctx, Some(last), query),
-        ["internal", "block", hash, "txs"] => internal_block_txs(ctx, hash),
-        ["block-template"] => block_template(handler),
+pub(crate) enum BackendGetRoute<'a> {
+    InternalMempoolTxs { last: Option<&'a str> },
+    InternalBlockTxs { hash: &'a str },
+    BlockTemplate,
+}
+
+pub(crate) fn classify_get(path: &str) -> Option<BackendGetRoute<'_>> {
+    let mut parts = path.trim_matches('/').split('/');
+    let route = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("internal"), Some("mempool"), Some("txs"), None, None) => {
+            BackendGetRoute::InternalMempoolTxs { last: None }
+        }
+        (Some("internal"), Some("mempool"), Some("txs"), Some(last), None) => {
+            BackendGetRoute::InternalMempoolTxs { last: Some(last) }
+        }
+        (Some("internal"), Some("block"), Some(hash), Some("txs"), None) => {
+            BackendGetRoute::InternalBlockTxs { hash }
+        }
+        (Some("block-template"), None, None, None, None) => BackendGetRoute::BlockTemplate,
         _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(route)
+}
+
+pub(super) fn get(handler: &Handler, ctx: &Context, path: &str, query: &str) -> Option<Response> {
+    Some(match classify_get(path)? {
+        BackendGetRoute::InternalMempoolTxs { last } => internal_mempool_txs(ctx, last, query),
+        BackendGetRoute::InternalBlockTxs { hash } => internal_block_txs(ctx, hash),
+        BackendGetRoute::BlockTemplate => block_template(handler),
     })
 }
 

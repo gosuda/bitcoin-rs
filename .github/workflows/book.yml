@@ -7,6 +7,7 @@ on:
       - 'docs/book/**'
       - 'scripts/check_book_links.py'
       - 'scripts/ci-pr.sh'
+      - 'scripts/ci-setup.sh'
       - '.github/workflows/book.yml'
   workflow_dispatch:
 

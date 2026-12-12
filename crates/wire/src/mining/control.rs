@@ -198,10 +198,7 @@ pub trait MiningControl: Send + Sync {
         &self,
         request: BlockTemplateRequest,
         cancel: &bitcoin_rs_consensus::latch::LatchReader,
-    ) -> Result<BlockTemplateResult, MiningControlError> {
-        let _ = cancel;
-        self.get_block_template(request)
-    }
+    ) -> Result<BlockTemplateResult, MiningControlError>;
 
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError>;
 
@@ -215,9 +212,7 @@ pub trait MiningControl: Send + Sync {
     fn submit_pool_block(
         &self,
         payload: BlockImage,
-    ) -> Result<BlockValidationResult, MiningControlError> {
-        self.submit_block(payload)
-    }
+    ) -> Result<BlockValidationResult, MiningControlError>;
 
     fn submit_header(&self, header: Header) -> Result<(), MiningControlError>;
 
@@ -343,6 +338,14 @@ impl MiningControl for FakeMiningControl {
         }
     }
 
+    fn get_block_template_cancel(
+        &self,
+        request: BlockTemplateRequest,
+        _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<BlockTemplateResult, MiningControlError> {
+        self.get_block_template(request)
+    }
+
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
         self.info_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(error) = self.armed_failure() {
@@ -368,6 +371,13 @@ impl MiningControl for FakeMiningControl {
             return Err(error);
         }
         Ok(self.submit.lock().clone())
+    }
+
+    fn submit_pool_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError> {
+        self.submit_block(payload)
     }
 
     fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {

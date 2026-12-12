@@ -24,15 +24,21 @@ struct TrackingAllocator;
 // SAFETY: All allocation operations forward the caller's arguments unchanged to System.
 unsafe impl GlobalAlloc for TrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
         // SAFETY: The caller supplies the layout required by System.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record(layout.size());
+        }
+        ptr
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
         // SAFETY: The caller supplies the layout required by System.
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            record(layout.size());
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -47,9 +53,18 @@ unsafe impl GlobalAlloc for TrackingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size);
         // SAFETY: The caller supplies a live System allocation, its layout and a valid new size.
-        unsafe { System.realloc(ptr, layout, size) }
+        let reallocated = unsafe { System.realloc(ptr, layout, size) };
+        if !reallocated.is_null() {
+            record(size);
+            let _ = DEALLOCATIONS.try_with(|deallocations| {
+                let (deallocated, count) = deallocations.get();
+                if deallocated == Some(layout.size()) {
+                    deallocations.set((deallocated, count.saturating_add(1)));
+                }
+            });
+        }
+        reallocated
     }
 }
 
@@ -89,6 +104,30 @@ pub(crate) fn count_deallocations<T>(size: usize, run: impl FnOnce() -> T) -> (T
 
 pub(crate) fn observed_deallocations() -> usize {
     DEALLOCATIONS.with(|deallocations| deallocations.get().1)
+}
+
+#[test]
+fn realloc_counts_the_replaced_allocation() -> Result<(), std::alloc::LayoutError> {
+    use std::alloc::GlobalAlloc as _;
+
+    let old_layout = Layout::from_size_align(128, 8)?;
+    let new_size = 256;
+    let new_layout = Layout::from_size_align(new_size, 8)?;
+    let allocator = TrackingAllocator;
+    let (deallocated, deallocations) = count_deallocations(old_layout.size(), || {
+        // SAFETY: The layout is valid and the allocation is not used before deallocation.
+        let ptr = unsafe { allocator.alloc(old_layout) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` comes from this allocator with `old_layout`, and the new size is nonzero.
+        let reallocated = unsafe { allocator.realloc(ptr, old_layout, new_size) };
+        assert!(!reallocated.is_null());
+        // SAFETY: `reallocated` is the live allocation returned for `new_layout`.
+        unsafe { allocator.dealloc(reallocated, new_layout) };
+        reallocated
+    });
+    assert!(!deallocated.is_null());
+    assert_eq!(deallocations, 1);
+    Ok(())
 }
 
 #[test]

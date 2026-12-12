@@ -17,7 +17,7 @@ method="$1"
 params="${2:-[]}"
 
 case "$method" in
-  *[!A-Za-z0-9_]*) echo "rpc.sh: METHOD must be letters, digits, and underscores" >&2; exit 2 ;;
+  ""|*[!A-Za-z0-9_]*) echo "rpc.sh: METHOD must be letters, digits, and underscores" >&2; exit 2 ;;
 esac
 case "$params" in
   \[*\]) ;;

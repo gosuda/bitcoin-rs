@@ -9,6 +9,23 @@ use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
 const FRAME_LIMIT: usize = 8 * 1024;
+const MESSAGE_TYPE_SETUP_CONNECTION: u8 = 0;
+
+fn valid_setup_connection() -> Frame {
+    let mut payload = vec![0];
+    payload.extend_from_slice(&2_u16.to_le_bytes());
+    payload.extend_from_slice(&2_u16.to_le_bytes());
+    payload.extend_from_slice(&0_u32.to_le_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    Frame {
+        extension_type: 0,
+        msg_type: MESSAGE_TYPE_SETUP_CONNECTION,
+        channel_msg: false,
+        payload,
+    }
+}
 
 fn book() -> Option<JobBook> {
     JobBook::new(JobBookConfig {
@@ -37,6 +54,16 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut session) = ProtocolSession::new(ServerConfig::new(target), &session_book) else {
         return;
     };
+    if session
+        .handle(&mut session_book, valid_setup_connection())
+        .is_err()
+    {
+        return;
+    }
+    assert!(
+        session.is_open(),
+        "the fixed setup frame must open the session"
+    );
     let mut u = Unstructured::new(data);
     for _ in 0..8 {
         let Ok(extension_type) = u.arbitrary::<u16>() else {

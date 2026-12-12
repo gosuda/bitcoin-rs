@@ -2721,6 +2721,16 @@ mod tests {
                 ))
             }
 
+            fn submit_pool_block(
+                &self,
+                _payload: bitcoin_rs_consensus::primitives::BlockImage,
+            ) -> Result<crate::mining::BlockValidationResult, crate::mining::MiningControlError>
+            {
+                Err(crate::mining::MiningControlError::Unavailable(
+                    "probe does not mine".into(),
+                ))
+            }
+
             fn submit_header(
                 &self,
                 _header: bitcoin_rs_consensus::primitives::Header,

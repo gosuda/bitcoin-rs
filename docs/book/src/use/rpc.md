@@ -151,7 +151,7 @@ The registry row for a method owns its notes. These codes are the recurring diff
 
 `getblock` verbosity 2 and 3 also differ: fees and prevouts come from retained certified undo, so an old stale body whose receipt is no longer retained omits those fields.
 
-`stop` is a `Deviation` row. It answers `bitcoin-rs stopping` instead of Core's `Bitcoin Core stopping`, and any positional argument is refused with `-1` (`method does not accept parameters`), while a non-empty named object is refused with `-32602`, so Core's hidden numeric wait argument does nothing.
+`stop` is a `Deviation` row. It answers `bitcoin-rs stopping` instead of Core's `Bitcoin Core stopping`, and any positional argument is refused with `-1` (`method does not accept parameters`), while any named object is refused with `-32602`, so Core's hidden numeric wait argument does nothing.
 
 ## What owns compatibility
 

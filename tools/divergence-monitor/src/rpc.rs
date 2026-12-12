@@ -1,5 +1,5 @@
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ pub(crate) enum ConfigError {
     UrlCredentials,
     #[error("the RPC URL {url} is not http://host:port[/path]")]
     Url { url: String },
+    #[error(
+        "the RPC URL {url} is remote plain HTTP; use a loopback tunnel, or pass --allow-insecure-remote-rpc"
+    )]
+    InsecureRemote { url: String },
 }
 
 #[derive(Debug, Error)]
@@ -128,6 +132,17 @@ fn authorization(path: &Path) -> Result<String, ConfigError> {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let ip_text = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || ip_text
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 #[derive(Debug)]
 pub(crate) struct Endpoint {
     name: String,
@@ -138,6 +153,23 @@ pub(crate) struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn new(url: &str, auth_file: &Path, timeout: Duration) -> Result<Self, ConfigError> {
+        Self::with_insecure_remote(url, auth_file, timeout, false)
+    }
+
+    pub(crate) fn new_insecure_remote(
+        url: &str,
+        auth_file: &Path,
+        timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::with_insecure_remote(url, auth_file, timeout, true)
+    }
+
+    fn with_insecure_remote(
+        url: &str,
+        auth_file: &Path,
+        timeout: Duration,
+        allow_insecure_remote: bool,
+    ) -> Result<Self, ConfigError> {
         if url.contains('@') {
             return Err(ConfigError::UrlCredentials);
         }
@@ -147,11 +179,19 @@ impl Endpoint {
                 url: url.to_owned(),
             })?;
         let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
-        let valid_port = authority
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return Err(ConfigError::Url {
+                url: url.to_owned(),
+            });
+        };
+        let valid_port = !host.is_empty() && port.parse::<u16>().is_ok();
         if !valid_port || path.bytes().any(|byte| byte <= b' ' || byte == 127) {
             return Err(ConfigError::Url {
+                url: url.to_owned(),
+            });
+        }
+        if !allow_insecure_remote && !is_loopback_host(host) {
+            return Err(ConfigError::InsecureRemote {
                 url: url.to_owned(),
             });
         }
@@ -516,6 +556,32 @@ mod tests {
         let debug = format!("{node:?}");
         assert!(!debug.contains("hunter2"));
         assert!(!debug.contains("X19jb29raWVfXzpodW50ZXIy"));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_plain_http_needs_an_explicit_operator_opt_in() -> Result<(), TestError> {
+        let (_dir, auth) = auth_file("u:p")?;
+        for url in [
+            "http://10.0.0.5:8332",
+            "http://192.0.2.10:8332",
+            "http://example.com:8332",
+        ] {
+            assert!(matches!(
+                Endpoint::new(url, &auth, Duration::from_secs(1)),
+                Err(ConfigError::InsecureRemote { .. })
+            ));
+            assert!(
+                Endpoint::new_insecure_remote(url, &auth, Duration::from_secs(1)).is_ok(),
+                "{url}"
+            );
+        }
+        for url in ["http://127.0.0.1:8332", "http://[::1]:8332"] {
+            assert!(
+                Endpoint::new(url, &auth, Duration::from_secs(1)).is_ok(),
+                "{url}"
+            );
+        }
         Ok(())
     }
 

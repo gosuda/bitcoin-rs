@@ -82,7 +82,7 @@ jobs:
           done
           if [ "$exists" = true ]; then
             echo "Chart version ${version} exists. Change version in Chart.yaml to publish." >> "$GITHUB_STEP_SUMMARY"
-          elif grep -qiE 'not found|name unknown|manifest unknown' <<< "$out"; then
+          elif grep -qiE 'manifest unknown|name unknown|404[[:space:]]+Not[[:space:]]+Found' <<< "$out"; then
             delay="${HELM_RETRY_DELAY:-5}"
             pushed=false
             for attempt in 1 2 3; do

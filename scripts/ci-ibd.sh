@@ -24,9 +24,17 @@ if (( $# == 2 )); then
     exit 2
   fi
 fi
+
+if [[ -n ${IBD_OUTPUT_DIR:-} ]]; then
+  output_dir="$IBD_OUTPUT_DIR"
+  if [[ "$output_dir" != /* ]]; then
+    output_dir="$PWD/$output_dir"
+  fi
+else
+  output_dir=target/benchmarks/ibd
+fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 python_bin=${PYTHON:-python3}
-output_dir=${IBD_OUTPUT_DIR:-target/benchmarks/ibd}
 bench_args=(--locked -p bitcoin-rs-node --no-default-features --features ibd-bench)
 campaign=( "$python_bin" tools/benchmark-campaign/ibd_bench.py )
 
@@ -45,6 +53,23 @@ case "$1" in
       --arm control --output "$output_dir/smoke-window.json"
     ;;
   measure)
+    if (( $# == 2 )); then
+      BASELINE_JSON="$baseline_json" "$python_bin" - <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+try:
+    document = json.loads(Path(os.environ["BASELINE_JSON"]).read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as error:
+    print(f"Baseline JSON is malformed: {error}", file=sys.stderr)
+    raise SystemExit(2) from error
+if not isinstance(document, dict):
+    print("Baseline JSON is malformed: the root must be an object", file=sys.stderr)
+    raise SystemExit(2)
+PY
+    fi
     "${campaign[@]}" run --features "" --mode all --corpus-profile spend-heavy \
       --seed-blocks 100 --blocks 64 --warmup 1 --runs 5 --dbcache 256 \
       --output "$output_dir/measure.json"

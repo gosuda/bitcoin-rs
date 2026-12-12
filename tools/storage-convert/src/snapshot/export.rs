@@ -63,6 +63,7 @@ pub(crate) fn run_snapshot_export(
         return Err(BootstrapError::OutputExists(request.out.to_path_buf()));
     }
     let _lock = bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(request.datadir)?;
+    refuse_non_default_rule_profile(request.datadir)?;
     read_datadir_epoch(request.datadir)?;
     if bitcoin_rs_chain::recovery::requires_full_revalidation(request.datadir) {
         return Err(BootstrapError::PendingRecovery(
@@ -282,6 +283,15 @@ pub(crate) fn run_snapshot_export(
     })
 }
 
+fn refuse_non_default_rule_profile(datadir: &Path) -> Result<(), BootstrapError> {
+    let marker = datadir.join(bitcoin_rs_chain::events::RULE_PROFILE_FILE);
+    match fs::symlink_metadata(&marker) {
+        Ok(_) => Err(BootstrapError::NonDefaultRuleProfile),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(BootstrapError::io(&marker)(error)),
+    }
+}
+
 fn load_source_head(store: &Arc<RocksDbStore>) -> Result<SourceHead, BootstrapError> {
     let bytes = store
         .get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?
@@ -438,4 +448,26 @@ fn write_undo(
         .map_err(|error| BootstrapError::io(chunks)(error.into_error()))?
         .finish()
         .map_err(BootstrapError::io(chunks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_profile_marker_refuses_snapshot_export() -> Result<(), BootstrapError> {
+        let temp = tempfile::tempdir().map_err(BootstrapError::io("tempdir"))?;
+        assert!(refuse_non_default_rule_profile(temp.path()).is_ok());
+        std::fs::write(
+            temp.path()
+                .join(bitcoin_rs_chain::events::RULE_PROFILE_FILE),
+            b"bip360-p2mr-v0.13.0-pqsig\n",
+        )
+        .map_err(BootstrapError::io("RULE_PROFILE"))?;
+        assert!(matches!(
+            refuse_non_default_rule_profile(temp.path()),
+            Err(BootstrapError::NonDefaultRuleProfile)
+        ));
+        Ok(())
+    }
 }
