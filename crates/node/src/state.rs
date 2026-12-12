@@ -663,7 +663,17 @@ mod tests {
                 gate.wait_reached(Duration::from_secs(30))
                     .map_err(std::io::Error::other)?;
                 let paused = durable_witness()?;
-                gate.release();
+                let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+                let shutdown = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        state.request_shutdown();
+                        let _ = done_tx.send(());
+                    });
+                    let returned = done_rx.recv_timeout(Duration::from_secs(10));
+                    gate.release();
+                    returned
+                });
+                shutdown.map_err(|_| TestError::Missing("shutdown before checkpoint release"))?;
                 published_rx.recv_timeout(Duration::from_secs(30))?;
                 Ok((paused, durable_witness()?))
             })();

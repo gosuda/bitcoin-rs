@@ -33,7 +33,7 @@ const CHUNK_BYTES: u32 = 64 * 1024;
 const CHUNK_ENTRY_LEN: u64 = 4;
 const RAW_CHUNK_FLAG: u32 = 1 << 31;
 const ZSTD_LEVEL: i32 = 3;
-const MIN_COMPRESSED_CHUNK_BYTES: usize = 1024;
+pub const MIN_COMPRESSED_CHUNK_BYTES: usize = 1024;
 const BLOCK_READER_BUFFER_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

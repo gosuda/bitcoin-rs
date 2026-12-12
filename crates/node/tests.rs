@@ -9903,7 +9903,7 @@ mod prune_target {
     use bitcoin_rs_node::test_support::{TestError, TestResult};
     use bitcoin_rs_node::{Network as NodeNetwork, NodeConfig, NodeOpenError};
     use bitcoin_rs_storage::block_body::BlockBodyStore;
-    use bitcoin_rs_storage::{BoundedReadError, StorageError};
+    use bitcoin_rs_storage::{BoundedReadError, MIN_COMPRESSED_CHUNK_BYTES, StorageError};
     use bitcoin_rs_wire::context::PruneService;
     use std::sync::{
         Arc,
@@ -9915,7 +9915,6 @@ mod prune_target {
     const TARGET_BYTES: u64 = 1024 * 1024;
     const PAD_BYTES: usize = 3072;
     const HEIGHTS: u32 = 400;
-    const RAW_STORED_BODY_LIMIT_BYTES: usize = 1024;
 
     fn large_child(prev: BlockHash, height: u32, time: u32) -> Result<Block, TestError> {
         let mut coinbase = regtest_fixture::coinbase(height);
@@ -10142,9 +10141,9 @@ mod prune_target {
             )));
         }
         let (_, _, damaged_body_len) = *applied.last().ok_or(TestError::Missing("applied"))?;
-        if damaged_body_len >= RAW_STORED_BODY_LIMIT_BYTES {
+        if damaged_body_len >= MIN_COMPRESSED_CHUNK_BYTES {
             return Err(TestError::message(format!(
-                "the damaged tip body must stay below {RAW_STORED_BODY_LIMIT_BYTES} bytes so the block file stores it without a content checksum; it is {damaged_body_len} bytes"
+                "the damaged tip body must stay below {MIN_COMPRESSED_CHUNK_BYTES} bytes so the block file stores it without a content checksum; it is {damaged_body_len} bytes"
             )));
         }
         state.publish_checkpoint()?;

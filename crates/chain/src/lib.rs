@@ -462,6 +462,8 @@ pub(crate) struct ApplyAdmission {
     barrier: Arc<RwLock<()>>,
     exclusive_waiters: core::sync::atomic::AtomicUsize,
     publication: Mutex<()>,
+    /// Orders shutdown triggers against publication admission; held only for the admission check and the trigger, never across storage I/O.
+    shutdown_gate: Mutex<()>,
     #[cfg(test)]
     close_attempted: AtomicBool,
 }
@@ -473,6 +475,7 @@ impl ApplyAdmission {
             barrier: Arc::new(RwLock::new(())),
             exclusive_waiters: core::sync::atomic::AtomicUsize::new(0),
             publication: Mutex::new(()),
+            shutdown_gate: Mutex::new(()),
             #[cfg(test)]
             close_attempted: AtomicBool::new(false),
         }
@@ -1005,7 +1008,7 @@ impl Chainstate {
 
     pub fn request_shutdown(&self) {
         let wake = {
-            let _publication = self.admission.publication.lock();
+            let _admission = self.admission.shutdown_gate.lock();
             self.shutdown.trigger_deferred()
         };
         wake();
