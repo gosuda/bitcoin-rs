@@ -2812,6 +2812,72 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-02, RCV-02
+        #[test]
+        fn shutdown_within_one_tick_commits_only_the_connected_prefix() -> Result<(), TestError> {
+            use bitcoin_rs_consensus::test_gate::arm;
+            use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
+            use bitcoin_rs_storage::budget::BudgetOwner;
+            use bitcoin_rs_storage::{DurableHeadStore, KvDurableHeadStore};
+
+            for prefix in 1..=2_usize {
+                let (handles, blocks, store) = regtest_chainstate(3)?;
+                let (sync, inbound) = live_sync(&handles);
+                let budget = &sync.chain.budget;
+                let owner = BudgetOwner::StagedImages;
+                let reserved = budget.available(owner);
+                budget
+                    .reserve(owner, reserved)
+                    .and_then(|()| budget.allocate(owner, reserved))
+                    .map_err(std::io::Error::other)?;
+                deliver(&inbound, &blocks)?;
+                let before = handles.durable_commit_id();
+                let timeout = Duration::from_secs(5);
+                let (send, gates) = bounded(1);
+                let running = Arc::clone(&sync);
+                let tick = std::thread::spawn(move || {
+                    let point = crate::sync::CONNECT_SUB_WINDOW_POINT;
+                    let admitted: Vec<_> = (0..prefix).map(|_| arm(point)).collect();
+                    if send.send((admitted, arm(point))).is_ok() {
+                        running.tick();
+                    }
+                });
+                let (admitted, stop) = gates.recv_timeout(timeout)?;
+                for gate in admitted {
+                    gate.wait_reached(timeout).map_err(std::io::Error::other)?;
+                }
+                stop.wait_reached(timeout).map_err(std::io::Error::other)?;
+                let stopping = Arc::clone(&handles);
+                let shutdown = std::thread::spawn(move || stopping.request_shutdown());
+                let outcome = join_with_deadline(shutdown, Instant::now() + timeout, "shutdown");
+                drop(stop);
+                let tick_outcome = join_with_deadline(tick, Instant::now() + timeout, "sync tick");
+                for (result, name) in [(outcome, "shutdown"), (tick_outcome, "sync tick")] {
+                    match result {
+                        JoinOutcome::Joined(Ok(())) => {}
+                        JoinOutcome::Joined(Err(_)) => return Err(TestError::ThreadPanicked),
+                        JoinOutcome::TimedOut => return Err(TestError::Timeout(name)),
+                    }
+                }
+                budget
+                    .release(owner, reserved)
+                    .map_err(std::io::Error::other)?;
+                sync.close_epoch_now("shutdown");
+                let height = u32::try_from(prefix)?;
+                let tip = Hash256::from(blocks[prefix - 1].block_hash());
+                let durable = KvDurableHeadStore::new(store)
+                    .load()?
+                    .ok_or(TestError::Missing("committed prefix"))?;
+                assert_eq!(durable.commit_id, before + 1);
+                assert_eq!(durable.height, height);
+                assert_eq!(durable.tip, tip);
+                assert_eq!(applied_height(&handles), Some(height));
+                assert_eq!(handles.durable_commit_id(), durable.commit_id);
+                assert_eq!(sync.chain.connected_tip().map(|tip| tip.hash), Some(tip));
+            }
+            Ok(())
+        }
+
         // SYNC-02, SYNC-03, RCV-02
         #[test]
         fn one_live_epoch_spans_apply_passes_and_commits_once() -> Result<(), TestError> {

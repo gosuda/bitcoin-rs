@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_between_connect_sub_windows_abandons_the_rest_of_the_tick() -> TestResult {
+    fn shutdown_at_the_next_queued_tick_preserves_the_first_commit() -> TestResult {
         let genesis = Network::Regtest.genesis_block();
         let block1 = regtest_fixture::mined_block_with_prev_hash(
             genesis.block_hash(),
