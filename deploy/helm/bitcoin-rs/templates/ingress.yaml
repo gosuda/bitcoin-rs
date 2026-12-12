@@ -5,10 +5,19 @@
 {{- if not .Values.ingress.hosts }}
 {{- fail "ingress.enabled needs at least one host in ingress.hosts" }}
 {{- end }}
-{{- $allowedHosts := .Values.publicApi.allowedHosts }}
+{{- $allowedHosts := list }}
+{{- range .Values.publicApi.allowedHosts }}
+{{- $allowedHost := lower (trim .) }}
+{{- $allowedHost = regexReplaceAll "^\\[([^\\]]+)\\](?::[0-9]+)?$" $allowedHost "${1}" }}
+{{- $allowedHost = regexReplaceAll "^([^:\\[\\]]+):[0-9]+$" $allowedHost "${1}" }}
+{{- $allowedHosts = append $allowedHosts $allowedHost }}
+{{- end }}
 {{- if $allowedHosts }}
 {{- range .Values.ingress.hosts }}
-{{- if not (has . $allowedHosts) }}
+{{- $host := lower (trim .) }}
+{{- $host = regexReplaceAll "^\\[([^\\]]+)\\](?::[0-9]+)?$" $host "${1}" }}
+{{- $host = regexReplaceAll "^([^:\\[\\]]+):[0-9]+$" $host "${1}" }}
+{{- if not (has $host $allowedHosts) }}
 {{- fail "each ingress.hosts entry must also appear in publicApi.allowedHosts when that list is non-empty" }}
 {{- end }}
 {{- end }}

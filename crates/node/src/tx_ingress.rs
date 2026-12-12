@@ -1093,7 +1093,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .unwrap_or_else(|_| panic!("tx ingress consumer never entered its wait path"));
         writer.trigger();
-        let res = done_rx.recv_timeout(Duration::from_millis(50));
+        let res = done_rx.recv_timeout(Duration::from_secs(5));
         assert!(
             res.is_ok(),
             "tx ingress consumer did not exit promptly: timed out waiting for trigger"

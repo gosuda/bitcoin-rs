@@ -136,6 +136,52 @@ fn unpaired_reference_arguments_are_usage_errors() -> Result<(), TestError> {
     Ok(())
 }
 
+// CORE-08
+#[test]
+fn remote_plain_http_requires_the_cli_opt_in() -> Result<(), TestError> {
+    let directory = tempfile::tempdir()?;
+    write_auth(directory.path())?;
+    let auth = directory.path().join("auth");
+    let command = |opt_in: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_divergence-monitor"));
+        command
+            .args(["--local-url", "http://192.0.2.10:8332"])
+            .arg("--local-auth-file")
+            .arg(&auth)
+            .args(["--reference-url", "http://192.0.2.11:8332"])
+            .arg("--reference-auth-file")
+            .arg(&auth)
+            .args([
+                "--polls",
+                "1",
+                "--interval-secs",
+                "1",
+                "--request-timeout-secs",
+                "1",
+            ]);
+        if opt_in {
+            command.arg("--allow-insecure-remote-rpc");
+        }
+        command.output()
+    };
+
+    let refused = command(false)?;
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("remote plain HTTP") && stderr.contains("--allow-insecure-remote-rpc"),
+        "{stderr}"
+    );
+
+    let allowed = command(true)?;
+    assert_eq!(allowed.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&allowed.stderr);
+    assert!(!stderr.contains("remote plain HTTP"), "{stderr}");
+    let report: Value = sonic_rs::from_slice(&allowed.stdout)?;
+    assert_eq!(text(&report, &["status"]), Some("inconclusive"));
+    Ok(())
+}
+
 // CORE-08, CORE-09
 #[test]
 fn a_core_reference_pair_reports_agreement_then_each_injected_verdict_conflict()

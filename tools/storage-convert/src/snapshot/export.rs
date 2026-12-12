@@ -468,6 +468,26 @@ mod tests {
             refuse_non_default_rule_profile(temp.path()),
             Err(BootstrapError::NonDefaultRuleProfile)
         ));
+
+        let datadir = temp.path().join("datadir");
+        std::fs::create_dir(&datadir).map_err(BootstrapError::io("datadir"))?;
+        std::fs::copy(
+            temp.path()
+                .join(bitcoin_rs_chain::events::RULE_PROFILE_FILE),
+            datadir.join(bitcoin_rs_chain::events::RULE_PROFILE_FILE),
+        )
+        .map_err(BootstrapError::io("RULE_PROFILE"))?;
+        let out = temp.path().join("snapshot-out");
+        let request = ExportRequest {
+            datadir: &datadir,
+            network: Network::Regtest,
+            out: &out,
+            utxo_only: true,
+        };
+        assert!(matches!(
+            run_snapshot_export(&request),
+            Err(BootstrapError::NonDefaultRuleProfile)
+        ));
         Ok(())
     }
 }

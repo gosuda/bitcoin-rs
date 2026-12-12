@@ -62,11 +62,22 @@ from pathlib import Path
 
 try:
     document = json.loads(Path(os.environ["BASELINE_JSON"]).read_text(encoding="utf-8"))
-except (OSError, json.JSONDecodeError) as error:
+except (OSError, ValueError) as error:
     print(f"Baseline JSON is malformed: {error}", file=sys.stderr)
     raise SystemExit(2) from error
 if not isinstance(document, dict):
     print("Baseline JSON is malformed: the root must be an object", file=sys.stderr)
+    raise SystemExit(2)
+if document.get("schema") not in {"ibd-campaign-result-v1", "ibd-harness-result-v1"}:
+    print("Baseline JSON is malformed: unsupported benchmark result schema", file=sys.stderr)
+    raise SystemExit(2)
+inner = document.get("harness_result") if document.get("schema") == "ibd-campaign-result-v1" and "harness_result" in document else document
+if not isinstance(inner, dict):
+    print("Baseline JSON is malformed: harness_result must be an object", file=sys.stderr)
+    raise SystemExit(2)
+workloads = inner.get("workloads")
+if not isinstance(workloads, list) or not workloads:
+    print("Baseline JSON is malformed: workloads must be a non-empty array", file=sys.stderr)
     raise SystemExit(2)
 PY
     fi

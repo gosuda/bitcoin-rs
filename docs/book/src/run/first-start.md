@@ -121,7 +121,7 @@ The process exits with status 0. Starting again on the same data directory resto
 Sync progress is logged every 60 seconds, with applied blocks and headers reported separately:
 
 ```
-{"timestamp":"...","level":"INFO","fields":{"message":"sync progress","applied_height":1,"header_height":1,"peers":0,"ibd":false},"target":"bitcoin_rs_node::p2p::sync::telemetry"}
+{"timestamp":"...","level":"INFO","fields":{"message":"sync progress: applied_height=1 connected_height=1 header_height=1 peers=0 ibd=false"},"target":"bitcoin_rs_node::p2p::sync::telemetry"}
 ```
 
 ## Next

@@ -54,12 +54,12 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut session) = ProtocolSession::new(ServerConfig::new(target), &session_book) else {
         return;
     };
-    if session
-        .handle(&mut session_book, valid_setup_connection())
-        .is_err()
-    {
-        return;
-    }
+    assert!(
+        session
+            .handle(&mut session_book, valid_setup_connection())
+            .is_ok(),
+        "the fixed setup frame must be accepted"
+    );
     assert!(
         session.is_open(),
         "the fixed setup frame must open the session"
